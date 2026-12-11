@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../dom/dom/dom_node.hpp"
+#include "../render/text_shaper.hpp"
 
 
 #include <memory>
@@ -37,6 +38,12 @@ struct LayoutNode {
     float y = 0;
     float width = 0;
     float height = 0;
+    // Previous frame final rect (post-passes included) for accurate DirtyRect tracking
+    float prev_x = 0;
+    float prev_y = 0;
+    float prev_width = 0;
+    float prev_height = 0;
+    bool has_prev_rect = false;
     YGNode* yoga_node = nullptr;
     LayoutNode* parent = nullptr;
     LayoutNode* first_child = nullptr;
@@ -61,6 +68,9 @@ public:
     Engine();
     ~Engine();
 
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
     // Calculate layout for DOM tree
     void calculateLayout(dom::DOMNodePtr root, float width, float height);
 
@@ -81,10 +91,25 @@ public:
     const DirtyRect& getDirtyRect() const { return dirty_rect_; }
     bool hasDirtyRegion() const { return !dirty_rect_.isEmpty(); }
 
+    // Internal callback target for Yoga leaf text measurement (uses member text_shaper_).
+    void measureTextLeafNode(const dom::DOMNode* dom_node,
+                             float width, int width_mode,
+                             float height, int height_mode,
+                             float& out_width, float& out_height);
+
 private:
     YGConfig* yoga_config = nullptr;
+    YGNode* default_style_node_ = nullptr;
+    YGNode* scratch_style_node_ = nullptr;
+    render::TextShaper text_shaper_;
     std::unordered_map<void*, std::unique_ptr<LayoutNode>> layout_cache;
     DirtyRect dirty_rect_;  // Accumulates all regions that changed this frame
+
+    // Persistent incremental Yoga tree tracking
+    float last_layout_width_ = -1.0f;
+    float last_layout_height_ = -1.0f;
+    float last_root_font_size_ = -1.0f;
+    void* last_root_dom_ = nullptr;
 
     // Anonymous block wrappers: maps an anonymous YGNode* to its inline-level DOM children.
     // Created when a block container has mixed block + inline-level children (CSS anonymous
@@ -98,31 +123,44 @@ private:
     std::vector<AnonBlockInfo> anon_blocks_;
 
     // Phantom Yoga nodes injected for inline ::before pseudo-elements in block containers.
-    // These reserve vertical space so block children don't overlap the ::before text.
-    std::unordered_set<YGNode*> pseudo_before_phantom_nodes_;
+    // Maps phantom YGNode* -> owning parent DOMNode* so they can be cleaned up per-owner.
+    std::unordered_map<YGNode*, void*> pseudo_before_phantom_owners_;
 
     // Viewport size for resolving vw/vh units during Yoga style mapping
     float viewport_width_ = 0.0f;
     float viewport_height_ = 0.0f;
     float root_font_size_ = 16.0f;
 
-    // Yoga node creation and style mapping
-    YGNode* createYogaNode(dom::DOMNodePtr dom_node);
-    void buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node);
-    void applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node);
+    // Persistent Yoga tree synchronization and style mapping
+    YGNode* syncYogaSubtree(const dom::DOMNodePtr& dom_node,
+                            const dom::DOMNodePtr& layout_root_dom,
+                            float root_width, float root_height,
+                            bool full_sync,
+                            std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                            std::unordered_set<void*>& live_cache_keys);
+    void syncChildYogaNodes(const dom::DOMNodePtr& dom_node,
+                            YGNode* yoga_node,
+                            const dom::DOMNodePtr& layout_root_dom,
+                            float root_width, float root_height,
+                            bool full_sync,
+                            std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                            std::unordered_set<void*>& live_cache_keys);
+    void collectDesiredChildYogaNodes(const dom::DOMNodePtr& dom_node,
+                                      const dom::DOMNodePtr& aux_owner_dom,
+                                      const dom::DOMNodePtr& layout_root_dom,
+                                      float root_width, float root_height,
+                                      bool full_sync,
+                                      std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                                      std::unordered_set<void*>& live_cache_keys,
+                                      std::vector<YGNode*>& desired_children);
+    void markSubtreeLive(const dom::DOMNodePtr& dom_node,
+                         std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                         std::unordered_set<void*>& live_cache_keys) const;
+    void freeOwnedAuxYogaNodes(void* owner_dom_ptr);
+
+    void applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node, bool uses_text_measure = false);
     void mapComputedStylesToYoga(const dom::ComputedStyle& style, YGNode* yoga_node,
                                 float parent_content_width_px, float parent_content_height_px);
-
-    // applyDOMStylesToYoga helpers (refactored)
-    void applyYogaInlineAlignmentFixes(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                       const dom::ComputedStyle& style);
-    void applyYogaFlexBasisFromWidth(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                     const dom::ComputedStyle& style,
-                                     bool width_converted_to_max, float converted_width_value);
-    void applyYogaInputElementStyles(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                     const dom::ComputedStyle& style);
-    void applyYogaInlineElementMinSizes(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                        const dom::ComputedStyle& style);
 
 
     // CSS unit conversion
@@ -137,67 +175,6 @@ private:
 
     // Inline formatting context layout
     void layoutInlineFormattingContexts(dom::DOMNodePtr root);
-
-
-
-
-
-    // IFC helper structures and functions (refactored from layoutInlineFormattingContexts)
-    struct InlineItem {
-        dom::DOMNodePtr node;
-
-        // Margins: horizontal affects line breaking; vertical affects line height/placement.
-        float margin_left = 0.0f;
-        float margin_right = 0.0f;
-        float margin_top = 0.0f;
-        float margin_bottom = 0.0f;
-
-        // Preferred border-box size.
-        float preferred_width = 0.0f;
-        float preferred_height = 0.0f;
-
-        // Baseline measured from border-box top.
-        float baseline_from_border_top = 0.0f;
-
-        // Contribution to line box height (margin-box height).
-        float line_height_px = 0.0f;
-
-        float offset_x_in_content = 0.0f;
-        std::string vertical_align = "baseline";
-        bool is_line_break = false;
-    };
-
-    struct LineInfo {
-        std::vector<size_t> item_indices;
-        float max_baseline_from_border_top = 0.0f;
-        float max_line_height_px = 0.0f;
-    };
-
-    struct IFCContext {
-        float container_x = 0.0f;
-        float container_y = 0.0f;
-        float content_x = 0.0f;
-        float content_y = 0.0f;
-        float content_w = 0.0f;
-        float pad_top = 0.0f;
-        float pad_bottom = 0.0f;
-        float container_baseline_from_border_top = 0.0f;
-        float container_line_height_px = 0.0f;
-        bool has_container_text_metrics = false;
-    };
-
-    void collectInlineItems(const dom::DOMNodePtr& container,
-                           const IFCContext& ctx,
-                           std::vector<InlineItem>& items);
-    void breakIntoLines(std::vector<InlineItem>& items,
-                       const IFCContext& ctx,
-                       std::vector<LineInfo>& lines);
-    void layoutLineItems(std::vector<InlineItem>& items,
-                        const std::vector<LineInfo>& lines,
-                        const IFCContext& ctx,
-                        const dom::DOMNodePtr& container);
-    float propagateIFCHeights(const dom::DOMNodePtr& node);
-    void adjustPositionsAfterIFC(const dom::DOMNodePtr& node, float parent_delta_y);
 
     // Positioned layout (position: absolute)
     void layoutPositionedElements(dom::DOMNodePtr root);
@@ -234,11 +211,6 @@ private:
     // can leave large gaps. Compact subsequent normal-flow siblings back to the minimal
     // non-overlapping positions.
     void compactNormalFlowSiblingsAfter(const dom::DOMNodePtr& start_node);
-
-
-    // Incremental layout helpers
-    bool calculateLayoutIncremental(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                    float parent_x, float parent_y);
 };
 
 } // namespace dong::layout

@@ -71,6 +71,31 @@ std::string SelectorMatcher::trimWhitespace(const std::string& str) {
 
 bool SelectorMatcher::matches(const std::string& selector, DOMNodePtr node) {
     if (!node || selector.empty()) return false;
+    // Support top-level comma-separated selector lists (respecting (...), [...], quotes)
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    char quote = '\0';
+    bool has_top_comma = false;
+    for (size_t i = 0; i < selector.size(); ++i) {
+        char c = selector[i];
+        if (quote != '\0') {
+            if (c == '\\' && i + 1 < selector.size()) { ++i; continue; }
+            if (c == quote) quote = '\0';
+            continue;
+        }
+        if (c == '\'' || c == '"') quote = c;
+        else if (c == '(') ++paren_depth;
+        else if (c == ')' && paren_depth > 0) --paren_depth;
+        else if (c == '[') ++bracket_depth;
+        else if (c == ']' && bracket_depth > 0) --bracket_depth;
+        else if (c == ',' && paren_depth == 0 && bracket_depth == 0) {
+            has_top_comma = true;
+            break;
+        }
+    }
+    if (has_top_comma) {
+        return matchesIs(selector, node);
+    }
     return matchesComplexSelector(selector, node);
 }
 
@@ -242,8 +267,19 @@ bool SelectorMatcher::matchesSimpleSelector(const std::string& selector, DOMNode
             
             pos = next_pos != std::string::npos ? next_pos : trimmed.length();
         } else if (trimmed[pos] == '[') {
-            // Attribute selector
-            size_t bracket_close = trimmed.find(']', pos);
+            // Attribute selector (respecting quotes)
+            size_t bracket_close = std::string::npos;
+            char quote = '\0';
+            for (size_t i = pos + 1; i < trimmed.length(); ++i) {
+                char c2 = trimmed[i];
+                if (quote != '\0') {
+                    if (c2 == '\\' && i + 1 < trimmed.length()) { ++i; continue; }
+                    if (c2 == quote) quote = '\0';
+                } else {
+                    if (c2 == '\'' || c2 == '"') quote = c2;
+                    else if (c2 == ']') { bracket_close = i; break; }
+                }
+            }
             if (bracket_close != std::string::npos) {
                 std::string attr_sel = trimmed.substr(pos + 1, bracket_close - pos - 1);
                 if (!matchesAttributeSelector(attr_sel, node)) {
@@ -408,7 +444,9 @@ bool SelectorMatcher::matchesPseudoClass(const std::string& pseudo, DOMNodePtr n
     
     // Structural pseudo-classes
     if (name == "root") {
-        return node->getParent() == nullptr;
+        auto parent = node->getParent();
+        return node->getType() == DOMNode::NodeType::ELEMENT &&
+               (!parent || parent->getType() == DOMNode::NodeType::DOCUMENT);
     } else if (name == "first-child") {
         auto parent = node->getParent();
         if (!parent) return false;
@@ -594,8 +632,8 @@ bool SelectorMatcher::matchesPseudoClass(const std::string& pseudo, DOMNodePtr n
         // :target matches the element whose ID matches the URL fragment identifier
         if (node->hasAttribute("id")) {
             std::string id = node->getAttribute("id");
-            std::string current_fragment = DOMNode::getCurrentFragment();
-            return id == current_fragment;
+            const std::string& current_fragment = node->getCurrentFragment();
+            return !current_fragment.empty() && id == current_fragment;
         }
         return false;
     }
@@ -861,26 +899,45 @@ bool SelectorMatcher::matchesNthLastOfType(const std::string& arg, DOMNodePtr no
 }
 
 bool SelectorMatcher::matchesNot(const std::string& arg, DOMNodePtr node) {
-    return !matchesComplexSelector(arg, node);
+    // Selectors Level 4: :not(s1, s2, ...) matches if NONE of the selectors match.
+    return !matchesIs(arg, node);
 }
 
 bool SelectorMatcher::matchesIs(const std::string& arg, DOMNodePtr node) {
-    // Split by comma
+    // Split by top-level comma (respecting (...), [...], and quotes)
     std::vector<std::string> selectors;
     std::string current;
     int paren_depth = 0;
-    
-    for (char c : arg) {
-        if (c == '(') {
+    int bracket_depth = 0;
+    char quote = '\0';
+
+    for (size_t i = 0; i < arg.size(); ++i) {
+        char c = arg[i];
+        if (quote != '\0') {
+            current += c;
+            if (c == '\\' && i + 1 < arg.size()) { current += arg[++i]; continue; }
+            if (c == quote) quote = '\0';
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            current += c;
+        } else if (c == '(') {
             ++paren_depth;
             current += c;
         } else if (c == ')') {
-            --paren_depth;
+            if (paren_depth > 0) --paren_depth;
             current += c;
-        } else if (c == ',' && paren_depth == 0) {
+        } else if (c == '[') {
+            ++bracket_depth;
+            current += c;
+        } else if (c == ']') {
+            if (bracket_depth > 0) --bracket_depth;
+            current += c;
+        } else if (c == ',' && paren_depth == 0 && bracket_depth == 0) {
             std::string trimmed = trimWhitespace(current);
             if (!trimmed.empty()) {
-                selectors.push_back(trimmed);
+                selectors.push_back(std::move(trimmed));
             }
             current.clear();
         } else {
@@ -890,10 +947,10 @@ bool SelectorMatcher::matchesIs(const std::string& arg, DOMNodePtr node) {
     if (!current.empty()) {
         std::string trimmed = trimWhitespace(current);
         if (!trimmed.empty()) {
-            selectors.push_back(trimmed);
+            selectors.push_back(std::move(trimmed));
         }
     }
-    
+
     for (const auto& sel : selectors) {
         if (matchesComplexSelector(sel, node)) {
             return true;

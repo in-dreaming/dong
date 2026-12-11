@@ -2,6 +2,7 @@
 
 #include "css_parser.hpp"
 #include "selector_matcher.hpp"
+#include <functional>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,10 +31,14 @@ public:
     void addFontFace(const FontFaceRule& font_face);
     const std::vector<FontFaceRule>& getFontFaces() const { return font_faces_; }
 
+    void addMediaRule(const MediaRule& media);
+    const std::vector<MediaRule>& getMediaRules() const { return media_rules_; }
+
 private:
     std::vector<CSSRule> rules_;
     std::unordered_map<std::string, KeyframesRule> keyframes_;
     std::vector<FontFaceRule> font_faces_;
+    std::vector<MediaRule> media_rules_;
 };
 
 
@@ -105,10 +110,21 @@ public:
     
     // Media query support
     void setViewportSize(float width, float height);
+    float getViewportWidth() const { return viewport_width_; }
+    float getViewportHeight() const { return viewport_height_; }
     bool evaluateMediaQuery(const std::string& query) const;
     
     // 优化策略3：重建规则索引（在添加样式表后调用）
     void rebuildRuleIndex();
+
+    // Optional observer invoked after each node's base cascaded style is computed
+    // (before non-destructive animated style overrides are applied).
+    using RestyleObserver = std::function<void(const DOMNodePtr& node,
+                                               const ComputedStyle& prev_style,
+                                               const ComputedStyle& new_style,
+                                               bool had_prior_style)>;
+    void setRestyleObserver(RestyleObserver observer) { restyle_observer_ = std::move(observer); }
+    const RestyleObserver& getRestyleObserver() const { return restyle_observer_; }
 
 private:
     std::vector<Stylesheet> stylesheets_;
@@ -127,10 +143,16 @@ private:
 
     // Environment variables for env() function
     CSSEnvironment env_variables_;
+
+    // Optional animation / transition restyle observer
+    RestyleObserver restyle_observer_;
     
     // Apply matching rules to node
     void applyMatchingRules(DOMNodePtr node);
     
+    // Collect matching rules using rule index (sorted in cascade order)
+    void collectMatchingRulesIndexed(DOMNodePtr node, std::vector<CSSRule>& out_rules);
+
     // 优化策略3：使用索引快速查找匹配规则
     void applyMatchingRulesIndexed(DOMNodePtr node);
     

@@ -22,20 +22,25 @@
 #include "../dom/selection.hpp"
 #include "../dom/text_hit_testing.hpp"
 #include "../dom/drag_manager.hpp"
+#include "../animation/animation_controller.hpp"
 #include "../layout/layout_engine.hpp"
+#include "../layout/sticky_positioning.hpp"
 #include "../input/spatial_nav.hpp"
 
 #include "../render/render_surface.hpp"
 #include "../render/painter.hpp"
 #include "../render/gpu_ir.hpp"
+#include "../render/drawlist_emitter.hpp"
 #include "../render/text_shaper.hpp"
 #include "../render/overlay_draw.hpp"
 #include "../render/scene_graph.hpp"
 #include "../dom/scene_compiler.hpp"
 #include "../script/script_engine.hpp"
-#include "../script/js_bindings.hpp"
-#include "../script/js_fetch_bindings.hpp"
+#include "../script/script_host_bridge.hpp"
 #include "../devtools/devtools_overlay.hpp"
+#include "../world/world_text.hpp"
+#include "../world/decal.hpp"
+#include "../world/world_overlay.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -58,15 +63,7 @@
 
 
 
-namespace dong::script {
-    extern render::SceneGraph& getGlobalSceneGraph();
-}
-
 namespace dong {
-
-static render::SceneGraph& getSceneGraph() {
-    return script::getGlobalSceneGraph();
-}
 
 namespace {
 
@@ -92,15 +89,16 @@ struct Invalidation {
 // --- end P0-6 S1 types ---
 
 /**
- * Check if a script element is an ES module script.
+ * Check if a script element is a tsfg precompiled module script.
  * @param script_node: The <script> DOM element to check
- * @return true if type="module", false otherwise
+ * @return true if type="application/tsfg" (case-insensitive), false otherwise
  */
-static bool isModuleScript(const DOMNodePtr& script_node) {
+static bool isTsfgScript(const DOMNodePtr& script_node) {
     if (!script_node) return false;
     std::string type = script_node->getAttribute("type");
-    // ES module scripts have type="module"
-    return (type == "module");
+    std::transform(type.begin(), type.end(), type.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return (type == "application/tsfg");
 }
 
 static void mapPointThroughInverseTransform(const dong::dom::ComputedStyle& style,
@@ -152,21 +150,153 @@ static void mapPointThroughInverseTransform(const dong::dom::ComputedStyle& styl
     y = inv_y;
 }
 
+static bool shouldClipOverflowHit(dom::CSSOverflow v) {
+    return v == dom::CSSOverflow::Hidden ||
+           v == dom::CSSOverflow::Scroll ||
+           v == dom::CSSOverflow::Auto;
+}
+
+static bool isScrollOverflowHit(dom::CSSOverflow v) {
+    return v == dom::CSSOverflow::Scroll ||
+           v == dom::CSSOverflow::Auto;
+}
+
+float effectiveBorderWidth(const dong::dom::ComputedStyle& style, float side_width, dong::dom::CSSBorderStyle side_style);
+
 DOMNodePtr hitTestRecursive(const DOMNodePtr& node, dong::layout::Engine* layout_engine,
-                            float x, float y) {
+                            float x, float y, float viewport_x, float viewport_y,
+                            bool clipped);
+
+DOMNodePtr hitTestChildrenInReversePaintOrder(const DOMNodePtr& parent,
+                                              dong::layout::Engine* layout_engine,
+                                              float child_x, float child_y,
+                                              float viewport_x, float viewport_y,
+                                              bool child_clipped,
+                                              bool only_summary) {
+    const auto& children = parent->getChildren();
+    if (children.empty()) return nullptr;
+
+    // Match painter_children.cpp exact paint order:
+    //   1. Non-sticky elements sorted ascending by (z_index.value_or(0), original_order)
+    //   2. Sticky elements sorted ascending by (z_index.value_or(0), original_order)
+    // Hit testing traverses the exact reverse (topmost first):
+    //   1. Sticky elements in reverse (z_index, original_order)
+    //   2. Non-sticky elements in reverse (z_index, original_order)
+    struct ChildEntry {
+        DOMNodePtr node;
+        int z_index;
+        size_t order;
+        bool is_sticky;
+    };
+
+    bool need_sort = false;
+    bool has_sticky = false;
+    for (const auto& ch : children) {
+        if (!ch || ch->getType() != dom::DOMNode::NodeType::ELEMENT) continue;
+        if (only_summary && ch->getTagName() != "summary") continue;
+        const auto& cs = ch->getComputedStyle();
+        if (cs.z_index.has_value()) need_sort = true;
+        if (cs.position == dom::CSSPosition::Sticky) has_sticky = true;
+    }
+
+    if (!need_sort && !has_sticky) {
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            const auto& ch = *it;
+            if (!ch || ch->getType() != dom::DOMNode::NodeType::ELEMENT) continue;
+            if (only_summary && ch->getTagName() != "summary") continue;
+            if (auto hit = hitTestRecursive(ch, layout_engine, child_x, child_y,
+                                            viewport_x, viewport_y, child_clipped)) {
+                return hit;
+            }
+        }
+        return nullptr;
+    }
+
+    std::vector<ChildEntry> sticky_children;
+    std::vector<ChildEntry> normal_children;
+    normal_children.reserve(children.size());
+
+    size_t order = 0;
+    for (const auto& ch : children) {
+        if (!ch || ch->getType() != dom::DOMNode::NodeType::ELEMENT) continue;
+        if (only_summary && ch->getTagName() != "summary") continue;
+        const auto& cs = ch->getComputedStyle();
+        ChildEntry entry{ch, cs.z_index.value_or(0), order++,
+                         cs.position == dom::CSSPosition::Sticky};
+        if (entry.is_sticky) {
+            sticky_children.push_back(std::move(entry));
+        } else {
+            normal_children.push_back(std::move(entry));
+        }
+    }
+
+    auto desc_cmp = [](const ChildEntry& a, const ChildEntry& b) {
+        if (a.z_index != b.z_index) return a.z_index > b.z_index;
+        return a.order > b.order;
+    };
+
+    if (sticky_children.size() > 1) {
+        std::sort(sticky_children.begin(), sticky_children.end(), desc_cmp);
+    }
+    for (const auto& item : sticky_children) {
+        if (auto hit = hitTestRecursive(item.node, layout_engine, child_x, child_y,
+                                        viewport_x, viewport_y, child_clipped)) {
+            return hit;
+        }
+    }
+
+    if (normal_children.size() > 1) {
+        if (need_sort) {
+            std::sort(normal_children.begin(), normal_children.end(), desc_cmp);
+        } else {
+            std::reverse(normal_children.begin(), normal_children.end());
+        }
+    }
+    for (const auto& item : normal_children) {
+        if (auto hit = hitTestRecursive(item.node, layout_engine, child_x, child_y,
+                                        viewport_x, viewport_y, child_clipped)) {
+            return hit;
+        }
+    }
+
+    return nullptr;
+}
+
+DOMNodePtr hitTestRecursive(const DOMNodePtr& node, dong::layout::Engine* layout_engine,
+                            float x, float y, float viewport_x, float viewport_y,
+                            bool clipped) {
     if (!node || !layout_engine) return nullptr;
 
-    // Skip inert subtrees
+    // Skip explicitly inert subtrees and internal native tooltip overlays.
     if (node->hasAttribute("inert")) return nullptr;
+    if (node->getAttribute("data-dong-native-tooltip") == "1") return nullptr;
 
-    // P1-9: pointer-events: none — skip this element (and its subtree) from hit testing
+    // Text nodes do not generate independent hit targets (hit testing returns owning element).
+    if (node->getType() == dom::DOMNode::NodeType::TEXT) return nullptr;
+
     const auto& style = node->getComputedStyle();
-    if (style.pointer_events == dom::CSSPointerEvents::None) return nullptr;
+    if (style.display == dom::CSSDisplay::None) return nullptr;
+
+    // position: fixed cancels ancestor scroll translates and escapes ancestor overflow clips.
+    if (style.position == dom::CSSPosition::Fixed) {
+        x = viewport_x;
+        y = viewport_y;
+        clipped = false;
+    }
+
+    // display: contents generates no layout box (getLayout(node) == nullptr),
+    // but its children participate directly in hit testing.
+    if (style.display == dom::CSSDisplay::Contents) {
+        return hitTestChildrenInReversePaintOrder(
+            node, layout_engine, x, y, viewport_x, viewport_y, clipped, false);
+    }
 
     const auto* layout = layout_engine->getLayout(node);
-    if (!layout) return nullptr;
-
-    if (node->getAttribute("data-dong-native-tooltip") == "1") {
+    if (!layout) {
+        if (node->getType() == dom::DOMNode::NodeType::DOCUMENT) {
+            return hitTestChildrenInReversePaintOrder(
+                node, layout_engine, x, y, viewport_x, viewport_y, clipped, false);
+        }
         return nullptr;
     }
 
@@ -175,38 +305,94 @@ DOMNodePtr hitTestRecursive(const DOMNodePtr& node, dong::layout::Engine* layout
     float w = layout->width;
     float h = layout->height;
 
-    // Render path applies CSS transforms in painter/GPU; hit testing must invert
-    // the same transform so pointer coordinates match visual positions.
-    mapPointThroughInverseTransform(style, lx, ly, w, h, x, y);
-
-    bool in_bounds = (x >= lx && x <= lx + w && y >= ly && y <= ly + h);
-
-    if (!in_bounds) {
-        // Even if this node is out of bounds, check children with position:absolute/fixed
-        // since they can be positioned outside their parent's layout bounds.
-        const auto& children = node->getChildren();
-        for (auto it = children.rbegin(); it != children.rend(); ++it) {
-            if (!*it) continue;
-            const auto& cs = (*it)->getComputedStyle();
-            if (cs.position == dom::CSSPosition::Absolute || cs.position == dom::CSSPosition::Fixed) {
-                auto child_hit = hitTestRecursive(*it, layout_engine, x, y);
-                if (child_hit) {
-                    return child_hit;
-                }
-            }
+    // Apply sticky visual offset matching Painter::buildDisplayListNode.
+    if (style.position == dom::CSSPosition::Sticky && layout->sticky_metadata) {
+        float sticky_sx = 0.0f;
+        float sticky_sy = 0.0f;
+        if (layout->sticky_metadata->scroll_container) {
+            sticky_sx = layout->sticky_metadata->scroll_container->getScrollLeft();
+            sticky_sy = layout->sticky_metadata->scroll_container->getScrollTop();
         }
-        return nullptr;
+        dong::layout::applyStickyOffset(
+            node, const_cast<dong::layout::LayoutNode*>(layout), sticky_sx, sticky_sy);
+        if (layout->sticky_metadata->is_stuck) {
+            lx = layout->sticky_metadata->visual_x;
+            ly = layout->sticky_metadata->visual_y;
+        }
     }
 
-    const auto& children = node->getChildren();
-    for (auto it = children.rbegin(); it != children.rend(); ++it) {
-        auto child_hit = hitTestRecursive(*it, layout_engine, x, y);
-        if (child_hit) {
+    // Invert CSS 2D transform so pointer coordinates match visual rendered positions.
+    mapPointThroughInverseTransform(style, lx, ly, w, h, x, y);
+
+    const bool in_bounds = (x >= lx && x <= lx + w && y >= ly && y <= ly + h);
+
+    // Overflow clipping against the padding box (CSS border-box minus borders).
+    const std::string& tag = node->getTagName();
+    const bool is_root_box = (tag == "html" || tag == "body");
+    const bool clips_overflow = !is_root_box && (w > 0.0f && h > 0.0f) &&
+        (shouldClipOverflowHit(style.overflow) ||
+         shouldClipOverflowHit(style.overflow_x) ||
+         shouldClipOverflowHit(style.overflow_y));
+
+    bool in_padding_box = true;
+    if (clips_overflow) {
+        const float bl = effectiveBorderWidth(style, style.border_left_width, style.border_left_style);
+        const float br = effectiveBorderWidth(style, style.border_right_width, style.border_right_style);
+        const float bt = effectiveBorderWidth(style, style.border_top_width, style.border_top_style);
+        const float bb = effectiveBorderWidth(style, style.border_bottom_width, style.border_bottom_style);
+        const float pad_x = lx + bl;
+        const float pad_y = ly + bt;
+        const float pad_w = std::max(0.0f, w - bl - br);
+        const float pad_h = std::max(0.0f, h - bt - bb);
+        in_padding_box = (x >= pad_x && x <= pad_x + pad_w && y >= pad_y && y <= pad_y + pad_h);
+    }
+
+    const bool child_clipped = clipped || (clips_overflow && !in_padding_box);
+
+    // Scroll containers paint children with translate(-scroll_x, -scroll_y), so convert the
+    // query point into scrolled content coordinates by adding (+scroll_x, +scroll_y).
+    float child_x = x;
+    float child_y = y;
+    const bool is_scroll_container =
+        isScrollOverflowHit(style.overflow) ||
+        isScrollOverflowHit(style.overflow_x) ||
+        isScrollOverflowHit(style.overflow_y) ||
+        node->isScrollContainer();
+    if (is_scroll_container) {
+        child_x += node->getScrollX();
+        child_y += node->getScrollY();
+    }
+
+    // <select> is a replaced control: its <option>/<optgroup> children render in the popup
+    // dropdown (handled by handleOpenSelectMouseDown), not inside the control box.
+    if (tag != "select") {
+        bool only_summary = false;
+        if (tag == "details") {
+            auto* details_state = dong::dom::getDetailsState(node);
+            if (details_state && !details_state->isOpen()) {
+                only_summary = true;
+            }
+        }
+
+        // Always traverse children when unclipped (even if !in_bounds) so children shifted
+        // outside parent bounds via CSS transform, negative margin, or overflow remain hit-testable.
+        // When clipped, still descend to allow position: fixed descendants to escape the clip.
+        if (auto child_hit = hitTestChildrenInReversePaintOrder(
+                node, layout_engine, child_x, child_y, viewport_x, viewport_y,
+                child_clipped, only_summary)) {
             return child_hit;
         }
     }
 
-    return node;
+    // Self hit test: skip clipped, hidden/collapsed visibility, or pointer-events: none boxes
+    // (descendants with visibility: visible / pointer-events: auto were already tested above).
+    if (!clipped && in_bounds &&
+        style.visibility == dom::CSSVisibility::Visible &&
+        style.pointer_events != dom::CSSPointerEvents::None) {
+        return node;
+    }
+
+    return nullptr;
 }
 
 DOMNodePtr hitTestElementAt(dong::dom::Manager* dom_mgr, dong::layout::Engine* layout_engine,
@@ -214,7 +400,9 @@ DOMNodePtr hitTestElementAt(dong::dom::Manager* dom_mgr, dong::layout::Engine* l
     if (!dom_mgr || !layout_engine) return nullptr;
     auto root = dom_mgr->getRoot();
     if (!root) return nullptr;
-    return hitTestRecursive(root, layout_engine, static_cast<float>(x), static_cast<float>(y));
+    const float fx = static_cast<float>(x);
+    const float fy = static_cast<float>(y);
+    return hitTestRecursive(root, layout_engine, fx, fy, fx, fy, false);
 }
 
 DOMNodePtr findScrollContainerAt(dong::dom::Manager* dom_mgr, dong::layout::Engine* layout_engine,
@@ -314,6 +502,47 @@ bool isAbsolutePath(const std::string& p) {
     return false;
 }
 
+static std::string resolveScriptPath(const std::string& path,
+                                     const std::string& resource_root) {
+    if (path.empty()) {
+        return {};
+    }
+    if (!resource_root.empty() && !isAbsolutePath(path)) {
+        try {
+            namespace fs = std::filesystem;
+            return (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
+        } catch (...) {
+            return path;
+        }
+    }
+    return path;
+}
+
+static bool isNativeScriptLibraryPath(const std::string& path) {
+    auto endsWithCI = [](const std::string& s, const char* suf) {
+        const size_t sl = std::strlen(suf);
+        if (s.size() < sl) return false;
+        const size_t off = s.size() - sl;
+        for (size_t i = 0; i < sl; ++i) {
+            if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+                std::tolower(static_cast<unsigned char>(suf[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return endsWithCI(path, ".dll") || endsWithCI(path, ".so") || endsWithCI(path, ".dylib");
+}
+
+static bool isLiveReloadEnvEnabled() {
+    auto truthy = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && v[0] != '\0' && std::strcmp(v, "0") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "FALSE") != 0;
+    };
+    return truthy("DONG_LIVE_RELOAD") || truthy("DONG_HOT_RELOAD");
+}
+
 bool readTextFileFromPlatformFS(const std::string& path,
                                 const std::string& resource_root,
                                 std::string& out) {
@@ -322,15 +551,7 @@ bool readTextFileFromPlatformFS(const std::string& path,
         return false;
     }
 
-    std::string resolved = path;
-    if (!resource_root.empty() && !isAbsolutePath(path)) {
-        try {
-            namespace fs = std::filesystem;
-            resolved = (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
-        } catch (...) {
-            resolved = path;
-        }
-    }
+    const std::string resolved = resolveScriptPath(path, resource_root);
 
     DongPlatform* platform = dong_platform_get();
     DongFileSystem* fs = platform ? dong_platform_get_file_system(platform) : nullptr;
@@ -419,6 +640,34 @@ static void markIsolatedLayerDirtyFlags(dong::render::GPUCommandList& list, uint
     }
 }
 
+static bool hasUriScheme(const std::string& p) {
+    return p.rfind("http://", 0) == 0 ||
+           p.rfind("https://", 0) == 0 ||
+           p.rfind("video://", 0) == 0 ||
+           p.rfind("data:", 0) == 0 ||
+           p.rfind("file://", 0) == 0 ||
+           p.rfind("external://", 0) == 0;
+}
+
+static void resolveImagePathsInCommandList(dong::render::GPUCommandList& cmd_list,
+                                           const std::string& resource_root) {
+    if (resource_root.empty()) return;
+    namespace fs = std::filesystem;
+    for (auto& cmd : cmd_list.commands) {
+        if (cmd.type != dong::render::GPUCommandType::DrawImageQuad &&
+            cmd.type != dong::render::GPUCommandType::DrawNineSliceQuad) {
+            continue;
+        }
+        if (cmd.image_src.empty() || isAbsolutePath(cmd.image_src) || hasUriScheme(cmd.image_src)) {
+            continue;
+        }
+        try {
+            cmd.image_src = (fs::path(resource_root) / fs::path(cmd.image_src)).lexically_normal().string();
+        } catch (...) {
+        }
+    }
+}
+
 static void updateSmoothScrollRecursive(const DOMNodePtr& node,
                                        double now_sec,
                                        bool& any_active,
@@ -463,8 +712,26 @@ struct EngineView::Impl {
     std::unique_ptr<dong::drag::DragManager> drag_manager;
     std::unique_ptr<dong::script::ScriptEngine> owned_script_engine;  // null when sharing
     dong::script::ScriptEngine* script_engine = nullptr;              // always valid
-    std::unique_ptr<dong::script::JSBindings> js_bindings;
+    dong::render::SceneGraph scene_graph_;
+    std::unique_ptr<dong::script::ScriptHostBridge> script_bridge;
     dong::render::OverlayDraw overlay_draw;
+    dong::animation::AnimationController animation_controller;
+    dong::render::DrawListEmitter drawlist_emitter_;
+    std::shared_ptr<dong::world::WorldTextManager> world_text_mgr =
+        std::make_shared<dong::world::WorldTextManager>();
+    std::shared_ptr<dong::world::DecalManager> decal_mgr =
+        std::make_shared<dong::world::DecalManager>();
+    std::shared_ptr<dong::world::WorldOverlayManager> world_overlay_mgr =
+        std::make_shared<dong::world::WorldOverlayManager>();
+
+    // Live-reload tracking for `.tbc` tsfg modules (DONG_LIVE_RELOAD=1 / DONG_HOT_RELOAD=1).
+    struct WatchedTsfgModule {
+        std::string disk_tbc_path;
+        std::filesystem::file_time_type last_mtime{};
+        bool has_mtime = false;
+    };
+    std::vector<WatchedTsfgModule> watched_tsfg_modules_;
+    std::chrono::steady_clock::time_point last_live_reload_poll_{};
 
     // P1-3: DevTools overlay
     dong::devtools::DevToolsOverlay devtools_overlay;
@@ -526,15 +793,19 @@ struct EngineView::Impl {
     bool use_gpu = false;
     bool commands_dirty_ = true;  // P0-6 S1: renamed (underscore), still controls actual behavior
     std::vector<Invalidation> pending_invalidations_;
-    // P0-6: Set of node pointers that have been explicitly invalidated this tick.
-    // Empty set means "full invalidation" (all nodes dirty). Non-empty means only
-    // those specific nodes need re-painting. Foundation for future partial repaint.
-    std::unordered_set<const void*> dirty_node_ptrs_;
+    // P0-6: Weak references to specifically invalidated nodes (UAF-safe if a node is
+    // mutated and removed in the same tick). When dirty_nodes_full_ is true, all nodes are dirty.
+    std::vector<dong::dom::DOMNodeWeakPtr> dirty_nodes_;
+    bool dirty_nodes_full_ = true;
+    bool has_dialog_elements_ = false;
+    bool dialog_scan_needed_ = true;
+    bool has_smooth_scroll_ = false;
+    bool smooth_scroll_scan_needed_ = false;
     uint32_t invalidation_count_this_tick_ = 0;
     uint32_t full_repaint_count_ = 0;  // for P0-7 perf metric
     uint32_t paint_only_tick_count_ = 0;  // ticks where only Paint invalidations were pending
     uint32_t layout_skip_count_ = 0;     // ticks where layout was skipped due to Paint-only
-    bool js_bindings_initialized = false;
+    bool script_bridge_initialized = false;
 
     // Top-layer: modal dialogs rendered above everything
     std::vector<dong::dom::DOMNodePtr> top_layer;
@@ -626,21 +897,17 @@ struct EngineView::Impl {
           drag_manager(std::make_unique<dong::drag::DragManager>()),
           owned_script_engine(std::make_unique<dong::script::ScriptEngine>()),
           script_engine(owned_script_engine.get()),
-          js_bindings(std::make_unique<dong::script::JSBindings>(
+          script_bridge(std::make_unique<dong::script::ScriptHostBridge>(
               script_engine,
               dom_manager.get(),
               layout_engine.get(),
               event_dispatcher.get(),
-              focus_manager.get())) {
-        selection = std::make_unique<dong::dom::Selection>();
-        js_bindings->selection_ = selection.get();
-        js_bindings->overlay_draw_ = &overlay_draw;
-        focus_manager->setEventDispatcher(event_dispatcher.get());
-        activateViewContext();
-        ctx.initialize();
+              focus_manager.get(),
+              &scene_graph_)) {
+        initCommon();
     }
 
-    // Shared-JS constructor: uses an external ScriptEngine (not owned by this Impl).
+    // Shared-script constructor: uses an external ScriptEngine (not owned by this Impl).
     Impl(uint32_t w, uint32_t h, dong::script::ScriptEngine* shared_se)
 
         : width(w), height(h),
@@ -653,64 +920,82 @@ struct EngineView::Impl {
           drag_manager(std::make_unique<dong::drag::DragManager>()),
           owned_script_engine(nullptr),
           script_engine(shared_se),
-          js_bindings(std::make_unique<dong::script::JSBindings>(
+          script_bridge(std::make_unique<dong::script::ScriptHostBridge>(
               script_engine,
               dom_manager.get(),
               layout_engine.get(),
               event_dispatcher.get(),
-              focus_manager.get())) {
+              focus_manager.get(),
+              &scene_graph_)) {
+        initCommon();
+    }
+
+    void initCommon() {
         selection = std::make_unique<dong::dom::Selection>();
-        js_bindings->selection_ = selection.get();
-        js_bindings->overlay_draw_ = &overlay_draw;
+        script_bridge->overlay_draw_ = &overlay_draw;
         focus_manager->setEventDispatcher(event_dispatcher.get());
-        activateViewContext();
+
+        if (dom_manager) {
+            if (auto* doc_ctx = dom_manager->getDocumentContext()) {
+                doc_ctx->setFocusManager(focus_manager.get());
+                doc_ctx->setEventDispatcher(event_dispatcher.get());
+            }
+            if (auto* se = dom_manager->getStyleEngine()) {
+                se->setViewportSize(static_cast<float>(width), static_cast<float>(height));
+            }
+            dom_manager->setRestyleObserver(
+                [this](const dong::dom::DOMNodePtr& node,
+                       const dong::dom::ComputedStyle& prev_style,
+                       const dong::dom::ComputedStyle& new_style,
+                       bool had_prior_style) {
+                    if (!node || !dom_manager) return;
+                    const double now = (last_wall_time_sec > 0.0) ? last_wall_time_sec : tickUpdateWallTimeSec();
+                    animation_controller.syncNodeAnimations(
+                        node,
+                        dom_manager->getStyleEngine(),
+                        prev_style,
+                        new_style,
+                        now,
+                        had_prior_style);
+                });
+        }
         ctx.initialize();
     }
 
     ~Impl() {
+        animation_controller.clear();
+        if (script_engine && script_bridge) {
+            script_engine->unloadModulesForView(script_bridge->getViewId());
+        }
         ctx.shutdown();
     }
 
-    // Set the global DOMNode statics to this view's managers.
-    // Must be called before any operation that triggers DOM events/focus.
-    // Safe because everything is single-threaded.
-    void activateViewContext() {
-        dong::dom::DOMNode::setFocusManager(focus_manager.get());
-        dong::dom::DOMNode::setEventDispatcher(event_dispatcher.get());
-        if (js_bindings) {
-            dong::script::JSBindings::setActiveBindings(js_bindings.get());
-        }
-    }
-
-    void ensureJSBindingsInitialized() {
-        if (js_bindings_initialized || !js_bindings || !script_engine) {
+    void ensureScriptBridgeInitialized() {
+        if (script_bridge_initialized || !script_bridge || !script_engine) {
             return;
         }
-        JSContext* qjs = script_engine->getContext();
-        if (!qjs) {
+        if (!script_engine->isValid()) {
             return;
         }
-        js_bindings->initialize();
-        js_bindings_initialized = true;
+        script_bridge->initialize();
+        script_bridge_initialized = true;
     }
 
     // --- P0-6 S1: Invalidation tracking ---
-    void invalidate(InvalidationKind kind, const void* source = nullptr, const char* reason = nullptr) {
-        pending_invalidations_.push_back({kind, source, reason});
+    void invalidate(InvalidationKind kind, const DOMNodePtr& source = nullptr, const char* reason = nullptr) {
+        pending_invalidations_.push_back({kind, source.get(), reason});
         commands_dirty_ = true;
         dom_display_list_valid_ = false;
-        // P0-6: Track which specific nodes are dirty for future partial repaint.
-        // A null source or Full/Layout kind means all nodes are potentially dirty,
-        // so we clear the set (empty = full invalidation).
+        // P0-6: Track weak references to specifically invalidated nodes for partial repaint.
+        // A null source or Full/Layout kind means all nodes are potentially dirty.
         if (source && kind != InvalidationKind::Full && kind != InvalidationKind::Layout) {
-            // Only track targeted invalidations (Style/Paint/Geometry with a source)
-            if (!dirty_node_ptrs_.empty() || pending_invalidations_.size() == 1) {
-                dirty_node_ptrs_.insert(source);
+            if (!dirty_nodes_full_ || pending_invalidations_.size() == 1) {
+                dirty_nodes_full_ = false;
+                dirty_nodes_.push_back(source);
             }
-            // else: already in "all dirty" mode (empty set after a Full/Layout/null)
         } else {
-            // Null source or Full/Layout → all nodes dirty: clear set to signal full invalidation
-            dirty_node_ptrs_.clear();
+            dirty_nodes_full_ = true;
+            dirty_nodes_.clear();
         }
         if (render_surface) {
             render_surface->markDirty();
@@ -735,14 +1020,14 @@ struct EngineView::Impl {
         return true;  // Only Style/Paint/Geometry — no layout recalc needed
     }
 
-    // P0-6: Query whether a specific node needs re-painting.
-    // Returns true if:
-    //   - dirty_node_ptrs_ is empty (full invalidation — all nodes dirty), OR
-    //   - the given node_ptr is in the dirty set.
-    // This is the foundation for skipping buildDisplayListNode on clean nodes
-    // once per-node display list caching is implemented.
     bool isNodeDirty(const void* node_ptr) const {
-        return dirty_node_ptrs_.empty() || dirty_node_ptrs_.count(node_ptr) > 0;
+        if (dirty_nodes_full_ || dirty_nodes_.empty()) return true;
+        for (const auto& weak : dirty_nodes_) {
+            if (auto locked = weak.lock()) {
+                if (locked.get() == node_ptr) return true;
+            }
+        }
+        return false;
     }
     // --- end P0-6 ---
 
@@ -976,23 +1261,23 @@ struct EngineView::Impl {
     }
 
     void dispatchMediaEvent(VideoState& vs, const char* type_name) {
-        if (!type_name || !type_name[0] || !js_bindings || !script_engine || !vs.node) return;
-        ensureJSBindingsInitialized();
-        uint64_t node_id = js_bindings->getNodeIdFor(vs.node);
+        if (!type_name || !type_name[0] || !script_bridge || !script_engine || !vs.node) return;
+        ensureScriptBridgeInitialized();
+        uint64_t node_id = script_bridge->getNodeIdFor(vs.node);
         if (!node_id) return;
-        if (!js_bindings->hasEventListeners(node_id, type_name)) return;
+        if (!script_bridge->hasEventListeners(node_id, type_name)) return;
         const double duration = vs.meta_ready ? vs.meta.duration_seconds : 0.0;
-        js_bindings->dispatchMediaEvent(node_id, type_name, vs.current_pts, duration, nullptr);
+        script_bridge->dispatchMediaEvent(node_id, type_name, vs.current_pts, duration, nullptr);
     }
 
     void dispatchMediaError(VideoState& vs, const char* message) {
-        if (!js_bindings || !script_engine || !vs.node) return;
-        ensureJSBindingsInitialized();
-        uint64_t node_id = js_bindings->getNodeIdFor(vs.node);
+        if (!script_bridge || !script_engine || !vs.node) return;
+        ensureScriptBridgeInitialized();
+        uint64_t node_id = script_bridge->getNodeIdFor(vs.node);
         if (!node_id) return;
-        if (!js_bindings->hasEventListeners(node_id, "error")) return;
+        if (!script_bridge->hasEventListeners(node_id, "error")) return;
         const double duration = vs.meta_ready ? vs.meta.duration_seconds : 0.0;
-        js_bindings->dispatchMediaEvent(node_id, "error", vs.current_pts, duration, message ? message : "");
+        script_bridge->dispatchMediaEvent(node_id, "error", vs.current_pts, duration, message ? message : "");
     }
 
     void toggleVideoPlayPause(VideoState& vs, double wall_time_sec) {
@@ -1625,7 +1910,7 @@ struct EngineView::Impl {
             setHoverChain(hovered_element, false);
             hovered_element = hit;
             setHoverChain(hovered_element, true);
-            invalidate(InvalidationKind::Style, hit.get(), "hover");
+            invalidate(InvalidationKind::Style, hit, "hover");
         }
         updateNativeTooltip(hovered_element, x, y);
     }
@@ -1649,11 +1934,30 @@ struct EngineView::Impl {
     }
 
     bool loadHTML(const char* html_content) {
-        activateViewContext();
         DONG_PROFILE_SCOPE_CAT("EngineView::loadHTML", "init");
 
         if (!html_content || !dom_manager) {
             return false;
+        }
+
+        // Reset per-view scene graph, animation state, and modal/capture context before loading new DOM.
+        scene_mode_active_ = false;
+        scene_graph_.clear();
+        animation_controller.clear();
+        top_layer.clear();
+        has_dialog_elements_ = false;
+        dialog_scan_needed_ = true;
+        has_smooth_scroll_ = false;
+        smooth_scroll_scan_needed_ = true;
+        if (focus_manager) {
+            focus_manager->setModalDialogRoot(nullptr);
+        }
+        if (auto* doc_ctx = dom_manager->getDocumentContext()) {
+            doc_ctx->setModalDialogRoot(nullptr);
+            doc_ctx->setPointerCapture(nullptr);
+        }
+        if (auto* se = dom_manager->getStyleEngine()) {
+            se->setViewportSize(static_cast<float>(width), static_cast<float>(height));
         }
 
         dom_manager->setResourceRoot(resource_root);
@@ -1665,8 +1969,6 @@ struct EngineView::Impl {
             }
         }
 
-        // DOM 重载后，必须清空全局 select 状态（避免悬空 key 被复用）。
-        dong::dom::clearAllSelectStates();
         open_select_element.reset();
         hovered_element.reset();
         active_element.reset();
@@ -1674,14 +1976,19 @@ struct EngineView::Impl {
         native_tooltip_target.reset();
         textarea_resize = TextareaResizeState{};
 
-        if (js_bindings) {
-            js_bindings->resetForNewDOM();
-        }
-        if (script_engine && script_engine->getContext()) {
-            dong::script::resetFetchState(script_engine->getContext());
+        watched_tsfg_modules_.clear();
+        if (script_bridge) {
+            if (script_engine) {
+                script_engine->unloadModulesForView(script_bridge->getViewId());
+            }
+            script_bridge->resetForNewDOM();
+            script_bridge->resetFetches();
         }
 
         invalidate(InvalidationKind::Full, nullptr, "loadHTML");
+
+        // Evaluate initial @keyframes animations at t=0 before priming layout/display list.
+        (void)animation_controller.update(tickUpdateWallTimeSec());
 
         auto root = dom_manager->getRoot();
         if (root) {
@@ -1716,16 +2023,21 @@ struct EngineView::Impl {
         // Try scene graph compilation for absolute-positioned game UIs
         if (auto root3 = dom_manager->getRoot()) {
             if (dong::dom::SceneCompiler::canCompile(root3)) {
-                auto& sg = dong::getSceneGraph();
-                if (dong::dom::SceneCompiler::compile(root3, sg)) {
+                if (dong::dom::SceneCompiler::compile(root3, scene_graph_)) {
                     scene_mode_active_ = true;
-                    DONG_LOG_INFO("[EngineView] Scene mode activated (%zu nodes)", sg.nodeCount());
+                    DONG_LOG_INFO("[EngineView] Scene mode activated (%zu nodes)", scene_graph_.nodeCount());
                 }
             }
         }
 
-        // Execute <script> tags (inline or src)
-        DONG_LOG_INFO("[EngineView] Script execution starting, script_engine=%p, dom_manager=%p",
+        // In shared-script mode, ensure named view is registered before tsfg modules run.
+        if (!view_name.empty() && script_bridge) {
+            ensureScriptBridgeInitialized();
+            script_bridge->registerAsNamedView();
+        }
+
+        // Load <script type="application/tsfg" src="..." data-aot="..."> tags
+        DONG_LOG_INFO("[EngineView] tsfg script loading starting, script_engine=%p, dom_manager=%p",
                       (void*)script_engine, (void*)dom_manager.get());
         if (script_engine && dom_manager) {
             const char* disable_scripts_env = std::getenv("DONG_DISABLE_SCRIPTS");
@@ -1733,147 +2045,64 @@ struct EngineView::Impl {
             if (scripts_disabled) {
                 DONG_LOG_WARN("[EngineView] Script execution disabled by DONG_DISABLE_SCRIPTS");
             } else {
-                ensureJSBindingsInitialized();
+                ensureScriptBridgeInitialized();
 
-            // Scan DOM tree for inline event handlers (onclick, onchange, etc.) and register them
-            if (js_bindings) {
-                DONG_LOG_INFO("[EngineView] Scanning for inline event handlers...");
-                js_bindings->scanAndRegisterInlineEventHandlers();
-                DONG_LOG_INFO("[EngineView] Inline event handler scan completed");
-            } else {
-                DONG_LOG_WARN("[EngineView] js_bindings is null, skipping inline handler registration");
-            }
+                auto scripts = dom_manager->getElementsByTagName("script");
+                DONG_LOG_INFO("[EngineView] Found %zu <script> tag(s)", scripts.size());
 
-            auto scripts = dom_manager->getElementsByTagName("script");
-            DONG_LOG_INFO("[EngineView] Found %zu script tag(s)", scripts.size());
+                for (const auto& script : scripts) {
+                    if (!script) continue;
 
-            // Phase 1: Separate module scripts from regular scripts
-            std::vector<DOMNodePtr> module_scripts;
-            std::vector<DOMNodePtr> regular_scripts;
+                    const std::string type = script->getAttribute("type");
+                    const std::string src = script->getAttribute("src");
+                    const std::string aot = script->getAttribute("data-aot");
 
-            for (const auto& script : scripts) {
-                if (!script) continue;
-                if (isModuleScript(script)) {
-                    module_scripts.push_back(script);
-                } else {
-                    regular_scripts.push_back(script);
-                }
-            }
-
-            DONG_LOG_INFO("[EngineView] Found %zu regular script(s) and %zu ES module script(s)",
-                          regular_scripts.size(), module_scripts.size());
-
-            // Phase 2: Execute regular scripts first
-            for (const auto& script : regular_scripts) {
-                if (!script) continue;
-
-                std::string code;
-                std::string src = script->getAttribute("src");
-                DONG_LOG_INFO("[EngineView] Processing regular script tag, src='%s'", src.c_str());
-
-                if (!src.empty()) {
-                    (void)readTextFileFromPlatformFS(src, resource_root, code);
-                } else {
-                    for (const auto& child : script->getChildren()) {
-                        if (child && child->getType() == dong::dom::DOMNode::NodeType::TEXT) {
-                            code += child->getTextContent();
-                        }
-                    }
-                }
-
-                DONG_LOG_INFO("[EngineView] Script code length: %zu bytes", code.length());
-                if (!code.empty()) {
-                    DONG_LOG_INFO("[EngineView] Executing regular script...");
-                    DONG_PROFILE_SCOPE_CAT("Script::eval", "init");
-                    if (js_bindings) {
-                        js_bindings->setCurrentExecutingScript(script);
-                    }
-                    script_engine->eval(code);
-                    if (js_bindings) {
-                        js_bindings->clearCurrentExecutingScript();
-                    }
-                    DONG_LOG_INFO("[EngineView] Regular script execution completed");
-                }
-            }
-
-            // Phase 3: Execute ES module scripts
-            for (const auto& script : module_scripts) {
-                if (!script) continue;
-
-                std::string src = script->getAttribute("src");
-                DONG_LOG_INFO("[EngineView] Processing ES module script, src='%s'", src.c_str());
-
-                if (src.empty()) {
-                    DONG_LOG_WARN("[EngineView] Module script without src attribute (inline modules not supported)");
-                    continue;
-                }
-
-                std::string code;
-                bool loaded = readTextFileFromPlatformFS(src, resource_root, code);
-                if (!loaded) {
-                    DONG_LOG_ERROR("[EngineView] Failed to load module script: %s", src.c_str());
-                    continue;
-                }
-
-                DONG_LOG_INFO("[EngineView] Loaded ES module: %zu bytes", code.length());
-
-                if (!code.empty()) {
-                    DONG_LOG_INFO("[EngineView] Executing ES module script...");
-                    DONG_PROFILE_SCOPE_CAT("Script::eval_module", "init");
-                    if (js_bindings) {
-                        js_bindings->setCurrentExecutingScript(script);
+                    if (!isTsfgScript(script)) {
+                        DONG_LOG_WARN(
+                            "[EngineView] Ignoring legacy non-tsfg <script> tag (type='%s', src='%s'); "
+                            "Dong requires <script type=\"application/tsfg\" src=\"...\">",
+                            type.c_str(), src.c_str());
+                        continue;
                     }
 
-                    // Execute module using ES module evaluation
-                    bool module_ok = script_engine->evalModule(src, code);
-
-                    if (js_bindings) {
-                        js_bindings->clearCurrentExecutingScript();
+                    if (src.empty() && aot.empty()) {
+                        DONG_LOG_WARN(
+                            "[EngineView] <script type=\"application/tsfg\"> requires src or data-aot attribute");
+                        continue;
                     }
 
-                    if (module_ok) {
-                        DONG_LOG_INFO("[EngineView] ES module execution completed: %s", src.c_str());
+                    DONG_PROFILE_SCOPE_CAT("Script::loadTsfgTag", "init");
+                    const char* mod_arg = !src.empty() ? src.c_str() : aot.c_str();
+                    const char* aot_arg = (!src.empty() && !aot.empty()) ? aot.c_str() : nullptr;
+                    if (loadTsfgModule(mod_arg, aot_arg)) {
+                        DONG_LOG_INFO("[EngineView] Loaded tsfg module: src='%s' aot='%s'",
+                                      src.c_str(), aot.c_str());
                     } else {
-                        DONG_LOG_ERROR("[EngineView] ES module execution failed: %s", src.c_str());
+                        DONG_LOG_ERROR("[EngineView] Failed to load tsfg module: src='%s' aot='%s'",
+                                       src.c_str(), aot.c_str());
                     }
-                } else {
-                    DONG_LOG_WARN("[EngineView] Empty module script: %s", src.c_str());
                 }
-            }
 
-            // Dispatch DOMContentLoaded event on document (body)
-            if (js_bindings) {
-                auto bodies = dom_manager->getElementsByTagName("body");
-                dong::dom::DOMNodePtr doc_target;
-                if (!bodies.empty()) {
-                    doc_target = bodies[0];
-                } else {
-                    doc_target = dom_manager->getRoot();
-                }
-                if (doc_target) {
-                    uint64_t nid = js_bindings->getNodeIdFor(doc_target);
-                    if (!nid) {
-                        JSContext* qctx = script_engine->getContext();
-                        if (qctx) {
-                            JSValue tmp = js_bindings->createJSElement(qctx, doc_target);
-                            JS_FreeValue(qctx, tmp);
-                            nid = js_bindings->getNodeIdFor(doc_target);
+                // Dispatch DOMContentLoaded and load events on document (body)
+                if (script_bridge) {
+                    auto bodies = dom_manager->getElementsByTagName("body");
+                    dong::dom::DOMNodePtr doc_target = !bodies.empty() ? bodies[0] : dom_manager->getRoot();
+                    if (doc_target) {
+                        uint64_t nid = script_bridge->getNodeIdFor(doc_target);
+                        if (nid) {
+                            script_bridge->dispatchSimpleEvent(nid, "DOMContentLoaded");
+                            script_bridge->dispatchSimpleEvent(nid, "load");
                         }
                     }
-                    if (nid) {
-                        js_bindings->dispatchSimpleEvent(nid, "DOMContentLoaded");
-                        js_bindings->dispatchSimpleEvent(nid, "load");
-                    }
                 }
-            }
             }
         } else {
             DONG_LOG_WARN("[EngineView] Cannot execute scripts: script_engine or dom_manager is null");
         }
 
-        // In shared-JS mode, register this view's window/document on dong.views.
-        if (!view_name.empty() && js_bindings) {
-            js_bindings->registerAsNamedView();
+        // Ensure named view registration stays synchronized after load.
+        if (!view_name.empty() && script_bridge) {
+            script_bridge->registerAsNamedView();
         }
 
         // Ensure the first rendered frame reflects DOM/style mutations from scripts.
@@ -1899,7 +2128,7 @@ struct EngineView::Impl {
                 find_autofocus(root_af);
                 if (autofocus_target) {
                     focus_manager->setFocus(autofocus_target);
-                    invalidate(InvalidationKind::Paint, autofocus_target.get(), "autofocus");
+                    invalidate(InvalidationKind::Paint, autofocus_target, "autofocus");
                 }
             }
         }
@@ -1919,13 +2148,20 @@ struct EngineView::Impl {
 
         invalidate(InvalidationKind::Full, nullptr, "resize");
 
+        if (dom_manager) {
+            if (auto* se = dom_manager->getStyleEngine()) {
+                se->setViewportSize(static_cast<float>(width), static_cast<float>(height));
+            }
+        }
+
         auto root = dom_manager ? dom_manager->getRoot() : nullptr;
         if (root) {
+            root->markStyleSubtreeDirty();
             root->markLayoutDirty();
         }
 
         // Dispatch resize event on window (body element)
-        if (js_bindings && script_engine && dom_manager) {
+        if (script_bridge && script_engine && dom_manager) {
             auto bodies = dom_manager->getElementsByTagName("body");
             dong::dom::DOMNodePtr target;
             if (!bodies.empty()) {
@@ -1934,10 +2170,10 @@ struct EngineView::Impl {
                 target = root;
             }
             if (target) {
-                ensureJSBindingsInitialized();
-                uint64_t nid = js_bindings->getNodeIdFor(target);
+                ensureScriptBridgeInitialized();
+                uint64_t nid = script_bridge->getNodeIdFor(target);
                 if (nid) {
-                    js_bindings->dispatchSimpleEvent(nid, "resize");
+                    script_bridge->dispatchSimpleEvent(nid, "resize");
                 }
             }
         }
@@ -1952,25 +2188,25 @@ struct EngineView::Impl {
         external_window = window;
         use_gpu = true;
 
-        if (!resource_root.empty()) {
-            DongGPUDriver* driver = dong_platform_get_gpu_driver(dong_platform_get());
-            if (driver) {
-                dong_gpu_set_resource_root(driver, resource_root.c_str());
-            }
-        }
-
         markNeedsRepaint();
         return true;
     }
 
     void setCurrentFragment(const std::string& fragment) {
         current_fragment = fragment;
-        // 更新全局的fragment状态，以便:target伪类可以匹配新的目标元素
-        dong::dom::DOMNode::setCurrentFragment(fragment);
-        // 标记样式需要重新计算
+        smooth_scroll_scan_needed_ = true;
         if (dom_manager) {
-            // 重新计算所有节点的样式，以便:target伪类可以匹配新的目标元素
-            dom_manager->recomputeNodeStyle(dom_manager->getRoot());
+            if (auto* doc_ctx = dom_manager->getDocumentContext()) {
+                doc_ctx->setCurrentFragment(fragment);
+            }
+            if (auto root = dom_manager->getRoot()) {
+                root->markStyleSubtreeDirty();
+                if (auto* se = dom_manager->getStyleEngine()) {
+                    se->computeStylesIncremental(root);
+                    root->clearStyleDirtyRecursive();
+                }
+            }
+            invalidate(InvalidationKind::Style, nullptr, "fragment");
         }
     }
 
@@ -1983,10 +2219,12 @@ struct EngineView::Impl {
     }
 
     double prev_tick_time_ = 0.0;
+    double last_delta_time_sec_ = 0.016;
 
     void tickUpdateCaretBlink(double current_time) {
         double delta_time = (prev_tick_time_ > 0.0) ? (current_time - prev_tick_time_) : 0.016;
         prev_tick_time_ = current_time;
+        last_delta_time_sec_ = (delta_time >= 0.0) ? delta_time : 0.016;
 
         // Check if we need caret blinking (contenteditable collapsed selection OR focused input)
         bool needs_blink = false;
@@ -2017,6 +2255,7 @@ struct EngineView::Impl {
     }
 
     void tickAdvanceSmoothScroll(double current_time) {
+        if (!has_smooth_scroll_ && !smooth_scroll_scan_needed_) return;
         if (!dom_manager) return;
         auto root_for_scroll = dom_manager->getRoot();
         if (!root_for_scroll) return;
@@ -2024,6 +2263,8 @@ struct EngineView::Impl {
         bool any_active = false;
         bool any_changed = false;
         updateSmoothScrollRecursive(root_for_scroll, current_time, any_active, any_changed);
+        has_smooth_scroll_ = any_active;
+        smooth_scroll_scan_needed_ = false;
         if (any_active || any_changed) {
             invalidate(InvalidationKind::Paint, nullptr, "smooth_scroll");
         }
@@ -2038,31 +2279,90 @@ struct EngineView::Impl {
         syncVideoElements(current_time, dom_tree_dirty);
     }
 
+    void pollLiveReloadTsfgModules() {
+        if (!script_engine || !script_bridge || watched_tsfg_modules_.empty()) return;
+        if (!isLiveReloadEnvEnabled()) return;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (last_live_reload_poll_.time_since_epoch().count() != 0 &&
+            (now - last_live_reload_poll_) < std::chrono::milliseconds(250)) {
+            return;
+        }
+        last_live_reload_poll_ = now;
+
+        namespace fs = std::filesystem;
+        bool any_changed = false;
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> reloaded_payloads;
+        for (auto& w : watched_tsfg_modules_) {
+            std::error_code ec;
+            auto mtime = fs::last_write_time(w.disk_tbc_path, ec);
+            if (ec) continue;
+            if (!w.has_mtime || mtime != w.last_mtime) {
+                std::vector<uint8_t> bytes;
+                // Guard against reading a partially written `.tbc`: validate TSFGR05B header.
+                if (dong::script::readBinaryFile(w.disk_tbc_path, bytes) &&
+                    bytes.size() >= 48u && std::memcmp(bytes.data(), "TSFGR05B", 8) == 0) {
+                    w.last_mtime = mtime;
+                    w.has_mtime = true;
+                    any_changed = true;
+                }
+            }
+        }
+        if (!any_changed) return;
+
+        // Read all watched `.tbc` modules for this view before swapping so a partial write aborts cleanly.
+        reloaded_payloads.reserve(watched_tsfg_modules_.size());
+        for (const auto& w : watched_tsfg_modules_) {
+            std::vector<uint8_t> bytes;
+            if (!dong::script::readBinaryFile(w.disk_tbc_path, bytes) ||
+                bytes.size() < 48u || std::memcmp(bytes.data(), "TSFGR05B", 8) != 0) {
+                return;
+            }
+            reloaded_payloads.emplace_back(w.disk_tbc_path, std::move(bytes));
+        }
+
+        const uint32_t vid = script_bridge->getViewId();
+        DONG_LOG_INFO("[EngineView] DONG_LIVE_RELOAD: hot-reloading %zu tsfg module(s) for view=%u (preserving DOM & GPU atlases)",
+                      reloaded_payloads.size(), vid);
+
+        script_engine->unloadModulesForView(vid);
+        script_bridge->clearScriptCallbacksForHotReload();
+
+        for (const auto& item : reloaded_payloads) {
+            if (!script_engine->loadModuleFromBytecode(vid, item.first, item.second.data(), item.second.size())) {
+                DONG_LOG_ERROR("[EngineView] DONG_LIVE_RELOAD: failed to reload '%s'", item.first.c_str());
+            }
+        }
+        flushStyleLayoutAfterScripts();
+    }
+
     void tickProcessScriptTasks() {
-        if (!script_engine) return;
+        if (!script_engine || !script_bridge) return;
         DONG_PROFILE_SCOPE_CAT("Script::processTasks", "script");
-        script_engine->processPendingTasks();
 
-        // Drain completed async fetch requests
-        JSContext* ctx = script_engine->getContext();
-        if (ctx) {
-            dong::script::tickPendingFetches(ctx);
-            script_engine->processPendingTasks();
-        }
+        pollLiveReloadTsfgModules();
 
-        if (js_bindings) {
-            auto now = std::chrono::steady_clock::now();
-            double elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-                now - js_bindings->script_start_time_).count() / 1e6;
-            js_bindings->tickTimers(elapsed);
-            js_bindings->tickAnimationFrames(elapsed * 1000.0);
-            flushStyleLayoutAfterScripts();
-        }
+        // Drain completed async fetch requests (thread-safe handoff from worker threads)
+        script_bridge->processFetches();
+
+        auto now = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            now - script_bridge->script_start_time_).count() / 1e6;
+        script_bridge->tickTimers(elapsed);
+        script_bridge->tickAnimationFrames(elapsed * 1000.0);
+
+        // Per-frame zero-GC hook for tsfg modules exporting __dong_on_frame
+        script_engine->dispatchFrame(script_bridge->getViewId(), last_delta_time_sec_ * 1000.0);
+
+        flushStyleLayoutAfterScripts();
     }
 
     void flushStyleLayoutAfterScripts() {
         if (scene_mode_active_) return;
         if (!dom_manager) return;
+        if (script_bridge) {
+            script_bridge->flushPendingStyles();
+        }
         auto root = dom_manager->getRoot();
         if (!root) return;
 
@@ -2085,12 +2385,25 @@ struct EngineView::Impl {
             layout_work = true;
         }
 
+        if (script_bridge) {
+            if (script_bridge->consumePendingLayoutInvalidation()) {
+                layout_work = true;
+            }
+            if (script_bridge->consumePendingPaintInvalidation()) {
+                style_work = true;
+            }
+        }
+
+        if (layout_work || style_work) {
+            dialog_scan_needed_ = true;
+            smooth_scroll_scan_needed_ = true;
+        }
+
         // P0-6 S4: Distinguish layout vs paint-only invalidation
         if (layout_work) {
             invalidate(InvalidationKind::Layout, nullptr, "dom_mutation");
         } else if (style_work) {
             // Style-only change (no layout affected): paint invalidation.
-            // Note: we don't have specific dirty node info here, so use nullptr.
             invalidate(InvalidationKind::Paint, nullptr, "style_flush");
         }
     }
@@ -2115,13 +2428,14 @@ struct EngineView::Impl {
         // P0-6 S4: If style changed but layout did NOT, generate targeted paint
         // invalidation using paint_dirty_ flags on DOM nodes.
         if (!layout_also_dirty && !root->isLayoutDirty()) {
-            // Collect nodes with paint_dirty_ flag set
-            std::vector<const void*> paint_dirty_nodes;
+            // Collect nodes with paint_dirty_ flag set (stored as strong ptrs during scan,
+            // recorded as weak ptrs in invalidate() for UAF safety).
+            std::vector<DOMNodePtr> paint_dirty_nodes;
             std::function<void(const dong::dom::DOMNodePtr&)> collect_paint =
                 [&](const dong::dom::DOMNodePtr& n) {
                     if (!n) return;
                     if (n->isPaintDirty()) {
-                        paint_dirty_nodes.push_back(n.get());
+                        paint_dirty_nodes.push_back(n);
                         n->clearPaintDirty();
                     }
                     for (const auto& c : n->getChildren()) {
@@ -2131,7 +2445,7 @@ struct EngineView::Impl {
             collect_paint(root);
 
             if (!paint_dirty_nodes.empty()) {
-                for (const void* ptr : paint_dirty_nodes) {
+                for (const auto& ptr : paint_dirty_nodes) {
                     invalidate(InvalidationKind::Paint, ptr, "style_paint_only");
                 }
                 DONG_LOG_DEBUG("[P0-6 S4] paint-only style change: %zu dirty nodes",
@@ -2140,6 +2454,19 @@ struct EngineView::Impl {
                 // Style changed but no paint_dirty_ nodes found: full paint
                 invalidate(InvalidationKind::Paint, nullptr, "style_no_paint_nodes");
             }
+        }
+    }
+
+    void tickAdvanceAnimations(double current_time) {
+        if (scene_mode_active_) return;
+        auto res = animation_controller.update(current_time);
+        if (res.any_layout_dirty) {
+            if (auto root = dom_manager ? dom_manager->getRoot() : nullptr) {
+                root->markLayoutDirty();
+            }
+            invalidate(InvalidationKind::Layout, nullptr, "css_animation_layout");
+        } else if (res.any_paint_dirty) {
+            invalidate(InvalidationKind::Paint, nullptr, "css_animation_paint");
         }
     }
 
@@ -2156,15 +2483,18 @@ struct EngineView::Impl {
     }
 
     void tickSyncDialogTopLayer() {
+        if (!dialog_scan_needed_ && !has_dialog_elements_ && top_layer.empty()) return;
         if (!dom_manager) return;
         auto root = dom_manager->getRoot();
         if (!root) return;
 
         // Rebuild top_layer from DOM: find all <dialog> with open modal state
         top_layer.clear();
+        bool found_any_dialog = false;
         std::function<void(const dong::dom::DOMNodePtr&)> scan = [&](const dong::dom::DOMNodePtr& node) {
             if (!node) return;
             if (node->getTagName() == "dialog") {
+                found_any_dialog = true;
                 auto* state = dong::dom::getDialogState(node);
                 if (state && state->isOpen() && state->isModal()) {
                     top_layer.push_back(node);
@@ -2175,15 +2505,18 @@ struct EngineView::Impl {
             }
         };
         scan(root);
+        has_dialog_elements_ = found_any_dialog;
+        dialog_scan_needed_ = false;
 
+        DOMNodePtr top_modal = top_layer.empty() ? nullptr : top_layer.back();
         // Update focus trap to topmost modal
         if (focus_manager) {
-            focus_manager->setModalDialogRoot(
-                top_layer.empty() ? nullptr : top_layer.back());
+            focus_manager->setModalDialogRoot(top_modal);
         }
-        // Update DOMNode static for isInert() modal awareness
-        dong::dom::DOMNode::setModalDialogRoot(
-            top_layer.empty() ? nullptr : top_layer.back());
+        // Update per-view DocumentContext for isInert() modal awareness
+        if (auto* doc_ctx = dom_manager->getDocumentContext()) {
+            doc_ctx->setModalDialogRoot(top_modal);
+        }
     }
 
     // Cached DOM display list: reused when only overlay changes (skip-if-clean).
@@ -2193,11 +2526,18 @@ struct EngineView::Impl {
     bool commands_regenerated_this_tick_ = false;
 
     void appendSceneAndOverlay(dong::render::OverlayDraw& overlay) {
-        auto& sg = dong::getSceneGraph();
-        if (!sg.empty()) {
-            const auto& scene_items = sg.buildDisplayItems();
+        if (!scene_graph_.empty()) {
+            const auto& scene_items = scene_graph_.buildDisplayItems();
             if (!scene_items.empty()) {
                 painter->appendOverlayItems(scene_items);
+            }
+        }
+        if (world_text_mgr && world_text_mgr->count() > 0) {
+            world_text_mgr->setViewport(static_cast<float>(width), static_cast<float>(height));
+            dong::render::DisplayListBuilder wt_builder;
+            world_text_mgr->buildDisplayItems(wt_builder, text_shaper_hit_);
+            if (!wt_builder.get().items.empty()) {
+                painter->appendOverlayItems(wt_builder.get().items);
             }
         }
         if (!overlay.empty()) {
@@ -2210,14 +2550,14 @@ struct EngineView::Impl {
         commands_regenerated_this_tick_ = false;
         const bool gpu_ready = true;
         auto& overlay = overlay_draw;
-        auto& sg = dong::getSceneGraph();
 
         bool overlay_dirty = overlay.isDirty();
-        bool scene_dirty = sg.isDirty();
+        bool scene_dirty = scene_graph_.isDirty();
+        bool world_text_active = world_text_mgr && world_text_mgr->count() > 0;
         bool dom_dirty = commands_dirty_;
 
-        // Fast path: only overlay/scene changed, DOM display list still valid
-        if ((overlay_dirty || scene_dirty) && !dom_dirty && dom_display_list_valid_) {
+        // Fast path: only overlay/scene/world-text changed, DOM display list still valid
+        if ((overlay_dirty || scene_dirty || world_text_active) && !dom_dirty && dom_display_list_valid_) {
             DONG_PROFILE_SCOPE_CAT("Render::overlayOnly", "render");
 
             painter->restoreDisplayList(cached_dom_display_items_);
@@ -2228,11 +2568,12 @@ struct EngineView::Impl {
             }
             dong::render::GPUCompiler compiler;
             compiler.compile(painter->getDisplayList(), *cached_cmd_list, &painter->getLayerTree());
+            resolveImagePathsInCommandList(*cached_cmd_list, resource_root);
             commands_regenerated_this_tick_ = true;
             return;
         }
 
-        if (overlay_dirty || scene_dirty)
+        if (overlay_dirty || scene_dirty || world_text_active)
             dom_dirty = true;
         if (!(use_gpu && dom_dirty && gpu_ready && dom_manager && layout_engine && painter)) return;
 
@@ -2255,24 +2596,29 @@ struct EngineView::Impl {
         painter->setTextRendererMode(text_renderer_mode);
 
         // P0-6 S4: When we have paint-only invalidation with targeted dirty nodes,
-        // tell the painter so it can skip unchanged nodes and reuse cached display items.
-        // Also compute ancestors-of-dirty set so container nodes are NOT cached.
+        // lock weak_ptrs before dereferencing (eliminating UAF if a node was removed mid-tick).
         bool using_partial_repaint = false;
+        std::unordered_set<const void*> live_dirty_ptrs;
         std::unordered_set<const void*> dirty_ancestors;
-        if (isPaintOnlyInvalidation() && !dirty_node_ptrs_.empty()) {
-            // Build ancestors set: for each dirty node, walk up to root
-            for (const void* dirty_ptr : dirty_node_ptrs_) {
-                // Walk up using DOM tree. We need to find the node from the pointer.
-                // The dirty_node_ptrs contain raw DOMNode pointers.
-                const auto* dirty_node = static_cast<const dong::dom::DOMNode*>(dirty_ptr);
+        if (isPaintOnlyInvalidation() && !dirty_nodes_full_ && !dirty_nodes_.empty()) {
+            bool any_expired = false;
+            for (const auto& weak : dirty_nodes_) {
+                auto dirty_node = weak.lock();
+                if (!dirty_node) {
+                    any_expired = true;
+                    continue;
+                }
+                live_dirty_ptrs.insert(dirty_node.get());
                 auto parent = dirty_node->getParent();
                 while (parent) {
                     dirty_ancestors.insert(parent.get());
                     parent = parent->getParent();
                 }
             }
-            painter->setDirtyNodes(dirty_node_ptrs_, dirty_ancestors);
-            using_partial_repaint = true;
+            if (!any_expired && !live_dirty_ptrs.empty()) {
+                painter->setDirtyNodes(live_dirty_ptrs, dirty_ancestors);
+                using_partial_repaint = true;
+            }
         }
 
         if (scene_mode_active_) {
@@ -2313,6 +2659,7 @@ struct EngineView::Impl {
         }
         dong::render::GPUCompiler compiler;
         compiler.compile(painter->getDisplayList(), *cached_cmd_list, &painter->getLayerTree());
+        resolveImagePathsInCommandList(*cached_cmd_list, resource_root);
         DONG_LOG_DEBUG("[tick] GPU commands: %zu", cached_cmd_list->commands.size());
         commands_dirty_ = false;
 
@@ -2334,7 +2681,8 @@ struct EngineView::Impl {
                                paint_only_tick_count_, full_repaint_count_);
             }
             pending_invalidations_.clear();
-            dirty_node_ptrs_.clear();
+            dirty_nodes_.clear();
+            dirty_nodes_full_ = true;
         }
         // --- end P0-6 ---
 
@@ -2379,7 +2727,6 @@ struct EngineView::Impl {
     }
 
     bool tick() {
-        activateViewContext();
         static int frame_count = 0;
 
         DONG_LOG_DEBUG("[tick] Frame %d starting", frame_count++);
@@ -2430,6 +2777,12 @@ struct EngineView::Impl {
             tickComputeStylesIfNeeded();
             auto t1 = std::chrono::steady_clock::now();
             style_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+
+        DONG_LOG_DEBUG("[tick] step: animations");
+        {
+            DONG_PROFILE_SCOPE_CAT("AdvanceAnimations", "tick");
+            tickAdvanceAnimations(current_time);
         }
 
         DONG_LOG_DEBUG("[tick] step: layout");
@@ -2522,16 +2875,13 @@ struct EngineView::Impl {
 
 
     void dispatchMouseEvent(const char* type, int32_t x, int32_t y, int32_t button) {
-        if (!script_engine || !js_bindings || !event_dispatcher) return;
+        if (!script_engine || !script_bridge || !event_dispatcher) return;
 
         // Scene graph gets first chance at events
-        {
-            auto& sg = dong::getSceneGraph();
-            if (!sg.empty()) {
-                std::string t = type ? type : "";
-                if (sg.dispatchEvent(t, (float)x, (float)y)) {
-                    return;
-                }
+        if (!scene_graph_.empty()) {
+            std::string t = type ? type : "";
+            if (scene_graph_.dispatchEvent(t, (float)x, (float)y)) {
+                return;
             }
         }
 
@@ -2555,8 +2905,10 @@ struct EngineView::Impl {
         }
 
         // Pointer capture (mouse-only): route events to captured element if present.
-        if (auto captured = dong::dom::DOMNode::getPointerCapture()) {
-            target = captured;
+        if (auto* doc_ctx = dom_manager ? dom_manager->getDocumentContext() : nullptr) {
+            if (auto captured = doc_ctx->getPointerCapture()) {
+                target = captured;
+            }
         }
 
 
@@ -2602,7 +2954,7 @@ struct EngineView::Impl {
     }
 
     void dispatchDragStartEvent(const dong::dom::DOMNodePtr& source, int32_t x, int32_t y) {
-        if (!script_engine || !js_bindings || !event_dispatcher) return;
+        if (!script_engine || !script_bridge || !event_dispatcher) return;
         if (!source) return;
 
         dong::dom::Event event = event_dispatcher->createEvent(dong::dom::EventType::DRAG_START);
@@ -2639,7 +2991,7 @@ struct EngineView::Impl {
     }
 
     void dispatchDragEvent(const dong::dom::DOMNodePtr& source, int32_t x, int32_t y) {
-        if (!script_engine || !js_bindings || !event_dispatcher) return;
+        if (!script_engine || !script_bridge || !event_dispatcher) return;
         if (!source) return;
 
         dong::dom::Event event = event_dispatcher->createEvent(dong::dom::EventType::DRAG);
@@ -2676,7 +3028,7 @@ struct EngineView::Impl {
     }
 
     void dispatchDragEndEvent(const dong::dom::DOMNodePtr& source, int32_t x, int32_t y) {
-        if (!script_engine || !js_bindings || !event_dispatcher) return;
+        if (!script_engine || !script_bridge || !event_dispatcher) return;
         if (!source) return;
 
         dong::dom::Event event = event_dispatcher->createEvent(dong::dom::EventType::DRAG_END);
@@ -2713,7 +3065,7 @@ struct EngineView::Impl {
     }
 
     void dispatchDropEvent(const dong::dom::DOMNodePtr& target, int32_t x, int32_t y) {
-        if (!script_engine || !js_bindings || !event_dispatcher) return;
+        if (!script_engine || !script_bridge || !event_dispatcher) return;
         if (!target) return;
 
         dong::dom::Event event = event_dispatcher->createEvent(dong::dom::EventType::DROP);
@@ -2792,15 +3144,6 @@ struct EngineView::Impl {
     }
 
     void updateModifierState(uint32_t key_code, bool pressed) {
-        constexpr uint32_t SDLK_LCTRL  = 0x400000E0;
-        constexpr uint32_t SDLK_LSHIFT = 0x400000E1;
-        constexpr uint32_t SDLK_LALT   = 0x400000E2;
-        constexpr uint32_t SDLK_LGUI   = 0x400000E3;
-        constexpr uint32_t SDLK_RCTRL  = 0x400000E4;
-        constexpr uint32_t SDLK_RSHIFT = 0x400000E5;
-        constexpr uint32_t SDLK_RALT   = 0x400000E6;
-        constexpr uint32_t SDLK_RGUI   = 0x400000E7;
-
         // Track pressed keys for repeat detection
         if (pressed) {
             pressed_keys.insert(key_code);
@@ -2809,20 +3152,20 @@ struct EngineView::Impl {
         }
 
         switch (key_code) {
-        case SDLK_LCTRL:
-        case SDLK_RCTRL:
+        case DONG_KEY_LEFT_CTRL:
+        case DONG_KEY_RIGHT_CTRL:
             mod_ctrl = pressed;
             break;
-        case SDLK_LSHIFT:
-        case SDLK_RSHIFT:
+        case DONG_KEY_LEFT_SHIFT:
+        case DONG_KEY_RIGHT_SHIFT:
             mod_shift = pressed;
             break;
-        case SDLK_LALT:
-        case SDLK_RALT:
+        case DONG_KEY_LEFT_ALT:
+        case DONG_KEY_RIGHT_ALT:
             mod_alt = pressed;
             break;
-        case SDLK_LGUI:
-        case SDLK_RGUI:
+        case DONG_KEY_LEFT_META:
+        case DONG_KEY_RIGHT_META:
             mod_meta = pressed;
             break;
         default:
@@ -2885,11 +3228,11 @@ struct EngineView::Impl {
         event_dispatcher->dispatch(ev);
 
         // Dispatch JS event with clipboardData property
-        if (js_bindings && script_engine) {
-            ensureJSBindingsInitialized();
-            uint64_t nid = ensureNodeIdForJS(target);
+        if (script_bridge && script_engine) {
+            ensureScriptBridgeInitialized();
+            uint64_t nid = ensureNodeIdForScript(target);
             if (nid) {
-                js_bindings->dispatchClipboardEvent(nid, event_type.c_str(),
+                script_bridge->dispatchClipboardEvent(nid, event_type.c_str(),
                     clipboard_data.empty() ? nullptr : clipboard_data.c_str());
             }
         }
@@ -2968,11 +3311,11 @@ struct EngineView::Impl {
                             resetCaretBlink();
                             invalidate(InvalidationKind::Paint, nullptr, "input_text");
 
-                            if (js_bindings && script_engine) {
-                                ensureJSBindingsInitialized();
-                                uint64_t nid = js_bindings->getNodeIdFor(target);
+                            if (script_bridge && script_engine) {
+                                ensureScriptBridgeInitialized();
+                                uint64_t nid = script_bridge->getNodeIdFor(target);
                                 if (nid) {
-                                    js_bindings->dispatchInputEvent(nid, "insertFromPaste", text);
+                                    script_bridge->dispatchInputEvent(nid, "insertFromPaste", text);
                                 }
                             }
                             free(text);
@@ -2983,33 +3326,23 @@ struct EngineView::Impl {
         }
     }
 
-    uint64_t ensureNodeIdForJS(const DOMNodePtr& node) {
-        if (!node || !script_engine || !js_bindings) return 0;
-        ensureJSBindingsInitialized();
-
-        uint64_t node_id = js_bindings->getNodeIdFor(node);
-        if (node_id) return node_id;
-
-        JSContext* qjs = script_engine->getContext();
-        if (!qjs) return 0;
-
-        JSValue tmp = js_bindings->createJSElement(qjs, node);
-        JS_FreeValue(qjs, tmp);
-        return js_bindings->getNodeIdFor(node);
+    uint64_t ensureNodeIdForScript(const DOMNodePtr& node) {
+        if (!node || !script_engine || !script_bridge) return 0;
+        ensureScriptBridgeInitialized();
+        return script_bridge->getNodeIdFor(node);
     }
 
     void dispatchSimpleEventForNode(const DOMNodePtr& node, const char* type) {
         if (!type || !type[0] || !node) return;
-        if (!script_engine || !js_bindings) return;
+        if (!script_engine || !script_bridge) return;
 
-        uint64_t node_id = ensureNodeIdForJS(node);
+        uint64_t node_id = ensureNodeIdForScript(node);
         if (!node_id) return;
 
-        js_bindings->dispatchSimpleEvent(node_id, type);
+        script_bridge->dispatchSimpleEvent(node_id, type);
     }
 
     void sendMouseMove(int32_t x, int32_t y) {
-        activateViewContext();
         last_mouse_x = x;
         last_mouse_y = y;
 
@@ -3090,23 +3423,22 @@ struct EngineView::Impl {
         select_h = layout_node->height;
 
         auto* state = dong::dom::getSelectState(select);
-        size_t option_count = state ? state->getOptionCount() : 0;
 
         dropdown_x = select_x;
         dropdown_y = select_y + select_h;
         dropdown_w = select_w;
-        dropdown_h = std::min(static_cast<float>(option_count) * kSelectOptionHeight, dong::dom::kSelectDropdownMaxHeight);
+        dropdown_h = state ? state->computeDropdownHeight() : 0.0f;
         return true;
-
     }
 
     DOMNodePtr normalizeSelectHit(const DOMNodePtr& hit) const {
         if (!hit) return nullptr;
         if (dong::dom::isSelectElement(hit)) return hit;
-        if (hit->getTagName() == "option") {
-            auto parent = hit->getParent();
-            if (parent && dong::dom::isSelectElement(parent)) {
-                return parent;
+        if (hit->getTagName() == "option" || hit->getTagName() == "optgroup") {
+            auto cur = hit->getParent();
+            while (cur) {
+                if (dong::dom::isSelectElement(cur)) return cur;
+                cur = cur->getParent();
             }
         }
         return nullptr;
@@ -3137,9 +3469,10 @@ struct EngineView::Impl {
         if (in_dropdown) {
             const float rel_y = fy - dy;
             const float y_in_content = rel_y + std::max(0.0f, state->getScrollOffset());
-            const size_t idx = static_cast<size_t>(y_in_content / kSelectOptionHeight);
-            if (idx < state->getOptionCount() && !state->isOptionDisabled(idx)) {
-                new_hover = static_cast<int>(idx);
+            if (auto hit_idx = state->hitTestContentY(y_in_content)) {
+                if (state->isOptionSelectable(*hit_idx)) {
+                    new_hover = static_cast<int>(*hit_idx);
+                }
             }
         }
 
@@ -3179,10 +3512,10 @@ struct EngineView::Impl {
         if (in_dropdown) {
             const float rel_y = fy - dy;
             const float y_in_content = rel_y + std::max(0.0f, state->getScrollOffset());
-            size_t option_index = static_cast<size_t>(y_in_content / kSelectOptionHeight);
-            if (option_index < state->getOptionCount()) {
-                if (state->isOptionDisabled(option_index)) {
-                    // Disabled option: consume the click, keep dropdown open.
+            if (auto hit_idx = state->hitTestContentY(y_in_content)) {
+                const size_t option_index = *hit_idx;
+                if (!state->isOptionSelectable(option_index)) {
+                    // Disabled option or optgroup header: consume the click, keep dropdown open.
                     return true;
                 }
 
@@ -3218,7 +3551,6 @@ struct EngineView::Impl {
 
 
     void sendMouseButton(int32_t button, bool pressed) {
-        activateViewContext();
 
         if (devtools_overlay.isVisible() &&
             devtools_overlay.handleMouseButton(static_cast<float>(last_mouse_x),
@@ -3382,10 +3714,6 @@ struct EngineView::Impl {
                     }
                     ce_drag_active_ = true;
                     ce_drag_editable_root_ = editable_root;
-                    // Track last editable root so execCommand works after focus loss
-                    if (js_bindings) {
-                        js_bindings->last_editable_root_ = editable_root;
-                    }
                     resetCaretBlink();
                     invalidate(InvalidationKind::Paint, nullptr, "input_text");
                 }
@@ -3569,7 +3897,7 @@ struct EngineView::Impl {
 
 
     void sendMouseWheel(float delta_x, float delta_y) {
-        activateViewContext();
+        smooth_scroll_scan_needed_ = true;
         constexpr float kScrollSpeed = 20.0f;
         float scroll_dx = delta_x * kScrollSpeed;
         float scroll_dy = delta_y * kScrollSpeed;
@@ -3601,7 +3929,7 @@ struct EngineView::Impl {
                         state->scrollBy(scroll_dy, dh);
                         if (state->getScrollOffset() != prev) {
                             updateOpenSelectHover(last_mouse_x, last_mouse_y);
-                            invalidate(InvalidationKind::Paint, open_select_element.get(), "scroll");
+                            invalidate(InvalidationKind::Paint, open_select_element, "scroll");
                         }
                         return;
                     }
@@ -3642,35 +3970,23 @@ struct EngineView::Impl {
             }
         }
 
-        invalidate(InvalidationKind::Paint, scroll_container.get(), "scroll");
+        invalidate(InvalidationKind::Paint, scroll_container, "scroll");
 
         // Dispatch scroll event on the scroll container
-        if (js_bindings && script_engine) {
-            ensureJSBindingsInitialized();
-            uint64_t nid = js_bindings->getNodeIdFor(scroll_container);
+        if (script_bridge && script_engine) {
+            ensureScriptBridgeInitialized();
+            uint64_t nid = script_bridge->getNodeIdFor(scroll_container);
             if (nid) {
-                js_bindings->dispatchSimpleEvent(nid, "scroll");
+                script_bridge->dispatchSimpleEvent(nid, "scroll");
             }
         }
     }
 
     void sendKey(uint32_t key_code, bool pressed) {
-        activateViewContext();
-        constexpr uint32_t SDLK_TAB = 9;
-        constexpr uint32_t SDLK_RETURN = 13;
-        constexpr uint32_t SDLK_KP_ENTER = 0x40000058;
-        constexpr uint32_t SDLK_BACKSPACE = 8;
-        constexpr uint32_t SDLK_DELETE = 127;
-        constexpr uint32_t SDLK_LEFT = 0x40000050;
-        constexpr uint32_t SDLK_RIGHT = 0x4000004F;
-        constexpr uint32_t SDLK_UP = 0x40000052;
-        constexpr uint32_t SDLK_DOWN = 0x40000051;
-        constexpr uint32_t SDLK_F12 = 0x40000045;
-
         updateModifierState(key_code, pressed);
 
         // P1-3: F12 toggles DevTools overlay
-        if (pressed && key_code == SDLK_F12) {
+        if (pressed && key_code == DONG_KEY_F12) {
             devtools_overlay.toggle();
             if (devtools_overlay.isVisible() && dom_manager) {
                 devtools_overlay.setRoot(dom_manager->getRoot());
@@ -3684,8 +4000,7 @@ struct EngineView::Impl {
             dispatchClipboardEventIfNeeded(key_code);
 
             // Escape closes topmost modal dialog
-            constexpr uint32_t SDLK_ESCAPE_DIALOG = 27;
-            if (key_code == SDLK_ESCAPE_DIALOG && !top_layer.empty()) {
+            if (key_code == DONG_KEY_ESCAPE && !top_layer.empty()) {
                 auto dialog = top_layer.back();
                 auto* state = dong::dom::getDialogState(dialog);
                 if (state && state->isOpen() && state->isModal()) {
@@ -3701,8 +4016,13 @@ struct EngineView::Impl {
                             dialog->markStyleDirty();
                             dialog->markLayoutDirty();
                             top_layer.pop_back();
-                            focus_manager->setModalDialogRoot(
-                                top_layer.empty() ? nullptr : top_layer.back());
+                            DOMNodePtr next_modal = top_layer.empty() ? nullptr : top_layer.back();
+                            if (focus_manager) {
+                                focus_manager->setModalDialogRoot(next_modal);
+                            }
+                            if (auto* doc_ctx = dom_manager ? dom_manager->getDocumentContext() : nullptr) {
+                                doc_ctx->setModalDialogRoot(next_modal);
+                            }
 
                             // Dispatch close event
                             dong::dom::Event close_evt = event_dispatcher->createEvent(dong::dom::EventType::CLOSE);
@@ -3716,15 +4036,13 @@ struct EngineView::Impl {
                 }
             }
 
-            if (key_code == SDLK_TAB && focus_manager && dom_manager) {
+            if (key_code == DONG_KEY_TAB && focus_manager && dom_manager) {
                 focus_manager->moveFocus(dom_manager->getRoot(), false);
                 return;
             }
 
             // Handle select element keyboard navigation
             if (focus_manager && dom_manager) {
-                constexpr uint32_t SDLK_ESCAPE = 27;
-
                 auto focused = focus_manager->getFocusedElement();
                 if (focused && focused->getTagName() == "select" && !focused->hasAttribute("disabled")) {
                     auto* state = dong::dom::getSelectState(focused);
@@ -3738,7 +4056,7 @@ struct EngineView::Impl {
                                 int ni = static_cast<int>(idx) + dir;
                                 if (ni < 0 || ni >= static_cast<int>(state->getOptionCount())) break;
                                 idx = static_cast<size_t>(ni);
-                                if (!state->isOptionDisabled(idx)) return idx;
+                                if (state->isOptionSelectable(idx)) return idx;
                             }
                             return start;
                         };
@@ -3749,8 +4067,13 @@ struct EngineView::Impl {
                             if (!computeSelectGeometry(focused, sx, sy, sw, sh, dx, dy, dw, dh)) return;
                             if (dh <= 0.0f) return;
 
-                            const float top = static_cast<float>(idx) * kSelectOptionHeight;
-                            const float bottom = top + kSelectOptionHeight;
+                            const auto& opts = state->getOptions();
+                            if (idx >= opts.size()) return;
+                            float top = 0.0f;
+                            for (size_t i = 0; i < idx; ++i) {
+                                top += dong::dom::SelectElementState::getItemHeight(opts[i].type);
+                            }
+                            const float bottom = top + dong::dom::SelectElementState::getItemHeight(opts[idx].type);
                             const float scroll = std::max(0.0f, state->getScrollOffset());
 
                             if (top < scroll) {
@@ -3762,8 +4085,8 @@ struct EngineView::Impl {
 
                         bool handled = false;
 
-                        if (key_code == SDLK_UP || key_code == SDLK_DOWN) {
-                            const int dir = (key_code == SDLK_DOWN) ? 1 : -1;
+                        if (key_code == DONG_KEY_UP || key_code == DONG_KEY_DOWN) {
+                            const int dir = (key_code == DONG_KEY_DOWN) ? 1 : -1;
 
                             if (state->isOpen()) {
                                 const int h = state->getHoverIndex();
@@ -3784,7 +4107,7 @@ struct EngineView::Impl {
                                 }
                                 handled = true;
                             }
-                        } else if (key_code == SDLK_RETURN || key_code == SDLK_KP_ENTER) {
+                        } else if (key_code == DONG_KEY_ENTER || key_code == DONG_KEY_KP_ENTER) {
                             if (state->isOpen()) {
                                 const int h = state->getHoverIndex();
                                 if (h >= 0) {
@@ -3808,7 +4131,7 @@ struct EngineView::Impl {
                                 invalidate(InvalidationKind::Paint, nullptr, "select_state");
                                 handled = true;
                             }
-                        } else if (key_code == SDLK_ESCAPE) {
+                        } else if (key_code == DONG_KEY_ESCAPE) {
                             if (state->isOpen()) {
                                 state->close();
                                 if (open_select_element.get() == focused.get()) {
@@ -3829,7 +4152,7 @@ struct EngineView::Impl {
 
 
             // Handle Enter key in form inputs
-            if ((key_code == SDLK_RETURN || key_code == SDLK_KP_ENTER) && focus_manager && dom_manager) {
+            if ((key_code == DONG_KEY_ENTER || key_code == DONG_KEY_KP_ENTER) && focus_manager && dom_manager) {
                 auto focused = focus_manager->getFocusedElement();
                 if (focused && focused->getTagName() == "input") {
                     // Find parent form element
@@ -3837,11 +4160,11 @@ struct EngineView::Impl {
                     while (current) {
                         if (current->getTagName() == "form") {
                             // Trigger submit event on the form
-                            if (js_bindings && script_engine) {
-                                ensureJSBindingsInitialized();
-                                uint64_t form_id = js_bindings->getNodeIdFor(current);
+                            if (script_bridge && script_engine) {
+                                ensureScriptBridgeInitialized();
+                                uint64_t form_id = script_bridge->getNodeIdFor(current);
                                 if (form_id) {
-                                    js_bindings->dispatchSimpleEvent(form_id, "submit");
+                                    script_bridge->dispatchSimpleEvent(form_id, "submit");
                                 }
                             }
                             // Prevent default text insertion
@@ -3861,7 +4184,7 @@ struct EngineView::Impl {
                         bool handled = false;
                         const char* input_type = nullptr;
 
-                        if (key_code == SDLK_BACKSPACE) {
+                        if (key_code == DONG_KEY_BACKSPACE) {
                             input_type = "deleteContentBackward";
                             if (dispatchBeforeInputForNode(focused, input_type, nullptr)) {
                                 dispatchKeyEvent("keydown", key_code);
@@ -3869,7 +4192,7 @@ struct EngineView::Impl {
                             }
                             state->deleteBackward();
                             handled = true;
-                        } else if (key_code == SDLK_DELETE) {
+                        } else if (key_code == DONG_KEY_DELETE) {
                             input_type = "deleteContentForward";
                             if (dispatchBeforeInputForNode(focused, input_type, nullptr)) {
                                 dispatchKeyEvent("keydown", key_code);
@@ -3877,7 +4200,7 @@ struct EngineView::Impl {
                             }
                             state->deleteForward();
                             handled = true;
-                        } else if ((key_code == SDLK_RETURN || key_code == SDLK_KP_ENTER) && focused->getTagName() == "textarea") {
+                        } else if ((key_code == DONG_KEY_ENTER || key_code == DONG_KEY_KP_ENTER) && focused->getTagName() == "textarea") {
                             // Textarea Enter: insert newline
                             input_type = "insertLineBreak";
                             if (dispatchBeforeInputForNode(focused, input_type, "\n")) {
@@ -3886,11 +4209,11 @@ struct EngineView::Impl {
                             }
                             state->insertText("\n", focused);
                             handled = true;
-                        } else if (key_code == SDLK_LEFT || key_code == SDLK_RIGHT) {
+                        } else if (key_code == DONG_KEY_LEFT || key_code == DONG_KEY_RIGHT) {
                             if (mod_shift) {
                                 // Shift+Arrow: extend selection
                                 size_t cursor = state->getCursorPosition();
-                                size_t new_pos = (key_code == SDLK_RIGHT)
+                                size_t new_pos = (key_code == DONG_KEY_RIGHT)
                                     ? std::min(cursor + 1, state->charCount())
                                     : (cursor > 0 ? cursor - 1 : 0);
                                 if (state->hasSelection()) {
@@ -3911,20 +4234,20 @@ struct EngineView::Impl {
                             } else {
                                 // Arrow without shift: if selection exists, move to edge
                                 if (state->hasSelection()) {
-                                    size_t pos = (key_code == SDLK_LEFT) ? state->getSelectionStart() : state->getSelectionEnd();
+                                    size_t pos = (key_code == DONG_KEY_LEFT) ? state->getSelectionStart() : state->getSelectionEnd();
                                     state->setCursorPosition(pos);
                                 } else {
-                                    state->moveCursor(key_code == SDLK_RIGHT ? 1 : -1);
+                                    state->moveCursor(key_code == DONG_KEY_RIGHT ? 1 : -1);
                                 }
                                 handled = true;
                             }
-                        } else if (key_code == 0x4000004A /* SDLK_HOME */) {
+                        } else if (key_code == DONG_KEY_HOME) {
                             state->setCursorPosition(0);
                             handled = true;
-                        } else if (key_code == 0x4000004D /* SDLK_END */) {
+                        } else if (key_code == DONG_KEY_END) {
                             state->setCursorPosition(state->charCount());
                             handled = true;
-                        } else if ((key_code == 0x40000052 /* SDLK_UP */ || key_code == 0x40000051 /* SDLK_DOWN */) && focused->getTagName() == "textarea") {
+                        } else if ((key_code == DONG_KEY_UP || key_code == DONG_KEY_DOWN) && focused->getTagName() == "textarea") {
                             // Up/Down arrow for textarea multiline navigation
                             const std::string& val = state->getValue();
                             size_t cursor = state->getCursorPosition();
@@ -3965,7 +4288,7 @@ struct EngineView::Impl {
                             }
                             size_t cur_col = cursor - chars_before;
 
-                            int target_line = (key_code == 0x40000052) ? cur_line - 1 : cur_line + 1;
+                            int target_line = (key_code == DONG_KEY_UP) ? cur_line - 1 : cur_line + 1;
                             if (target_line >= 0 && target_line < (int)lines.size()) {
                                 // Count chars in target line
                                 size_t target_line_chars = 0;
@@ -4012,11 +4335,11 @@ struct EngineView::Impl {
                             invalidate(InvalidationKind::Paint, nullptr, "input_text");
 
                             // Dispatch input event for delete/insert operations
-                            if (input_type && js_bindings && script_engine) {
-                                ensureJSBindingsInitialized();
-                                uint64_t nid = js_bindings->getNodeIdFor(focused);
+                            if (input_type && script_bridge && script_engine) {
+                                ensureScriptBridgeInitialized();
+                                uint64_t nid = script_bridge->getNodeIdFor(focused);
                                 if (nid) {
-                                    js_bindings->dispatchInputEvent(nid, input_type, nullptr);
+                                    script_bridge->dispatchInputEvent(nid, input_type, nullptr);
                                 }
                             }
                             dispatchKeyEvent("keydown", key_code);
@@ -4056,15 +4379,12 @@ struct EngineView::Impl {
                             selection->collapse(last_text, static_cast<uint32_t>(last_text->getRawTextContent().size()));
                         }
 
-                        constexpr uint32_t SDLK_HOME = 0x4000004A;
-                        constexpr uint32_t SDLK_END  = 0x4000004D;
-
                         bool ce_handled = false;
-                        if (key_code == SDLK_BACKSPACE) {
+                        if (key_code == DONG_KEY_BACKSPACE) {
                             ce_handled = dong::dom::ContentEditableState::deleteBackward(editable_root, *selection);
-                        } else if (key_code == SDLK_DELETE) {
+                        } else if (key_code == DONG_KEY_DELETE) {
                             ce_handled = dong::dom::ContentEditableState::deleteForward(editable_root, *selection);
-                        } else if (key_code == SDLK_RETURN || key_code == SDLK_KP_ENTER) {
+                        } else if (key_code == DONG_KEY_ENTER || key_code == DONG_KEY_KP_ENTER) {
                             if (auto* r = selection->getRangeAt(0)) {
                                 auto c = r->getStartContainer();
                                 DONG_LOG_WARN("[CE-Key] Enter pre-insert: collapsed=%d off=%u type=%s text=\"%s\"",
@@ -4074,18 +4394,18 @@ struct EngineView::Impl {
                                               (c && c->getType() == dong::dom::DOMNode::NodeType::TEXT) ? c->getRawTextContent().c_str() : "");
                             }
                             ce_handled = dong::dom::ContentEditableState::insertParagraph(editable_root, *selection);
-                        } else if (key_code == SDLK_LEFT || key_code == SDLK_RIGHT) {
-                            int dir = (key_code == SDLK_RIGHT) ? 1 : -1;
+                        } else if (key_code == DONG_KEY_LEFT || key_code == DONG_KEY_RIGHT) {
+                            int dir = (key_code == DONG_KEY_RIGHT) ? 1 : -1;
                             if (mod_shift) {
                                 ce_handled = dong::dom::ContentEditableState::extendSelection(editable_root, *selection, dir);
                             } else {
                                 ce_handled = dong::dom::ContentEditableState::moveCaret(editable_root, *selection, dir);
                             }
-                        } else if (key_code == SDLK_UP || key_code == SDLK_DOWN) {
-                            int dir = (key_code == SDLK_DOWN) ? 1 : -1;
+                        } else if (key_code == DONG_KEY_UP || key_code == DONG_KEY_DOWN) {
+                            int dir = (key_code == DONG_KEY_DOWN) ? 1 : -1;
                             ce_handled = dong::dom::ContentEditableState::moveCaretVertical(editable_root, *selection, dir);
-                        } else if (key_code == SDLK_HOME || key_code == SDLK_END) {
-                            ce_handled = dong::dom::ContentEditableState::moveCaretToLineEdge(editable_root, *selection, key_code == SDLK_END);
+                        } else if (key_code == DONG_KEY_HOME || key_code == DONG_KEY_END) {
+                            ce_handled = dong::dom::ContentEditableState::moveCaretToLineEdge(editable_root, *selection, key_code == DONG_KEY_END);
                         } else if (mod_ctrl && (key_code == 'a' || key_code == 'A')) {
                             // Ctrl+A: select all content
                             selection->selectAllChildren(editable_root);
@@ -4108,7 +4428,6 @@ struct EngineView::Impl {
     }
 
     void sendText(const char* text) {
-        activateViewContext();
         if (!text || !text[0]) return;
 
         dong::dom::DOMNodePtr focused;
@@ -4145,11 +4464,11 @@ struct EngineView::Impl {
 
 
                 // Dispatch input event with inputType
-                if (js_bindings && script_engine) {
-                    ensureJSBindingsInitialized();
-                    uint64_t nid = js_bindings->getNodeIdFor(focused);
+                if (script_bridge && script_engine) {
+                    ensureScriptBridgeInitialized();
+                    uint64_t nid = script_bridge->getNodeIdFor(focused);
                     if (nid) {
-                        js_bindings->dispatchInputEvent(nid, "insertText", text);
+                        script_bridge->dispatchInputEvent(nid, "insertText", text);
                     }
                 }
             }
@@ -4167,7 +4486,6 @@ struct EngineView::Impl {
     }
 
     void sendTextEditing(const char* text, int32_t cursor, int32_t selection_length) {
-        activateViewContext();
         dong::dom::DOMNodePtr focused;
         if (focus_manager) {
             focused = focus_manager->getFocusedElement();
@@ -4198,7 +4516,6 @@ struct EngineView::Impl {
     // =========================================================================
 
     bool focusNav(int dir) {
-        activateViewContext();
         if (!focus_manager || !dom_manager || !layout_engine) {
             return false;
         }
@@ -4255,7 +4572,6 @@ struct EngineView::Impl {
     }
 
     bool sendGamepadButton(int32_t gamepad_id, int button, bool pressed) {
-        activateViewContext();
 
         // Only handle press events for navigation/actions
         if (!pressed) {
@@ -4308,13 +4624,10 @@ private:
         }
     }
 
-    // Dispatch 'gamepadbutton' JS event on focused element. Returns true if preventDefault'd.
+    // Dispatch 'gamepadbutton' event on focused element. Returns true if preventDefault'd.
     bool dispatchGamepadButtonEvent(int32_t gamepad_id, int button, bool pressed) {
-        if (!js_bindings || !script_engine) return false;
-        ensureJSBindingsInitialized();
-
-        JSContext* ctx = script_engine->getContext();
-        if (!ctx) return false;
+        if (!script_bridge || !script_engine) return false;
+        ensureScriptBridgeInitialized();
 
         // Target: focused element or document body
         dong::dom::DOMNodePtr target;
@@ -4326,18 +4639,8 @@ private:
         }
         if (!target) return false;
 
-        uint64_t node_id = ensureNodeIdForJS(target);
+        uint64_t node_id = ensureNodeIdForScript(target);
         if (!node_id) return false;
-
-        // Build event object
-        JSValue ev = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "gamepadbutton"));
-        JS_SetPropertyStr(ctx, ev, "bubbles", JS_TRUE);
-        JS_SetPropertyStr(ctx, ev, "cancelable", JS_TRUE);
-        JS_SetPropertyStr(ctx, ev, "isTrusted", JS_TRUE);
-        JS_SetPropertyStr(ctx, ev, "gamepadId", JS_NewInt32(ctx, gamepad_id));
-        JS_SetPropertyStr(ctx, ev, "button", JS_NewInt32(ctx, button));
-        JS_SetPropertyStr(ctx, ev, "pressed", pressed ? JS_TRUE : JS_FALSE);
 
         // Map button to name string
         const char* button_name = "unknown";
@@ -4355,12 +4658,8 @@ private:
             case 10: button_name = "start"; break;
             case 11: button_name = "back"; break;
         }
-        JS_SetPropertyStr(ctx, ev, "buttonName", JS_NewString(ctx, button_name));
 
-        // dispatchEventObject returns true if NOT prevented
-        bool not_prevented = js_bindings->dispatchEventObject(node_id, ev);
-        JS_FreeValue(ctx, ev);
-        return !not_prevented; // return true if prevented
+        return script_bridge->dispatchGamepadButtonEvent(node_id, gamepad_id, button, pressed, button_name);
     }
 
     // Simulate a click on the currently focused element
@@ -4388,31 +4687,19 @@ private:
     // Handle gamepad B button: dispatch 'gamepadcancel', default close topmost dialog
     bool handleGamepadCancel() {
         // Dispatch 'gamepadcancel' event on focused element
-        if (js_bindings && script_engine) {
-            ensureJSBindingsInitialized();
-            JSContext* ctx = script_engine->getContext();
-            if (ctx) {
-                dong::dom::DOMNodePtr target;
-                if (focus_manager) {
-                    target = focus_manager->getFocusedElement();
-                }
-                if (!target && dom_manager) {
-                    target = dom_manager->getRoot();
-                }
-                if (target) {
-                    uint64_t node_id = ensureNodeIdForJS(target);
-                    if (node_id) {
-                        JSValue ev = JS_NewObject(ctx);
-                        JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "gamepadcancel"));
-                        JS_SetPropertyStr(ctx, ev, "bubbles", JS_TRUE);
-                        JS_SetPropertyStr(ctx, ev, "cancelable", JS_TRUE);
-                        JS_SetPropertyStr(ctx, ev, "isTrusted", JS_TRUE);
-
-                        // dispatchEventObject returns true if NOT prevented
-                        bool not_prevented = js_bindings->dispatchEventObject(node_id, ev);
-                        JS_FreeValue(ctx, ev);
-                        if (!not_prevented) return true; // prevented
-                    }
+        if (script_bridge && script_engine) {
+            ensureScriptBridgeInitialized();
+            dong::dom::DOMNodePtr target;
+            if (focus_manager) {
+                target = focus_manager->getFocusedElement();
+            }
+            if (!target && dom_manager) {
+                target = dom_manager->getRoot();
+            }
+            if (target) {
+                uint64_t node_id = ensureNodeIdForScript(target);
+                if (node_id && script_bridge->dispatchGamepadCancelEvent(node_id)) {
+                    return true; // prevented
                 }
             }
         }
@@ -4427,9 +4714,12 @@ private:
                 dialog->markStyleDirty();
                 dialog->markLayoutDirty();
                 top_layer.pop_back();
+                DOMNodePtr next_modal = top_layer.empty() ? nullptr : top_layer.back();
                 if (focus_manager) {
-                    focus_manager->setModalDialogRoot(
-                        top_layer.empty() ? nullptr : top_layer.back());
+                    focus_manager->setModalDialogRoot(next_modal);
+                }
+                if (auto* doc_ctx = dom_manager ? dom_manager->getDocumentContext() : nullptr) {
+                    doc_ctx->setModalDialogRoot(next_modal);
                 }
                 invalidate(InvalidationKind::Layout, nullptr, "dialog");
                 return true;
@@ -4440,31 +4730,31 @@ private:
 
     void dispatchCompositionJS(const dong::dom::DOMNodePtr& node,
                                const char* type, const char* data) {
-        if (!js_bindings || !script_engine) return;
-        ensureJSBindingsInitialized();
-        uint64_t nid = ensureNodeIdForJS(node);
+        if (!script_bridge || !script_engine) return;
+        ensureScriptBridgeInitialized();
+        uint64_t nid = ensureNodeIdForScript(node);
         if (!nid) return;
-        js_bindings->dispatchCompositionEvent(nid, type, data);
+        script_bridge->dispatchCompositionEvent(nid, type, data);
     }
 
     void dispatchInputEventForNode(const dong::dom::DOMNodePtr& node,
                                     const char* input_type, const char* data) {
-        if (!js_bindings || !script_engine) return;
-        ensureJSBindingsInitialized();
-        uint64_t nid = ensureNodeIdForJS(node);
+        if (!script_bridge || !script_engine) return;
+        ensureScriptBridgeInitialized();
+        uint64_t nid = ensureNodeIdForScript(node);
         if (!nid) return;
-        js_bindings->dispatchInputEvent(nid, input_type, data);
+        script_bridge->dispatchInputEvent(nid, input_type, data);
     }
 
     bool dispatchBeforeInputForNode(const dong::dom::DOMNodePtr& node,
                                    const char* input_type,
                                    const char* data) {
-        if (!js_bindings || !script_engine) return false;
-        ensureJSBindingsInitialized();
-        uint64_t nid = ensureNodeIdForJS(node);
+        if (!script_bridge || !script_engine) return false;
+        ensureScriptBridgeInitialized();
+        uint64_t nid = ensureNodeIdForScript(node);
         if (!nid) return false;
-        if (!js_bindings->hasEventListeners(nid, "beforeinput")) return false;
-        return js_bindings->dispatchBeforeInputEvent(nid, input_type, data);
+        if (!script_bridge->hasEventListeners(nid, "beforeinput")) return false;
+        return script_bridge->dispatchBeforeInputEvent(nid, input_type, data);
     }
 
 
@@ -4504,14 +4794,115 @@ private:
 
 public:
 
-    bool evalScript(const char* code) {
-        activateViewContext();
-        if (!code || !script_engine) {
+    bool loadTsfgModule(const char* module_path, const char* aot_path = nullptr) {
+        if (!script_engine) {
             return false;
         }
-        DONG_PROFILE_SCOPE_CAT("Script::evalScript", "script");
-        ensureJSBindingsInitialized();
-        return script_engine->eval(std::string(code));
+        const std::string raw_mod = (module_path && module_path[0]) ? module_path : "";
+        const std::string raw_aot = (aot_path && aot_path[0]) ? aot_path : "";
+        if (raw_mod.empty() && raw_aot.empty()) {
+            return false;
+        }
+
+        DONG_PROFILE_SCOPE_CAT("Script::loadTsfgModule", "script");
+        ensureScriptBridgeInitialized();
+
+        const uint32_t vid = script_bridge ? script_bridge->getViewId() : 0;
+        const std::string resolved_mod = resolveScriptPath(raw_mod, resource_root);
+        const std::string resolved_aot = resolveScriptPath(raw_aot, resource_root);
+
+        std::error_code ec;
+        const bool mod_exists_on_disk = !resolved_mod.empty() && std::filesystem::exists(resolved_mod, ec);
+        const bool mod_is_native = isNativeScriptLibraryPath(raw_mod);
+
+        bool ok = script_engine->loadModuleFromFile(vid, resolved_mod, resolved_aot);
+        if (!ok && !raw_mod.empty() && !mod_exists_on_disk && !mod_is_native) {
+            // Fallback to Dong PlatformFS (e.g. .dpkg virtual package assets) ONLY when the
+            // disk file does not exist and the path is not a native shared library (.dll/.so/.dylib).
+            std::string raw_bytes;
+            if (readTextFileFromPlatformFS(raw_mod, resource_root, raw_bytes) && !raw_bytes.empty()) {
+                ok = script_engine->loadModuleFromBytecode(
+                    vid, raw_mod,
+                    reinterpret_cast<const uint8_t*>(raw_bytes.data()),
+                    raw_bytes.size());
+            }
+        }
+
+        if (ok) {
+            // Record `.tbc` file mtime for DONG_LIVE_RELOAD=1 / DONG_HOT_RELOAD=1 polling.
+            if (mod_exists_on_disk && !mod_is_native) {
+                std::error_code m_ec;
+                auto mtime = std::filesystem::last_write_time(resolved_mod, m_ec);
+                bool found = false;
+                for (auto& w : watched_tsfg_modules_) {
+                    if (w.disk_tbc_path == resolved_mod) {
+                        if (!m_ec) {
+                            w.last_mtime = mtime;
+                            w.has_mtime = true;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    WatchedTsfgModule wm;
+                    wm.disk_tbc_path = resolved_mod;
+                    if (!m_ec) {
+                        wm.last_mtime = mtime;
+                        wm.has_mtime = true;
+                    }
+                    watched_tsfg_modules_.push_back(std::move(wm));
+                }
+            }
+            flushStyleLayoutAfterScripts();
+        }
+        return ok;
+    }
+
+    bool loadTsfgBytecode(const char* module_name,
+                          const uint8_t* bytecode_ptr,
+                          size_t bytecode_len) {
+        if (!script_engine || !bytecode_ptr || bytecode_len == 0) {
+            return false;
+        }
+        DONG_PROFILE_SCOPE_CAT("Script::loadTsfgBytecode", "script");
+        ensureScriptBridgeInitialized();
+        const uint32_t vid = script_bridge ? script_bridge->getViewId() : 0;
+        const std::string name = (module_name && module_name[0]) ? module_name : "memory.tbc";
+        bool ok = script_engine->loadModuleFromBytecode(vid, name, bytecode_ptr, bytecode_len);
+        if (ok) {
+            flushStyleLayoutAfterScripts();
+        }
+        return ok;
+    }
+
+    bool callTsfg(const char* export_name,
+                  const dong_script_arg_t* args,
+                  uint32_t argc,
+                  int64_t* out_i64_result) {
+        if (!script_engine || !export_name || !export_name[0]) {
+            return false;
+        }
+        DONG_PROFILE_SCOPE_CAT("Script::callTsfg", "script");
+        ensureScriptBridgeInitialized();
+        const uint32_t vid = script_bridge ? script_bridge->getViewId() : 0;
+        bool ok = script_engine->callExport(vid, export_name, args, argc, out_i64_result);
+        if (ok) {
+            flushStyleLayoutAfterScripts();
+        }
+        return ok;
+    }
+
+    uint64_t getGcAllocCount() const {
+        return script_engine ? script_engine->gcAllocCount() : 0;
+    }
+
+    int32_t getLastTsfgTrap() const {
+        return script_engine ? script_engine->lastTrapCode() : 0;
+    }
+
+    std::string exportTsfgProfileJson() const {
+        return script_engine ? script_engine->exportProfileJson() : std::string{};
     }
 };
 
@@ -4532,15 +4923,13 @@ void EngineView::setResourceRoot(const char* root) {
     if (!impl_) return;
     impl_->resource_root = root ? root : "";
 
-    // Propagate to the Painter so it can resolve image paths for broken-image detection.
+    // Keep resource_root strictly per-view (do not overwrite the shared global GPU driver's
+    // resource_root; relative image paths are resolved per-view onto each emitted command).
+    if (impl_->dom_manager) {
+        impl_->dom_manager->setResourceRoot(impl_->resource_root);
+    }
     if (impl_->painter) {
         impl_->painter->setResourceRoot(impl_->resource_root);
-    }
-
-    DongPlatform* platform = dong_platform_get();
-    DongGPUDriver* driver = platform ? dong_platform_get_gpu_driver(platform) : nullptr;
-    if (driver) {
-        dong_gpu_set_resource_root(driver, impl_->resource_root.c_str());
     }
 }
 
@@ -4551,8 +4940,10 @@ void EngineView::setPlugin(const dong_plugin_vtable_t* plugin, void* plugin_user
 }
 
 const char* EngineView::getCursorAt(int32_t x, int32_t y) {
-
-    if (!impl_ || !impl_->dom_manager || !impl_->layout_engine) {
+    if (!impl_) {
+        return "auto";
+    }
+    if (!impl_->dom_manager || !impl_->layout_engine) {
         impl_->cached_cursor = "auto";
         return impl_->cached_cursor.c_str();
     }
@@ -4636,12 +5027,61 @@ bool EngineView::sendGamepadButton(int32_t gamepad_id, int button, bool pressed)
     return impl_ ? impl_->sendGamepadButton(gamepad_id, button, pressed) : false;
 }
 
-bool EngineView::evalScript(const char* code) {
-    return impl_ ? impl_->evalScript(code) : false;
+bool EngineView::loadTsfgModule(const char* module_path, const char* aot_path) {
+    return impl_ ? impl_->loadTsfgModule(module_path, aot_path) : false;
+}
+
+bool EngineView::loadTsfgBytecode(const char* module_name,
+                                  const uint8_t* bytecode_ptr,
+                                  size_t bytecode_len) {
+    return impl_ ? impl_->loadTsfgBytecode(module_name, bytecode_ptr, bytecode_len) : false;
+}
+
+bool EngineView::callTsfg(const char* export_name,
+                          const dong_script_arg_t* args,
+                          uint32_t argc,
+                          int64_t* out_i64_result) {
+    return impl_ ? impl_->callTsfg(export_name, args, argc, out_i64_result) : false;
+}
+
+uint64_t EngineView::getGcAllocCount() const {
+    return impl_ ? impl_->getGcAllocCount() : 0;
+}
+
+int32_t EngineView::getLastTsfgTrap() const {
+    return impl_ ? impl_->getLastTsfgTrap() : 0;
+}
+
+std::string EngineView::exportTsfgProfileJson() const {
+    return impl_ ? impl_->exportTsfgProfileJson() : std::string{};
 }
 
 const void* EngineView::getCommandList() const {
     return (impl_ && impl_->cached_cmd_list) ? impl_->cached_cmd_list.get() : nullptr;
+}
+
+const dong_draw_cmd_t* EngineView::getDrawListCommands(uint32_t* out_count) {
+    if (!impl_ || !impl_->cached_cmd_list || !out_count) {
+        if (out_count) *out_count = 0;
+        return nullptr;
+    }
+    impl_->drawlist_emitter_.emit(
+        *impl_->cached_cmd_list,
+        impl_->decal_mgr.get(),
+        impl_->world_overlay_mgr.get());
+    return impl_->drawlist_emitter_.getCommands(out_count);
+}
+
+std::shared_ptr<world::WorldTextManager> EngineView::getWorldTextManager() const {
+    return impl_ ? impl_->world_text_mgr : nullptr;
+}
+
+std::shared_ptr<world::DecalManager> EngineView::getDecalManager() const {
+    return impl_ ? impl_->decal_mgr : nullptr;
+}
+
+std::shared_ptr<world::WorldOverlayManager> EngineView::getWorldOverlayManager() const {
+    return impl_ ? impl_->world_overlay_mgr : nullptr;
 }
 
 void EngineView::invalidateCommands() {
@@ -4651,8 +5091,8 @@ void EngineView::invalidateCommands() {
 void EngineView::setViewName(const char* name) {
     if (impl_ && name) {
         impl_->view_name = name;
-        if (impl_->js_bindings) {
-            impl_->js_bindings->setViewName(name);
+        if (impl_->script_bridge) {
+            impl_->script_bridge->setViewName(name);
         }
     }
 }

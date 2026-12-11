@@ -1,98 +1,25 @@
 /**
- * Overlay Implementation - HUD and UI Layer
+ * Overlay Implementation - HUD and UI Layer (in-dreaming/gpu native)
  *
- * Renders HTML-based overlays on top of the 3D scene.
+ * Renders HTML/tsfg overlays offscreen and composites them over the swapchain
+ * using dong_gpu_backend's alpha-blended textured quad path.
  */
 
 #include "dong_overlay.h"
+#include "overlay_internal.h"
 #include "dong.h"
 #include "dong_platform.h"
 #include "dong_gpu_driver.h"
-#include "dong_plugin_api.h"
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_gpu.h>
-#include <SDL3_shadercross/SDL_shadercross.h>
+#include "dong_gpu_backend_driver.h"
+
+#include "gpu/gpu.h"
+#include "gpu/platform/gpu_surface.h"
+
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-
 
 #define MAX_PATH_LEN 1024
-
-// HUD shader sources
-static const char* VS_HUD =
-    "struct VSInput { float2 position : TEXCOORD0; float2 uv : TEXCOORD1; };\n"
-    "struct VSOutput { float4 position : SV_Position; float2 uv : TEXCOORD0; };\n"
-    "VSOutput main(VSInput input) {\n"
-    "    VSOutput o;\n"
-    "    o.position = float4(input.position, 0.0, 1.0);\n"
-    "    o.uv = input.uv;\n"
-    "    return o;\n"
-    "}\n";
-
-static const char* FS_HUD =
-    "Texture2D tex : register(t0, space2);\n"
-    "SamplerState texSampler : register(s0, space2);\n"
-    "cbuffer Uniforms : register(b0, space3) { float4 uColor; float uKeyWhiteBg; float3 _pad; };\n"
-    "struct PSInput { float4 position : SV_Position; float2 uv : TEXCOORD0; };\n"
-    "float4 main(PSInput input) : SV_Target0 {\n"
-    "    float4 c = tex.Sample(texSampler, input.uv);\n"
-    "    // Premultiply alpha for correct blending\n"
-    "    c.rgb *= c.a;\n"
-    "    c *= uColor;\n"
-    "    return c;\n"
-    "}\n";
-
-// Uniform structure (must match shader)
-typedef struct {
-    float color[4];
-    float keyWhiteBg;
-    float pad[3];
-} UniformsHUD;
-
-// Plugin loading (optional: video, etc.)
-static const dong_plugin_vtable_t* s_plugin_vtable = NULL;
-static void* s_plugin_module = NULL;
-
-static const dong_plugin_vtable_t* try_load_plugin(void) {
-    if (s_plugin_vtable) return s_plugin_vtable;
-    if (s_plugin_module) return NULL;
-
-    const char* filename =
-#if defined(_WIN32)
-        "dong_plugin_sdl.dll";
-#elif defined(__APPLE__)
-        "libdong_plugin_sdl.dylib";
-#else
-        "libdong_plugin_sdl.so";
-#endif
-
-    const char* base_path = SDL_GetBasePath();
-    if (!base_path) {
-        s_plugin_module = (void*)1;
-        return NULL;
-    }
-
-    char path[MAX_PATH_LEN];
-    SDL_snprintf(path, sizeof(path), "%s%s", base_path, filename);
-
-    s_plugin_module = SDL_LoadObject(path);
-    if (!s_plugin_module) {
-        s_plugin_module = (void*)1;
-        return NULL;
-    }
-
-    typedef const dong_plugin_vtable_t* (*get_api_fn)(void);
-    get_api_fn fn = (get_api_fn)SDL_LoadFunction((SDL_SharedObject*)s_plugin_module, "dong_plugin_get_api");
-    if (!fn) {
-        SDL_UnloadObject((SDL_SharedObject*)s_plugin_module);
-        s_plugin_module = (void*)1;
-        return NULL;
-    }
-
-    s_plugin_vtable = fn();
-    return s_plugin_vtable;
-}
 
 static void copy_string(char* dst, size_t dst_size, const char* src) {
     if (!dst || dst_size == 0) return;
@@ -110,8 +37,12 @@ static void extract_dir_from_path(const char* path, char* out_dir, size_t out_si
     if (!path || !path[0]) return;
 
     copy_string(out_dir, out_size, path);
-    char* last_sep = strrchr(out_dir, '/');
-    if (!last_sep) last_sep = strrchr(out_dir, '\\');
+    char* last_slash = strrchr(out_dir, '/');
+    char* last_backslash = strrchr(out_dir, '\\');
+    char* last_sep = last_slash;
+    if (!last_sep || (last_backslash && last_backslash > last_sep)) {
+        last_sep = last_backslash;
+    }
     if (last_sep) {
         *last_sep = 0;
     } else {
@@ -129,7 +60,6 @@ static char* read_text_file(const char* path, size_t* out_size) {
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-
     if (sz <= 0) {
         fclose(f);
         return NULL;
@@ -141,186 +71,104 @@ static char* read_text_file(const char* path, size_t* out_size) {
         return NULL;
     }
 
-    size_t read = fread(buf, 1, (size_t)sz, f);
-    buf[read] = 0;
+    size_t read_bytes = fread(buf, 1, (size_t)sz, f);
+    buf[read_bytes] = 0;
     fclose(f);
 
-    if (out_size) *out_size = read;
+    if (out_size) *out_size = read_bytes;
     return buf;
 }
 
 struct dong_overlay_t {
     dong_app_t* app;
     dong_engine_t* engine;
-    SDL_GPUDevice* device;
-    SDL_Window* window;
-    SDL_GPUTexture* texture;
+    DongGPUDriver* driver;
+    void* device;
+    void* window;
+    void* surface;
+    void* queue;
+    DongGPUTexture texture;
 
-    // GPU resources
-    SDL_GPUGraphicsPipeline* pipeline;
-    SDL_GPUSampler* sampler;
-    SDL_GPUBuffer* quad_vb;
-
-    uint32_t width, height;
-    uint32_t tex_width, tex_height;
-    int32_t pos_x, pos_y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t tex_width;
+    uint32_t tex_height;
+    int32_t pos_x;
+    int32_t pos_y;
     float opacity;
     int enabled;
-    int dirty;                          // Needs re-render when content changes
-    int initial_render_done;            // First frame rendered
+    int dirty;
+    int initial_render_done;
+    int just_updated;
 
     char resource_root[MAX_PATH_LEN];
 };
 
-static SDL_GPUTexture* ensure_offscreen_texture(dong_overlay_t* overlay, uint32_t width, uint32_t height) {
-    if (!overlay || !overlay->device) return NULL;
-
+static DongGPUTexture ensure_offscreen_texture(dong_overlay_t* overlay, uint32_t width, uint32_t height) {
+    if (!overlay || !overlay->driver || width == 0 || height == 0) {
+        return NULL;
+    }
     if (overlay->texture && overlay->tex_width == width && overlay->tex_height == height) {
         return overlay->texture;
     }
-
     if (overlay->texture) {
-        SDL_ReleaseGPUTexture(overlay->device, overlay->texture);
+        dong_gpu_destroy_texture(overlay->driver, overlay->texture);
         overlay->texture = NULL;
     }
 
-    SDL_GPUTextureCreateInfo tex_info = {0};
-    tex_info.type = SDL_GPU_TEXTURETYPE_2D;
-    tex_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    tex_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    tex_info.width = width;
-    tex_info.height = height;
-    tex_info.layer_count_or_depth = 1;
-    tex_info.num_levels = 1;
-    tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    DongGPUTextureDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.width = width;
+    desc.height = height;
+    desc.format = DONG_GPU_TEXTURE_FORMAT_RGBA8_UNORM;
+    desc.usage = DONG_GPU_TEXTURE_USAGE_COLOR_TARGET | DONG_GPU_TEXTURE_USAGE_SAMPLER;
+    desc.mip_levels = 1;
+    desc.debug_name = "dong_overlay_rt";
 
-    overlay->texture = SDL_CreateGPUTexture(overlay->device, &tex_info);
-    if (!overlay->texture) {
-        return NULL;
+    overlay->texture = dong_gpu_create_texture(overlay->driver, &desc);
+    if (overlay->texture) {
+        overlay->tex_width = width;
+        overlay->tex_height = height;
     }
-
-    overlay->tex_width = width;
-    overlay->tex_height = height;
     return overlay->texture;
-}
-
-// Forward declarations
-static int create_overlay_pipeline(dong_overlay_t* overlay, SDL_GPUTextureFormat swapchain_fmt);
-static void destroy_overlay_pipeline(dong_overlay_t* overlay);
-
-
-// Compile shader helper
-static SDL_ShaderCross_ShaderStage to_shadercross_stage(SDL_GPUShaderStage stage) {
-    switch (stage) {
-    case SDL_GPU_SHADERSTAGE_VERTEX:
-        return SDL_SHADERCROSS_SHADERSTAGE_VERTEX;
-    case SDL_GPU_SHADERSTAGE_FRAGMENT:
-        return SDL_SHADERCROSS_SHADERSTAGE_FRAGMENT;
-    default:
-        return SDL_SHADERCROSS_SHADERSTAGE_FRAGMENT;
-    }
-}
-
-static SDL_GPUShader* compile_shader_ov(SDL_GPUDevice* dev,
-                                       SDL_GPUShaderStage stage,
-                                       const char* hlsl,
-                                       const char* debug_name,
-                                       int expected_samplers,
-                                       int expected_uniform_buffers) {
-    if (!dev || !hlsl) return NULL;
-
-    SDL_ShaderCross_ShaderStage sc_stage = to_shadercross_stage(stage);
-
-    SDL_ShaderCross_HLSL_Info hlsl_info = {0};
-    hlsl_info.source = hlsl;
-    hlsl_info.entrypoint = "main";
-    hlsl_info.shader_stage = sc_stage;
-
-    size_t spirv_size = 0;
-    void* spirv_data = SDL_ShaderCross_CompileSPIRVFromHLSL(&hlsl_info, &spirv_size);
-    if (!spirv_data || spirv_size == 0) {
-        printf("[Overlay] ShaderCross HLSL->SPIRV failed (%s)\n", SDL_GetError());
-        if (spirv_data) SDL_free(spirv_data);
-        return NULL;
-    }
-
-    SDL_PropertiesID props = SDL_CreateProperties();
-    if (debug_name && debug_name[0]) {
-        SDL_SetStringProperty(props, SDL_SHADERCROSS_PROP_SHADER_DEBUG_NAME_STRING, debug_name);
-    }
-
-    SDL_ShaderCross_GraphicsShaderMetadata* metadata = SDL_ShaderCross_ReflectGraphicsSPIRV(
-        (const Uint8*)spirv_data, spirv_size, props);
-    if (!metadata) {
-        printf("[Overlay] ShaderCross SPIRV reflection failed (%s)\n", SDL_GetError());
-        SDL_free(spirv_data);
-        SDL_DestroyProperties(props);
-        return NULL;
-    }
-
-    if (expected_samplers >= 0 && (int)metadata->resource_info.num_samplers != expected_samplers) {
-        printf("[Overlay] Warning: shader '%s' samplers=%u expected=%d\n",
-               debug_name ? debug_name : "<unnamed>", metadata->resource_info.num_samplers, expected_samplers);
-    }
-    if (expected_uniform_buffers >= 0 && (int)metadata->resource_info.num_uniform_buffers != expected_uniform_buffers) {
-        printf("[Overlay] Warning: shader '%s' uniform_buffers=%u expected=%d\n",
-               debug_name ? debug_name : "<unnamed>", metadata->resource_info.num_uniform_buffers, expected_uniform_buffers);
-    }
-
-    SDL_ShaderCross_SPIRV_Info spirv_info = {0};
-    spirv_info.bytecode = (const Uint8*)spirv_data;
-    spirv_info.bytecode_size = spirv_size;
-    spirv_info.entrypoint = "main";
-    spirv_info.shader_stage = sc_stage;
-    spirv_info.props = props;
-
-    SDL_GPUShader* shader = SDL_ShaderCross_CompileGraphicsShaderFromSPIRV(
-        dev, &spirv_info, &metadata->resource_info, props);
-    if (!shader) {
-        printf("[Overlay] ShaderCross SPIRV->GPU shader failed (%s)\n", SDL_GetError());
-    }
-
-    SDL_free(metadata);
-    SDL_free(spirv_data);
-    SDL_DestroyProperties(props);
-    return shader;
 }
 
 DONG_APPCORE_API dong_overlay_t* dong_overlay_create(dong_app_t* app, uint32_t width, uint32_t height) {
     if (!app) return NULL;
 
+    DongGPUDriver* driver = dong_platform_get_gpu_driver(dong_platform_get());
+    void* device = dong_app_get_gpu_device(app);
+    void* window = dong_app_get_window(app);
+    if (!driver || !device || !window) {
+        return NULL;
+    }
+
     dong_overlay_t* overlay = (dong_overlay_t*)calloc(1, sizeof(dong_overlay_t));
     if (!overlay) return NULL;
 
     overlay->app = app;
-    overlay->device = (SDL_GPUDevice*)dong_app_get_gpu_device(app);
-    overlay->window = (SDL_Window*)dong_app_get_window(app);
-    if (!overlay->device || !overlay->window) {
-        free(overlay);
-        return NULL;
-    }
+    overlay->driver = driver;
+    overlay->device = device;
+    overlay->window = window;
+    overlay->surface = dong_app_get_gpu_surface(app);
+    overlay->queue = dong_app_get_gpu_queue(app);
 
-    // Get window size if not specified
     if (width == 0 || height == 0) {
-        uint32_t ww, wh;
+        uint32_t ww = 0, wh = 0;
         dong_app_get_size(app, &ww, &wh);
-        if (width == 0) width = ww;
-        if (height == 0) height = wh;
+        if (width == 0) width = ww ? ww : 800;
+        if (height == 0) height = wh ? wh : 600;
     }
     overlay->width = width;
     overlay->height = height;
     overlay->opacity = 1.0f;
     overlay->enabled = 1;
-
-    overlay->tex_width = 0;
-    overlay->tex_height = 0;
+    overlay->dirty = 1;
 
     dong_engine_desc_t desc;
     memset(&desc, 0, sizeof(desc));
     desc.api_version = DONG_API_VERSION;
     desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
-    desc.plugin = try_load_plugin();
-    desc.plugin_user = NULL;
     desc.width = width;
     desc.height = height;
 
@@ -335,26 +183,14 @@ DONG_APPCORE_API dong_overlay_t* dong_overlay_create(dong_app_t* app, uint32_t w
         return NULL;
     }
 
-    // Create rendering pipeline
-
-    SDL_GPUTextureFormat swfmt = SDL_GetGPUSwapchainTextureFormat(overlay->device, overlay->window);
-    if (!create_overlay_pipeline(overlay, swfmt)) {
-        dong_engine_destroy(overlay->engine);
-        overlay->engine = NULL;
-        free(overlay);
-        return NULL;
-    }
-
-
-    printf("[Overlay] Created %ux%u\n", width, height);
+    printf("[Overlay/GPU] Created %ux%u\n", width, height);
     return overlay;
 }
 
 DONG_APPCORE_API void dong_overlay_destroy(dong_overlay_t* overlay) {
     if (!overlay) return;
-    destroy_overlay_pipeline(overlay);
-    if (overlay->texture) {
-        SDL_ReleaseGPUTexture(overlay->device, overlay->texture);
+    if (overlay->texture && overlay->driver) {
+        dong_gpu_destroy_texture(overlay->driver, overlay->texture);
         overlay->texture = NULL;
     }
     if (overlay->engine) {
@@ -364,12 +200,12 @@ DONG_APPCORE_API void dong_overlay_destroy(dong_overlay_t* overlay) {
     free(overlay);
 }
 
-
 DONG_APPCORE_API int dong_overlay_load_html(dong_overlay_t* overlay, const char* html) {
     if (!overlay || !overlay->engine || !html) return 0;
-    return (dong_engine_load_html(overlay->engine, html) == DONG_OK) ? 1 : 0;
+    int ok = (dong_engine_load_html(overlay->engine, html) == DONG_OK) ? 1 : 0;
+    if (ok) overlay->dirty = 1;
+    return ok;
 }
-
 
 DONG_APPCORE_API int dong_overlay_load_file(dong_overlay_t* overlay, const char* file_path) {
     if (!overlay || !overlay->engine || !file_path) return 0;
@@ -384,20 +220,19 @@ DONG_APPCORE_API int dong_overlay_load_file(dong_overlay_t* overlay, const char*
     size_t size = 0;
     char* buf = read_text_file(file_path, &size);
     if (!buf || size == 0) {
-        printf("[Overlay] Failed to open %s\n", file_path);
+        fprintf(stderr, "[Overlay/GPU] Failed to open %s\n", file_path);
         free(buf);
         return 0;
     }
 
     int ok = (dong_engine_load_html(overlay->engine, buf) == DONG_OK) ? 1 : 0;
     free(buf);
-
     if (ok) {
-        printf("[Overlay] Loaded %s\n", file_path);
+        overlay->dirty = 1;
+        printf("[Overlay/GPU] Loaded %s\n", file_path);
     }
     return ok;
 }
-
 
 DONG_APPCORE_API void dong_overlay_set_resource_root(dong_overlay_t* overlay, const char* root) {
     if (!overlay || !overlay->engine || !root) return;
@@ -405,124 +240,147 @@ DONG_APPCORE_API void dong_overlay_set_resource_root(dong_overlay_t* overlay, co
     (void)dong_engine_set_resource_root(overlay->engine, root);
 }
 
-
-DONG_APPCORE_API int dong_overlay_eval_script(dong_overlay_t* overlay, const char* script) {
-    if (!overlay || !overlay->engine || !script) return 0;
-    int result = (dong_engine_eval_script(overlay->engine, script) == DONG_OK) ? 1 : 0;
-    if (result) {
-        overlay->dirty = 1;  // Script may have changed content
-    }
-    return result;
+DONG_APPCORE_API int dong_overlay_load_tsfg_module(dong_overlay_t* overlay, const char* module_path) {
+    if (!overlay || !overlay->engine || !module_path) return 0;
+    int ok = (dong_engine_load_tsfg_module(overlay->engine, module_path) == DONG_OK) ? 1 : 0;
+    if (ok) overlay->dirty = 1;
+    return ok;
 }
 
+DONG_APPCORE_API int dong_overlay_call_tsfg(dong_overlay_t* overlay,
+                                            const char* export_name,
+                                            const dong_script_arg_t* args,
+                                            uint32_t argc) {
+    if (!overlay || !overlay->engine || !export_name) return 0;
+    int ok = (dong_engine_call_tsfg(overlay->engine, export_name, args, argc, NULL) == DONG_OK) ? 1 : 0;
+    if (ok) overlay->dirty = 1;
+    return ok;
+}
 
 DONG_APPCORE_API void dong_overlay_update(dong_overlay_t* overlay, float dt) {
     (void)dt;
-    if (!overlay || !overlay->engine || !overlay->enabled) return;
+    if (!overlay || !overlay->engine || !overlay->enabled || !overlay->driver) return;
 
-    // Only render on first frame or when dirty
     if (overlay->initial_render_done && !overlay->dirty) {
         return;
     }
 
-    DongGPUDriver* driver = dong_platform_get_gpu_driver(dong_platform_get());
-    if (!driver) return;
-
-    SDL_GPUTexture* target = ensure_offscreen_texture(overlay, overlay->width, overlay->height);
+    DongGPUTexture target = ensure_offscreen_texture(overlay, overlay->width, overlay->height);
     if (!target) return;
 
-    if (!dong_gpu_begin_frame_offscreen(driver, target, overlay->width, overlay->height)) {
+    if (!dong_gpu_begin_frame_offscreen(overlay->driver, target, overlay->width, overlay->height)) {
         return;
     }
-
     if (dong_engine_tick(overlay->engine) != DONG_OK) {
-        dong_gpu_end_frame_offscreen(driver);
+        dong_gpu_end_frame_offscreen(overlay->driver);
         return;
     }
+    dong_gpu_end_frame_offscreen(overlay->driver);
 
-    dong_gpu_end_frame_offscreen(driver);
     overlay->initial_render_done = 1;
     overlay->dirty = 0;
+    overlay->just_updated = 1;
 }
 
-
 DONG_APPCORE_API void dong_overlay_render(dong_overlay_t* overlay) {
-    if (!overlay || !overlay->enabled || !overlay->texture || !overlay->pipeline) return;
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(overlay->device);
-    if (!cmd) return;
-
-    SDL_GPUTexture* swapchain = NULL;
-    if (!SDL_AcquireGPUSwapchainTexture(cmd, overlay->window, &swapchain, NULL, NULL)) {
-        SDL_CancelGPUCommandBuffer(cmd);
+    if (!overlay || !overlay->enabled || !overlay->texture || !overlay->driver ||
+        !overlay->device || !overlay->surface || !overlay->queue) {
         return;
     }
 
-    if (swapchain) {
-        SDL_GPUColorTargetInfo cti = {0};
-        cti.texture = swapchain;
-        cti.load_op = SDL_GPU_LOADOP_LOAD;  // Load existing content (the 3D scene)
-        cti.store_op = SDL_GPU_STOREOP_STORE;
+    uint32_t win_w = 0, win_h = 0;
+    dong_app_get_size(overlay->app, &win_w, &win_h);
+    if (win_w == 0 || win_h == 0) return;
 
-        SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &cti, 1, NULL);
-        if (pass) {
-            SDL_BindGPUGraphicsPipeline(pass, overlay->pipeline);
-
-            SDL_GPUBufferBinding vbb = {overlay->quad_vb, 0};
-            SDL_BindGPUVertexBuffers(pass, 0, &vbb, 1);
-
-            SDL_GPUTextureSamplerBinding tsb = {overlay->texture, overlay->sampler};
-            SDL_BindGPUFragmentSamplers(pass, 0, &tsb, 1);
-
-            UniformsHUD uniforms = {0};
-            uniforms.color[0] = 1.0f;
-            uniforms.color[1] = 1.0f;
-            uniforms.color[2] = 1.0f;
-            uniforms.color[3] = overlay->opacity;
-            uniforms.keyWhiteBg = 0.0f;
-
-            SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms, sizeof(uniforms));
-
-            SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
-
-            SDL_EndGPURenderPass(pass);
-        }
+    GpuSurfaceTexture backbuffer = NULL;
+    if (gpuSurfaceAcquireNextImage((GpuSurface)overlay->surface, &backbuffer) != GPU_SUCCESS) {
+        return;
     }
 
-    SDL_SubmitGPUCommandBuffer(cmd);
+    GpuCommandEncoder encoder = gpuBeginCommandEncoder((GpuDevice)overlay->device, (GpuCommandQueue)overlay->queue);
+    if (!encoder) {
+        gpuSurfaceTextureRelease(backbuffer);
+        return;
+    }
+
+    GpuRenderPassColorAttachment color_att;
+    memset(&color_att, 0, sizeof(color_att));
+    color_att.attachment = backbuffer;
+    color_att.loadOp = GPU_LOAD_OP_LOAD;
+    color_att.storeOp = GPU_STORE_OP_STORE;
+
+    GpuRenderPassDesc rp_desc;
+    memset(&rp_desc, 0, sizeof(rp_desc));
+    rp_desc.colorAttachmentCount = 1;
+    rp_desc.colorAttachments = &color_att;
+    rp_desc.depthAttachment = NULL;
+
+    GpuRenderPassEncoder pass = gpuCmdBeginRenderPass(encoder, &rp_desc);
+    if (pass) {
+        gpuCmdSetViewport(pass, 0.0f, 0.0f, (float)win_w, (float)win_h);
+        (void)dong_gpu_backend_blit_texture_rect(
+            overlay->driver,
+            pass,
+            overlay->texture,
+            (float)overlay->pos_x,
+            (float)overlay->pos_y,
+            (float)overlay->width,
+            (float)overlay->height,
+            (float)win_w,
+            (float)win_h,
+            overlay->opacity,
+            1);
+        gpuCmdEndRenderPass(pass);
+    }
+
+    GpuCommandBuffer cmd = gpuFinishCommandEncoder(encoder);
+    if (cmd) {
+        gpuQueueSubmit((GpuCommandQueue)overlay->queue, 1, &cmd);
+    }
+
+    gpuSurfacePresent((GpuSurface)overlay->surface);
+    gpuSurfaceTextureRelease(backbuffer);
 }
 
 DONG_APPCORE_API int dong_overlay_hit_test(dong_overlay_t* overlay, int32_t x, int32_t y) {
-    (void)overlay; (void)x; (void)y;
-    // TODO: Check if pixel at (x,y) is non-transparent
+    if (!overlay || !overlay->enabled) return 0;
+    if (x < overlay->pos_x || y < overlay->pos_y) return 0;
+    if (x >= overlay->pos_x + (int32_t)overlay->width || y >= overlay->pos_y + (int32_t)overlay->height) return 0;
     return 0;
 }
 
 DONG_APPCORE_API void dong_overlay_send_mouse_move(dong_overlay_t* overlay, int32_t x, int32_t y) {
     if (overlay && overlay->engine) {
-        dong_engine_send_mouse_move(overlay->engine, x, y);
+        dong_engine_send_mouse_move(overlay->engine, x - overlay->pos_x, y - overlay->pos_y);
+        overlay->dirty = 1;
     }
 }
 
 DONG_APPCORE_API void dong_overlay_send_mouse_button(dong_overlay_t* overlay, int32_t button, int pressed) {
-    if (!overlay || !overlay->engine) return;
-    dong_engine_send_mouse_button(overlay->engine, button, pressed);
+    if (overlay && overlay->engine) {
+        dong_engine_send_mouse_button(overlay->engine, button, pressed);
+        overlay->dirty = 1;
+    }
 }
 
 DONG_APPCORE_API void dong_overlay_send_mouse_wheel(dong_overlay_t* overlay, float delta_x, float delta_y) {
     if (overlay && overlay->engine) {
         dong_engine_send_mouse_wheel(overlay->engine, delta_x, delta_y);
+        overlay->dirty = 1;
     }
 }
 
 DONG_APPCORE_API void dong_overlay_send_key(dong_overlay_t* overlay, uint32_t key_code, int pressed) {
-    if (!overlay || !overlay->engine) return;
-    dong_engine_send_key(overlay->engine, key_code, pressed);
+    if (overlay && overlay->engine) {
+        dong_engine_send_key(overlay->engine, key_code, pressed);
+        overlay->dirty = 1;
+    }
 }
 
 DONG_APPCORE_API void dong_overlay_send_text(dong_overlay_t* overlay, const char* text) {
     if (overlay && overlay->engine && text) {
         dong_engine_send_text(overlay->engine, text);
+        overlay->dirty = 1;
     }
 }
 
@@ -532,12 +390,15 @@ DONG_APPCORE_API void dong_overlay_send_text_editing(dong_overlay_t* overlay,
                                                       int32_t selection_length) {
     if (overlay && overlay->engine) {
         dong_engine_send_text_editing(overlay->engine, text, cursor, selection_length);
+        overlay->dirty = 1;
     }
 }
 
-
 DONG_APPCORE_API void dong_overlay_set_position(dong_overlay_t* overlay, int32_t x, int32_t y) {
-    if (overlay) { overlay->pos_x = x; overlay->pos_y = y; }
+    if (overlay) {
+        overlay->pos_x = x;
+        overlay->pos_y = y;
+    }
 }
 
 DONG_APPCORE_API void dong_overlay_set_opacity(dong_overlay_t* overlay, float opacity) {
@@ -552,122 +413,22 @@ DONG_APPCORE_API void* dong_overlay_get_texture(dong_overlay_t* overlay) {
     return overlay ? overlay->texture : NULL;
 }
 
-// Pipeline creation
-static int create_overlay_pipeline(dong_overlay_t* overlay, SDL_GPUTextureFormat swapchain_fmt) {
-    if (!SDL_ShaderCross_Init()) return 0;
-
-    // Create sampler
-    SDL_GPUSamplerCreateInfo sai = {0};
-    sai.min_filter = sai.mag_filter = SDL_GPU_FILTER_LINEAR;
-    sai.address_mode_u = sai.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    overlay->sampler = SDL_CreateGPUSampler(overlay->device, &sai);
-    if (!overlay->sampler) return 0;
-
-    // Create fullscreen quad vertex buffer
-    // NDC coordinates: -1 to 1, UV: 0 to 1
-    float quad[] = {
-        -1, -1, 0, 1,   // bottom-left
-         1, -1, 1, 1,   // bottom-right
-         1,  1, 1, 0,   // top-right
-        -1, -1, 0, 1,   // bottom-left
-         1,  1, 1, 0,   // top-right
-        -1,  1, 0, 0    // top-left
-    };
-
-    SDL_GPUBufferCreateInfo vbi = {0};
-    vbi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-    vbi.size = sizeof(quad);
-    overlay->quad_vb = SDL_CreateGPUBuffer(overlay->device, &vbi);
-    if (!overlay->quad_vb) return 0;
-
-    // Upload quad data
-    SDL_GPUTransferBufferCreateInfo tbi = {0};
-    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tbi.size = sizeof(quad);
-    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(overlay->device, &tbi);
-    void* ptr = SDL_MapGPUTransferBuffer(overlay->device, tb, 0);
-    memcpy(ptr, quad, sizeof(quad));
-    SDL_UnmapGPUTransferBuffer(overlay->device, tb);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(overlay->device);
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTransferBufferLocation src = {tb, 0};
-    SDL_GPUBufferRegion dst = {overlay->quad_vb, 0, sizeof(quad)};
-    SDL_UploadToGPUBuffer(cp, &src, &dst, 0);
-    SDL_EndGPUCopyPass(cp);
-    SDL_SubmitGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(overlay->device, tb);
-
-    // Compile shaders
-    SDL_GPUShader* vs = compile_shader_ov(overlay->device, SDL_GPU_SHADERSTAGE_VERTEX, VS_HUD,
-                                         "overlay/VS_HUD", 0, 0);
-    SDL_GPUShader* fs = compile_shader_ov(overlay->device, SDL_GPU_SHADERSTAGE_FRAGMENT, FS_HUD,
-                                         "overlay/FS_HUD", 1, 1);
-    if (!vs || !fs) {
-        if (vs) SDL_ReleaseGPUShader(overlay->device, vs);
-        if (fs) SDL_ReleaseGPUShader(overlay->device, fs);
+int dong_overlay_get_draw_desc(dong_overlay_t* overlay, DongOverlayDrawDesc* out_desc) {
+    if (!overlay || !out_desc || !overlay->enabled || !overlay->texture) {
         return 0;
     }
-
-    // Create pipeline
-    SDL_GPUVertexBufferDescription vbd = {0};
-    vbd.slot = 0;
-    vbd.pitch = 4 * sizeof(float);  // pos.xy + uv.xy
-    vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-
-    SDL_GPUVertexAttribute attrs[2] = {0};
-    attrs[0].location = 0;
-    attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-    attrs[0].offset = 0;
-    attrs[1].location = 1;
-    attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-    attrs[1].offset = 8;
-
-    SDL_GPUColorTargetDescription ctd = {0};
-    ctd.format = swapchain_fmt;
-    // Alpha blending for HUD overlay
-    ctd.blend_state.enable_blend = 1;
-    ctd.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;  // Premultiplied alpha
-    ctd.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    ctd.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-    ctd.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    ctd.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    ctd.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-
-    SDL_GPUGraphicsPipelineCreateInfo pci = {0};
-    pci.vertex_shader = vs;
-    pci.fragment_shader = fs;
-    pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    pci.vertex_input_state.num_vertex_buffers = 1;
-    pci.vertex_input_state.vertex_buffer_descriptions = &vbd;
-    pci.vertex_input_state.num_vertex_attributes = 2;
-    pci.vertex_input_state.vertex_attributes = attrs;
-    pci.target_info.num_color_targets = 1;
-    pci.target_info.color_target_descriptions = &ctd;
-    pci.target_info.has_depth_stencil_target = 0;  // No depth test for HUD
-    pci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    pci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-
-    overlay->pipeline = SDL_CreateGPUGraphicsPipeline(overlay->device, &pci);
-
-    SDL_ReleaseGPUShader(overlay->device, vs);
-    SDL_ReleaseGPUShader(overlay->device, fs);
-
-    return overlay->pipeline != NULL;
+    out_desc->texture = overlay->texture;
+    out_desc->pos_x = overlay->pos_x;
+    out_desc->pos_y = overlay->pos_y;
+    out_desc->width = overlay->width;
+    out_desc->height = overlay->height;
+    out_desc->opacity = overlay->opacity;
+    return 1;
 }
 
-static void destroy_overlay_pipeline(dong_overlay_t* overlay) {
-    if (!overlay || !overlay->device) return;
-    if (overlay->pipeline) {
-        SDL_ReleaseGPUGraphicsPipeline(overlay->device, overlay->pipeline);
-        overlay->pipeline = NULL;
-    }
-    if (overlay->sampler) {
-        SDL_ReleaseGPUSampler(overlay->device, overlay->sampler);
-        overlay->sampler = NULL;
-    }
-    if (overlay->quad_vb) {
-        SDL_ReleaseGPUBuffer(overlay->device, overlay->quad_vb);
-        overlay->quad_vb = NULL;
-    }
+int dong_overlay_consume_updated(dong_overlay_t* overlay) {
+    if (!overlay) return 0;
+    int v = overlay->just_updated;
+    overlay->just_updated = 0;
+    return v;
 }

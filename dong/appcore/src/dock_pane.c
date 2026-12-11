@@ -84,7 +84,7 @@ static dong_dock_pane_t* dock_alloc_and_init_pane(
     uint32_t pw = config->width ? config->width : default_w;
     uint32_t ph = config->height ? config->height : default_h;
 
-    pane->engine = dock_create_engine(dock, pw, ph, config->shared_js, config->view_name);
+    pane->engine = dock_create_engine(dock, pw, ph, config->shared_script, config->view_name);
     if (!pane->engine) {
         pane->alive = 0;
         return NULL;
@@ -213,7 +213,15 @@ DONG_APPCORE_API void dong_dock_pane_set_resource_root(dong_dock_pane_t* pane, c
     dong_engine_set_resource_root(pane->engine, root);
 }
 
-DONG_APPCORE_API int dong_dock_pane_eval_script(dong_dock_pane_t* pane, const char* script) {
-    if (!pane || !pane->alive || !pane->engine || !script) return 0;
-    return (dong_engine_eval_script(pane->engine, script) == DONG_OK) ? 1 : 0;
+DONG_APPCORE_API int dong_dock_pane_load_tsfg_module(dong_dock_pane_t* pane, const char* module_path) {
+    if (!pane || !pane->alive || !pane->engine || !module_path) return 0;
+    return (dong_engine_load_tsfg_module(pane->engine, module_path) == DONG_OK) ? 1 : 0;
+}
+
+DONG_APPCORE_API int dong_dock_pane_call_tsfg(dong_dock_pane_t* pane,
+                                              const char* export_name,
+                                              const dong_script_arg_t* args,
+                                              uint32_t argc) {
+    if (!pane || !pane->alive || !pane->engine || !export_name) return 0;
+    return (dong_engine_call_tsfg(pane->engine, export_name, args, argc, NULL) == DONG_OK) ? 1 : 0;
 }

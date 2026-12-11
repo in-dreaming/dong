@@ -3,6 +3,7 @@
 #include "gpu_image_atlas.hpp"
 #include "gpu_gtc_service.hpp"
 
+#include "../../src/core/global_shared.hpp"
 #include "../../src/core/log.h"
 #include "dong_gtc.h"
 
@@ -10,6 +11,7 @@
 
 #ifdef DONG_HAS_IN_DREAMING_GPU
 #include "gpu/gpu.h"
+#include "gpu/core/gpu_backend.h"
 #include "gpu/platform/gpu_platform.h"
 #include "gpu/platform/gpu_surface.h"
 #endif
@@ -19,6 +21,27 @@
 #endif
 
 namespace dong::gpu_backend {
+
+#ifdef DONG_HAS_IN_DREAMING_GPU
+namespace {
+
+GpuSurfaceType surfaceTypeForDevice(GpuDevice device) {
+    switch (gpuGetBackendType(device)) {
+    case GPU_BACKEND_D3D12:
+    case GPU_BACKEND_D3D11:
+        return GPU_SURFACE_TYPE_D3D12;
+    case GPU_BACKEND_METAL:
+        return GPU_SURFACE_TYPE_METAL;
+    case GPU_BACKEND_WGPU:
+        return GPU_SURFACE_TYPE_WEBGPU;
+    case GPU_BACKEND_VULKAN:
+    default:
+        return GPU_SURFACE_TYPE_VULKAN;
+    }
+}
+
+} // namespace
+#endif
 
 bool GpuGPUDriverImpl::initialize() {
     if (initialized_) {
@@ -71,7 +94,7 @@ bool GpuGPUDriverImpl::initialize() {
         owns_gpu_device_ = 1;
 
         GpuSurface surface = nullptr;
-        if (gpuCreateSurface(device, window, GPU_SURFACE_TYPE_VULKAN, &surface) == GPU_SUCCESS) {
+        if (gpuCreateSurface(device, window, surfaceTypeForDevice(device), &surface) == GPU_SUCCESS) {
             gpu_surface_ = surface;
             owns_gpu_surface_ = 1;
             swapchain_format_ = stripSrgbFormat(gpuSurfaceGetPreferredFormat(surface));
@@ -98,10 +121,9 @@ bool GpuGPUDriverImpl::initialize() {
                                         gpu_surface_ ? swapchain_format_ : GPU_FORMAT_UNDEFINED)) {
         return false;
     }
-    DONG_LOG_INFO("GpuGPUDriver: pipelines render_format=%u swapchain_format=%u",
-                  (unsigned)render_format_, (unsigned)swapchain_format_);
-    std::fprintf(stderr, "[GpuGPUDriver] render_format=%u swapchain_format=%u surface=%p window=%p\n",
-                 (unsigned)render_format_, (unsigned)swapchain_format_, gpu_surface_, gpu_window_);
+    DONG_LOG_INFO("GpuGPUDriver: pipelines render_format=%u swapchain_format=%u backend=%s",
+                  (unsigned)render_format_, (unsigned)swapchain_format_,
+                  gpuBackendToString(gpuGetBackendType(static_cast<GpuDevice>(gpu_device_))));
 
     if (gpu_device_) {
         gtc_ctx_ = dong_gtc_create(gpu_device_, DONG_GTC_BACKEND_IN_DREAMING_GPU);
@@ -123,22 +145,25 @@ bool GpuGPUDriverImpl::initialize() {
         DONG_LOG_WARN("GpuGPUDriver: image atlas creation failed");
     }
 
-    static const uint32_t kGlyphTiers[] = {32, 48, 64, 96, 128};
-    for (uint32_t tier : kGlyphTiers) {
-        auto atlas = std::make_unique<render::GlyphAtlas>(&api_driver_);
-        if (atlas->initialize(2048, 2048, tier, 8.0f)) {
-            glyph_atlas_tiers_.push_back(std::move(atlas));
-        }
+    // G6: Share process-wide GlyphAtlas via GlobalShared when initialized (saves ~936MB across
+    // multi-view 3D screens). Local tiers are created lazily on first glyphAtlasForFontSize() call
+    // if GlobalShared is still uninitialized at draw time, so calling dong_global_shared_initialize()
+    // either before or after driver initialization shares a single atlas cleanly.
+    if (auto* global_shared = dong::GlobalShared::instance();
+        global_shared && dong::GlobalShared::isInitialized()) {
+        use_global_shared_glyph_atlas_ = true;
+        global_shared->addRef();
+        DONG_LOG_INFO("GpuGPUDriver: using GlobalShared GlyphAtlas");
+    } else {
+        use_global_shared_glyph_atlas_ = false;
     }
 
     slug_font_cache_ = std::make_unique<render::slug::SlugFontCache>();
     if (pipeline_registry_->pipeline(GpuPipelineKind::Slug)) {
         text_renderer_selector_.setSlugAvailable(true);
         DONG_LOG_INFO("GpuGPUDriver: Slug text pipeline initialized");
-        std::fprintf(stderr, "[GpuGPUDriver] text_renderer=Auto (Slug when available)\n");
     } else {
         DONG_LOG_WARN("GpuGPUDriver: Slug pipeline unavailable, MSDF fallback only");
-        std::fprintf(stderr, "[GpuGPUDriver] text_renderer=MSDF only (Slug pipeline unavailable)\n");
     }
 #endif
 
@@ -156,7 +181,16 @@ void GpuGPUDriverImpl::shutdown() {
         return;
     }
 #ifdef DONG_HAS_IN_DREAMING_GPU
+    resources_.waitForGpu();
+
+    if (use_global_shared_glyph_atlas_) {
+        if (auto* global_shared = dong::GlobalShared::instance()) {
+            global_shared->release();
+        }
+        use_global_shared_glyph_atlas_ = false;
+    }
     glyph_atlas_tiers_.clear();
+
     if (slug_curve_texture_) {
         resources_.destroyTexture(slug_curve_texture_);
         slug_curve_texture_ = nullptr;
@@ -177,6 +211,28 @@ void GpuGPUDriverImpl::shutdown() {
         resources_.destroyBuffer(buf);
     }
     retired_slug_vertex_buffers_.clear();
+
+    if (uber_instance_buffer_) {
+        resources_.destroyBuffer(uber_instance_buffer_);
+        uber_instance_buffer_ = nullptr;
+        uber_instance_buffer_capacity_ = 0;
+    }
+    for (const auto& retired : retired_uber_instance_buffers_) {
+        resources_.destroyBuffer(retired.buffer);
+    }
+    retired_uber_instance_buffers_.clear();
+
+    for (auto& slot : layer_texture_pool_) {
+        if (slot.texture) {
+            resources_.destroyTexture(slot.texture);
+            slot.texture = nullptr;
+        }
+    }
+    layer_texture_pool_.clear();
+    active_frame_layers_.clear();
+    active_layer_by_begin_cmd_.clear();
+    active_layer_payloads_.clear();
+
     slug_font_cache_.reset();
     text_renderer_selector_.setSlugAvailable(false);
     if (image_atlas_) {
@@ -184,6 +240,9 @@ void GpuGPUDriverImpl::shutdown() {
         image_atlas_ = nullptr;
     }
     image_atlas_entries_.clear();
+    for (auto& [k, slot] : external_images_) {
+        destroyExternalImageSlot(slot);
+    }
     external_images_.clear();
 
     if (intermediate_texture_) {
@@ -202,19 +261,13 @@ void GpuGPUDriverImpl::shutdown() {
     }
 
     // Only destroy the surface if *this driver* created it internally, or the host explicitly
-    // transferred ownership via owns_surface=1 in setExternalSwapchain(). Real callers
-    // (dong_gpu_app_platform.c, examples/shared/demo_gpu_platform.c) always pass owns_surface=0
-    // and destroy the surface themselves after dong_gpu_driver_shutdown() returns; destroying it
-    // here too was a double-destroy that crashed those embedders on shutdown.
+    // transferred ownership via owns_surface=1 in setExternalSwapchain().
     if (gpu_surface_ && gpu_device_ && owns_gpu_surface_) {
         gpuDestroySurface(static_cast<GpuDevice>(gpu_device_), static_cast<GpuSurface>(gpu_surface_));
     }
     gpu_surface_ = nullptr;
     owns_gpu_surface_ = 0;
-    // Only destroy the device/window if *this driver* created them (owns_gpu_device_/
-    // owns_gpu_window_); when the host provided them via setExternalDevice()/setExternalWindow()
-    // without opting into ownership transfer, the host is responsible for destroying them itself
-    // (double-destroying here was crashing embedders like dong_app_gpu on shutdown).
+
     if (gpu_device_ && owns_gpu_device_) {
         gpuDestroyDevice(static_cast<GpuDevice>(gpu_device_));
     }

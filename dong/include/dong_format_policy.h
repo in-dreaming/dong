@@ -8,6 +8,20 @@
 extern "C" {
 #endif
 
+#ifndef DONG_API
+#if defined(_WIN32) || defined(_WIN64)
+    #ifdef DONG_BUILDING_DLL
+        #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
+    #else
+        #define DONG_API __declspec(dllimport)
+    #endif
+#else
+    #define DONG_API __attribute__((visibility("default")))
+#endif
+#endif
+
 typedef enum DongTextureUsage {
     DONG_TEXTURE_USAGE_UI_COLOR = 0,
     DONG_TEXTURE_USAGE_NORMAL_MAP,
@@ -20,10 +34,10 @@ typedef struct DongFormatPolicyCaps {
     int supports_astc;
 } DongFormatPolicyCaps;
 
-DongImageFormat dong_format_policy_choose(DongTextureUsage usage,
-                                          const DongFormatPolicyCaps* caps);
+DONG_API DongImageFormat dong_format_policy_choose(DongTextureUsage usage,
+                                                   const DongFormatPolicyCaps* caps);
 
-DongImageFormat dong_format_policy_atlas_default(const DongFormatPolicyCaps* caps);
+DONG_API DongImageFormat dong_format_policy_atlas_default(const DongFormatPolicyCaps* caps);
 
 #ifdef __cplusplus
 }

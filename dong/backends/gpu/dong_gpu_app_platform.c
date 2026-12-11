@@ -8,18 +8,12 @@
 #include "dong_ui_graph.h"
 
 #include "gpu/gpu.h"
+#include "gpu/core/gpu_backend.h"
 #include "gpu/platform/gpu_platform.h"
 #include "gpu/platform/gpu_surface.h"
 
 #include <stdio.h>
 #include <string.h>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
 
 #define DONG_MOUSE_BUTTON_LEFT 1
 #define DONG_MOUSE_BUTTON_RIGHT 3
@@ -29,7 +23,7 @@
  * stage re-apply a linear->sRGB encode on every write, double-gamma-correcting the already-
  * encoded UI colors into a washed-out/hazy image. gpuSurfaceGetPreferredFormat() commonly
  * returns an _SRGB variant, so strip it back to the plain UNORM equivalent before configuring
- * the surface (mirrors gpu_gpu_driver.hpp's stripSrgbFormat, kept local since this is plain C). */
+ * the surface. */
 static GpuFormat dong_gpu_app_strip_srgb_format(GpuFormat fmt) {
     switch (fmt) {
     case GPU_FORMAT_RGBA8_UNORM_SRGB: return GPU_FORMAT_RGBA8_UNORM;
@@ -38,66 +32,98 @@ static GpuFormat dong_gpu_app_strip_srgb_format(GpuFormat fmt) {
     }
 }
 
-static uint32_t map_gpu_key_to_scancode(uint32_t keycode) {
-#if defined(_WIN32)
-    switch (keycode) {
-    case 'W':
-    case 'w': return 26;
-    case 'A':
-    case 'a': return 4;
-    case 'S':
-    case 's': return 22;
-    case 'D':
-    case 'd': return 7;
-    case 'Q':
-    case 'q': return 20;
-    case 'E':
-    case 'e': return 8;
-    case VK_SPACE: return 44;
-    case VK_LCONTROL:
-    case VK_RCONTROL: return 224;
-    case VK_LSHIFT:
-    case VK_RSHIFT: return 225;
-    default: return 0;
+static GpuSurfaceType dong_gpu_app_surface_type_for_device(GpuDevice device) {
+    switch (gpuGetBackendType(device)) {
+    case GPU_BACKEND_D3D12:
+    case GPU_BACKEND_D3D11:
+        return GPU_SURFACE_TYPE_D3D12;
+    case GPU_BACKEND_METAL:
+        return GPU_SURFACE_TYPE_METAL;
+    case GPU_BACKEND_WGPU:
+        return GPU_SURFACE_TYPE_WEBGPU;
+    case GPU_BACKEND_VULKAN:
+    default:
+        return GPU_SURFACE_TYPE_VULKAN;
     }
-#else
-    (void)keycode;
-    return 0;
-#endif
 }
 
-static uint32_t normalize_keycode(uint32_t keycode) {
-    if (keycode >= 'A' && keycode <= 'Z') {
-        return keycode + ('a' - 'A');
+/* Map raw keycodes surfaced by in-dreaming/gpu's platform layer (SDL3 keycodes)
+ * into Dong's platform-neutral dong_key_code_t enum (dong/include/dong.h). */
+static uint32_t map_platform_keycode_to_dong(uint32_t raw_key) {
+    /* Printable ASCII: normalize uppercase letters to lowercase per dong_key_code_t contract. */
+    if (raw_key >= 'A' && raw_key <= 'Z') {
+        return raw_key + ('a' - 'A');
     }
-    return keycode;
+    if (raw_key >= 0x21u && raw_key <= 0x7Eu) {
+        return raw_key;
+    }
+
+    switch (raw_key) {
+    /* ASCII control & whitespace */
+    case 0x00000008u: return DONG_KEY_BACKSPACE;
+    case 0x00000009u: return DONG_KEY_TAB;
+    case 0x0000000Du: return DONG_KEY_ENTER;
+    case 0x0000001Bu: return DONG_KEY_ESCAPE;
+    case 0x00000020u: return DONG_KEY_SPACE;
+    case 0x0000007Fu: return DONG_KEY_DELETE;
+
+    /* Navigation & editing (SDL3 SDLK_* scancode-masked values) */
+    case 0x40000049u: return DONG_KEY_INSERT;
+    case 0x4000004Au: return DONG_KEY_HOME;
+    case 0x4000004Bu: return DONG_KEY_PAGE_UP;
+    case 0x4000004Du: return DONG_KEY_END;
+    case 0x4000004Eu: return DONG_KEY_PAGE_DOWN;
+    case 0x4000004Fu: return DONG_KEY_RIGHT;
+    case 0x40000050u: return DONG_KEY_LEFT;
+    case 0x40000051u: return DONG_KEY_DOWN;
+    case 0x40000052u: return DONG_KEY_UP;
+    case 0x40000058u: return DONG_KEY_KP_ENTER;
+
+    /* Function keys F1..F12 */
+    case 0x4000003Au: return DONG_KEY_F1;
+    case 0x4000003Bu: return DONG_KEY_F2;
+    case 0x4000003Cu: return DONG_KEY_F3;
+    case 0x4000003Du: return DONG_KEY_F4;
+    case 0x4000003Eu: return DONG_KEY_F5;
+    case 0x4000003Fu: return DONG_KEY_F6;
+    case 0x40000040u: return DONG_KEY_F7;
+    case 0x40000041u: return DONG_KEY_F8;
+    case 0x40000042u: return DONG_KEY_F9;
+    case 0x40000043u: return DONG_KEY_F10;
+    case 0x40000044u: return DONG_KEY_F11;
+    case 0x40000045u: return DONG_KEY_F12;
+
+    /* Modifiers */
+    case 0x400000E0u: return DONG_KEY_LEFT_CTRL;
+    case 0x400000E1u: return DONG_KEY_LEFT_SHIFT;
+    case 0x400000E2u: return DONG_KEY_LEFT_ALT;
+    case 0x400000E3u: return DONG_KEY_LEFT_META;
+    case 0x400000E4u: return DONG_KEY_RIGHT_CTRL;
+    case 0x400000E5u: return DONG_KEY_RIGHT_SHIFT;
+    case 0x400000E6u: return DONG_KEY_RIGHT_ALT;
+    case 0x400000E7u: return DONG_KEY_RIGHT_META;
+
+    default:
+        return DONG_KEY_UNKNOWN;
+    }
 }
 
-static int poll_windows_text_event(DongGpuAppPlatform* ctx, dong_app_event_t* out_event) {
-#if defined(_WIN32)
-    if (!ctx || !ctx->text_input_enabled || !ctx->window || !out_event) {
-        return 0;
+static uint32_t fallback_scancode_for_dong_key(uint32_t dong_key) {
+    /* USB HID usage codes (matching SDL_Scancode) used by 3D camera controls. */
+    switch (dong_key) {
+    case 'w': return 26u;
+    case 'a': return 4u;
+    case 's': return 22u;
+    case 'd': return 7u;
+    case 'q': return 20u;
+    case 'e': return 8u;
+    case DONG_KEY_SPACE: return 44u;
+    case DONG_KEY_LEFT_CTRL: return 224u;
+    case DONG_KEY_LEFT_SHIFT: return 225u;
+    case DONG_KEY_RIGHT_CTRL: return 228u;
+    case DONG_KEY_RIGHT_SHIFT: return 229u;
+    default: return 0u;
     }
-    HWND hwnd = (HWND)gpuWindowGetHandle((GpuWindow)ctx->window);
-    if (!hwnd) {
-        return 0;
-    }
-    MSG msg;
-    if (PeekMessageA(&msg, hwnd, WM_CHAR, WM_CHAR, PM_REMOVE)) {
-        static char text_buf[8];
-        if (msg.wParam < 128) {
-            text_buf[0] = (char)msg.wParam;
-            text_buf[1] = '\0';
-            out_event->type = DONG_APP_EVENT_TEXT;
-            out_event->text.text = text_buf;
-            return 1;
-        }
-    }
-#else
-    (void)ctx;
-    (void)out_event;
-#endif
-    return 0;
 }
 
 int dong_gpu_app_platform_init(DongGpuAppPlatform* ctx, const DongGpuAppPlatformConfig* cfg) {
@@ -129,8 +155,7 @@ int dong_gpu_app_platform_init(DongGpuAppPlatform* ctx, const DongGpuAppPlatform
         fprintf(stderr, "[DongGpuAppPlatform] gpuCreateWindow failed\n");
         return 0;
     }
-    /* Enables SDL_EVENT_TEXT_INPUT generation, matching the SDL backend's
-     * SDL_StartTextInput() call at app creation (appcore/src/app.c). */
+    /* Enable native UTF-8 / CJK / IME text input events from the window system. */
     gpuWindowStartTextInput(window);
 
     ctx->width = gpuWindowGetWidthInPixels(window);
@@ -149,7 +174,7 @@ int dong_gpu_app_platform_init(DongGpuAppPlatform* ctx, const DongGpuAppPlatform
     }
 
     GpuSurface surface = NULL;
-    if (gpuCreateSurface(device, window, GPU_SURFACE_TYPE_VULKAN, &surface) != GPU_SUCCESS) {
+    if (gpuCreateSurface(device, window, dong_gpu_app_surface_type_for_device(device), &surface) != GPU_SUCCESS) {
         fprintf(stderr, "[DongGpuAppPlatform] gpuCreateSurface failed\n");
         gpuDestroyDevice(device);
         gpuDestroyWindow(window);
@@ -289,9 +314,6 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
 
     GpuPlatformEvent ev;
     if (!gpuPollEvent(&ev)) {
-        if (poll_windows_text_event(ctx, out_event)) {
-            return ctx->quit ? 0 : 1;
-        }
         return ctx->quit ? 0 : 1;
     }
 
@@ -340,13 +362,15 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
         }
         break;
     case GPU_PLATFORM_EVENT_KEY_DOWN:
-    case GPU_PLATFORM_EVENT_KEY_UP:
+    case GPU_PLATFORM_EVENT_KEY_UP: {
+        const uint32_t dong_key = map_platform_keycode_to_dong(ev.key.keycode);
         out_event->type = DONG_APP_EVENT_KEY;
-        out_event->key.key_code = normalize_keycode(ev.key.keycode);
-        out_event->key.scancode = map_gpu_key_to_scancode(ev.key.keycode);
+        out_event->key.key_code = dong_key;
+        out_event->key.scancode = ev.key.scancode ? ev.key.scancode : fallback_scancode_for_dong_key(dong_key);
         out_event->key.pressed = (ev.type == GPU_PLATFORM_EVENT_KEY_DOWN) ? 1 : 0;
-        out_event->key.repeat = 0;
+        out_event->key.repeat = ev.key.repeat ? 1 : 0;
         break;
+    }
     case GPU_PLATFORM_EVENT_MOUSE_WHEEL:
         out_event->type = DONG_APP_EVENT_MOUSE_WHEEL;
         out_event->mouse_wheel.x = ev.wheel.x;
@@ -355,15 +379,23 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
         out_event->mouse_wheel.delta_y = ev.wheel.delta_y;
         break;
     case GPU_PLATFORM_EVENT_TEXT_INPUT:
-        if (ctx->text_input_enabled) {
+        if (ctx->text_input_enabled && ev.text_input.text[0] != '\0') {
             out_event->type = DONG_APP_EVENT_TEXT;
-            /* ev.text_input.text lives in a local stack GpuPlatformEvent here, but out_event
-             * must remain valid for the caller after this function returns - copy into a
-             * static buffer (single-threaded event loop, consumed before next poll call). */
             static char text_buf[sizeof(ev.text_input.text)];
-            strncpy(text_buf, ev.text_input.text, sizeof(text_buf) - 1);
+            memcpy(text_buf, ev.text_input.text, sizeof(text_buf));
             text_buf[sizeof(text_buf) - 1] = '\0';
             out_event->text.text = text_buf;
+        }
+        break;
+    case GPU_PLATFORM_EVENT_TEXT_EDITING:
+        if (ctx->text_input_enabled) {
+            out_event->type = DONG_APP_EVENT_TEXT_EDITING;
+            static char edit_buf[sizeof(ev.text_editing.text)];
+            memcpy(edit_buf, ev.text_editing.text, sizeof(edit_buf));
+            edit_buf[sizeof(edit_buf) - 1] = '\0';
+            out_event->text_editing.text = edit_buf;
+            out_event->text_editing.cursor = ev.text_editing.start;
+            out_event->text_editing.selection_length = ev.text_editing.length;
         }
         break;
     default:
@@ -421,4 +453,25 @@ void dong_gpu_app_platform_set_text_input(DongGpuAppPlatform* ctx, int enable) {
         return;
     }
     ctx->text_input_enabled = enable ? 1 : 0;
+    if (ctx->window) {
+        if (ctx->text_input_enabled) {
+            gpuWindowStartTextInput((GpuWindow)ctx->window);
+        } else {
+            gpuWindowStopTextInput((GpuWindow)ctx->window);
+        }
+    }
+}
+
+void dong_gpu_app_platform_set_cursor(DongGpuAppPlatform* ctx, const char* css_cursor) {
+    if (!ctx || !ctx->window) {
+        return;
+    }
+    gpuWindowSetCursor((GpuWindow)ctx->window, css_cursor);
+}
+
+void dong_gpu_app_platform_set_window_title(DongGpuAppPlatform* ctx, const char* title) {
+    if (!ctx || !ctx->window || !title) {
+        return;
+    }
+    gpuWindowSetTitle((GpuWindow)ctx->window, title);
 }

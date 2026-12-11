@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>tsfg Test: Managed Exception Isolation</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { padding: 24px; background: #18181b; color: #f4f4f5; font-family: Arial, sans-serif; }
+    h1 { font-size: 22px; color: #f43f5e; margin-bottom: 14px; }
+    .panel { padding: 18px; background: #27272a; border-radius: 10px; border: 2px solid #e11d48; }
+    #caught { font-size: 16px; color: #38bdf8; margin-bottom: 8px; }
+    #status { font-size: 18px; font-weight: bold; color: #4ade80; }
+  </style>
+  <script type="application/tsfg" src="test_exception_isolation.tbc" data-aot="test_exception_isolation.dll"></script>
+</head>
+<body>
+  <h1>tsfg Managed Exception Isolation Test</h1>
+  <div class="panel">
+    <div id="caught">Caught: pending</div>
+    <div id="status">Host Ready</div>
+  </div>
+</body>
+</html>

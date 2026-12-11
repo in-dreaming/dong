@@ -64,7 +64,7 @@ DONG_APPCORE_API dong_dock_window_t* dong_dock_get_primary_window(dong_dock_t* d
 }
 
 DONG_APPCORE_API void* dong_dock_window_get_native(dong_dock_window_t* win) {
-    return (win && win->alive) ? win->sdl_window : NULL;
+    return (win && win->alive) ? win->window : NULL;
 }
 
 // =============================================================================

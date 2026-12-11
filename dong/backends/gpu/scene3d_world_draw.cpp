@@ -54,6 +54,48 @@ extern "C" DONG_GPU_BACKEND_API void dong_gpu_backend_destroy_scene3d_render_pip
     delete static_cast<GpuRenderPipeline_t*>(pipeline);
 }
 
+extern "C" DONG_GPU_BACKEND_API void* dong_gpu_backend_create_overlay_quad_pipeline(void* device,
+                                                                                    void* shader_program,
+                                                                                    uint32_t color_format,
+                                                                                    int premultiplied_alpha) {
+    if (!device || !shader_program) {
+        return nullptr;
+    }
+
+    auto* gpu_dev = static_cast<GpuDevice>(device);
+    auto* program = static_cast<GpuShaderProgram>(shader_program);
+    if (!program->rhiProgram) {
+        return nullptr;
+    }
+
+    rhi::ColorTargetDesc target{};
+    target.format = gpuFormatToRhi(static_cast<GpuFormat>(color_format));
+    target.enableBlend = true;
+    target.color.srcFactor = premultiplied_alpha ? rhi::BlendFactor::One : rhi::BlendFactor::SrcAlpha;
+    target.color.dstFactor = rhi::BlendFactor::InvSrcAlpha;
+    target.color.op = rhi::BlendOp::Add;
+    target.alpha.srcFactor = rhi::BlendFactor::One;
+    target.alpha.dstFactor = rhi::BlendFactor::InvSrcAlpha;
+    target.alpha.op = rhi::BlendOp::Add;
+
+    rhi::RenderPipelineDesc rhi_desc{};
+    rhi_desc.program = program->rhiProgram;
+    rhi_desc.primitiveTopology = rhi::PrimitiveTopology::TriangleStrip;
+    rhi_desc.label = "overlay_quad";
+    rhi_desc.targets = &target;
+    rhi_desc.targetCount = 1;
+    rhi_desc.rasterizer.cullMode = rhi::CullMode::None;
+
+    rhi::ComPtr<rhi::IRenderPipeline> rhi_pipeline;
+    if (SLANG_FAILED(gpu_dev->rhiDevice->createRenderPipeline(rhi_desc, rhi_pipeline.writeRef()))) {
+        return nullptr;
+    }
+
+    auto* pipeline = new GpuRenderPipeline_t();
+    pipeline->rhiPipeline = rhi_pipeline;
+    return pipeline;
+}
+
 extern "C" DONG_GPU_BACKEND_API int dong_gpu_backend_scene3d_bind_textured_draw(void* device, void* pass_encoder, void* sampler_handle,
                                                          const DongGpuTextureViewHandle* texture,
                                                          const void* uniforms, size_t uniform_size) {

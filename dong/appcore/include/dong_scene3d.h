@@ -90,8 +90,14 @@ DONG_APPCORE_API void dong_screen3d_set_yaw(dong_screen3d_t* screen, float yaw);
 // Set screen pitch (rotation around X axis, radians).
 DONG_APPCORE_API void dong_screen3d_set_pitch(dong_screen3d_t* screen, float pitch);
 
-// Execute JavaScript on a screen.
-DONG_APPCORE_API int dong_screen3d_eval_script(dong_screen3d_t* screen, const char* script);
+// Load a precompiled tsfg module (.tbc or AOT .dll/.so) on a screen.
+DONG_APPCORE_API int dong_screen3d_load_tsfg_module(dong_screen3d_t* screen, const char* module_path);
+
+// Call an exported tsfg function on a screen.
+DONG_APPCORE_API int dong_screen3d_call_tsfg(dong_screen3d_t* screen,
+                                             const char* export_name,
+                                             const dong_script_arg_t* args,
+                                             uint32_t argc);
 
 // Get the dong_engine pointer for a screen (for advanced use).
 DONG_APPCORE_API void* dong_screen3d_get_view(dong_screen3d_t* screen);

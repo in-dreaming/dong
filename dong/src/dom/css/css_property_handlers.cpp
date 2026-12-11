@@ -1,4 +1,5 @@
 #include "css_parser.hpp"
+#include "css_parser_internal.hpp"
 #include "../../core/string_utils.h"
 #include <algorithm>
 #include <sstream>
@@ -1044,7 +1045,17 @@ const std::unordered_map<std::string_view, PropertyHandler>& getPropertyHandlers
         }},
         
         // Animations
-        {"animation", [](const std::string& val, ComputedStyle& style) { style.animations.push_back(CSSParser::parseAnimation(val)); }},
+        {"animation", [](const std::string& val, ComputedStyle& style) {
+            style.animations.clear();
+            for (const auto& part : css_parser_internal::splitTopLevel(val, ',')) {
+                std::string lowered = css_parser_internal::trimASCII(part);
+                std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (lowered.empty() || lowered == "none") continue;
+                style.animations.push_back(CSSParser::parseAnimation(part));
+            }
+        }},
         {"animation-name", [](const std::string& val, ComputedStyle& style) {
             if (style.animations.empty()) style.animations.push_back(CSSAnimation());
             style.animations[0].name = val;
@@ -2218,20 +2229,41 @@ inline void parsePlaceSelfShorthandHelper(const std::string& value, ComputedStyl
 
 void CSSParser::applyProperty(const std::string& property, const std::string& value,
                                ComputedStyle& style) {
-    // Normalize property name to lowercase
-    std::string prop = property;
-    std::transform(prop.begin(), prop.end(), prop.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-
     // Normalize value: remove trailing semicolon and trim whitespace
     std::string val = value;
     if (!val.empty() && val.back() == ';') {
         val.pop_back();
     }
-    val.erase(0, val.find_first_not_of(" \t\n\r"));
-    size_t last = val.find_last_not_of(" \t\n\r");
-    if (last != std::string::npos) val = val.substr(0, last + 1);
+    size_t first = val.find_first_not_of(" \t\n\r");
+    if (first == std::string::npos) {
+        val.clear();
+    } else {
+        size_t last = val.find_last_not_of(" \t\n\r");
+        val = val.substr(first, last - first + 1);
+    }
+
+    // Handle CSS custom properties (--*): names are case-sensitive per CSS Custom Properties Level 1
+    if (property.size() >= 2 && property[0] == '-' && property[1] == '-') {
+        style.getVariables().set(property, val);
+        style.markExplicitlySet(property);
+        return;
+    }
+
+    // Normalize standard property name to lowercase
+    std::string prop = property;
+    std::transform(prop.begin(), prop.end(), prop.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+
+    // Resolve var() if custom properties are already attached on this ComputedStyle
+    if (val.find("var(") != std::string::npos) {
+        val = style.css_variables
+            ? style.css_variables->resolveVarReferences(val)
+            : CSSVariables().resolveVarReferences(val);
+        if (val.empty()) {
+            return;
+        }
+    }
 
     // Handle CSS global keywords: inherit, initial, unset
     if (val == "inherit" || val == "initial" || val == "unset") {

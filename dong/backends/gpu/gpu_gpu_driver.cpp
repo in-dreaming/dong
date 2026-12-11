@@ -162,3 +162,28 @@ extern "C" DONG_GPU_BACKEND_API int dong_gpu_backend_readback_texture_rgba(DongG
     return -1;
 #endif
 }
+
+extern "C" DONG_GPU_BACKEND_API int dong_gpu_backend_blit_texture_rect(DongGPUDriver* driver,
+                                                                       void* pass_encoder,
+                                                                       DongGPUTexture texture,
+                                                                       float dst_x, float dst_y,
+                                                                       float dst_w, float dst_h,
+                                                                       float viewport_w, float viewport_h,
+                                                                       float opacity,
+                                                                       int use_present_pipeline) {
+    auto* impl = dong::gpu_backend::gpu_driver_impl(driver);
+    if (!impl || !pass_encoder || !texture) {
+        return 0;
+    }
+#ifdef DONG_HAS_IN_DREAMING_GPU
+    return impl->blitTextureRect(static_cast<GpuRenderPassEncoder>(pass_encoder), texture,
+                                 dst_x, dst_y, dst_w, dst_h, viewport_w, viewport_h,
+                                 opacity, use_present_pipeline != 0)
+               ? 1
+               : 0;
+#else
+    (void)dst_x; (void)dst_y; (void)dst_w; (void)dst_h;
+    (void)viewport_w; (void)viewport_h; (void)opacity; (void)use_present_pipeline;
+    return 0;
+#endif
+}

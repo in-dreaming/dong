@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>tsfg Test: Timers & rAF</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { padding: 24px; background: #0b132b; color: #e0e1dd; font-family: Arial, sans-serif; }
+    h1 { font-size: 22px; color: #5bc0be; margin-bottom: 16px; }
+    .card { padding: 16px; background: #1c2541; border-radius: 10px; }
+    .row { font-size: 18px; margin: 8px 0; }
+    #status { margin-top: 12px; font-size: 16px; font-weight: bold; color: #22c55e; }
+  </style>
+  <script type="application/tsfg" src="test_timers_raf.tbc" data-aot="test_timers_raf.dll"></script>
+</head>
+<body>
+  <h1>tsfg Timers & requestAnimationFrame</h1>
+  <div class="card">
+    <div id="raf-count" class="row">rAF frames: 0</div>
+    <div id="timeout-state" class="row">Timeout: pending</div>
+    <div id="interval-count" class="row">Interval ticks: 0</div>
+    <div id="status">RUNNING</div>
+  </div>
+</body>
+</html>

@@ -8,6 +8,20 @@
 extern "C" {
 #endif
 
+#ifndef DONG_API
+#if defined(_WIN32) || defined(_WIN64)
+    #ifdef DONG_BUILDING_DLL
+        #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
+    #else
+        #define DONG_API __declspec(dllimport)
+    #endif
+#else
+    #define DONG_API __attribute__((visibility("default")))
+#endif
+#endif
+
 typedef struct DongTextureBakeRequest DongTextureBakeRequest;
 typedef struct DongGtcContext DongGtcContext;
 
@@ -26,18 +40,18 @@ typedef struct DongTextureBakeLayer {
     DongTextureBakeBlend blend;
 } DongTextureBakeLayer;
 
-DongTextureBakeRequest* dong_texture_bake_create(uint32_t width, uint32_t height);
-void dong_texture_bake_destroy(DongTextureBakeRequest* req);
+DONG_API DongTextureBakeRequest* dong_texture_bake_create(uint32_t width, uint32_t height);
+DONG_API void dong_texture_bake_destroy(DongTextureBakeRequest* req);
 
-int dong_texture_bake_add_layer(DongTextureBakeRequest* req,
-                                const DongTextureBakeLayer* layer);
+DONG_API int dong_texture_bake_add_layer(DongTextureBakeRequest* req,
+                                         const DongTextureBakeLayer* layer);
 
 /* Bake layers to RGBA staging, then GPU-compress to dst_format. */
-DongImageDecoderResult dong_texture_bake_submit(DongGtcContext* gtc,
-                                                DongTextureBakeRequest* req,
-                                                DongImageFormat dst_format,
-                                                const DongEncodeOptions* options,
-                                                DongDecodedImage* out_image);
+DONG_API DongImageDecoderResult dong_texture_bake_submit(DongGtcContext* gtc,
+                                                         DongTextureBakeRequest* req,
+                                                         DongImageFormat dst_format,
+                                                         const DongEncodeOptions* options,
+                                                         DongDecodedImage* out_image);
 
 #ifdef __cplusplus
 }

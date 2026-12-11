@@ -18,6 +18,7 @@
 | [arch/react-reconciler-spec.md](./arch/react-reconciler-spec.md) | React Host Config 完整映射 |
 | [arch/text-rendering-spec.md](./arch/text-rendering-spec.md) | MSDF/Slug 实现细节 |
 | [arch/libraries-and-legacy.md](./arch/libraries-and-legacy.md) | 库分层与 legacy API |
+| [design/tsfg-script-engine-refactor.md](./design/tsfg-script-engine-refactor.md) | 脚本引擎全面切换至 tsfg 重构设计 |
 | [design/](./design/) | RT-free DrawList、HDR 等方向设计 |
 
 ## 工程与测试

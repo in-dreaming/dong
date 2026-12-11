@@ -3,8 +3,7 @@
     "C_Cpp.default.includePath": [
         "${workspaceFolder}/dong/include",
         "${workspaceFolder}/dong/src",
-        "${workspaceFolder}/dong/third_party/sdl/include",
-        "${workspaceFolder}/dong/third_party/quickjs"
+        "${workspaceFolder}/dong/third_party/sdl/include"
     ],
     "C_Cpp.default.defines": [],
     "C_Cpp.default.compilerPath": "/usr/bin/clang++",

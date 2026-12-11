@@ -83,11 +83,15 @@ public:
     bool has(const std::string& name) const;
     void remove(const std::string& name);
     void clear();
+    bool empty() const { return variables_.empty(); }
+    const std::unordered_map<std::string, std::string>& all() const { return variables_; }
+    void mergeFrom(const CSSVariables& other);
 
     // Resolve var() references in a value
     std::string resolveVarReferences(const std::string& value) const;
 
 private:
+    std::string resolveVarReferencesImpl(const std::string& value, int depth) const;
     std::unordered_map<std::string, std::string> variables_;
 };
 

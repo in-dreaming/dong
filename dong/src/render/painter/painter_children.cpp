@@ -178,10 +178,8 @@ void Painter::renderMarkerForListItem(const dom::DOMNodePtr& node,
         float pl = style.padding_left.isPixel() ? style.padding_left.value : 0.0f;
         float bl = std::max(0.0f, style.border_left_width >= 0.0f ? style.border_left_width : style.border_width);
         marker_x = node_rect.x + bl + pl;
-        // Store the inside marker width so the li text renderer can offset its start position.
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.2f", marker_width + kMarkerGap);
-        node->setAttribute("__inside_marker_width__", buf);
+        // Record inside marker width in per-frame paint context (no DOM mutation).
+        frame_ctx_.inside_marker_width[node.get()] = marker_width + kMarkerGap;
     }
     float pt = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
     float bt = std::max(0.0f, style.border_top_width >= 0.0f ? style.border_top_width : style.border_width);
@@ -280,21 +278,13 @@ void Painter::paintChildrenAndOverlays(const dom::DOMNodePtr& node,
 
 
 
-    // 3.5 渲染 ::marker 伪元素（<li> 的列表标记）
-    if (node->getTagName() == "li" && node->getPseudoMarker()) {
-        renderMarkerForListItem(node, node_rect, builder);
-    }
-
-    // 4. 渲染 ::before 伪元素
+    // 4. 渲染 ::before 伪元素（::marker 已在 buildDisplayListNode 中绘制于文本之前）
     if (node->hasPseudoElements()) {
-        const std::string inflow = node->getAttribute("__dong_pseudo_before_inflow__");
-        if (inflow != "1") {
+        if (frame_ctx_.pseudo_before_inflow.erase(node.get()) == 0) {
             auto pseudo_before = node->getPseudoBefore();
             if (pseudo_before) {
                 renderPseudoElement(pseudo_before, node_rect, builder);
             }
-        } else {
-            node->setAttribute("__dong_pseudo_before_inflow__", "");
         }
     }
 
@@ -464,18 +454,23 @@ void Painter::paintChildrenAndOverlays(const dom::DOMNodePtr& node,
                 continue;
             }
             // 跳过已经在容器层绘制过的 inline 元素
-            if (child->getAttribute("__inline_rendered__") == "1") {
-                child->setAttribute("__inline_rendered__", "");  // 清除标记
+            if (frame_ctx_.inline_rendered.erase(child.get()) > 0) {
+                if (focused_editable_ && child.get() == focused_editable_.get()) {
+                    const auto& cs = child->getComputedStyle();
+                    if (cs.visibility != dom::CSSVisibility::Hidden && cs.visibility != dom::CSSVisibility::Collapse) {
+                        paintFocusedEditableCaretAndSelection(child, builder);
+                    }
+                }
                 continue;
             }
 
             // Debug: detect if inline child is NOT being skipped in a CE container
             if (node->isContentEditable() && child->getTagName() == "span" &&
                 child->getComputedStyle().display == dom::CSSDisplay::Inline) {
-                DONG_LOG_WARN("[CHILDREN-CE] *** INLINE SPAN NOT SKIPPED! tag=%s display=%s inline_rendered=%s ***",
+                DONG_LOG_WARN("[CHILDREN-CE] *** INLINE SPAN NOT SKIPPED! tag=%s display=%s inline_rendered=%zu ***",
                               child->getTagName().c_str(),
                               toString(child->getComputedStyle().display),
-                              child->getAttribute("__inline_rendered__").c_str());
+                              frame_ctx_.inline_rendered.count(child.get()));
             }
 
             // For each counter-reset in this child, if a previous sibling already
@@ -552,8 +547,13 @@ void Painter::paintChildrenAndOverlays(const dom::DOMNodePtr& node,
 
         for (const auto& item : sorted_children) {
             // 跳过已经在容器层绘制过的 inline 元素
-            if (item.child->getAttribute("__inline_rendered__") == "1") {
-                item.child->setAttribute("__inline_rendered__", "");  // 清除标记
+            if (frame_ctx_.inline_rendered.erase(item.child.get()) > 0) {
+                if (focused_editable_ && item.child.get() == focused_editable_.get()) {
+                    const auto& cs = item.child->getComputedStyle();
+                    if (cs.visibility != dom::CSSVisibility::Hidden && cs.visibility != dom::CSSVisibility::Collapse) {
+                        paintFocusedEditableCaretAndSelection(item.child, builder);
+                    }
+                }
                 continue;
             }
 
@@ -572,6 +572,16 @@ void Painter::paintChildrenAndOverlays(const dom::DOMNodePtr& node,
         }
     }
 
+    // Paint focused contenteditable selection highlight and caret inside this element's
+    // own clip and scroll translate scope so they clip and scroll accurately and stay below modals.
+    if (focused_editable_ && node.get() == focused_editable_.get()) {
+        const auto& node_style = node->getComputedStyle();
+        if (node_style.visibility != dom::CSSVisibility::Hidden &&
+            node_style.visibility != dom::CSSVisibility::Collapse) {
+            paintFocusedEditableCaretAndSelection(node, builder);
+        }
+    }
+
     // 恢复滚动偏移
     if (applied_scroll_translate) {
         builder.popTranslate();
@@ -579,14 +589,11 @@ void Painter::paintChildrenAndOverlays(const dom::DOMNodePtr& node,
 
     // 6. 渲染 ::after 伪元素
     if (node->hasPseudoElements()) {
-        const std::string inflow = node->getAttribute("__dong_pseudo_after_inflow__");
-        if (inflow != "1") {
+        if (frame_ctx_.pseudo_after_inflow.erase(node.get()) == 0) {
             auto pseudo_after = node->getPseudoAfter();
             if (pseudo_after) {
                 renderPseudoElement(pseudo_after, node_rect, builder);
             }
-        } else {
-            node->setAttribute("__dong_pseudo_after_inflow__", "");
         }
     }
 

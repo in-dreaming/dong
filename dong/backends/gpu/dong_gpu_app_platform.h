@@ -45,6 +45,8 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
 void dong_gpu_app_platform_present_clear(DongGpuAppPlatform* ctx);
 
 void dong_gpu_app_platform_set_text_input(DongGpuAppPlatform* ctx, int enable);
+void dong_gpu_app_platform_set_cursor(DongGpuAppPlatform* ctx, const char* css_cursor);
+void dong_gpu_app_platform_set_window_title(DongGpuAppPlatform* ctx, const char* title);
 
 #ifdef __cplusplus
 }

@@ -1,8 +1,8 @@
 /**
- * Dong Engine - 3D HTML Screens Demo (floor layout + Preact + curated cases)
+ * Dong Engine - 3D HTML Screens Demo (floor layout + tsfg apps + curated cases)
  *
  * Features:
- *   - Preact bundles + engine feature tests laid on the XZ floor (pitch)
+ *   - tsfg TypeScript apps + engine feature tests laid on the XZ floor (pitch)
  *   - Vertical HTML "billboards" as zone titles
  *   - First-person camera (WASD + mouse); optional overview camera preset
  *   - HUD overlay with FPS / help
@@ -22,26 +22,20 @@
 #include "dong_scene3d.h"
 #include "dong_overlay.h"
 #include "dong.h"
-#if !defined(DONG_BACKEND_GPU)
-#include <SDL3/SDL.h>
-#endif
+
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
-#if defined(DONG_BACKEND_GPU) && defined(_WIN32)
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#endif
-
-#if defined(DONG_BACKEND_GPU)
-#define DONG_KEY_F1 0x70
-#define DONG_KEY_H 'h'
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #else
-#define DONG_KEY_F1 SDLK_F1
-#define DONG_KEY_H SDLK_H
+#include <unistd.h>
 #endif
 
 static dong_scene3d_t* g_scene = NULL;
@@ -53,7 +47,8 @@ static void on_app_event(void* user_data, const dong_app_event_t* event) {
         dong_scene3d_process_event(g_scene, event);
     }
     if (event && event->type == DONG_APP_EVENT_KEY && event->key.pressed) {
-        if (event->key.key_code == DONG_KEY_F1 || event->key.key_code == DONG_KEY_H) {
+        if (event->key.key_code == DONG_KEY_F1 ||
+            event->key.key_code == 'h' || event->key.key_code == 'H') {
             g_toggle_help_requested = 1;
         }
     }
@@ -73,17 +68,16 @@ typedef struct {
     const FloorPanel* panels;
 } ZoneRow;
 
-static const FloorPanel k_preact[] = {
-    {"preact-counter/index.html", 960, 640, 4.5f, 2.8f},
-    {"preact-game-ui/index.html", 960, 640, 4.5f, 2.8f},
-    {"preact-todo-classic/index.html", 960, 640, 4.5f, 2.8f},
-    {"preact-ui-components/index.html", 960, 640, 4.5f, 2.8f},
+static const FloorPanel k_tsfg[] = {
+    {"tsfg-counter/index.html", 960, 640, 4.5f, 2.8f},
+    {"tsfg-game-hud/index.html", 960, 640, 4.5f, 2.8f},
+    {"tsfg-todo/index.html", 960, 640, 4.5f, 2.8f},
 };
 
 static const FloorPanel k_scripts[] = {
-    {"feature_test.html", 960, 640, 4.2f, 2.6f},
-    {"screen1_script.html", 800, 1280, 3.2f, 5.0f},
-    {"screen2_script.html", 960, 640, 4.2f, 2.6f},
+    {"tests/tsfg/test_dom_mutation.html", 960, 640, 4.2f, 2.6f},
+    {"tests/tsfg/test_signals.html", 960, 640, 4.2f, 2.6f},
+    {"tests/tsfg/test_zero_gc_direct_draw.html", 960, 640, 4.2f, 2.6f},
 };
 
 static const FloorPanel k_forms[] = {
@@ -110,11 +104,10 @@ static const FloorPanel k_video[] = {
     {"video/video_test.html", 960, 640, 4.0f, 2.5f},
     {"video/video_events_test.html", 960, 640, 4.0f, 2.5f},
     {"video/video_acceptance.html", 960, 640, 4.0f, 2.5f},
-    {"video/video_js_api_smoke_test.html", 960, 640, 4.0f, 2.5f},
 };
 
 static const ZoneRow ZONE_ROWS[] = {
-    {"Preact", (int)(sizeof(k_preact) / sizeof(k_preact[0])), k_preact},
+    {"tsfg Apps", (int)(sizeof(k_tsfg) / sizeof(k_tsfg[0])), k_tsfg},
     {"Scripts / DOM", (int)(sizeof(k_scripts) / sizeof(k_scripts[0])), k_scripts},
     {"Forms", (int)(sizeof(k_forms) / sizeof(k_forms[0])), k_forms},
     {"Layout / CSS", (int)(sizeof(k_layout) / sizeof(k_layout[0])), k_layout},
@@ -127,13 +120,13 @@ static const int NUM_ZONE_ROWS = (int)(sizeof(ZONE_ROWS) / sizeof(ZONE_ROWS[0]))
 static int is_data_dir(const char* dir) {
     if (!dir || !dir[0]) return 0;
     char test[1024];
-    snprintf(test, sizeof(test), "%s/screen1_script.html", dir);
+    snprintf(test, sizeof(test), "%s/tsfg-counter/index.html", dir);
     FILE* f = fopen(test, "r");
     if (f) {
         fclose(f);
         return 1;
     }
-    snprintf(test, sizeof(test), "%s/preact-counter/index.html", dir);
+    snprintf(test, sizeof(test), "%s/hud.html", dir);
     f = fopen(test, "r");
     if (f) {
         fclose(f);
@@ -157,20 +150,40 @@ static void try_set_data_path_from_base(const char* base, const char* suffix, ch
     try_set_data_path(candidate, out, out_size);
 }
 
-#if defined(DONG_BACKEND_GPU) && defined(_WIN32)
 static void get_exe_dir(char* out, size_t out_size) {
     if (!out || out_size == 0) return;
     out[0] = 0;
+#if defined(_WIN32)
     DWORD n = GetModuleFileNameA(NULL, out, (DWORD)out_size);
-    if (n == 0 || n >= out_size) return;
-    for (int i = (int)n - 1; i >= 0; --i) {
-        if (out[i] == '\\' || out[i] == '/') {
-            out[i] = 0;
+    if (n == 0 || n >= out_size) {
+        out[0] = 0;
+        return;
+    }
+    size_t len = (size_t)n;
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)out_size;
+    if (_NSGetExecutablePath(out, &sz) != 0) {
+        out[0] = 0;
+        return;
+    }
+    size_t len = strlen(out);
+#else
+    ssize_t n = readlink("/proc/self/exe", out, out_size - 1);
+    if (n <= 0) {
+        out[0] = 0;
+        return;
+    }
+    out[n] = 0;
+    size_t len = (size_t)n;
+#endif
+    for (size_t i = len; i > 0; --i) {
+        if (out[i - 1] == '\\' || out[i - 1] == '/') {
+            out[i - 1] = 0;
             return;
         }
     }
+    out[0] = 0;
 }
-#endif
 
 static const char* get_data_path(void) {
     static char path[1024] = {0};
@@ -191,26 +204,14 @@ static const char* get_data_path(void) {
             try_set_data_path(candidates[i], path, sizeof(path));
         }
 
-#if defined(DONG_BACKEND_GPU) && defined(_WIN32)
-        {
-            char base[1024];
-            get_exe_dir(base, sizeof(base));
-            if (base[0]) {
-                try_set_data_path_from_base(base, "/data", path, sizeof(path));
-                try_set_data_path_from_base(base, "/../data", path, sizeof(path));
-                try_set_data_path_from_base(base, "/../examples/data", path, sizeof(path));
-                try_set_data_path_from_base(base, "/../../examples/data", path, sizeof(path));
-            }
+        char base[1024];
+        get_exe_dir(base, sizeof(base));
+        if (base[0]) {
+            try_set_data_path_from_base(base, "/data", path, sizeof(path));
+            try_set_data_path_from_base(base, "/../data", path, sizeof(path));
+            try_set_data_path_from_base(base, "/../examples/data", path, sizeof(path));
+            try_set_data_path_from_base(base, "/../../examples/data", path, sizeof(path));
         }
-#else
-        const char* base = SDL_GetBasePath();
-        if (base) {
-            try_set_data_path_from_base(base, "data", path, sizeof(path));
-            try_set_data_path_from_base(base, "../data", path, sizeof(path));
-            try_set_data_path_from_base(base, "../examples/data", path, sizeof(path));
-            try_set_data_path_from_base(base, "../../examples/data", path, sizeof(path));
-        }
-#endif
 
         if (path[0] == 0) {
             strcpy(path, "data");
@@ -219,18 +220,6 @@ static const char* get_data_path(void) {
     return path;
 }
 
-static void ensure_script_timeout_env(void) {
-    if (getenv("DONG_SCRIPT_TIMEOUT_MS") && getenv("DONG_SCRIPT_TIMEOUT_MS")[0]) {
-        return;
-    }
-#if defined(_WIN32)
-    _putenv_s("DONG_SCRIPT_TIMEOUT_MS", "10000");
-#else
-    setenv("DONG_SCRIPT_TIMEOUT_MS", "10000", 0);
-#endif
-}
-
-// 物理 swapchain 路径 MSAA（Scene3D 在 scene3d.c 中解析到 swapchain）；未设置时可由此默认开启
 static void ensure_scene3d_msaa_env(void) {
     if (getenv("DONG_SCENE3D_MSAA") && getenv("DONG_SCENE3D_MSAA")[0]) {
         return;
@@ -250,14 +239,12 @@ static const char* FALLBACK_HUD =
     "<div id='help-hint' style='position:absolute;bottom:12px;left:12px;font-size:14px;color:white;text-shadow:1px 1px 0 rgba(0,0,0,0.9);background:rgba(0,0,0,0.5);padding:6px 12px;border-radius:4px;'>"
     "Press F1 or H for help"
     "</div>"
-    "<script>function toggleHelp(){}</script>"
     "</body></html>";
 
 int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 
-    ensure_script_timeout_env();
     ensure_scene3d_msaa_env();
 
     int total_floor = 0;
@@ -265,10 +252,8 @@ int main(int argc, char* argv[]) {
         total_floor += ZONE_ROWS[r].panel_count;
     }
 
-    printf("=== Dong 3D Floor Gallery (Preact + curated tests) ===\n");
-#if defined(DONG_BACKEND_GPU)
+    printf("=== Dong 3D Floor Gallery (tsfg + curated tests) ===\n");
     printf("[Dong] backend=gpu (native in-dreaming/gpu Scene3D)\n");
-#endif
     printf("Zones: %d, floor panels: %d (+ %d title billboards)\n", NUM_ZONE_ROWS, total_floor, NUM_ZONE_ROWS);
     printf("Controls: RMB+Mouse=Look, WASD=Move, Space/E=Up, Ctrl/Q=Down, Shift=Sprint, F1/H=Help, ESC=Exit\n");
 
@@ -305,7 +290,6 @@ int main(int argc, char* argv[]) {
     const float first_row_z = 1.0f;
     const float label_x = -14.0f;
     const float label_y = 3.5f;
-    // Easel-style tilt: -60° from horizontal (30° from vertical, angled toward viewer)
     const float floor_pitch = -DONG_PI * 0.333f;
 
     int screen_index = 0;
@@ -427,7 +411,7 @@ int main(int argc, char* argv[]) {
         if (g_toggle_help_requested) {
             g_toggle_help_requested = 0;
             if (hud) {
-                dong_overlay_eval_script(hud, "if(typeof toggleHelp==='function')toggleHelp();");
+                dong_overlay_call_tsfg(hud, "toggleHelp", NULL, 0);
             }
         }
 
@@ -439,11 +423,10 @@ int main(int argc, char* argv[]) {
             fps_timer = 0.0f;
 
             if (hud) {
-                char js[256];
-                snprintf(js, sizeof(js),
-                    "var e=document.getElementById('fps-value');if(e)e.textContent='%d';",
-                    (int)fps);
-                dong_overlay_eval_script(hud, js);
+                dong_script_arg_t fps_arg;
+                fps_arg.kind = DONG_SCRIPT_ARG_I32;
+                fps_arg.i32_val = (int32_t)fps;
+                dong_overlay_call_tsfg(hud, "updateFPS", &fps_arg, 1);
             }
             printf("[FPS] %.1f\n", fps);
             fflush(stdout);

@@ -46,13 +46,29 @@ std::vector<std::string> CSSParser::splitDeclarations(const std::string& css) {
     std::vector<std::string> result;
     std::string current;
     int paren_depth = 0;
-    
-    for (char c : css) {
-        if (c == '(') {
+    char quote = '\0';
+
+    for (size_t i = 0; i < css.size(); ++i) {
+        char c = css[i];
+        if (quote != '\0') {
+            current += c;
+            if (c == '\\' && i + 1 < css.size()) {
+                current += css[++i];
+                continue;
+            }
+            if (c == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            current += c;
+        } else if (c == '(') {
             ++paren_depth;
             current += c;
         } else if (c == ')') {
-            --paren_depth;
+            if (paren_depth > 0) --paren_depth;
             current += c;
         } else if (c == ';' && paren_depth == 0) {
             std::string trimmed = trimWhitespace(current);
@@ -64,52 +80,272 @@ std::vector<std::string> CSSParser::splitDeclarations(const std::string& css) {
             current += c;
         }
     }
-    
+
     std::string trimmed = trimWhitespace(current);
     if (!trimmed.empty()) {
         result.push_back(trimmed);
     }
-    
+
     return result;
 }
 
-int CSSParser::calculateSpecificity(const std::string& selector) {
-    int id_count = 0;
-    int class_count = 0;
-    int element_count = 0;
-    
-    for (size_t i = 0; i < selector.length(); ++i) {
-        if (selector[i] == '#') {
-            if (i == 0 || !std::isdigit(selector[i - 1])) {
-                ++id_count;
-            }
-        } else if (selector[i] == '.') {
-            if (i == 0 || !std::isdigit(selector[i - 1])) {
-                ++class_count;
-            }
-        } else if (selector[i] == ':') {
-            ++class_count;  // Pseudo-classes count as classes
-        } else if (selector[i] == '[') {
-            ++class_count;  // Attribute selectors count as classes
+namespace {
+
+std::vector<std::string> splitSelectorListTopLevel(const std::string& selector) {
+    std::vector<std::string> result;
+    std::string current;
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    char quote = '\0';
+
+    auto pushTrimmed = [&](std::string& s) {
+        size_t first = s.find_first_not_of(" \t\n\r");
+        if (first != std::string::npos) {
+            size_t last = s.find_last_not_of(" \t\n\r");
+            result.push_back(s.substr(first, last - first + 1));
         }
-    }
-    
-    // Count element selectors
-    bool in_element = false;
-    for (size_t i = 0; i < selector.length(); ++i) {
+        s.clear();
+    };
+
+    for (size_t i = 0; i < selector.size(); ++i) {
         char c = selector[i];
-        if (std::isalpha(c) && !in_element) {
-            if (i == 0 || selector[i - 1] == ' ' || selector[i - 1] == '>' || 
-                selector[i - 1] == '+' || selector[i - 1] == '~') {
-                ++element_count;
-                in_element = true;
+        if (quote != '\0') {
+            current += c;
+            if (c == '\\' && i + 1 < selector.size()) {
+                current += selector[++i];
+                continue;
             }
-        } else if (!std::isalnum(c) && c != '-') {
-            in_element = false;
+            if (c == quote) quote = '\0';
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            current += c;
+        } else if (c == '(') {
+            ++paren_depth;
+            current += c;
+        } else if (c == ')') {
+            if (paren_depth > 0) --paren_depth;
+            current += c;
+        } else if (c == '[') {
+            ++bracket_depth;
+            current += c;
+        } else if (c == ']') {
+            if (bracket_depth > 0) --bracket_depth;
+            current += c;
+        } else if (c == ',' && paren_depth == 0 && bracket_depth == 0) {
+            pushTrimmed(current);
+        } else {
+            current += c;
         }
     }
-    
-    return (id_count * 10000) + (class_count * 100) + element_count;
+    pushTrimmed(current);
+    return result;
+}
+
+bool isSelectorIdentChar(unsigned char c) {
+    return std::isalnum(c) || c == '-' || c == '_';
+}
+
+struct SpecificityTuple {
+    int a = 0; // IDs
+    int b = 0; // classes, attributes, pseudo-classes
+    int c = 0; // elements, pseudo-elements
+
+    int score() const { return (a * 10000) + (b * 100) + c; }
+};
+
+SpecificityTuple computeSpecificityTuple(const std::string& selector);
+
+SpecificityTuple maxSpecificityOfList(const std::string& list_str) {
+    SpecificityTuple best;
+    auto items = splitSelectorListTopLevel(list_str);
+    for (const auto& item : items) {
+        SpecificityTuple t = computeSpecificityTuple(item);
+        if (t.score() > best.score()) {
+            best = t;
+        }
+    }
+    return best;
+}
+
+SpecificityTuple computeSpecificityTuple(const std::string& selector) {
+    SpecificityTuple spec;
+    const size_t n = selector.size();
+    size_t i = 0;
+
+    while (i < n) {
+        unsigned char uc = static_cast<unsigned char>(selector[i]);
+        char ch = selector[i];
+
+        // Whitespace, combinators, universal selector
+        if (std::isspace(uc) || ch == '>' || ch == '+' || ch == '~' || ch == '*' || ch == '|') {
+            ++i;
+            continue;
+        }
+
+        // ID selector: #ident -> (1, 0, 0)
+        if (ch == '#') {
+            ++i;
+            if (i < n && (isSelectorIdentChar(static_cast<unsigned char>(selector[i])) || selector[i] == '\\')) {
+                ++spec.a;
+                while (i < n) {
+                    if (selector[i] == '\\' && i + 1 < n) {
+                        i += 2;
+                    } else if (isSelectorIdentChar(static_cast<unsigned char>(selector[i]))) {
+                        ++i;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Class selector: .ident -> (0, 1, 0)
+        if (ch == '.') {
+            ++i;
+            if (i < n && (isSelectorIdentChar(static_cast<unsigned char>(selector[i])) || selector[i] == '\\')) {
+                ++spec.b;
+                while (i < n) {
+                    if (selector[i] == '\\' && i + 1 < n) {
+                        i += 2;
+                    } else if (isSelectorIdentChar(static_cast<unsigned char>(selector[i]))) {
+                        ++i;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Attribute selector: [...] -> (0, 1, 0); ignore all tokens inside brackets (respecting quotes)
+        if (ch == '[') {
+            ++spec.b;
+            ++i;
+            char quote = '\0';
+            while (i < n) {
+                char c2 = selector[i];
+                if (quote != '\0') {
+                    if (c2 == '\\' && i + 1 < n) {
+                        i += 2;
+                        continue;
+                    }
+                    if (c2 == quote) quote = '\0';
+                    ++i;
+                } else {
+                    if (c2 == '\'' || c2 == '"') {
+                        quote = c2;
+                        ++i;
+                    } else if (c2 == ']') {
+                        ++i;
+                        break;
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Pseudo-element (::name) or pseudo-class (:name / :name(...))
+        if (ch == ':') {
+            bool is_double_colon = (i + 1 < n && selector[i + 1] == ':');
+            i += is_double_colon ? 2 : 1;
+
+            size_t name_start = i;
+            while (i < n && isSelectorIdentChar(static_cast<unsigned char>(selector[i]))) {
+                ++i;
+            }
+            std::string name = selector.substr(name_start, i - name_start);
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+
+            // Optional functional argument (...)
+            bool has_parens = false;
+            std::string arg;
+            if (i < n && selector[i] == '(') {
+                has_parens = true;
+                size_t arg_start = i + 1;
+                int depth = 1;
+                char quote = '\0';
+                ++i;
+                while (i < n && depth > 0) {
+                    char c2 = selector[i];
+                    if (quote != '\0') {
+                        if (c2 == '\\' && i + 1 < n) {
+                            i += 2;
+                            continue;
+                        }
+                        if (c2 == quote) quote = '\0';
+                    } else {
+                        if (c2 == '\'' || c2 == '"') quote = c2;
+                        else if (c2 == '(') ++depth;
+                        else if (c2 == ')') --depth;
+                    }
+                    ++i;
+                }
+                size_t arg_end = (depth == 0 && i > arg_start) ? (i - 1) : i;
+                arg = selector.substr(arg_start, arg_end - arg_start);
+            }
+
+            // Pseudo-elements (::* or legacy single-colon before/after/first-line/first-letter) -> (0, 0, 1)
+            if (is_double_colon || name == "before" || name == "after" ||
+                name == "first-line" || name == "first-letter") {
+                ++spec.c;
+            } else if (name == "where") {
+                // :where(...) always has zero specificity
+            } else if (name == "not" || name == "is" || name == "matches" || name == "has") {
+                // Functional pseudo-classes adopt the highest specificity of their argument list
+                // without adding +100 for the pseudo-class itself.
+                if (has_parens) {
+                    SpecificityTuple inner = maxSpecificityOfList(arg);
+                    spec.a += inner.a;
+                    spec.b += inner.b;
+                    spec.c += inner.c;
+                }
+            } else if ((name == "nth-child" || name == "nth-last-child") && has_parens) {
+                ++spec.b;
+                // Optional "of <selector-list>" clause contributes max specificity
+                std::string lower_arg = arg;
+                std::transform(lower_arg.begin(), lower_arg.end(), lower_arg.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                size_t of_pos = lower_arg.find(" of ");
+                if (of_pos != std::string::npos) {
+                    SpecificityTuple inner = maxSpecificityOfList(arg.substr(of_pos + 4));
+                    spec.a += inner.a;
+                    spec.b += inner.b;
+                    spec.c += inner.c;
+                }
+            } else if (!name.empty()) {
+                // Standard pseudo-class -> (0, 1, 0)
+                ++spec.b;
+            }
+            continue;
+        }
+
+        // Element type selector -> (0, 0, 1)
+        if (std::isalpha(uc) || ch == '_') {
+            ++spec.c;
+            while (i < n && isSelectorIdentChar(static_cast<unsigned char>(selector[i]))) {
+                ++i;
+            }
+            continue;
+        }
+
+        ++i;
+    }
+
+    return spec;
+}
+
+} // anonymous namespace
+
+int CSSParser::calculateSpecificity(const std::string& selector) {
+    return computeSpecificityTuple(selector).score();
 }
 
 std::vector<CSSRule> CSSParser::parse(const std::string& css) {
@@ -155,8 +391,12 @@ std::vector<CSSRule> CSSParser::parse(const std::string& css) {
         // Skip other @-rules (handled separately)
         if (css_clean[pos] == '@') {
             size_t brace = css_clean.find('{', pos);
-            if (brace != std::string::npos) {
-                // Find matching closing brace
+            size_t semicolon = css_clean.find(';', pos);
+            if (semicolon != std::string::npos && (brace == std::string::npos || semicolon < brace)) {
+                // Statement @-rule like @charset / @import
+                pos = semicolon + 1;
+            } else if (brace != std::string::npos) {
+                // Block @-rule like @media / @keyframes / @font-face
                 int depth = 1;
                 size_t end = brace + 1;
                 while (end < css_clean.length() && depth > 0) {
@@ -175,8 +415,21 @@ std::vector<CSSRule> CSSParser::parse(const std::string& css) {
         size_t brace_open = css_clean.find('{', pos);
         if (brace_open == std::string::npos) break;
         
-        // Find closing brace
-        size_t brace_close = css_clean.find('}', brace_open);
+        // Find closing brace (respecting quotes)
+        size_t brace_close = std::string::npos;
+        {
+            char quote = '\0';
+            for (size_t i = brace_open + 1; i < css_clean.length(); ++i) {
+                char c = css_clean[i];
+                if (quote != '\0') {
+                    if (c == '\\' && i + 1 < css_clean.length()) { ++i; continue; }
+                    if (c == quote) quote = '\0';
+                } else {
+                    if (c == '\'' || c == '"') quote = c;
+                    else if (c == '}') { brace_close = i; break; }
+                }
+            }
+        }
         if (brace_close == std::string::npos) break;
         
         std::string selector = css_clean.substr(pos, brace_open - pos);
@@ -184,27 +437,8 @@ std::vector<CSSRule> CSSParser::parse(const std::string& css) {
         
         selector = trimWhitespace(selector);
         
-        // Handle multiple selectors separated by comma
-        std::vector<std::string> selectors;
-        size_t comma_pos = 0;
-        size_t comma_next = selector.find(',', comma_pos);
-        
-        while (true) {
-            std::string single_selector;
-            if (comma_next == std::string::npos) {
-                single_selector = trimWhitespace(selector.substr(comma_pos));
-            } else {
-                single_selector = trimWhitespace(selector.substr(comma_pos, comma_next - comma_pos));
-            }
-            
-            if (!single_selector.empty()) {
-                selectors.push_back(single_selector);
-            }
-            
-            if (comma_next == std::string::npos) break;
-            comma_pos = comma_next + 1;
-            comma_next = selector.find(',', comma_pos);
-        }
+        // Handle multiple selectors separated by top-level commas (respecting (...), [...], quotes)
+        std::vector<std::string> selectors = splitSelectorListTopLevel(selector);
         
         // Parse declarations
         auto decls = splitDeclarations(declarations);
@@ -216,33 +450,41 @@ std::vector<CSSRule> CSSParser::parse(const std::string& css) {
         style.border_color = "";
         style.border_width = -1.0f;
 
-
-
         for (const auto& decl : decls) {
             size_t colon = decl.find(':');
             if (colon != std::string::npos) {
                 std::string prop = trimWhitespace(decl.substr(0, colon));
                 std::string value = trimWhitespace(decl.substr(colon + 1));
 
-                // Check for !important
+                // Check for !important (case-insensitive)
                 bool is_important = false;
-                size_t important_pos = value.find("!important");
-                if (important_pos != std::string::npos) {
-                    is_important = true;
-                    value = value.substr(0, important_pos);
-                    value = trimWhitespace(value);
+                {
+                    std::string lower_val = value;
+                    std::transform(lower_val.begin(), lower_val.end(), lower_val.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    size_t important_pos = lower_val.find("!important");
+                    if (important_pos != std::string::npos) {
+                        is_important = true;
+                        value = trimWhitespace(value.substr(0, important_pos));
+                    }
                 }
 
-                // Normalize property key to lowercase so `isExplicitlySet()` checks are consistent.
+                // Preserve case for CSS custom properties (--*); lowercase standard property names.
+                const bool is_custom_prop = (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-');
                 std::string prop_key = prop;
-                std::transform(prop_key.begin(), prop_key.end(), prop_key.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
+                if (!is_custom_prop) {
+                    std::transform(prop_key.begin(), prop_key.end(), prop_key.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                }
 
-                applyProperty(prop_key, value, style);
-
-                // Mark as explicitly set so the cascade (and generated content/counters) works.
-                style.markExplicitlySet(prop_key);
+                if (!is_custom_prop && value.find("var(") != std::string::npos) {
+                    // Defer var() expansion until element cascade when custom properties are inherited.
+                    style.var_declarations.push_back({prop_key, value, is_important});
+                } else {
+                    applyProperty(prop_key, value, style);
+                    style.markExplicitlySet(prop_key);
+                }
 
                 if (is_important) {
                     style.markImportant(prop_key);
@@ -264,41 +506,72 @@ std::vector<CSSRule> CSSParser::parse(const std::string& css) {
 }
 
 void CSSParser::parseInlineStyle(const std::string& style_str, ComputedStyle& style) {
-    size_t pos = 0;
-    while (pos < style_str.length()) {
-        size_t semicolon = style_str.find(';', pos);
-        if (semicolon == std::string::npos) semicolon = style_str.length();
+    CSSParser tmp;
+    auto decls = tmp.splitDeclarations(style_str);
 
-        std::string declaration = style_str.substr(pos, semicolon - pos);
-        pos = semicolon + 1;
+    // First pass: collect custom properties (--*) so var() references in the same inline style resolve immediately.
+    struct ParsedDecl {
+        std::string prop;
+        std::string val;
+        bool is_important = false;
+        bool is_custom = false;
+    };
+    std::vector<ParsedDecl> parsed;
+    parsed.reserve(decls.size());
 
+    for (const auto& declaration : decls) {
         size_t colon = declaration.find(':');
         if (colon == std::string::npos) continue;
 
-        std::string property = declaration.substr(0, colon);
-        std::string value = declaration.substr(colon + 1);
+        std::string property = tmp.trimWhitespace(declaration.substr(0, colon));
+        std::string value = tmp.trimWhitespace(declaration.substr(colon + 1));
+        if (property.empty()) continue;
 
-        // Trim whitespace
-        property.erase(0, property.find_first_not_of(" \t"));
-        property.erase(property.find_last_not_of(" \t") + 1);
-        value.erase(0, value.find_first_not_of(" \t"));
-        value.erase(value.find_last_not_of(" \t") + 1);
-
-        // Check for !important
+        // Check for !important (case-insensitive)
         bool is_important = false;
-        size_t important_pos = value.find("!important");
-        if (important_pos != std::string::npos) {
-            is_important = true;
-            value = value.substr(0, important_pos);
-            // Trim trailing whitespace after removing !important
-            value.erase(value.find_last_not_of(" \t") + 1);
+        {
+            std::string lower_val = value;
+            std::transform(lower_val.begin(), lower_val.end(), lower_val.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            size_t important_pos = lower_val.find("!important");
+            if (important_pos != std::string::npos) {
+                is_important = true;
+                value = tmp.trimWhitespace(value.substr(0, important_pos));
+            }
         }
 
-        applyProperty(property, value, style);
-        // Mark as explicitly set for inheritance tracking
-        style.markExplicitlySet(property);
-        if (is_important) {
-            style.markImportant(property);
+        const bool is_custom = (property.size() >= 2 && property[0] == '-' && property[1] == '-');
+        if (!is_custom) {
+            std::transform(property.begin(), property.end(), property.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+        }
+
+        if (is_custom) {
+            std::string resolved = style.css_variables
+                ? style.css_variables->resolveVarReferences(value)
+                : CSSVariables().resolveVarReferences(value);
+            style.getVariables().set(property, resolved);
+            style.markExplicitlySet(property);
+            if (is_important) style.markImportant(property);
+        }
+        parsed.push_back({std::move(property), std::move(value), is_important, is_custom});
+    }
+
+    // Second pass: apply regular properties (resolving any var() against style.css_variables).
+    for (const auto& d : parsed) {
+        if (d.is_custom) continue;
+        std::string val = d.val;
+        if (val.find("var(") != std::string::npos) {
+            val = style.css_variables
+                ? style.css_variables->resolveVarReferences(val)
+                : CSSVariables().resolveVarReferences(val);
+            if (val.empty()) continue;
+        }
+        applyProperty(d.prop, val, style);
+        style.markExplicitlySet(d.prop);
+        if (d.is_important) {
+            style.markImportant(d.prop);
         }
     }
 }

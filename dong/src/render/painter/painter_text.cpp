@@ -47,7 +47,8 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
                               const dom::ComputedStyle* after_style,
                               float bl, float bt, float br, float bb,
                               TextShaper& shaper,
-                              DisplayListBuilder& builder);
+                              DisplayListBuilder& builder,
+                              Painter::PaintFrameContext* frame_ctx);
 
 
 // ========== 内容分析 ==========
@@ -152,7 +153,8 @@ MixedPathState initMixedPath(const dom::DOMNodePtr& node,
                              const layout::LayoutNode* layout,
                              const dom::ComputedStyle& style,
                              float bl, float bt, float br, float bb,
-                             TextShaper& shaper) {
+                             TextShaper& shaper,
+                             Painter::PaintFrameContext* frame_ctx) {
     MixedPathState s;
     float origin_x = 0.0f, origin_y = 0.0f;
     getPaintOrigin(layout, origin_x, origin_y);
@@ -162,12 +164,11 @@ MixedPathState initMixedPath(const dom::DOMNodePtr& node,
     s.pad_left = style.padding_left.isPixel() ? style.padding_left.value : 0.0f;
     float pad_right = style.padding_right.isPixel() ? style.padding_right.value : 0.0f;
     // For list-style-position: inside, shift text start past the marker.
-    if (node && node->getTagName() == "li") {
-        const std::string& imw_str = node->getAttribute("__inside_marker_width__");
-        if (!imw_str.empty()) {
-            float imw = std::stof(imw_str);
-            s.pad_left += imw;
-            node->setAttribute("__inside_marker_width__", "");
+    if (node && frame_ctx && node->getTagName() == "li") {
+        auto it = frame_ctx->inside_marker_width.find(node.get());
+        if (it != frame_ctx->inside_marker_width.end()) {
+            s.pad_left += it->second;
+            frame_ctx->inside_marker_width.erase(it);
         }
     }
     s.inner_width = std::max(0.0f, width - s.pad_left - pad_right);
@@ -405,7 +406,7 @@ void renderInlineSubtree(const dom::DOMNodePtr& node,
                 std::string before_text = state.painter->evaluateContentText(ps, node);
                 if (!before_text.empty()) {
                     emitInlineTextRun(before_text, merged, container_style, state, shaper, builder, pseudo_before);
-                    node->setAttribute("__dong_pseudo_before_inflow__", "1");
+                    state.painter->paintFrameContext().pseudo_before_inflow.insert(node.get());
                 }
             }
         }
@@ -423,7 +424,7 @@ void renderInlineSubtree(const dom::DOMNodePtr& node,
                 std::string after_text = state.painter->evaluateContentText(ps, node);
                 if (!after_text.empty()) {
                     emitInlineTextRun(after_text, merged, container_style, state, shaper, builder, pseudo_after);
-                    node->setAttribute("__dong_pseudo_after_inflow__", "1");
+                    state.painter->paintFrameContext().pseudo_after_inflow.insert(node.get());
                 }
             }
         }
@@ -446,7 +447,9 @@ void renderInlineSubtree(const dom::DOMNodePtr& node,
     }
 
     state.cumulative_x += pad_r;
-    node->setAttribute("__inline_rendered__", "1");
+    if (state.painter) {
+        state.painter->paintFrameContext().inline_rendered.insert(node.get());
+    }
 }
 
 void drawInlineChild(const dom::DOMNodePtr& child,
@@ -580,7 +583,8 @@ void renderMixedPath(const dom::DOMNodePtr& node,
                      layout::Engine* engine,
                      DisplayListBuilder& builder,
                      Painter* painter = nullptr) {
-    MixedPathState state = initMixedPath(node, layout, style, bl, bt, br, bb, shaper);
+    MixedPathState state = initMixedPath(node, layout, style, bl, bt, br, bb, shaper,
+                                         painter ? &painter->paintFrameContext() : nullptr);
     state.painter = painter;
 
     for (const auto& child : node->getChildren()) {
@@ -775,7 +779,8 @@ void renderFullText(const dom::DOMNodePtr& node,
                     const std::string& raw_text,
                     float bl, float bt, float br, float bb,
                     TextShaper& shaper,
-                    DisplayListBuilder& builder);
+                    DisplayListBuilder& builder,
+                    Painter::PaintFrameContext* frame_ctx);
 
 } // anonymous namespace
 
@@ -876,15 +881,15 @@ void Painter::paintTextAndInput(const dom::DOMNodePtr& node,
                                                          before_raw, before_style,
                                                          after_raw, after_style,
                                                          bl, bt, br, bb,
-                                                         text_shaper_, builder);
+                                                         text_shaper_, builder, &frame_ctx_);
                 if (ok) {
-                    if (before_style) node->setAttribute("__dong_pseudo_before_inflow__", "1");
-                    if (after_style) node->setAttribute("__dong_pseudo_after_inflow__", "1");
+                    if (before_style) frame_ctx_.pseudo_before_inflow.insert(node.get());
+                    if (after_style) frame_ctx_.pseudo_after_inflow.insert(node.get());
                     return;
                 }
             }
 
-            renderFullText(node, layout_node, style, raw_text, bl, bt, br, bb, text_shaper_, builder);
+            renderFullText(node, layout_node, style, raw_text, bl, bt, br, bb, text_shaper_, builder, &frame_ctx_);
         } else if (path == TextRenderPath::None) {
             // Block-only children: if a ::before inline affix exists, render it as a standalone
             // header line at the top of this element's content box.
@@ -900,9 +905,9 @@ void Painter::paintTextAndInput(const dom::DOMNodePtr& node,
                                                                   before_raw, &ps,
                                                                   "", nullptr,
                                                                   bl, bt, br, bb,
-                                                                  text_shaper_, builder);
+                                                                  text_shaper_, builder, &frame_ctx_);
                         if (ok) {
-                            node->setAttribute("__dong_pseudo_before_inflow__", "1");
+                            frame_ctx_.pseudo_before_inflow.insert(node.get());
                         }
                     }
                 }
@@ -1494,7 +1499,8 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
                               const dom::ComputedStyle* after_style,
                               float bl, float bt, float br, float bb,
                               TextShaper& shaper,
-                              DisplayListBuilder& builder) {
+                              DisplayListBuilder& builder,
+                              Painter::PaintFrameContext* frame_ctx) {
     if (!node || !layout) return false;
 
     const std::string main_text = prepareTextForRender(raw_text, style);
@@ -1527,12 +1533,11 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
 
     // For list-style-position: inside, the marker was already drawn at pad_l offset.
     // Shift the text start to the right of the marker.
-    if (node && node->getTagName() == "li") {
-        const std::string& imw_str = node->getAttribute("__inside_marker_width__");
-        if (!imw_str.empty()) {
-            float imw = std::stof(imw_str);
-            pad_l += imw;
-            node->setAttribute("__inside_marker_width__", "");
+    if (node && frame_ctx && node->getTagName() == "li") {
+        auto it = frame_ctx->inside_marker_width.find(node.get());
+        if (it != frame_ctx->inside_marker_width.end()) {
+            pad_l += it->second;
+            frame_ctx->inside_marker_width.erase(it);
         }
     }
 
@@ -1624,13 +1629,13 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
 }
 
 void renderFullText(const dom::DOMNodePtr& node,
-
                     const layout::LayoutNode* layout,
                     const dom::ComputedStyle& style,
                     const std::string& raw_text,
                     float bl, float bt, float br, float bb,
                     TextShaper& shaper,
-                    DisplayListBuilder& builder) {
+                    DisplayListBuilder& builder,
+                    Painter::PaintFrameContext* frame_ctx) {
     // Apply white-space and text-transform
     std::string text = raw_text;
     auto white_space = style.white_space;
@@ -1666,13 +1671,11 @@ void renderFullText(const dom::DOMNodePtr& node,
 
     // For list-style-position: inside, the marker was already drawn at pad_l offset.
     // Shift the text start to the right of the marker.
-    if (node && node->getTagName() == "li") {
-        const std::string& imw_str = node->getAttribute("__inside_marker_width__");
-        if (!imw_str.empty()) {
-            float imw = std::stof(imw_str);
-            pad_l += imw;
-            // clear after use so it doesn't persist across frames
-            node->setAttribute("__inside_marker_width__", "");
+    if (node && frame_ctx && node->getTagName() == "li") {
+        auto it = frame_ctx->inside_marker_width.find(node.get());
+        if (it != frame_ctx->inside_marker_width.end()) {
+            pad_l += it->second;
+            frame_ctx->inside_marker_width.erase(it);
         }
     }
 

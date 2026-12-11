@@ -738,95 +738,81 @@ bool GlyphAtlas::generateMSDF(uint32_t glyph_id, const std::string& font_path,
         DONG_LOG_ERROR("GlyphAtlas::generateMSDF: failed to get design units face for '%s'", font_path.c_str());
         return false;
     }
-    
 
-
-    out_metrics.units_per_em = face->units_per_EM;
-    if (out_metrics.units_per_em == 0) {
-        DONG_LOG_ERROR("GlyphAtlas::generateMSDF: invalid units_per_em for '%s'", font_path.c_str());
-        return false;
-    }
-
-    // 加载字形：FT_LOAD_NO_SCALE 获取原始 design units 轮廓
-    // 添加 FT_LOAD_TARGET_LIGHT 启用轻量级 hinting，改善小字体清晰度
-    FT_Int32 load_flags = FT_LOAD_NO_SCALE | FT_LOAD_TARGET_LIGHT;
-    if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
-        DONG_LOG_WARN("GlyphAtlas::generateMSDF: failed to load glyph index %u", glyph_id);
-        return false;
-    }
-
-    // 获取度量信息（design units）
-    // FreeType 的 advance/metrics 是 26.6 fixed point，即使 FT_LOAD_NO_SCALE 也一样。
-    constexpr float kFtFixedToUnits = 1.0f / 64.0f;
-    out_metrics.advance_x_units = static_cast<float>(face->glyph->advance.x) * kFtFixedToUnits;
-    out_metrics.bearing_x_units = static_cast<float>(face->glyph->metrics.horiBearingX) * kFtFixedToUnits;
-    out_metrics.bearing_y_units = static_cast<float>(face->glyph->metrics.horiBearingY) * kFtFixedToUnits;
-    out_metrics.width_units = static_cast<float>(face->glyph->metrics.width) * kFtFixedToUnits;
-    out_metrics.height_units = static_cast<float>(face->glyph->metrics.height) * kFtFixedToUnits;
-
-
-    DONG_LOG_DEBUG("[MSDF] glyph=%u font='%s' units_per_em=%u metrics: adv=%.1f bx=%.1f by=%.1f w=%.1f h=%.1f",
-            glyph_id,
-            font_path.c_str(),
-            out_metrics.units_per_em,
-            out_metrics.advance_x_units,
-            out_metrics.bearing_x_units,
-            out_metrics.bearing_y_units,
-            out_metrics.width_units,
-            out_metrics.height_units);
-
-    // 计算逻辑 bbox（基线坐标系）
-    // 这是用于排版和渲染的统一坐标系：
-    // - baseline 在 y=0
-    // - logical_top = bearing_y（字形顶部到基线的距离，正值）
-    // - logical_bottom = bearing_y - height（字形底部到基线的距离，descender 为负值）
-    // - logical_left = bearing_x（字形左边缘相对于 pen position）
-    // - logical_right = bearing_x + width
-    //
-    // 注意：FreeType 的 metrics.horiBearingY 是字形顶部到基线的距离（正值）
-    // metrics.height 是字形的总高度
-    // 所以 logical_bottom = horiBearingY - height
-    // 对于有 descender 的字符（如 y, p, q），logical_bottom 会是负值
-    out_metrics.logical_left = out_metrics.bearing_x_units;
-    out_metrics.logical_right = out_metrics.bearing_x_units + out_metrics.width_units;
-    out_metrics.logical_top = out_metrics.bearing_y_units;
-    out_metrics.logical_bottom = out_metrics.bearing_y_units - out_metrics.height_units;
-
-    DONG_LOG_DEBUG("[MSDF] glyph=%u logical: l=%.1f b=%.1f r=%.1f t=%.1f",
-            glyph_id,
-            out_metrics.logical_left,
-            out_metrics.logical_bottom,
-            out_metrics.logical_right,
-            out_metrics.logical_top);
-
-    // 如果是空字形（如空格），直接返回
-    if (face->glyph->outline.n_points == 0) {
-        out_width = 0;
-        out_height = 0;
-        // 空字形没有边界，初始化为 0
-        out_metrics.bounds_left = 0.0f;
-        out_metrics.bounds_bottom = 0.0f;
-        out_metrics.bounds_right = 0.0f;
-        out_metrics.bounds_top = 0.0f;
-        return true;
-    }
-
-    // 将 FreeType outline 转换为 msdfgen::Shape
-    // 注意：在 FT_LOAD_NO_SCALE 模式下，outline 点坐标已经是 font units（不是 26.6 fixed point），不需要再做 1/64 缩放。
     msdfgen::Shape shape;
-    FT_Error error = msdfgen::readFreetypeOutline(shape, &face->glyph->outline, 1.0);
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
 
+        out_metrics.units_per_em = face->units_per_EM;
+        if (out_metrics.units_per_em == 0) {
+            DONG_LOG_ERROR("GlyphAtlas::generateMSDF: invalid units_per_em for '%s'", font_path.c_str());
+            return false;
+        }
 
+        // 加载字形：FT_LOAD_NO_SCALE 获取原始 design units 轮廓
+        // 添加 FT_LOAD_TARGET_LIGHT 启用轻量级 hinting，改善小字体清晰度
+        FT_Int32 load_flags = FT_LOAD_NO_SCALE | FT_LOAD_TARGET_LIGHT;
+        if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
+            DONG_LOG_WARN("GlyphAtlas::generateMSDF: failed to load glyph index %u", glyph_id);
+            return false;
+        }
 
-    if (error != 0) {
-        DONG_LOG_ERROR("GlyphAtlas::generateMSDF: failed to convert outline: %d", error);
-        out_width = 0;
-        out_height = 0;
-        out_metrics.bounds_left = 0.0f;
-        out_metrics.bounds_bottom = 0.0f;
-        out_metrics.bounds_right = 0.0f;
-        out_metrics.bounds_top = 0.0f;
-        return false;
+        // 获取度量信息（design units）
+        // FreeType 的 advance/metrics 是 26.6 fixed point，即使 FT_LOAD_NO_SCALE 也一样。
+        constexpr float kFtFixedToUnits = 1.0f / 64.0f;
+        out_metrics.advance_x_units = static_cast<float>(face->glyph->advance.x) * kFtFixedToUnits;
+        out_metrics.bearing_x_units = static_cast<float>(face->glyph->metrics.horiBearingX) * kFtFixedToUnits;
+        out_metrics.bearing_y_units = static_cast<float>(face->glyph->metrics.horiBearingY) * kFtFixedToUnits;
+        out_metrics.width_units = static_cast<float>(face->glyph->metrics.width) * kFtFixedToUnits;
+        out_metrics.height_units = static_cast<float>(face->glyph->metrics.height) * kFtFixedToUnits;
+
+        DONG_LOG_DEBUG("[MSDF] glyph=%u font='%s' units_per_em=%u metrics: adv=%.1f bx=%.1f by=%.1f w=%.1f h=%.1f",
+                glyph_id,
+                font_path.c_str(),
+                out_metrics.units_per_em,
+                out_metrics.advance_x_units,
+                out_metrics.bearing_x_units,
+                out_metrics.bearing_y_units,
+                out_metrics.width_units,
+                out_metrics.height_units);
+
+        // 计算逻辑 bbox（基线坐标系）
+        out_metrics.logical_left = out_metrics.bearing_x_units;
+        out_metrics.logical_right = out_metrics.bearing_x_units + out_metrics.width_units;
+        out_metrics.logical_top = out_metrics.bearing_y_units;
+        out_metrics.logical_bottom = out_metrics.bearing_y_units - out_metrics.height_units;
+
+        DONG_LOG_DEBUG("[MSDF] glyph=%u logical: l=%.1f b=%.1f r=%.1f t=%.1f",
+                glyph_id,
+                out_metrics.logical_left,
+                out_metrics.logical_bottom,
+                out_metrics.logical_right,
+                out_metrics.logical_top);
+
+        // 如果是空字形（如空格），直接返回
+        if (face->glyph->outline.n_points == 0) {
+            out_width = 0;
+            out_height = 0;
+            out_metrics.bounds_left = 0.0f;
+            out_metrics.bounds_bottom = 0.0f;
+            out_metrics.bounds_right = 0.0f;
+            out_metrics.bounds_top = 0.0f;
+            return true;
+        }
+
+        // 将 FreeType outline 转换为 msdfgen::Shape
+        // 注意：在 FT_LOAD_NO_SCALE 模式下，outline 点坐标已经是 font units（不是 26.6 fixed point），不需要再做 1/64 缩放。
+        FT_Error error = msdfgen::readFreetypeOutline(shape, &face->glyph->outline, 1.0);
+        if (error != 0) {
+            DONG_LOG_ERROR("GlyphAtlas::generateMSDF: failed to convert outline: %d", error);
+            out_width = 0;
+            out_height = 0;
+            out_metrics.bounds_left = 0.0f;
+            out_metrics.bounds_bottom = 0.0f;
+            out_metrics.bounds_right = 0.0f;
+            out_metrics.bounds_top = 0.0f;
+            return false;
+        }
     }
 
     if (shape.contours.empty()) {
@@ -1079,74 +1065,103 @@ const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string
         return nullptr;
     }
 
-    // Get face for color rendering
-    FT_Face face = getOrCreateDesignUnitsFace(font_path);
+    if (render_size == 0) {
+        render_size = 64;
+    }
+
+    // Use a dedicated pixel-sized FT_Face so we never mutate the shared HarfBuzz
+    // design-units FT_Face via FT_Set_Pixel_Sizes.
+    FT_Face face = getOrCreateFontFace(font_path, render_size);
     if (!face) {
         non_color_fonts_.insert(font_path);
         return nullptr;
     }
 
-    // Check if font has color capability
-    if (!FT_HAS_COLOR(face)) {
-        non_color_fonts_.insert(font_path);
-        return nullptr;
+    uint32_t bmp_w = 0;
+    uint32_t bmp_h = 0;
+    std::vector<uint8_t> rgba_bitmap;
+    uint32_t units_per_em = 0;
+    float effective_px_size = static_cast<float>(render_size);
+    float slot_advance_px = 0.0f;
+    float slot_bitmap_left = 0.0f;
+    float slot_bitmap_top = 0.0f;
+    bool is_empty_glyph = false;
+
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+
+        // Check if font has color capability
+        if (!FT_HAS_COLOR(face)) {
+            non_color_fonts_.insert(font_path);
+            return nullptr;
+        }
+
+        // Load with FT_LOAD_COLOR to get pre-blended BGRA bitmap
+        FT_Int32 load_flags = FT_LOAD_COLOR | FT_LOAD_RENDER;
+        if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
+            DONG_LOG_DEBUG("GlyphAtlas::addColorGlyph: FT_Load_Glyph failed for glyph %u", glyph_id);
+            return nullptr;
+        }
+
+        if (face->size && face->size->metrics.y_ppem > 0) {
+            effective_px_size = static_cast<float>(face->size->metrics.y_ppem);
+        }
+        units_per_em = face->units_per_EM > 0 ? face->units_per_EM : static_cast<uint32_t>(effective_px_size);
+
+        FT_GlyphSlot slot = face->glyph;
+        if (!slot) {
+            return nullptr;
+        }
+        slot_advance_px = static_cast<float>(slot->advance.x) / 64.0f;
+        slot_bitmap_left = static_cast<float>(slot->bitmap_left);
+        slot_bitmap_top = static_cast<float>(slot->bitmap_top);
+
+        if (slot->bitmap.width == 0 || slot->bitmap.rows == 0) {
+            is_empty_glyph = true;
+        } else {
+            bmp_w = slot->bitmap.width;
+            bmp_h = slot->bitmap.rows;
+            rgba_bitmap.resize(bmp_w * bmp_h * 4);
+
+            if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
+                for (uint32_t y = 0; y < bmp_h; y++) {
+                    const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
+                    uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
+                    for (uint32_t x = 0; x < bmp_w; x++) {
+                        dst_row[x * 4 + 0] = src_row[x * 4 + 2]; // R
+                        dst_row[x * 4 + 1] = src_row[x * 4 + 1]; // G
+                        dst_row[x * 4 + 2] = src_row[x * 4 + 0]; // B
+                        dst_row[x * 4 + 3] = src_row[x * 4 + 3]; // A
+                    }
+                }
+            } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                for (uint32_t y = 0; y < bmp_h; y++) {
+                    const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
+                    uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
+                    for (uint32_t x = 0; x < bmp_w; x++) {
+                        dst_row[x * 4 + 0] = 255;
+                        dst_row[x * 4 + 1] = 255;
+                        dst_row[x * 4 + 2] = 255;
+                        dst_row[x * 4 + 3] = src_row[x];
+                    }
+                }
+            } else {
+                DONG_LOG_WARN("GlyphAtlas::addColorGlyph: unsupported pixel mode %d", slot->bitmap.pixel_mode);
+                return nullptr;
+            }
+        }
     }
 
-    // Set pixel size for rasterization
-    FT_Set_Pixel_Sizes(face, render_size, render_size);
+    const float px_to_units = static_cast<float>(units_per_em) / effective_px_size;
 
-    // Load with FT_LOAD_COLOR to get pre-blended BGRA bitmap
-    FT_Int32 load_flags = FT_LOAD_COLOR | FT_LOAD_RENDER;
-    if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
-        DONG_LOG_DEBUG("GlyphAtlas::addColorGlyph: FT_Load_Glyph failed for glyph %u", glyph_id);
-        return nullptr;
-    }
-
-    FT_GlyphSlot slot = face->glyph;
-    if (!slot || slot->bitmap.width == 0 || slot->bitmap.rows == 0) {
-        // Empty glyph - cache with zero size
+    if (is_empty_glyph) {
         AtlasEntry entry{};
         entry.is_color_bitmap = true;
-        entry.metrics.advance_x_units = static_cast<float>(slot->advance.x) / 64.0f / static_cast<float>(render_size) * static_cast<float>(face->units_per_EM);
-        entry.metrics.units_per_em = face->units_per_EM;
+        entry.metrics.advance_x_units = slot_advance_px * px_to_units;
+        entry.metrics.units_per_em = units_per_em;
         entry.atlas_page = 0;
         cache_[key] = entry;
         return &cache_[key];
-    }
-
-    const uint32_t bmp_w = slot->bitmap.width;
-    const uint32_t bmp_h = slot->bitmap.rows;
-
-    // Convert to RGBA (FreeType gives BGRA for FT_PIXEL_MODE_BGRA)
-    std::vector<uint8_t> rgba_bitmap(bmp_w * bmp_h * 4);
-
-    if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
-        // BGRA -> RGBA swizzle
-        for (uint32_t y = 0; y < bmp_h; y++) {
-            const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
-            uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
-            for (uint32_t x = 0; x < bmp_w; x++) {
-                dst_row[x * 4 + 0] = src_row[x * 4 + 2]; // R
-                dst_row[x * 4 + 1] = src_row[x * 4 + 1]; // G
-                dst_row[x * 4 + 2] = src_row[x * 4 + 0]; // B
-                dst_row[x * 4 + 3] = src_row[x * 4 + 3]; // A
-            }
-        }
-    } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
-        // Grayscale alpha - render as white with alpha
-        for (uint32_t y = 0; y < bmp_h; y++) {
-            const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
-            uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
-            for (uint32_t x = 0; x < bmp_w; x++) {
-                dst_row[x * 4 + 0] = 255;
-                dst_row[x * 4 + 1] = 255;
-                dst_row[x * 4 + 2] = 255;
-                dst_row[x * 4 + 3] = src_row[x];
-            }
-        }
-    } else {
-        DONG_LOG_WARN("GlyphAtlas::addColorGlyph: unsupported pixel mode %d", slot->bitmap.pixel_mode);
-        return nullptr;
     }
 
     // Find atlas page
@@ -1196,9 +1211,6 @@ const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string
     }
 
     // Build metrics in design units
-    // Convert bitmap metrics back to design units for consistent positioning
-    const float px_to_units = static_cast<float>(face->units_per_EM) / static_cast<float>(render_size);
-
     AtlasEntry entry{};
     entry.atlas_page = page->page_index;
     entry.u0 = static_cast<float>(dst_x) / static_cast<float>(page->width);
@@ -1207,10 +1219,10 @@ const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string
     entry.v1 = static_cast<float>(dst_y + bmp_h) / static_cast<float>(page->height);
     entry.is_color_bitmap = true;
 
-    entry.metrics.units_per_em = face->units_per_EM;
-    entry.metrics.advance_x_units = static_cast<float>(slot->advance.x) / 64.0f * px_to_units;
-    entry.metrics.bearing_x_units = static_cast<float>(slot->bitmap_left) * px_to_units;
-    entry.metrics.bearing_y_units = static_cast<float>(slot->bitmap_top) * px_to_units;
+    entry.metrics.units_per_em = units_per_em;
+    entry.metrics.advance_x_units = slot_advance_px * px_to_units;
+    entry.metrics.bearing_x_units = slot_bitmap_left * px_to_units;
+    entry.metrics.bearing_y_units = slot_bitmap_top * px_to_units;
     entry.metrics.width_units = static_cast<float>(bmp_w) * px_to_units;
     entry.metrics.height_units = static_cast<float>(bmp_h) * px_to_units;
 

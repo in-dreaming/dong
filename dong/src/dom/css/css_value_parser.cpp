@@ -381,107 +381,201 @@ float CSSParser::parseFloat(const std::string& s) {
 }
 
 
+namespace {
+
+std::vector<std::string> splitWhitespaceTopLevel(std::string_view input) {
+    std::vector<std::string> tokens;
+    std::string current;
+    int paren_depth = 0;
+
+    for (char c : input) {
+        if (c == '(') {
+            ++paren_depth;
+            current.push_back(c);
+        } else if (c == ')') {
+            if (paren_depth > 0) --paren_depth;
+            current.push_back(c);
+        } else if (std::isspace(static_cast<unsigned char>(c)) && paren_depth == 0) {
+            if (!current.empty()) {
+                tokens.push_back(std::move(current));
+                current.clear();
+            }
+        } else {
+            current.push_back(c);
+        }
+    }
+    if (!current.empty()) {
+        tokens.push_back(std::move(current));
+    }
+    return tokens;
+}
+
+// Strict CSS <time> parser: optional +/-, digits/decimal with at least one digit, exact "s" or "ms" suffix.
+bool parseStrictCssTimeSeconds(std::string_view token, float& out_seconds) {
+    if (token.size() < 2) return false;
+
+    size_t i = 0;
+    if (token[i] == '+' || token[i] == '-') {
+        ++i;
+    }
+
+    bool has_digit = false;
+    bool has_dot = false;
+    const size_t num_start = 0;
+    while (i < token.size()) {
+        unsigned char uc = static_cast<unsigned char>(token[i]);
+        if (std::isdigit(uc)) {
+            has_digit = true;
+            ++i;
+        } else if (token[i] == '.' && !has_dot) {
+            has_dot = true;
+            ++i;
+        } else {
+            break;
+        }
+    }
+    if (!has_digit) return false;
+
+    std::string suffix(token.substr(i));
+    std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+
+    bool is_ms = false;
+    if (suffix == "s") {
+        is_ms = false;
+    } else if (suffix == "ms") {
+        is_ms = true;
+    } else {
+        return false;
+    }
+
+    try {
+        float val = std::stof(std::string(token.substr(num_start, i - num_start)));
+        out_seconds = is_ms ? (val / 1000.0f) : val;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parseStrictCssNumber(std::string_view token, float& out_val) {
+    if (token.empty()) return false;
+    size_t i = 0;
+    if (token[i] == '+' || token[i] == '-') ++i;
+    bool has_digit = false;
+    bool has_dot = false;
+    while (i < token.size()) {
+        unsigned char uc = static_cast<unsigned char>(token[i]);
+        if (std::isdigit(uc)) {
+            has_digit = true;
+            ++i;
+        } else if (token[i] == '.' && !has_dot) {
+            has_dot = true;
+            ++i;
+        } else {
+            return false;
+        }
+    }
+    if (!has_digit) return false;
+    try {
+        out_val = std::stof(std::string(token));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // anonymous namespace
+
+
 std::vector<CSSTransition> CSSParser::parseTransition(const std::string& value) {
     std::vector<CSSTransition> transitions;
-    
+
     std::string v = value;
     std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    
-    if (v == "none") {
+
+    if (css_parser_internal::trimASCII(v) == "none") {
         return transitions;
     }
-    
+
     std::vector<std::string> parts = css_parser_internal::splitTopLevel(v, ',');
-    
+
     for (const auto& part : parts) {
         CSSTransition transition;
-        
-        std::istringstream iss(part);
-        std::string token;
-        std::vector<std::string> tokens;
-        while (iss >> token) {
-            tokens.push_back(token);
-        }
-        
+        bool has_duration = false;
+
+        std::vector<std::string> tokens = splitWhitespaceTopLevel(part);
         for (const auto& t : tokens) {
-            if (t.find('s') != std::string::npos && t.find("ease") == std::string::npos) {
-                float time = parseFloat(t);
-                if (t.find("ms") != std::string::npos) {
-                    time /= 1000.0f;
-                }
-                if (transition.duration == 0.0f) {
-                    transition.duration = time;
+            float time_sec = 0.0f;
+            if (parseStrictCssTimeSeconds(t, time_sec)) {
+                if (!has_duration) {
+                    transition.duration = time_sec;
+                    has_duration = true;
                 } else {
-                    transition.delay = time;
+                    transition.delay = time_sec;
                 }
-            } else if (t == "ease" || t == "ease-in" || t == "ease-out" || 
-                       t == "ease-in-out" || t == "linear" || 
-                       t.find("cubic-bezier") == 0 || t.find("steps") == 0) {
+            } else if (t == "ease" || t == "ease-in" || t == "ease-out" ||
+                       t == "ease-in-out" || t == "linear" ||
+                       t.find("cubic-bezier(") == 0 || t.find("steps(") == 0) {
                 transition.timing_function = t;
             } else {
                 transition.property = t;
             }
         }
-        
-        transitions.push_back(transition);
+
+        transitions.push_back(std::move(transition));
     }
-    
+
     return transitions;
 }
 
 
 CSSAnimation CSSParser::parseAnimation(const std::string& value) {
     CSSAnimation animation;
-    
-    std::string v = value;
-    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    
-    std::istringstream iss(v);
-    std::string token;
-    std::vector<std::string> tokens;
-    while (iss >> token) {
-        tokens.push_back(token);
-    }
-    
-    for (const auto& t : tokens) {
-        if (t.find('s') != std::string::npos && 
-            t.find("ease") == std::string::npos &&
-            t.find("forwards") == std::string::npos &&
-            t.find("backwards") == std::string::npos) {
-            float time = parseFloat(t);
-            if (t.find("ms") != std::string::npos) {
-                time /= 1000.0f;
-            }
-            if (animation.duration == 0.0f) {
-                animation.duration = time;
+    bool has_duration = false;
+
+    // Keep original token casing so camelCase @keyframes names are preserved.
+    std::vector<std::string> tokens = splitWhitespaceTopLevel(value);
+
+    for (const auto& raw : tokens) {
+        std::string lower = raw;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+
+        float time_sec = 0.0f;
+        float numeric_val = 0.0f;
+        if (parseStrictCssTimeSeconds(lower, time_sec)) {
+            if (!has_duration) {
+                animation.duration = time_sec;
+                has_duration = true;
             } else {
-                animation.delay = time;
+                animation.delay = time_sec;
             }
-        } else if (t == "ease" || t == "ease-in" || t == "ease-out" || 
-                   t == "ease-in-out" || t == "linear" ||
-                   t.find("cubic-bezier") == 0 || t.find("steps") == 0) {
-            animation.timing_function = t;
-        } else if (t == "infinite") {
+        } else if (lower == "ease" || lower == "ease-in" || lower == "ease-out" ||
+                   lower == "ease-in-out" || lower == "linear" ||
+                   lower.find("cubic-bezier(") == 0 || lower.find("steps(") == 0) {
+            animation.timing_function = lower;
+        } else if (lower == "infinite") {
             animation.iteration_count = -1;
-        } else if (t == "normal" || t == "reverse" || 
-                   t == "alternate" || t == "alternate-reverse") {
-            animation.direction = t;
-        } else if (t == "none" || t == "forwards" || 
-                   t == "backwards" || t == "both") {
-            animation.fill_mode = t;
-        } else if (t == "running" || t == "paused") {
-            animation.play_state = t;
-        } else if (std::isdigit(static_cast<unsigned char>(t[0]))) {
-            animation.iteration_count = static_cast<int>(parseFloat(t));
+        } else if (lower == "normal" || lower == "reverse" ||
+                   lower == "alternate" || lower == "alternate-reverse") {
+            animation.direction = lower;
+        } else if (lower == "none" || lower == "forwards" ||
+                   lower == "backwards" || lower == "both") {
+            animation.fill_mode = lower;
+        } else if (lower == "running" || lower == "paused") {
+            animation.play_state = lower;
+        } else if (parseStrictCssNumber(lower, numeric_val)) {
+            animation.iteration_count = static_cast<int>(numeric_val);
         } else {
-            animation.name = t;
+            animation.name = raw;
         }
     }
-    
+
     return animation;
 }
 

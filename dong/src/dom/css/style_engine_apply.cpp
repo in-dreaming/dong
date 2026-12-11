@@ -1,4 +1,5 @@
 #include "style_engine_internal.hpp"
+#include "css_parser.hpp"
 
 #include <algorithm>
 
@@ -185,13 +186,30 @@ void applyRuleOverflowProperties(const ComputedStyle& rs, ComputedStyle& compute
 }
 
 void applyRuleBoxModel(const ComputedStyle& rs, ComputedStyle& computed) {
-    // width/height/min/max: only apply if explicitly set (not UNSET)
-    if (rs.width.isSet() && !rs.width.isAuto()) computed.width = rs.width;
-    if (rs.height.isSet() && !rs.height.isAuto()) computed.height = rs.height;
-    if (rs.min_width.isSet() && !rs.min_width.isAuto()) computed.min_width = rs.min_width;
-    if (rs.max_width.isSet() && !rs.max_width.isAuto()) computed.max_width = rs.max_width;
-    if (rs.min_height.isSet() && !rs.min_height.isAuto()) computed.min_height = rs.min_height;
-    if (rs.max_height.isSet() && !rs.max_height.isAuto()) computed.max_height = rs.max_height;
+    #define APPLY_BOX_PROP(prop_name, stmt, condition) \
+        if ((condition) && (!computed.isImportant(prop_name) || rs.isImportant(prop_name))) { \
+            stmt; \
+            if (rs.isExplicitlySet(prop_name)) computed.markExplicitlySet(prop_name); \
+            if (rs.isImportant(prop_name)) computed.markImportant(prop_name); \
+        }
+
+    // width/height/min/max: apply if explicitly set or non-auto value
+    APPLY_BOX_PROP("width", computed.width = rs.width,
+                   (rs.width.isSet() && !rs.width.isAuto()) || rs.isExplicitlySet("width"));
+    APPLY_BOX_PROP("height", computed.height = rs.height,
+                   (rs.height.isSet() && !rs.height.isAuto()) || rs.isExplicitlySet("height"));
+    APPLY_BOX_PROP("min-width", computed.min_width = rs.min_width,
+                   (rs.min_width.isSet() && !rs.min_width.isAuto()) || rs.isExplicitlySet("min-width"));
+    APPLY_BOX_PROP("max-width", computed.max_width = rs.max_width,
+                   (rs.max_width.isSet() && !rs.max_width.isAuto()) || rs.isExplicitlySet("max-width"));
+    APPLY_BOX_PROP("min-height", computed.min_height = rs.min_height,
+                   (rs.min_height.isSet() && !rs.min_height.isAuto()) || rs.isExplicitlySet("min-height"));
+    APPLY_BOX_PROP("max-height", computed.max_height = rs.max_height,
+                   (rs.max_height.isSet() && !rs.max_height.isAuto()) || rs.isExplicitlySet("max-height"));
+
+    // aspect-ratio
+    APPLY_BOX_PROP("aspect-ratio", computed.aspect_ratio = rs.aspect_ratio,
+                   rs.aspect_ratio > 0.0f || rs.isExplicitlySet("aspect-ratio"));
 
     // margin: only apply if explicitly set
     if (rs.margin_top.isSet()) computed.margin_top = rs.margin_top;
@@ -199,19 +217,39 @@ void applyRuleBoxModel(const ComputedStyle& rs, ComputedStyle& computed) {
     if (rs.margin_bottom.isSet()) computed.margin_bottom = rs.margin_bottom;
     if (rs.margin_left.isSet()) computed.margin_left = rs.margin_left;
 
+    // logical margins
+    if (rs.margin_inline_start.isSet()) computed.margin_inline_start = rs.margin_inline_start;
+    if (rs.margin_inline_end.isSet()) computed.margin_inline_end = rs.margin_inline_end;
+    if (rs.margin_block_start.isSet()) computed.margin_block_start = rs.margin_block_start;
+    if (rs.margin_block_end.isSet()) computed.margin_block_end = rs.margin_block_end;
+
     // padding: only apply if explicitly set
     if (rs.padding_top.isSet()) computed.padding_top = rs.padding_top;
     if (rs.padding_right.isSet()) computed.padding_right = rs.padding_right;
     if (rs.padding_bottom.isSet()) computed.padding_bottom = rs.padding_bottom;
     if (rs.padding_left.isSet()) computed.padding_left = rs.padding_left;
 
-    // position offsets: only apply if explicitly set
-    if (rs.top.isSet() && !rs.top.isAuto()) computed.top = rs.top;
-    if (rs.right.isSet() && !rs.right.isAuto()) computed.right = rs.right;
-    if (rs.bottom.isSet() && !rs.bottom.isAuto()) computed.bottom = rs.bottom;
-    if (rs.left.isSet() && !rs.left.isAuto()) computed.left = rs.left;
+    // logical paddings
+    if (rs.padding_inline_start.isSet()) computed.padding_inline_start = rs.padding_inline_start;
+    if (rs.padding_inline_end.isSet()) computed.padding_inline_end = rs.padding_inline_end;
+    if (rs.padding_block_start.isSet()) computed.padding_block_start = rs.padding_block_start;
+    if (rs.padding_block_end.isSet()) computed.padding_block_end = rs.padding_block_end;
 
-    if (rs.z_index != 0) computed.z_index = rs.z_index;
+    // position offsets: only apply if explicitly set
+    if ((rs.top.isSet() && !rs.top.isAuto()) || rs.isExplicitlySet("top")) computed.top = rs.top;
+    if ((rs.right.isSet() && !rs.right.isAuto()) || rs.isExplicitlySet("right")) computed.right = rs.right;
+    if ((rs.bottom.isSet() && !rs.bottom.isAuto()) || rs.isExplicitlySet("bottom")) computed.bottom = rs.bottom;
+    if ((rs.left.isSet() && !rs.left.isAuto()) || rs.isExplicitlySet("left")) computed.left = rs.left;
+
+    // z-index: must check has_value() (in C++20 std::optional<int>(nullopt) != 0 is true!)
+    if ((rs.z_index.has_value() || rs.isExplicitlySet("z-index")) &&
+        (!computed.isImportant("z-index") || rs.isImportant("z-index"))) {
+        computed.z_index = rs.z_index;
+        computed.markExplicitlySet("z-index");
+        if (rs.isImportant("z-index")) computed.markImportant("z-index");
+    }
+
+    #undef APPLY_BOX_PROP
 }
 
 void applyRuleFlexbox(const ComputedStyle& rs, ComputedStyle& computed) {
@@ -276,9 +314,9 @@ void applyRuleProperties(const ComputedStyle& rs, ComputedStyle& computed) {
 
     // Visual / color
     APPLY_PROP("color", computed.color = rs.color; computed.markExplicitlySet("color"),
-               !rs.color.empty() && rs.color != "#000000");
-    APPLY_PROP("background-color", computed.background_color = rs.background_color,
-               !rs.background_color.empty() && rs.background_color != "transparent");
+               !rs.color.empty() && (rs.color != "#000000" || rs.isExplicitlySet("color")));
+    APPLY_PROP("background-color", computed.background_color = rs.background_color; computed.markExplicitlySet("background-color"),
+               !rs.background_color.empty() && (rs.background_color != "transparent" || rs.isExplicitlySet("background-color")));
     APPLY_PROP("background-image", computed.background_image = rs.background_image,
                !rs.background_image.empty());
     APPLY_PROP("background-size", computed.background_size = rs.background_size,
@@ -314,10 +352,11 @@ void applyRuleProperties(const ComputedStyle& rs, ComputedStyle& computed) {
     if (rs.isExplicitlySet("display") && (!computed.isImportant("display") || rs.isImportant("display"))) {
         computed.display = rs.display;
         computed.layout_mode = deriveLayoutModeFromDisplay(computed.display);
+        computed.markExplicitlySet("display");
         if (rs.isImportant("display")) computed.markImportant("display");
     }
-    APPLY_PROP("position", computed.position = rs.position,
-               rs.position != CSSPosition::Static);
+    APPLY_PROP("position", computed.position = rs.position; computed.markExplicitlySet("position"),
+               rs.position != CSSPosition::Static || rs.isExplicitlySet("position"));
 
     applyRuleBorderRadius(rs, computed);
     applyRuleBorderProperties(rs, computed);
@@ -345,9 +384,9 @@ void applyRuleProperties(const ComputedStyle& rs, ComputedStyle& computed) {
 
     // Box misc
     APPLY_PROP("box-sizing", computed.box_sizing = rs.box_sizing,
-               rs.box_sizing != CSSBoxSizing::ContentBox);
-    APPLY_PROP("opacity", computed.opacity = rs.opacity,
-               rs.opacity != 1.0f);
+               rs.box_sizing != CSSBoxSizing::ContentBox || rs.isExplicitlySet("box-sizing"));
+    APPLY_PROP("opacity", computed.opacity = rs.opacity; computed.markExplicitlySet("opacity"),
+               rs.opacity != 1.0f || rs.isExplicitlySet("opacity"));
     APPLY_PROP("isolation", computed.isolation_isolate = true,
                rs.isolation_isolate);
     APPLY_PROP("box-shadow", computed.box_shadows = rs.box_shadows,
@@ -450,7 +489,84 @@ void applyRuleProperties(const ComputedStyle& rs, ComputedStyle& computed) {
                computed.markExplicitlySet("content"),
                rs.isExplicitlySet("content"));
 
+    // CSS Grid properties
+    APPLY_PROP("grid-template-columns", computed.grid_template_columns = rs.grid_template_columns,
+               !rs.grid_template_columns.empty() || rs.isExplicitlySet("grid-template-columns"));
+    APPLY_PROP("grid-template-rows", computed.grid_template_rows = rs.grid_template_rows,
+               !rs.grid_template_rows.empty() || rs.isExplicitlySet("grid-template-rows"));
+    APPLY_PROP("grid-column", computed.grid_column = rs.grid_column,
+               !rs.grid_column.empty() || rs.isExplicitlySet("grid-column"));
+    APPLY_PROP("grid-row", computed.grid_row = rs.grid_row,
+               !rs.grid_row.empty() || rs.isExplicitlySet("grid-row"));
+    APPLY_PROP("grid-column-start", computed.grid_column_start = rs.grid_column_start,
+               !rs.grid_column_start.empty() || rs.isExplicitlySet("grid-column-start"));
+    APPLY_PROP("grid-column-end", computed.grid_column_end = rs.grid_column_end,
+               !rs.grid_column_end.empty() || rs.isExplicitlySet("grid-column-end"));
+    APPLY_PROP("grid-row-start", computed.grid_row_start = rs.grid_row_start,
+               !rs.grid_row_start.empty() || rs.isExplicitlySet("grid-row-start"));
+    APPLY_PROP("grid-row-end", computed.grid_row_end = rs.grid_row_end,
+               !rs.grid_row_end.empty() || rs.isExplicitlySet("grid-row-end"));
+    APPLY_PROP("grid-gap", computed.grid_gap = rs.grid_gap,
+               !rs.grid_gap.empty() || rs.isExplicitlySet("grid-gap"));
+    APPLY_PROP("grid-auto-flow", computed.grid_auto_flow = rs.grid_auto_flow,
+               rs.isExplicitlySet("grid-auto-flow"));
+    APPLY_PROP("grid-auto-columns", computed.grid_auto_columns = rs.grid_auto_columns,
+               !rs.grid_auto_columns.empty() || rs.isExplicitlySet("grid-auto-columns"));
+    APPLY_PROP("grid-auto-rows", computed.grid_auto_rows = rs.grid_auto_rows,
+               !rs.grid_auto_rows.empty() || rs.isExplicitlySet("grid-auto-rows"));
+    APPLY_PROP("grid-template-areas", computed.grid_template_areas = rs.grid_template_areas,
+               !rs.grid_template_areas.empty() || rs.isExplicitlySet("grid-template-areas"));
+    APPLY_PROP("grid-area", computed.grid_area = rs.grid_area,
+               !rs.grid_area.empty() || rs.isExplicitlySet("grid-area"));
+
+    // Spatial navigation
+    APPLY_PROP("nav-up", computed.nav_up = rs.nav_up, rs.isExplicitlySet("nav-up"));
+    APPLY_PROP("nav-down", computed.nav_down = rs.nav_down, rs.isExplicitlySet("nav-down"));
+    APPLY_PROP("nav-left", computed.nav_left = rs.nav_left, rs.isExplicitlySet("nav-left"));
+    APPLY_PROP("nav-right", computed.nav_right = rs.nav_right, rs.isExplicitlySet("nav-right"));
+
+    // Propagate CSS global keywords (inherit / initial / unset)
+    for (const auto& [prop, kw] : rs.global_keyword_properties_) {
+        if (!computed.isImportant(prop) || rs.isImportant(prop)) {
+            computed.global_keyword_properties_[prop] = kw;
+            computed.markExplicitlySet(prop);
+            if (rs.isImportant(prop)) computed.markImportant(prop);
+        }
+    }
+    // Clear overridden global keywords when a higher-priority rule sets a concrete value
+    for (const auto& prop : rs.explicitly_set_properties_) {
+        if (!rs.hasGlobalKeyword(prop) && computed.hasGlobalKeyword(prop)) {
+            if (!computed.isImportant(prop) || rs.isImportant(prop)) {
+                computed.global_keyword_properties_.erase(prop);
+            }
+        }
+    }
+
     #undef APPLY_PROP
+}
+
+void applyRuleVarDeclarations(const ComputedStyle& rs, ComputedStyle& computed, bool important_only) {
+    if (rs.var_declarations.empty()) return;
+
+    static const CSSVariables kEmptyVars;
+    const CSSVariables& vars = computed.css_variables ? *computed.css_variables : kEmptyVars;
+
+    for (const auto& vd : rs.var_declarations) {
+        if (important_only) {
+            if (!vd.important) continue;
+        } else {
+            if (computed.isImportant(vd.property) && !vd.important) continue;
+        }
+
+        std::string resolved = vars.resolveVarReferences(vd.value);
+        if (resolved.empty()) continue;
+
+        CSSParser::applyProperty(vd.property, resolved, computed);
+        computed.markExplicitlySet(vd.property);
+        if (vd.important) {
+            computed.markImportant(vd.property);
+        }
+    }
 }
 
 // Apply only !important properties from a rule
@@ -465,26 +581,75 @@ void applyImportantPropertiesOnly(const ComputedStyle& rs, ComputedStyle& comput
 
     // Visual / color
     APPLY_IF_IMPORTANT("color", computed.color = rs.color; computed.markExplicitlySet("color"),
-                       !rs.color.empty() && rs.color != "#000000");
-    APPLY_IF_IMPORTANT("background-color", computed.background_color = rs.background_color,
-                       !rs.background_color.empty() && rs.background_color != "transparent");
+                       !rs.color.empty() && (rs.color != "#000000" || rs.isExplicitlySet("color")));
+    APPLY_IF_IMPORTANT("background-color", computed.background_color = rs.background_color; computed.markExplicitlySet("background-color"),
+                       !rs.background_color.empty() && (rs.background_color != "transparent" || rs.isExplicitlySet("background-color")));
     APPLY_IF_IMPORTANT("background-image", computed.background_image = rs.background_image,
                        !rs.background_image.empty());
+    APPLY_IF_IMPORTANT("opacity", computed.opacity = rs.opacity; computed.markExplicitlySet("opacity"),
+                       rs.opacity != 1.0f || rs.isExplicitlySet("opacity"));
+    APPLY_IF_IMPORTANT("visibility", computed.visibility = rs.visibility; computed.markExplicitlySet("visibility"),
+                       rs.visibility != CSSVisibility::Visible || rs.isExplicitlySet("visibility"));
 
     // Color scheme hint (UA/form control theming)
     APPLY_IF_IMPORTANT("color-scheme",
                        computed.color_scheme = rs.color_scheme; computed.markExplicitlySet("color-scheme"),
                        rs.isExplicitlySet("color-scheme"));
 
-    // Display / position
-
+    // Display / position / z-index
     if (rs.isExplicitlySet("display") && rs.isImportant("display")) {
         computed.display = rs.display;
         computed.layout_mode = deriveLayoutModeFromDisplay(computed.display);
+        computed.markExplicitlySet("display");
         computed.markImportant("display");
     }
-    APPLY_IF_IMPORTANT("position", computed.position = rs.position,
-                       rs.position != CSSPosition::Static);
+    APPLY_IF_IMPORTANT("position", computed.position = rs.position; computed.markExplicitlySet("position"),
+                       rs.position != CSSPosition::Static || rs.isExplicitlySet("position"));
+    APPLY_IF_IMPORTANT("z-index", computed.z_index = rs.z_index; computed.markExplicitlySet("z-index"),
+                       rs.z_index.has_value() || rs.isExplicitlySet("z-index"));
+
+    // Box model (!important)
+    APPLY_IF_IMPORTANT("width", computed.width = rs.width; computed.markExplicitlySet("width"),
+                       rs.width.isSet() || rs.isExplicitlySet("width"));
+    APPLY_IF_IMPORTANT("height", computed.height = rs.height; computed.markExplicitlySet("height"),
+                       rs.height.isSet() || rs.isExplicitlySet("height"));
+    APPLY_IF_IMPORTANT("min-width", computed.min_width = rs.min_width, rs.min_width.isSet());
+    APPLY_IF_IMPORTANT("max-width", computed.max_width = rs.max_width, rs.max_width.isSet());
+    APPLY_IF_IMPORTANT("min-height", computed.min_height = rs.min_height, rs.min_height.isSet());
+    APPLY_IF_IMPORTANT("max-height", computed.max_height = rs.max_height, rs.max_height.isSet());
+    APPLY_IF_IMPORTANT("aspect-ratio", computed.aspect_ratio = rs.aspect_ratio,
+                       rs.aspect_ratio > 0.0f || rs.isExplicitlySet("aspect-ratio"));
+    APPLY_IF_IMPORTANT("top", computed.top = rs.top, rs.top.isSet());
+    APPLY_IF_IMPORTANT("right", computed.right = rs.right, rs.right.isSet());
+    APPLY_IF_IMPORTANT("bottom", computed.bottom = rs.bottom, rs.bottom.isSet());
+    APPLY_IF_IMPORTANT("left", computed.left = rs.left, rs.left.isSet());
+    if (rs.isImportant("margin") || rs.isImportant("margin-top")) { if (rs.margin_top.isSet()) computed.margin_top = rs.margin_top; }
+    if (rs.isImportant("margin") || rs.isImportant("margin-right")) { if (rs.margin_right.isSet()) computed.margin_right = rs.margin_right; }
+    if (rs.isImportant("margin") || rs.isImportant("margin-bottom")) { if (rs.margin_bottom.isSet()) computed.margin_bottom = rs.margin_bottom; }
+    if (rs.isImportant("margin") || rs.isImportant("margin-left")) { if (rs.margin_left.isSet()) computed.margin_left = rs.margin_left; }
+    if (rs.isImportant("padding") || rs.isImportant("padding-top")) { if (rs.padding_top.isSet()) computed.padding_top = rs.padding_top; }
+    if (rs.isImportant("padding") || rs.isImportant("padding-right")) { if (rs.padding_right.isSet()) computed.padding_right = rs.padding_right; }
+    if (rs.isImportant("padding") || rs.isImportant("padding-bottom")) { if (rs.padding_bottom.isSet()) computed.padding_bottom = rs.padding_bottom; }
+    if (rs.isImportant("padding") || rs.isImportant("padding-left")) { if (rs.padding_left.isSet()) computed.padding_left = rs.padding_left; }
+    APPLY_IF_IMPORTANT("overflow",
+                       computed.overflow = rs.overflow; computed.overflow_x = rs.overflow; computed.overflow_y = rs.overflow,
+                       rs.isExplicitlySet("overflow"));
+    APPLY_IF_IMPORTANT("overflow-x", computed.overflow_x = rs.overflow_x, rs.isExplicitlySet("overflow-x"));
+    APPLY_IF_IMPORTANT("overflow-y", computed.overflow_y = rs.overflow_y, rs.isExplicitlySet("overflow-y"));
+    APPLY_IF_IMPORTANT("pointer-events", computed.pointer_events = rs.pointer_events, rs.isExplicitlySet("pointer-events"));
+    APPLY_IF_IMPORTANT("cursor", computed.cursor = rs.cursor; computed.markExplicitlySet("cursor"), rs.isExplicitlySet("cursor"));
+    if (rs.isImportant("transform")) {
+        computed.transform_translate_x = rs.transform_translate_x;
+        computed.transform_translate_x_is_percent = rs.transform_translate_x_is_percent;
+        computed.transform_translate_y = rs.transform_translate_y;
+        computed.transform_translate_y_is_percent = rs.transform_translate_y_is_percent;
+        computed.transform_scale_x = rs.transform_scale_x;
+        computed.transform_scale_y = rs.transform_scale_y;
+        computed.transform_rotate = rs.transform_rotate;
+        computed.transform_skew_x = rs.transform_skew_x;
+        computed.transform_skew_y = rs.transform_skew_y;
+        computed.markImportant("transform");
+    }
 
     // CSS mask (!important)
     APPLY_IF_IMPORTANT("mask-image", computed.mask_image = rs.mask_image,
@@ -529,18 +694,17 @@ void applyImportantPropertiesOnly(const ComputedStyle& rs, ComputedStyle& comput
     }
 
     // Font properties
-    if (rs.font_size != 16.0f && rs.isImportant("font-size")) {
+    if ((rs.font_size != 16.0f || rs.isExplicitlySet("font-size")) && rs.isImportant("font-size")) {
         computed.font_size = rs.font_size;
         computed.markExplicitlySet("font-size");
         computed.markImportant("font-size");
     }
     APPLY_IF_IMPORTANT("font-family", computed.font_family = rs.font_family; computed.markExplicitlySet("font-family"),
-                       !rs.font_family.empty() && rs.font_family != "Arial");
+                       !rs.font_family.empty() && (rs.font_family != "Arial" || rs.isExplicitlySet("font-family")));
     APPLY_IF_IMPORTANT("font-weight", computed.font_weight = rs.font_weight; computed.markExplicitlySet("font-weight"),
-                       rs.font_weight != CSSFontWeight::Normal);
-
-    // Add more properties as needed...
-    // For now, this covers the most common use cases
+                       rs.font_weight != CSSFontWeight::Normal || rs.isExplicitlySet("font-weight"));
+    APPLY_IF_IMPORTANT("text-align", computed.text_align = rs.text_align; computed.markExplicitlySet("text-align"),
+                       rs.isExplicitlySet("text-align"));
 
     #undef APPLY_IF_IMPORTANT
 }

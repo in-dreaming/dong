@@ -69,14 +69,13 @@ bool isTableLikeDisplay(dom::CSSDisplay display) {
 }
 
 
-// 璁＄畻鍏冪礌鐨勫唴鍦ㄦ枃鏈搴︼紙鍖呭惈 padding锛夛紝鐢ㄤ簬鎸夐挳绛?inline-block 鍏冪礌鐨勮嚜閫傚簲瀹藉害
-// 绗﹀悎 CSS 鏍囧噯锛歸idth: auto 鏃讹紝鍏冪礌瀹藉害 = 鍐呭瀹藉害 + padding + border
-float computeIntrinsicTextWidth(const dom::DOMNodePtr& node) {
+// Compute intrinsic single-line text width (including padding + border)
+float computeIntrinsicTextWidth(const dom::DOMNodePtr& node, TextShaper& shaper) {
     if (!node) return 0.0f;
     const auto& style = node->getComputedStyle();
     float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
 
-    // 收集纯文本子节点
+    // Collect direct text children
     bool has_text_child = false;
     std::string raw_text;
     for (const auto& child : node->getChildren()) {
@@ -91,7 +90,7 @@ float computeIntrinsicTextWidth(const dom::DOMNodePtr& node) {
     std::string text = collapseWhitespace(raw_text);
     if (text.empty()) return 0.0f;
 
-    // 优化策略4：先查缓存
+    // Optimization 4: check TextMeasureCache first
     TextMeasureCacheKey cache_key{
         text,
         style.font_family,
@@ -108,11 +107,8 @@ float computeIntrinsicTextWidth(const dom::DOMNodePtr& node) {
     float content_width = 0.0f;
     
     if (cache.lookup(cache_key, cached_result) && cached_result.valid) {
-        // 缓存命中，直接使用缓存的宽度
         content_width = cached_result.content_width_px;
     } else {
-        // 缓存未命中，执行 shaping
-        TextShaper shaper;
         TextShapeRequest req{};
         req.text = text;
         req.font_family = style.font_family;
@@ -209,12 +205,12 @@ float computeIntrinsicTextWidth(const dom::DOMNodePtr& node) {
     return result;
 }
 
-float computeIntrinsicTextHeight(const dom::DOMNodePtr& node) {
+float computeIntrinsicTextHeight(const dom::DOMNodePtr& node, TextShaper& shaper) {
     if (!node) return 0.0f;
     const auto& style = node->getComputedStyle();
     float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
 
-    // 鏀堕泦绾枃鏈瓙鑺傜偣锛堝拷鐣ュ祵濂楀厓绱狅級
+    // Collect direct text children
     bool has_text_child = false;
     bool has_element_child = false;
     std::string raw_text;
@@ -239,7 +235,6 @@ float computeIntrinsicTextHeight(const dom::DOMNodePtr& node) {
     std::string text = collapseWhitespace(raw_text);
     if (text.empty()) return 0.0f;
 
-    // 优化策略4：先查缓存
     TextMeasureCacheKey cache_key{
         text,
         style.font_family,
@@ -256,18 +251,14 @@ float computeIntrinsicTextHeight(const dom::DOMNodePtr& node) {
     float effective_line_height = 0.0f;
     
     if (cache.lookup(cache_key, cached_result) && cached_result.valid && cached_result.line_height_px > 0.0f) {
-        // Cache hit
         effective_line_height = cached_result.line_height_px;
     } else {
-        // Cache miss - perform shaping
-        TextShaper shaper;
         TextShapeRequest req{};
         req.text = text;
         req.font_family = style.font_family;
         req.font_weight = toString(style.font_weight);
         req.font_style = toString(style.font_style);
         req.font_size = font_size;
-
 
         ShapedText shaped{};
         if (!shaper.shape(req, shaped) || shaped.glyphs.empty()) {
@@ -373,15 +364,198 @@ float computeIntrinsicTextHeight(const dom::DOMNodePtr& node) {
     return result;
 }
 
-// Overload: estimate multi-line height using an available content width.
-// This fixes cases where Yoga has no TEXT nodes (so container height won't include wrapped lines),
-// but Painter still draws wrapped text.
-float computeIntrinsicTextHeight(const dom::DOMNodePtr& node, float parent_content_width_px) {
-    if (!node) return 0.0f;
+struct WrappedTextMetrics {
+    float max_line_width_px = 0.0f;
+    float total_height_px = 0.0f;
+    float line_height_px = 0.0f;
+    int line_count = 0;
+    bool valid = false;
+};
 
+float resolveEffectiveLineHeightPx(const dom::ComputedStyle& style, float font_size, float shaped_lh_px) {
+    float lh = shaped_lh_px;
+    if (style.line_height > 0.0f) {
+        lh = style.line_height_is_unitless ? (style.line_height * font_size) : style.line_height;
+    }
+    if (!std::isfinite(lh) || lh <= 0.0f) {
+        lh = font_size * 1.2f;
+    }
+    // Enforce browser-like minimum for `line-height: normal`
+    if (style.line_height <= 0.0f) {
+        lh = std::max(lh, font_size * 1.2f);
+    }
+    return lh;
+}
+
+// Single-pass O(G) prefix-sum line breaking for one shaped text segment (no '\n').
+void measureShapedSegmentLines(const std::string& text,
+                               const ShapedText& shaped,
+                               const dom::ComputedStyle& style,
+                               float font_size,
+                               float wrap_width_px,
+                               bool allow_wrap,
+                               float& out_max_line_w_px,
+                               int& out_line_count) {
+    out_max_line_w_px = 0.0f;
+    out_line_count = 0;
+    const auto& glyphs = shaped.glyphs;
+    const size_t G = glyphs.size();
+    const float scale = shaped.scale_to_pixels;
+    if (G == 0 || scale <= 0.0f || !std::isfinite(scale)) {
+        return;
+    }
+
+    const float letter_spacing_units = (style.letter_spacing_em != 0.0f) ? ((style.letter_spacing_em * font_size) / scale) : 0.0f;
+    const float word_spacing_units = (style.word_spacing_px != 0.0f) ? (style.word_spacing_px / scale) : 0.0f;
+
+    // O(G) prefix sum of space glyphs (only space flag + prefix sum needed since pen_x_units is cumulative)
+    std::vector<uint8_t> is_space_glyph(G, 0);
+    std::vector<uint32_t> prefix_spaces(G + 1, 0);
+    for (size_t gi = 0; gi < G; ++gi) {
+        const uint32_t cl = glyphs[gi].cluster;
+        const uint8_t sp = (cl < text.size() && text[cl] == ' ') ? 1u : 0u;
+        is_space_glyph[gi] = sp;
+        prefix_spaces[gi + 1] = prefix_spaces[gi] + sp;
+    }
+
+    // O(1) width query for half-open glyph range [a, b)
+    auto rangeWidthPx = [&](size_t a, size_t b) -> float {
+        if (b <= a || a >= G) return 0.0f;
+        const size_t last = b - 1;
+        const float left = glyphs[a].pen_x_units;
+        const float right = glyphs[last].pen_x_units + glyphs[last].advance_x_units;
+        float w_units = std::max(0.0f, right - left);
+        if (a == 0 && b == G && shaped.width_units > w_units) {
+            w_units = shaped.width_units;
+        }
+        const size_t count = b - a;
+        if (count > 1 && letter_spacing_units != 0.0f) {
+            w_units += letter_spacing_units * static_cast<float>(count - 1);
+        }
+        if (word_spacing_units != 0.0f) {
+            uint32_t spaces = prefix_spaces[b] - prefix_spaces[a];
+            if (spaces > 0 && is_space_glyph[last]) {
+                --spaces;
+            }
+            if (spaces > 0) {
+                w_units += word_spacing_units * static_cast<float>(spaces);
+            }
+        }
+        const float px = w_units * scale;
+        return (px > 0.0f && std::isfinite(px)) ? px : 0.0f;
+    };
+
+    const float full_w_px = rangeWidthPx(0, G);
+    if (!allow_wrap || wrap_width_px <= 0.0f || !std::isfinite(wrap_width_px) ||
+        full_w_px <= wrap_width_px + 0.1f) {
+        out_max_line_w_px = full_w_px;
+        out_line_count = 1;
+        return;
+    }
+
+    // Build sorted break-point glyph indices in a single O(N + G) pass.
+    // Break opportunities: after ASCII space or after non-ASCII (CJK) UTF-8 codepoint.
+    std::vector<size_t> break_gis;
+    break_gis.reserve(std::min<size_t>(G + 1, text.size() + 1));
+    size_t glyph_cursor = 0;
+    auto pushBreakByte = [&](size_t byte_index) {
+        while (glyph_cursor < G && glyphs[glyph_cursor].cluster < byte_index) {
+            ++glyph_cursor;
+        }
+        if (glyph_cursor > 0 && (break_gis.empty() || break_gis.back() != glyph_cursor)) {
+            break_gis.push_back(glyph_cursor);
+        }
+    };
+
+    size_t i_byte = 0;
+    while (i_byte < text.size()) {
+        unsigned char c = static_cast<unsigned char>(text[i_byte]);
+        if ((c & 0x80u) == 0) {
+            ++i_byte;
+            if (c == ' ') {
+                pushBreakByte(i_byte);
+            }
+            continue;
+        }
+        size_t char_len = 1;
+        if ((c & 0xE0u) == 0xC0u) char_len = 2;
+        else if ((c & 0xF0u) == 0xE0u) char_len = 3;
+        else if ((c & 0xF8u) == 0xF0u) char_len = 4;
+        i_byte = std::min(i_byte + char_len, text.size());
+        pushBreakByte(i_byte);
+    }
+    if (break_gis.empty() || break_gis.back() != G) {
+        break_gis.push_back(G);
+    }
+
+    // Single-pass O(G) greedy line breaking using O(1) prefix-sum range queries.
+    int lines = 0;
+    float max_w = 0.0f;
+    size_t line_start = 0;
+    size_t bi = 0;
+    while (line_start < G) {
+        while (line_start < G && is_space_glyph[line_start]) {
+            ++line_start;
+        }
+        if (line_start >= G) break;
+
+        while (bi < break_gis.size() && break_gis[bi] <= line_start) {
+            ++bi;
+        }
+
+        size_t best_gi = line_start;
+        float best_w = 0.0f;
+        size_t scan_bi = bi;
+        while (scan_bi < break_gis.size()) {
+            const size_t cand_gi = break_gis[scan_bi];
+            const float w_px = rangeWidthPx(line_start, cand_gi);
+            if (w_px <= wrap_width_px + 0.1f) {
+                best_gi = cand_gi;
+                best_w = w_px;
+                ++scan_bi;
+            } else {
+                break;
+            }
+        }
+
+        if (best_gi == line_start) {
+            // Unbreakable token wider than wrap_width_px: take the next break opportunity.
+            if (bi < break_gis.size()) {
+                best_gi = break_gis[bi];
+                best_w = rangeWidthPx(line_start, best_gi);
+                ++bi;
+            } else {
+                best_gi = G;
+                best_w = rangeWidthPx(line_start, G);
+            }
+        } else {
+            bi = scan_bi;
+        }
+
+        if (best_gi <= line_start) {
+            best_gi = line_start + 1;
+        }
+        max_w = std::max(max_w, best_w);
+        ++lines;
+        line_start = best_gi;
+    }
+
+    out_max_line_w_px = max_w;
+    out_line_count = std::max(lines, 1);
+}
+
+bool isReplacedOrNonTextTag(const std::string& tag) {
+    return tag == "input" || tag == "textarea" || tag == "select" ||
+           tag == "img" || tag == "video" || tag == "hr" || tag == "br" ||
+           tag == "canvas" || tag == "svg" || tag == "script" || tag == "style" ||
+           tag == "head" || tag == "iframe" || tag == "option" || tag == "optgroup";
+}
+
+bool collectDirectTextForNode(const dom::DOMNode* node,
+                              bool& out_ws_preserves_newlines,
+                              std::string& out_text) {
+    if (!node) return false;
     const auto& style = node->getComputedStyle();
-    float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
-
     bool has_text_child = false;
     bool has_element_child = false;
     std::string raw_text;
@@ -394,29 +568,166 @@ float computeIntrinsicTextHeight(const dom::DOMNodePtr& node, float parent_conte
             has_element_child = true;
         }
     }
+    if (!has_text_child) return false;
 
-    const std::string tag = node->getTagName();
+    const std::string& tag = node->getTagName();
+    if (isReplacedOrNonTextTag(tag)) return false;
+
     const bool tag_prefers_text =
         tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" ||
         tag == "h5" || tag == "h6" || tag == "p" || tag == "span" ||
-        tag == "button" || tag == "code" || tag == "div" || tag == "footer";
+        tag == "a" || tag == "button" || tag == "code" || tag == "div" ||
+        tag == "footer" || tag == "li" || tag == "label" || tag == "pre" ||
+        tag == "blockquote" || tag == "td" || tag == "th" || tag == "dt" ||
+        tag == "dd" || tag == "summary" || tag == "caption" || tag == "figcaption";
 
-    if (!has_text_child || (!tag_prefers_text && has_element_child)) {
-        return 0.0f;
+    if (has_element_child && !tag_prefers_text) {
+        return false;
     }
 
-    bool ws_preserves_newlines = (style.white_space == dom::CSSWhiteSpace::PreWrap ||
-                                  style.white_space == dom::CSSWhiteSpace::Pre ||
-                                  style.white_space == dom::CSSWhiteSpace::PreLine ||
-                                  style.white_space == dom::CSSWhiteSpace::BreakSpaces);
+    out_ws_preserves_newlines =
+        (style.white_space == dom::CSSWhiteSpace::PreWrap ||
+         style.white_space == dom::CSSWhiteSpace::Pre ||
+         style.white_space == dom::CSSWhiteSpace::PreLine ||
+         style.white_space == dom::CSSWhiteSpace::BreakSpaces);
 
+    out_text = out_ws_preserves_newlines
+        ? collapseSpacesPreserveNewlines(raw_text)
+        : collapseWhitespace(raw_text);
+    return !out_text.empty();
+}
+
+bool shouldUseTextMeasureFunc(const dom::DOMNodePtr& node) {
+    if (!node || node->getType() != dom::DOMNode::NodeType::ELEMENT) return false;
+    const auto& style = node->getComputedStyle();
+    if (style.display == dom::CSSDisplay::None || style.display == dom::CSSDisplay::Contents) {
+        return false;
+    }
+    if (isTableLikeDisplay(style.display)) {
+        return false;
+    }
+    bool ws_nl = false;
     std::string text;
-    if (ws_preserves_newlines) {
-        text = collapseSpacesPreserveNewlines(raw_text);
-    } else {
-        text = collapseWhitespace(raw_text);
+    return collectDirectTextForNode(node.get(), ws_nl, text);
+}
+
+WrappedTextMetrics measureWrappedTextPx(const dom::DOMNode* node,
+                                        float wrap_width_px,
+                                        TextShaper& shaper) {
+    WrappedTextMetrics out{};
+    if (!node) return out;
+
+    bool ws_preserves_newlines = false;
+    std::string text;
+    if (!collectDirectTextForNode(node, ws_preserves_newlines, text)) {
+        return out;
     }
-    if (text.empty()) return 0.0f;
+
+    const auto& style = node->getComputedStyle();
+    const float font_size = (style.font_size > 0.0f && std::isfinite(style.font_size)) ? style.font_size : 16.0f;
+    const bool allow_wrap = (style.white_space != dom::CSSWhiteSpace::Nowrap &&
+                             style.white_space != dom::CSSWhiteSpace::Pre);
+
+    TextShapeRequest req{};
+    req.font_family = style.font_family;
+    req.font_weight = toString(style.font_weight);
+    req.font_style = toString(style.font_style);
+    req.font_size = font_size;
+
+    if (ws_preserves_newlines && text.find('\n') != std::string::npos) {
+        TextShapeRequest sample_req = req;
+        sample_req.text = "X";
+        ShapedText sample{};
+        float shaped_lh = font_size * 1.2f;
+        if (shaper.shape(sample_req, sample) && sample.scale_to_pixels > 0.0f && std::isfinite(sample.scale_to_pixels)) {
+            shaped_lh = sample.line_height_units * sample.scale_to_pixels;
+        }
+        const float effective_lh = resolveEffectiveLineHeightPx(style, font_size, shaped_lh);
+
+        int total_lines = 0;
+        float max_line_w = 0.0f;
+        size_t seg_start = 0;
+        while (seg_start <= text.size()) {
+            size_t nl_pos = text.find('\n', seg_start);
+            size_t seg_end = (nl_pos == std::string::npos) ? text.size() : nl_pos;
+            std::string seg = text.substr(seg_start, seg_end - seg_start);
+            if (seg.empty()) {
+                total_lines += 1;
+            } else {
+                TextShapeRequest seg_req = req;
+                seg_req.text = std::move(seg);
+                ShapedText seg_shaped{};
+                if (shaper.shape(seg_req, seg_shaped) && !seg_shaped.glyphs.empty()) {
+                    float seg_max_w = 0.0f;
+                    int seg_lines = 0;
+                    measureShapedSegmentLines(seg_req.text, seg_shaped, style, font_size,
+                                              wrap_width_px, allow_wrap, seg_max_w, seg_lines);
+                    max_line_w = std::max(max_line_w, seg_max_w);
+                    total_lines += std::max(seg_lines, 1);
+                } else {
+                    total_lines += 1;
+                }
+            }
+            if (nl_pos == std::string::npos) break;
+            seg_start = nl_pos + 1;
+        }
+        out.line_count = std::max(total_lines, 1);
+        out.line_height_px = effective_lh;
+        out.max_line_width_px = max_line_w;
+        out.total_height_px = effective_lh * static_cast<float>(out.line_count);
+        out.valid = true;
+        return out;
+    }
+
+    req.text = text;
+    ShapedText shaped{};
+    if (!shaper.shape(req, shaped) || shaped.glyphs.empty() ||
+        shaped.scale_to_pixels <= 0.0f || !std::isfinite(shaped.scale_to_pixels)) {
+        return out;
+    }
+
+    const float effective_lh = resolveEffectiveLineHeightPx(
+        style, font_size, shaped.line_height_units * shaped.scale_to_pixels);
+
+    float max_line_w = 0.0f;
+    int line_count = 0;
+    measureShapedSegmentLines(text, shaped, style, font_size,
+                              wrap_width_px, allow_wrap, max_line_w, line_count);
+
+    out.line_count = std::max(line_count, 1);
+    out.line_height_px = effective_lh;
+    out.max_line_width_px = max_line_w;
+    out.total_height_px = effective_lh * static_cast<float>(out.line_count);
+    out.valid = true;
+    return out;
+}
+
+// Yoga leaf measure callback trampoline: dispatches to Engine::measureTextLeafNode via YGConfig context.
+YGSize yogaTextMeasureCallback(YGNodeConstRef yoga_node,
+                               float width,
+                               YGMeasureMode width_mode,
+                               float height,
+                               YGMeasureMode height_mode) {
+    YGSize result{0.0f, 0.0f};
+    if (!yoga_node) return result;
+    const auto* dom_node = static_cast<const dom::DOMNode*>(YGNodeGetContext(yoga_node));
+    YGConfigConstRef cfg = YGNodeGetConfig(const_cast<YGNodeRef>(yoga_node));
+    auto* engine = cfg ? static_cast<Engine*>(YGConfigGetContext(cfg)) : nullptr;
+    if (!dom_node || !engine) return result;
+
+    engine->measureTextLeafNode(dom_node,
+                                width, static_cast<int>(width_mode),
+                                height, static_cast<int>(height_mode),
+                                result.width, result.height);
+    return result;
+}
+
+// Overload: estimate multi-line height using an available content width via O(G) prefix-sum breaking.
+float computeIntrinsicTextHeight(const dom::DOMNodePtr& node, float parent_content_width_px, TextShaper& shaper) {
+    if (!node) return 0.0f;
+
+    const auto& style = node->getComputedStyle();
+    const float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
 
     float wrap_width_px = 0.0f;
     {
@@ -432,7 +743,6 @@ float computeIntrinsicTextHeight(const dom::DOMNodePtr& node, float parent_conte
         } else if (style.width.isPercent() && parent_content_width_px > 0.0f) {
             wrap_width_px = parent_content_width_px * style.width.value / 100.0f;
         } else if (style.width.isAuto() && parent_content_width_px > 0.0f) {
-            // width:auto 的 block 元素会填满 containing block 的内容宽度
             wrap_width_px = parent_content_width_px;
         }
 
@@ -441,222 +751,19 @@ float computeIntrinsicTextHeight(const dom::DOMNodePtr& node, float parent_conte
         }
     }
 
-    // 没有宽度约束时，退回单行高度逻辑
     if (wrap_width_px <= 0.0f) {
-        return computeIntrinsicTextHeight(node);
+        return computeIntrinsicTextHeight(node, shaper);
     }
 
-    TextShaper shaper;
-    TextShapeRequest req{};
-    req.text = text;
-    req.font_family = style.font_family;
-    req.font_weight = toString(style.font_weight);
-    req.font_style = toString(style.font_style);
-    req.font_size = font_size;
+    WrappedTextMetrics m = measureWrappedTextPx(node.get(), wrap_width_px, shaper);
+    if (!m.valid) return 0.0f;
 
-    // For texts with forced newlines, compute per-segment line counts
-    if (ws_preserves_newlines && text.find('\n') != std::string::npos) {
-        // Get effective_line_height from a sample shaping
-        ShapedText sample{};
-        TextShapeRequest sample_req = req;
-        sample_req.text = "X";
-        if (!shaper.shape(sample_req, sample) || sample.scale_to_pixels <= 0.0f) {
-            return font_size * 1.2f;
-        }
-        float scale = sample.scale_to_pixels;
-        float effective_line_height = sample.line_height_units * scale;
-        float min_lh = font_size * 1.2f;
-        if (effective_line_height < min_lh) effective_line_height = min_lh;
-
-        int total_lines = 0;
-        size_t seg_start = 0;
-        while (seg_start <= text.size()) {
-            size_t nl_pos = text.find('\n', seg_start);
-            size_t seg_end = (nl_pos == std::string::npos) ? text.size() : nl_pos;
-            std::string seg = text.substr(seg_start, seg_end - seg_start);
-
-            if (seg.empty()) {
-                total_lines += 1; // empty line
-            } else {
-                TextShapeRequest seg_req = req;
-                seg_req.text = seg;
-                ShapedText seg_shaped{};
-                if (shaper.shape(seg_req, seg_shaped) && !seg_shaped.glyphs.empty()
-                    && seg_shaped.scale_to_pixels > 0.0f) {
-                    float seg_width = seg_shaped.width_units * seg_shaped.scale_to_pixels;
-                    if (wrap_width_px > 0.0f && seg_width > wrap_width_px) {
-                        int lines = static_cast<int>(std::ceil(seg_width / wrap_width_px));
-                        total_lines += std::max(lines, 1);
-                    } else {
-                        total_lines += 1;
-                    }
-                } else {
-                    total_lines += 1;
-                }
-            }
-
-            if (nl_pos == std::string::npos) break;
-            seg_start = nl_pos + 1;
-        }
-
-        if (total_lines <= 0) total_lines = 1;
-
-        float pad_top = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
-        float pad_bottom = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
-        float result = effective_line_height * static_cast<float>(total_lines)
-                       + pad_top + pad_bottom;
-        if (result > 10000.0f || result < 0.0f || !std::isfinite(result)) {
-            return font_size * 1.2f;
-        }
-        return result;
-    }
-
-    ShapedText shaped{};
-    if (!shaper.shape(req, shaped) || shaped.glyphs.empty()) {
-        return 0.0f;
-    }
-
-    const float scale = shaped.scale_to_pixels;
-    if (scale <= 0.0f || !std::isfinite(scale)) {
-        return font_size * 1.2f;
-    }
-
-    float effective_line_height = shaped.line_height_units * scale;
-    const float min_line_height = font_size * 1.2f;
-    if (effective_line_height < min_line_height) {
-        effective_line_height = min_line_height;
-    }
-
-    const float letter_spacing_px = (style.letter_spacing_em != 0.0f) ? (style.letter_spacing_em * font_size) : 0.0f;
-    const float letter_spacing_units = (letter_spacing_px != 0.0f && scale > 0.0f) ? (letter_spacing_px / scale) : 0.0f;
-    const float word_spacing_units = (style.word_spacing_px != 0.0f && scale > 0.0f) ? (style.word_spacing_px / scale) : 0.0f;
-
-    // break points：空格后 + 非 ASCII 字符后
-    std::vector<size_t> break_points;
-    break_points.reserve(text.size() + 1);
-    auto push_break = [&](size_t byte_index) {
-        if (!break_points.empty() && break_points.back() == byte_index) return;
-        break_points.push_back(byte_index);
-    };
-
-    size_t i_byte = 0;
-    while (i_byte < text.size()) {
-        unsigned char c = static_cast<unsigned char>(text[i_byte]);
-        size_t char_len = 1;
-        if ((c & 0b10000000) == 0) {
-            i_byte += 1;
-            if (c == ' ') {
-                push_break(i_byte);
-            }
-            continue;
-        } else if ((c & 0b11100000) == 0b11000000) {
-            char_len = 2;
-        } else if ((c & 0b11110000) == 0b11100000) {
-            char_len = 3;
-        } else if ((c & 0b11111000) == 0b11110000) {
-            char_len = 4;
-        }
-        i_byte += char_len;
-        push_break(i_byte);
-    }
-    if (break_points.empty() || break_points.back() != text.size()) {
-        break_points.push_back(text.size());
-    }
-
-    const auto& glyphs = shaped.glyphs;
-    auto measure_range_units = [&](size_t byte_start, size_t byte_end) -> float {
-        int first = -1;
-        int last = -1;
-        int glyph_count = 0;
-        int space_count = 0;
-
-        for (size_t gi = 0; gi < glyphs.size(); ++gi) {
-            uint32_t cluster = glyphs[gi].cluster;
-            if (cluster < byte_start) continue;
-            if (cluster >= byte_end) break;
-            if (first == -1) first = static_cast<int>(gi);
-            last = static_cast<int>(gi);
-            ++glyph_count;
-            if (cluster < text.size() && text[cluster] == ' ') {
-                ++space_count;
-            }
-        }
-
-        if (first == -1 || last == -1 || glyph_count == 0) return 0.0f;
-
-        const auto& g_first = glyphs[static_cast<size_t>(first)];
-        const auto& g_last = glyphs[static_cast<size_t>(last)];
-
-        float left = g_first.pen_x_units;
-        float right = g_last.pen_x_units + g_last.advance_x_units;
-        float w = right - left;
-
-        if (glyph_count > 1 && letter_spacing_units != 0.0f) {
-            w += letter_spacing_units * static_cast<float>(glyph_count - 1);
-        }
-
-        if (space_count > 0 && word_spacing_units != 0.0f) {
-            int effective_spaces = space_count;
-            // 行尾空格不应增加宽度
-            if (g_last.cluster < text.size() && text[g_last.cluster] == ' ') {
-                effective_spaces = std::max(0, effective_spaces - 1);
-            }
-            w += word_spacing_units * static_cast<float>(effective_spaces);
-        }
-
-        return w > 0.0f ? w : 0.0f;
-    };
-
-    int line_count = 0;
-    size_t line_start = 0;
-    while (line_start < text.size()) {
-        while (line_start < text.size() && text[line_start] == ' ') {
-            ++line_start;
-        }
-        if (line_start >= text.size()) break;
-
-        size_t best_break = text.size();
-        bool found_any = false;
-
-        for (size_t bp : break_points) {
-            if (bp <= line_start) continue;
-            float w_px = measure_range_units(line_start, bp) * scale;
-            if (w_px <= wrap_width_px + 0.1f) {
-                found_any = true;
-                best_break = bp;
-            } else {
-                break;
-            }
-        }
-
-        if (!found_any) {
-            for (size_t bp : break_points) {
-                if (bp > line_start) {
-                    best_break = bp;
-                    break;
-                }
-            }
-        }
-
-        if (best_break <= line_start) {
-            best_break = std::min(line_start + 1, text.size());
-        }
-
-        ++line_count;
-        line_start = best_break;
-    }
-
-    if (line_count <= 0) line_count = 1;
-
-    float pad_top = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
-    float pad_bottom = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
-
-    float result = effective_line_height * static_cast<float>(line_count) + pad_top + pad_bottom;
-
+    const float pad_top = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
+    const float pad_bottom = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
+    const float result = m.total_height_px + pad_top + pad_bottom;
     if (result > 10000.0f || result < 0.0f || !std::isfinite(result)) {
         return font_size * 1.2f;
     }
-
     return result;
 }
 
@@ -753,7 +860,8 @@ struct InlineMetrics {
 
 static bool computeInlineMetricsForNode(const dom::DOMNodePtr& node,
                                         InlineMetrics& out_metrics,
-                                        float fallback_font_size_px) {
+                                        float fallback_font_size_px,
+                                        TextShaper& shaper) {
     if (!node) {
         return false;
     }
@@ -805,7 +913,6 @@ static bool computeInlineMetricsForNode(const dom::DOMNodePtr& node,
         return false;
     }
 
-    TextShaper shaper;
     TextShapeRequest req{};
     req.text = text;
     req.font_family = style.font_family;
@@ -923,7 +1030,7 @@ static bool computeInlineMetricsForNode(const dom::DOMNodePtr& node,
     return true;
 }
 
-static float estimateShrinkToFitWidthFromText(const dom::DOMNodePtr& node) {
+static float estimateShrinkToFitWidthFromText(const dom::DOMNodePtr& node, TextShaper& shaper) {
     if (!node) {
         return 0.0f;
     }
@@ -955,7 +1062,7 @@ static float estimateShrinkToFitWidthFromText(const dom::DOMNodePtr& node) {
         stack.pop_back();
         if (!it.n) continue;
 
-        const float child_w = computeIntrinsicTextWidth(it.n);
+        const float child_w = computeIntrinsicTextWidth(it.n, shaper);
         if (child_w > 0.0f && std::isfinite(child_w)) {
             max_child_total = std::max(max_child_total, child_w);
             continue;
@@ -1007,7 +1114,7 @@ static float estimateShrinkToFitWidthFromText(const dom::DOMNodePtr& node) {
 
         float cw = child_border_box_width(cs);
         if (cw <= 0.0f) {
-            cw = computeIntrinsicTextWidth(ch);
+            cw = computeIntrinsicTextWidth(ch, shaper);
         }
         if (!(cw > 0.0f && std::isfinite(cw))) continue;
 
@@ -1039,7 +1146,8 @@ static float estimateShrinkToFitWidthFromText(const dom::DOMNodePtr& node) {
 
 static bool computeInlineMetricsForTextNode(const dom::DOMNodePtr& node,
                                             InlineMetrics& out_metrics,
-                                            float fallback_font_size_px) {
+                                            float fallback_font_size_px,
+                                            TextShaper& shaper) {
     if (!node || node->getType() != dom::DOMNode::NodeType::TEXT) {
         return false;
     }
@@ -1055,7 +1163,6 @@ static bool computeInlineMetricsForTextNode(const dom::DOMNodePtr& node,
         return false;
     }
 
-    TextShaper shaper;
     TextShapeRequest req{};
     req.text = text;
     req.font_family = style.font_family;
@@ -1338,50 +1445,164 @@ Engine::Engine() {
     yoga_config = YGConfigNew();
     if (!yoga_config) {
         std::cerr << "Failed to create Yoga config\n";
+    } else {
+        YGConfigSetContext(yoga_config, this);
+        default_style_node_ = YGNodeNewWithConfig(yoga_config);
+        scratch_style_node_ = YGNodeNewWithConfig(yoga_config);
     }
 }
 
 Engine::~Engine() {
-    // Free any remaining Yoga trees deterministically.
-    std::unordered_set<YGNode*> roots;
-    roots.reserve(layout_cache.size() + anon_blocks_.size());
+    // Collect every unique Yoga node we own, disconnect all parent/child links first,
+    // then free each node once so reparented/shared hierarchies can never double-free.
+    std::unordered_set<YGNode*> all_nodes;
+    all_nodes.reserve(layout_cache.size() + anon_blocks_.size() + pseudo_before_phantom_owners_.size());
 
     for (auto& kv : layout_cache) {
-        if (!kv.second || !kv.second->yoga_node) continue;
-        YGNode* n = kv.second->yoga_node;
-        if (YGNodeGetOwner(n) == nullptr) {
-            roots.insert(n);
-        }
-    }
-    for (auto& ab : anon_blocks_) {
-        if (!ab.yoga_node) continue;
-        if (YGNodeGetOwner(ab.yoga_node) == nullptr) {
-            roots.insert(ab.yoga_node);
-        }
-    }
-
-    for (YGNode* r : roots) {
-        YGNodeFreeRecursive(r);
-    }
-
-    for (auto& kv : layout_cache) {
-        if (kv.second) {
+        if (kv.second && kv.second->yoga_node) {
+            all_nodes.insert(kv.second->yoga_node);
             kv.second->yoga_node = nullptr;
         }
     }
     for (auto& ab : anon_blocks_) {
-        ab.yoga_node = nullptr;
+        if (ab.yoga_node) {
+            all_nodes.insert(ab.yoga_node);
+            ab.yoga_node = nullptr;
+        }
+    }
+    for (auto& kv : pseudo_before_phantom_owners_) {
+        if (kv.first) {
+            all_nodes.insert(kv.first);
+        }
+    }
+
+    for (YGNode* n : all_nodes) {
+        YGNodeRemoveAllChildren(n);
+    }
+    for (YGNode* n : all_nodes) {
+        YGNodeFree(n);
     }
 
     anon_blocks_.clear();
-    pseudo_before_phantom_nodes_.clear();
+    pseudo_before_phantom_owners_.clear();
     layout_cache.clear();
 
+    if (scratch_style_node_) {
+        YGNodeFree(scratch_style_node_);
+        scratch_style_node_ = nullptr;
+    }
+    if (default_style_node_) {
+        YGNodeFree(default_style_node_);
+        default_style_node_ = nullptr;
+    }
     if (yoga_config) {
         YGConfigFree(yoga_config);
+        yoga_config = nullptr;
     }
 }
 
+void Engine::measureTextLeafNode(const dom::DOMNode* dom_node,
+                                 float width, int width_mode,
+                                 float height, int height_mode,
+                                 float& out_width, float& out_height) {
+    out_width = 0.0f;
+    out_height = 0.0f;
+    if (!dom_node) return;
+
+    const YGMeasureMode w_mode = static_cast<YGMeasureMode>(width_mode);
+    const YGMeasureMode h_mode = static_cast<YGMeasureMode>(height_mode);
+
+    const bool has_w_constraint = (w_mode != YGMeasureModeUndefined) && std::isfinite(width);
+    const float wrap_w = has_w_constraint ? std::max(0.0f, width) : 0.0f;
+
+    WrappedTextMetrics m = measureWrappedTextPx(dom_node, wrap_w, text_shaper_);
+    float measured_w = 0.0f;
+    float measured_h = 0.0f;
+    if (m.valid) {
+        // Round width up + 1px safety margin so Painter's advance rounding never wraps the last char.
+        measured_w = (m.max_line_width_px > 0.0f) ? (std::ceil(m.max_line_width_px) + 1.0f) : 0.0f;
+        measured_h = m.total_height_px;
+    }
+
+    if (w_mode == YGMeasureModeExactly && std::isfinite(width)) {
+        out_width = std::max(0.0f, width);
+    } else if (w_mode == YGMeasureModeAtMost && std::isfinite(width)) {
+        out_width = std::min(std::max(0.0f, width), measured_w);
+    } else {
+        out_width = measured_w;
+    }
+
+    if (h_mode == YGMeasureModeExactly && std::isfinite(height)) {
+        out_height = std::max(0.0f, height);
+    } else if (h_mode == YGMeasureModeAtMost && std::isfinite(height)) {
+        out_height = std::min(std::max(0.0f, height), measured_h);
+    } else {
+        out_height = measured_h;
+    }
+
+    if (!std::isfinite(out_width) || out_width < 0.0f) out_width = 0.0f;
+    if (!std::isfinite(out_height) || out_height < 0.0f) out_height = 0.0f;
+}
+
+void Engine::freeOwnedAuxYogaNodes(void* owner_dom_ptr) {
+    if (!owner_dom_ptr) return;
+
+    // Remove anonymous block wrappers owned by this parent (detaching live child Yoga nodes first).
+    auto ab_it = anon_blocks_.begin();
+    while (ab_it != anon_blocks_.end()) {
+        if (ab_it->parent.get() == owner_dom_ptr) {
+            if (YGNode* ayg = ab_it->yoga_node) {
+                if (YGNode* ow = YGNodeGetOwner(ayg)) {
+                    YGNodeRemoveChild(ow, ayg);
+                }
+                YGNodeRemoveAllChildren(ayg);
+                layout_cache.erase(static_cast<void*>(ayg));
+                YGNodeFree(ayg);
+                ab_it->yoga_node = nullptr;
+            }
+            ab_it = anon_blocks_.erase(ab_it);
+        } else {
+            ++ab_it;
+        }
+    }
+
+    // Remove phantom ::before Yoga nodes owned by this parent.
+    auto ph_it = pseudo_before_phantom_owners_.begin();
+    while (ph_it != pseudo_before_phantom_owners_.end()) {
+        if (ph_it->second == owner_dom_ptr) {
+            if (YGNode* py = ph_it->first) {
+                if (YGNode* ow = YGNodeGetOwner(py)) {
+                    YGNodeRemoveChild(ow, py);
+                }
+                YGNodeRemoveAllChildren(py);
+                YGNodeFree(py);
+            }
+            ph_it = pseudo_before_phantom_owners_.erase(ph_it);
+        } else {
+            ++ph_it;
+        }
+    }
+}
+
+void Engine::markSubtreeLive(const dom::DOMNodePtr& dom_node,
+                             std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                             std::unordered_set<void*>& live_cache_keys) const {
+    if (!dom_node) return;
+    live_nodes[dom_node.get()] = dom_node;
+    live_cache_keys.insert(dom_node.get());
+
+    for (const auto& child : dom_node->getChildren()) {
+        if (!child) continue;
+        if (child->getType() == dom::DOMNode::NodeType::TEXT) {
+            live_cache_keys.insert(child.get());
+            continue;
+        }
+        if (child->getType() != dom::DOMNode::NodeType::ELEMENT) continue;
+        const auto& cs = child->getComputedStyle();
+        if (cs.display == dom::CSSDisplay::None) continue;
+        markSubtreeLive(child, live_nodes, live_cache_keys);
+    }
+}
 
 void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
     DONG_PROFILE_FUNCTION();
@@ -1390,15 +1611,37 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
 
     if (!root || !yoga_config) return;
 
+    // Prefer the first real element (e.g., <html>) as the Yoga root instead of the #document node
+    dom::DOMNodePtr layout_root_dom = root;
+    if (root->getType() != dom::DOMNode::NodeType::ELEMENT) {
+        auto element_child = firstElementChild(root);
+        if (element_child) {
+            layout_root_dom = element_child;
+        }
+    }
+    if (!layout_root_dom) return;
 
-    // Cache viewport size for resolving vw/vh units in style mapping.
+    float new_root_font_size = 16.0f;
+    {
+        const auto& cs = layout_root_dom->getComputedStyle();
+        if (cs.font_size > 0.0f && std::isfinite(cs.font_size)) {
+            new_root_font_size = cs.font_size;
+        }
+    }
+
+    const bool viewport_changed = (width != last_layout_width_ ||
+                                   height != last_layout_height_ ||
+                                   new_root_font_size != last_root_font_size_);
+    const bool root_changed = (layout_root_dom.get() != last_root_dom_);
+
     viewport_width_ = width;
     viewport_height_ = height;
+    root_font_size_ = new_root_font_size;
 
     // Reset dirty rect for this layout pass
     dirty_rect_ = DirtyRect();
 
-    // Check if any node is dirty; if not, skip layout entirely
+    // Check if any node is dirty; if viewport/root unchanged and tree clean, skip layout entirely
     std::function<bool(const dom::DOMNodePtr&)> hasAnyDirtyNode =
         [&hasAnyDirtyNode](const dom::DOMNodePtr& node) -> bool {
             if (!node) return false;
@@ -1409,95 +1652,121 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
             return false;
         };
 
-    if (!hasAnyDirtyNode(root)) {
-        // Everything is clean, no need to relayout
+    if (!viewport_changed && !root_changed && !hasAnyDirtyNode(root)) {
         return;
     }
 
-    // Rebuild layout tree from scratch each time for now.
-    {
-        std::unordered_set<YGNode*> roots;
-        roots.reserve(layout_cache.size());
-        for (auto& kv : layout_cache) {
-            if (!kv.second || !kv.second->yoga_node) continue;
-            YGNode* n = kv.second->yoga_node;
-            if (YGNodeGetOwner(n) == nullptr) roots.insert(n);
-        }
-        for (YGNode* r : roots) YGNodeFreeRecursive(r);
-    }
-    for (auto& kv : layout_cache) { if (kv.second) kv.second->yoga_node = nullptr; }
-    for (auto& ab : anon_blocks_) ab.yoga_node = nullptr;
-    anon_blocks_.clear();
-    pseudo_before_phantom_nodes_.clear();
-    layout_cache.clear();
+    const bool full_sync = viewport_changed || root_changed;
 
+    // Synchronize the persistent incremental Yoga tree: only dirty/new subtrees are synced,
+    // preserving Yoga's internal measurement cache across all clean subtrees.
+    std::unordered_map<void*, dom::DOMNodePtr> live_nodes;
+    std::unordered_set<void*> live_cache_keys;
+    live_nodes.reserve(layout_cache.size() + 32);
+    live_cache_keys.reserve(layout_cache.size() + 32);
 
-    // Prefer the first real element (e.g., <html>) as the Yoga root instead of the #document node
-
-    dom::DOMNodePtr layout_root_dom = root;
-    if (root->getType() != dom::DOMNode::NodeType::ELEMENT) {
-        auto element_child = firstElementChild(root);
-        if (element_child) {
-            layout_root_dom = element_child;
-        }
+    if (layout_root_dom.get() != root.get()) {
+        live_cache_keys.insert(root.get());
     }
 
-    if (!layout_root_dom) return;
-
-    // Cache root font size for resolving rem units (best-effort).
-    {
-        const auto& cs = layout_root_dom->getComputedStyle();
-        if (cs.font_size > 0.0f && std::isfinite(cs.font_size)) {
-            root_font_size_ = cs.font_size;
-        } else {
-            root_font_size_ = 16.0f;
-        }
-    }
-
-    YGNode* yoga_root = createYogaNode(layout_root_dom);
+    YGNode* yoga_root = syncYogaSubtree(layout_root_dom, layout_root_dom, width, height,
+                                        full_sync, live_nodes, live_cache_keys);
     if (!yoga_root) return;
-    YGNodeStyleSetWidth(yoga_root, width);
-    YGNodeStyleSetHeight(yoga_root, height);
+
+    // Prune anonymous wrappers whose owning parent is no longer live; keep live wrappers in live_cache_keys.
+    for (auto it = anon_blocks_.begin(); it != anon_blocks_.end(); ) {
+        if (it->parent && live_nodes.count(it->parent.get()) > 0 && it->yoga_node) {
+            live_cache_keys.insert(static_cast<void*>(it->yoga_node));
+            ++it;
+        } else {
+            if (YGNode* ayg = it->yoga_node) {
+                if (YGNode* ow = YGNodeGetOwner(ayg)) {
+                    YGNodeRemoveChild(ow, ayg);
+                }
+                YGNodeRemoveAllChildren(ayg);
+                YGNodeFree(ayg);
+            }
+            it = anon_blocks_.erase(it);
+        }
+    }
+
+    // Prune phantom ::before nodes whose owning parent is no longer live.
+    for (auto it = pseudo_before_phantom_owners_.begin(); it != pseudo_before_phantom_owners_.end(); ) {
+        if (it->second && live_nodes.count(it->second) > 0) {
+            ++it;
+        } else {
+            if (YGNode* py = it->first) {
+                if (YGNode* ow = YGNodeGetOwner(py)) {
+                    YGNodeRemoveChild(ow, py);
+                }
+                YGNodeRemoveAllChildren(py);
+                YGNodeFree(py);
+            }
+            it = pseudo_before_phantom_owners_.erase(it);
+        }
+    }
+
+    // Safely detach and free Yoga nodes for removed / display:none / display:contents DOM nodes.
+    for (auto it = layout_cache.begin(); it != layout_cache.end(); ) {
+        if (live_cache_keys.count(it->first) == 0) {
+            if (it->second) {
+                if (it->second->has_prev_rect) {
+                    dirty_rect_.expand(it->second->prev_x, it->second->prev_y,
+                                       it->second->prev_width, it->second->prev_height);
+                }
+                if (YGNode* yg = it->second->yoga_node) {
+                    if (YGNode* ow = YGNodeGetOwner(yg)) {
+                        YGNodeRemoveChild(ow, yg);
+                    }
+                    YGNodeRemoveAllChildren(yg);
+                    YGNodeFree(yg);
+                    it->second->yoga_node = nullptr;
+                }
+            }
+            it = layout_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     YGNodeCalculateLayout(yoga_root, width, height, YGDirectionLTR);
 
 
     // Extract layout info back to cache (recursively). Convert Yoga's relative
     // positions into absolute coordinates so the painter can use them directly.
-    // 
-    // WORKAROUND: Yoga sometimes calculates huge height values (> 100000) for elements
-    // that are siblings of scroll containers. This appears to be a Yoga bug related to
-    // overflow handling. We detect and correct these values during extraction.
+    // Child matching uses YGNodeGetContext(child_yoga) directly (never a blind DOM iterator),
+    // preventing sibling offset desynchronization for display:contents / display:none / inline nodes.
     std::function<void(dom::DOMNodePtr, YGNode*, float, float, float)> extractLayoutRecursive =
-        [this, &extractLayoutRecursive](dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                        float parent_x, float parent_y, float cumulative_sibling_height) {
+        [this, &extractLayoutRecursive, &live_nodes](dom::DOMNodePtr dom_node, YGNode* yoga_node,
+                                                     float parent_x, float parent_y,
+                                                     float cumulative_sibling_height) {
             if (!dom_node || !yoga_node) return;
 
             auto& node_layout = layout_cache[dom_node.get()];
-            bool is_new_layout = false;
             if (!node_layout) {
                 node_layout = std::make_unique<LayoutNode>();
-                is_new_layout = true;
             }
             node_layout->yoga_node = yoga_node;
 
+            const bool had_new_layout = YGNodeGetHasNewLayout(yoga_node);
+            YGNodeSetHasNewLayout(yoga_node, false);
+
             const float left = YGNodeLayoutGetLeft(yoga_node);
             const float top = YGNodeLayoutGetTop(yoga_node);
-            const float width = YGNodeLayoutGetWidth(yoga_node);
-            const float height = YGNodeLayoutGetHeight(yoga_node);
+            const float yg_width = YGNodeLayoutGetWidth(yoga_node);
+            const float yg_height = YGNodeLayoutGetHeight(yoga_node);
 
             float new_x = parent_x + left;
             float new_y = parent_y + top;
-            float new_width = width;
-            float new_height = height;
+            float new_width = yg_width;
+            float new_height = yg_height;
 
-            const bool height_insane_raw = (height > 100000.0f || !std::isfinite(height));
+            const bool height_insane_raw = (yg_height > 100000.0f || !std::isfinite(yg_height));
 
             const auto& style = dom_node->getComputedStyle();
             const std::string node_tag = dom_node->getTagName();
 
             // If CSS provides an explicit pixel height, enforce it as the expected border-box height.
-            // This guards against Yoga returning small-but-wrong heights (e.g. 256 instead of 304).
             if (style.height.isPixel()) {
                 const float expected_h = expectedBorderBoxHeightPx(style);
                 if (expected_h > 0.0f) {
@@ -1505,10 +1774,8 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                 }
             }
 
-            // Workaround: detect and fix Yoga layout calculation bugs.
-            // Sometimes Yoga returns huge values (> 100000) for height, which indicates a bug.
+            // Guard against Yoga returning huge/non-finite heights on scroll container siblings.
             if (new_height > 100000.0f || !std::isfinite(new_height)) {
-                // Try to derive a sane height from children first (more accurate than guessing a single line).
                 float derived_h = 0.0f;
                 const uint32_t dbg_cc = YGNodeGetChildCount(yoga_node);
                 for (uint32_t i = 0; i < dbg_cc; ++i) {
@@ -1537,13 +1804,11 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                         new_height = expected_h;
                     }
                 } else if (node_tag == "input") {
-                    // input 元素：使用 font-size + padding 计算高度
                     float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
                     float pad_top = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
                     float pad_bottom = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
                     new_height = font_size * 1.2f + pad_top + pad_bottom;
                 } else {
-                    // Fallback to a reasonable default based on text content
                     for (const auto& child : dom_node->getChildren()) {
                         if (child && child->getType() == dom::DOMNode::NodeType::TEXT) {
                             float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
@@ -1554,47 +1819,37 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                 }
             }
 
-            // Fix huge top values by using cumulative sibling height tracking
             if (top > 100000.0f || !std::isfinite(top)) {
-                // Use the cumulative height from previous siblings
                 new_y = parent_y + cumulative_sibling_height;
             }
-
-            // Check if layout changed: position or size differs
-            bool layout_changed = is_new_layout || 
-                                  node_layout->x != new_x ||
-                                  node_layout->y != new_y ||
-                                  node_layout->width != new_width ||
-                                  node_layout->height != new_height;
 
             node_layout->x = new_x;
             node_layout->y = new_y;
             node_layout->width = new_width;
             node_layout->height = new_height;
-            node_layout->layout_recalculated = true;
-            
-            // Debug: dump extracted layout for nodes matching an env-filtered class.
-            // Usage: DONG_DEBUG_LAYOUT_CLASS=block (substring match)
+            node_layout->layout_recalculated = had_new_layout;
+
             static const char* kDbgClass = []() -> const char* {
                 const char* v = std::getenv("DONG_DEBUG_LAYOUT_CLASS");
                 return (v && v[0]) ? v : nullptr;
             }();
 
-            const std::string debug_class = dom_node->getAttribute("class");
-            const std::string tag = dom_node->getTagName();
-            if (kDbgClass && (std::strcmp(kDbgClass, "*") == 0 ||
-                              debug_class.find(kDbgClass) != std::string::npos)) {
-                const auto& cs = dom_node->getComputedStyle();
-                DONG_LOG_INFO(
-                    "[LayoutDump] tag=%s id=%s class=%s css_h_unit=%d css_h=%.1f yoga_h=%.1f extracted_h=%.1f y=%.1f",
-                    tag.c_str(),
-                    dom_node->getAttribute("id").c_str(),
-                    debug_class.c_str(),
-                    static_cast<int>(cs.height.unit),
-                    cs.height.value,
-                    height,
-                    new_height,
-                    new_y);
+            if (kDbgClass) {
+                const std::string debug_class = dom_node->getAttribute("class");
+                if (std::strcmp(kDbgClass, "*") == 0 ||
+                    debug_class.find(kDbgClass) != std::string::npos) {
+                    const auto& cs = dom_node->getComputedStyle();
+                    DONG_LOG_INFO(
+                        "[LayoutDump] tag=%s id=%s class=%s css_h_unit=%d css_h=%.1f yoga_h=%.1f extracted_h=%.1f y=%.1f",
+                        node_tag.c_str(),
+                        dom_node->getAttribute("id").c_str(),
+                        debug_class.c_str(),
+                        static_cast<int>(cs.height.unit),
+                        cs.height.value,
+                        yg_height,
+                        new_height,
+                        new_y);
+                }
             }
 
             // Keep legacy fields and new layout struct in sync (absolute coords)
@@ -1603,55 +1858,39 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
             node_layout->layout.dimensions[0] = node_layout->width;
             node_layout->layout.dimensions[1] = node_layout->height;
 
-            // Debug: dump extracted layout for a specific node id.
+            // Debug: dump extracted layout for a specific node id (env cached once).
             // Usage: DONG_DEBUG_LAYOUT_ID=autoContainer (or '*')
-            if (const char* dbg_id = std::getenv("DONG_DEBUG_LAYOUT_ID")) {
+            static const char* kDbgId = []() -> const char* {
+                const char* v = std::getenv("DONG_DEBUG_LAYOUT_ID");
+                return (v && v[0]) ? v : nullptr;
+            }();
+            if (kDbgId) {
                 const std::string id = dom_node->getAttribute("id");
-                if ((dbg_id[0] == '*' && dbg_id[1] == '\0') || id == dbg_id) {
+                if ((kDbgId[0] == '*' && kDbgId[1] == '\0') || id == kDbgId) {
                     const auto& cs = dom_node->getComputedStyle();
                     std::fprintf(
                         stderr,
                         "[LayoutId] tag=%s id=%s display=%s css_w_unit=%d css_w=%.1f yoga_w=%.1f extracted_w=%.1f css_h_unit=%d css_h=%.1f yoga_h=%.1f extracted_h=%.1f top=%.1f y=%.1f\n",
-                        dom_node->getTagName().c_str(),
+                        node_tag.c_str(),
                         id.c_str(),
                         toString(cs.display),
                         static_cast<int>(cs.width.unit),
                         cs.width.value,
-                        width,
+                        yg_width,
                         new_width,
                         static_cast<int>(cs.height.unit),
                         cs.height.value,
-                        height,
+                        yg_height,
                         new_height,
                         top,
                         new_y);
                 }
             }
 
-            // Expose layout to DOM metrics APIs (offsetTop/Left/Width/Height).
-            // We store absolute coordinates so JS can compute relative offsets by subtraction.
-            dom_node->setOffsetRect(node_layout->y, node_layout->x, node_layout->width, node_layout->height);
-
-            // If this node's layout changed, add its area to dirty rect
-            if (layout_changed) {
-                dirty_rect_.expand(new_x, new_y, new_width, new_height);
-            }
-
-            // Recursively extract child layouts. Only ELEMENT nodes get Yoga children.
-            // Track cumulative height of siblings for position correction.
-            //
-            // Anonymous block wrappers: when a Yoga child is an anonymous wrapper
-            // (created for mixed block+inline content), we must extract layouts for
-            // the DOM children that were placed inside the wrapper, using the
-            // wrapper's computed position as the parent origin.
-            uint32_t child_count = YGNodeGetChildCount(yoga_node);
-            uint32_t yoga_child_index = 0;
+            const uint32_t child_count = YGNodeGetChildCount(yoga_node);
             float child_cumulative_height = 0.0f;
-            
-            // Get parent padding for child positioning
-            float parent_padding_top = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
+            const float parent_padding_top = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
 
-            // Build a lookup for anonymous wrapper Yoga nodes -> their DOM children
             auto findAnonBlock = [this](YGNode* yg) -> const AnonBlockInfo* {
                 for (const auto& ab : anon_blocks_) {
                     if (ab.yoga_node == yg) return &ab;
@@ -1659,29 +1898,20 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                 return nullptr;
             };
 
-            // Iterate DOM children, matching them to Yoga children (accounting for anon wrappers)
-            auto dom_children_iter = dom_node->getChildren().begin();
-            auto dom_children_end = dom_node->getChildren().end();
-
-            while (yoga_child_index < child_count) {
+            for (uint32_t yoga_child_index = 0; yoga_child_index < child_count; ++yoga_child_index) {
                 YGNode* child_yoga = YGNodeGetChild(yoga_node, yoga_child_index);
-                if (!child_yoga) { ++yoga_child_index; continue; }
+                if (!child_yoga) continue;
 
                 const AnonBlockInfo* anon = findAnonBlock(child_yoga);
                 if (anon) {
-                    // Anonymous wrapper: extract position from the wrapper Yoga node,
-                    // then extract layouts for each DOM child within
-                    float anon_left = YGNodeLayoutGetLeft(child_yoga);
-                    float anon_top = YGNodeLayoutGetTop(child_yoga);
-                    float anon_w = YGNodeLayoutGetWidth(child_yoga);
-                    float anon_h = YGNodeLayoutGetHeight(child_yoga);
-                    float anon_x = node_layout->x + anon_left;
-                    float anon_y = node_layout->y + anon_top;
+                    YGNodeSetHasNewLayout(child_yoga, false);
+                    const float anon_left = YGNodeLayoutGetLeft(child_yoga);
+                    const float anon_top = YGNodeLayoutGetTop(child_yoga);
+                    const float anon_w = YGNodeLayoutGetWidth(child_yoga);
+                    const float anon_h = YGNodeLayoutGetHeight(child_yoga);
+                    const float anon_x = node_layout->x + anon_left;
+                    const float anon_y = node_layout->y + anon_top;
 
-                    // Store anonymous wrapper's layout in layout_cache keyed by YGNode*
-                    // so the third-pass sibling adjustment can find and shift it.
-                    // NOTE: yoga_node is left null — ownership belongs to anon_blocks_
-                    // and is freed there; setting it here would cause double-free.
                     auto& anon_layout = layout_cache[static_cast<void*>(child_yoga)];
                     if (!anon_layout) {
                         anon_layout = std::make_unique<LayoutNode>();
@@ -1696,90 +1926,61 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                     anon_layout->layout.dimensions[0] = anon_w;
                     anon_layout->layout.dimensions[1] = anon_h;
 
-                    uint32_t anon_yoga_idx = 0;
-                    uint32_t anon_child_count = YGNodeGetChildCount(child_yoga);
+                    // Keep lightweight placeholders for non-element (text) children in the anon run.
                     for (const auto& anon_child_dom : anon->children) {
-                        if (!anon_child_dom) continue;
-
-                        if (anon_child_dom->getType() != dom::DOMNode::NodeType::ELEMENT) {
-                            // Text nodes don't have Yoga children; keep a lightweight placeholder.
-                            auto& text_layout = layout_cache[anon_child_dom.get()];
-                            if (!text_layout) {
-                                text_layout = std::make_unique<LayoutNode>();
-                            }
-                            text_layout->x = anon_x;
-                            text_layout->y = anon_y;
-                            text_layout->width = 0.0f;
-                            text_layout->height = 0.0f;
-                            text_layout->layout.position[0] = anon_x;
-                            text_layout->layout.position[1] = anon_y;
-                            text_layout->layout.dimensions[0] = 0.0f;
-                            text_layout->layout.dimensions[1] = 0.0f;
+                        if (!anon_child_dom || anon_child_dom->getType() == dom::DOMNode::NodeType::ELEMENT) {
                             continue;
                         }
+                        auto& text_layout = layout_cache[anon_child_dom.get()];
+                        if (!text_layout) {
+                            text_layout = std::make_unique<LayoutNode>();
+                        }
+                        text_layout->x = anon_x;
+                        text_layout->y = anon_y;
+                        text_layout->width = 0.0f;
+                        text_layout->height = 0.0f;
+                        text_layout->layout.position[0] = anon_x;
+                        text_layout->layout.position[1] = anon_y;
+                        text_layout->layout.dimensions[0] = 0.0f;
+                        text_layout->layout.dimensions[1] = 0.0f;
+                    }
 
-                        if (anon_yoga_idx >= anon_child_count) break;
-                        YGNode* anon_child_yoga = YGNodeGetChild(child_yoga, anon_yoga_idx);
-                        ++anon_yoga_idx;
-                        if (anon_child_yoga) {
-                            extractLayoutRecursive(anon_child_dom, anon_child_yoga,
-                                                   anon_x, anon_y, 0.0f);
+                    // Extract every element child of the anonymous wrapper directly via YGNodeGetContext.
+                    const uint32_t anon_child_count = YGNodeGetChildCount(child_yoga);
+                    for (uint32_t k = 0; k < anon_child_count; ++k) {
+                        YGNode* anon_child_yoga = YGNodeGetChild(child_yoga, k);
+                        if (!anon_child_yoga) continue;
+                        void* ctx = YGNodeGetContext(anon_child_yoga);
+                        auto dom_it = ctx ? live_nodes.find(ctx) : live_nodes.end();
+                        if (dom_it != live_nodes.end() && dom_it->second) {
+                            extractLayoutRecursive(dom_it->second, anon_child_yoga, anon_x, anon_y, 0.0f);
                         }
                     }
 
-                    // Track cumulative height using the wrapper's height
                     child_cumulative_height += anon_h;
-
-                    // Advance dom_children_iter past the DOM children that belong to this anon wrapper.
-                    // IMPORTANT: The DOM child list may contain whitespace-only TEXT nodes that were NOT
-                    // recorded into anon->children. Advancing by count will desync the iterator and can
-                    // cause subsequent Yoga children to be matched against the wrong DOM element.
-                    for (const auto& want : anon->children) {
-                        if (!want) continue;
-                        while (dom_children_iter != dom_children_end && dom_children_iter->get() != want.get()) {
-                            ++dom_children_iter;
-                        }
-                        if (dom_children_iter == dom_children_end) break;
-                        ++dom_children_iter; // consume the matched node
-                    }
+                } else if (pseudo_before_phantom_owners_.count(child_yoga) > 0) {
+                    YGNodeSetHasNewLayout(child_yoga, false);
+                    continue;
                 } else {
-                    // Check if this Yoga child is a phantom node (for ::before spacing).
-                    // Phantom nodes don't correspond to any DOM element - skip them.
-                    if (pseudo_before_phantom_nodes_.count(child_yoga)) {
-                        ++yoga_child_index;
-                        continue;
-                    }
-
-                    // Regular DOM child: find the next element in the DOM children
-                    dom::DOMNodePtr child_dom;
-                    while (dom_children_iter != dom_children_end) {
-                        const auto& candidate = *dom_children_iter;
-                        ++dom_children_iter;
-                        if (candidate && candidate->getType() == dom::DOMNode::NodeType::ELEMENT) {
-                            child_dom = candidate;
-                            break;
-                        }
-                    }
-
-                    if (child_dom) {
+                    // Resolve the exact owning DOM node directly from Yoga node context.
+                    void* ctx = YGNodeGetContext(child_yoga);
+                    auto dom_it = ctx ? live_nodes.find(ctx) : live_nodes.end();
+                    if (dom_it != live_nodes.end() && dom_it->second) {
+                        const dom::DOMNodePtr& child_dom = dom_it->second;
                         extractLayoutRecursive(child_dom, child_yoga,
                                                node_layout->x, node_layout->y,
                                                parent_padding_top + child_cumulative_height);
                         auto child_it = layout_cache.find(child_dom.get());
                         if (child_it != layout_cache.end() && child_it->second) {
-                            float child_h = child_it->second->height;
+                            const float child_h = child_it->second->height;
                             const auto& child_style = child_dom->getComputedStyle();
-                            float mb = child_style.margin_bottom.isPixel() ? child_style.margin_bottom.value : 0.0f;
+                            const float mb = child_style.margin_bottom.isPixel() ? child_style.margin_bottom.value : 0.0f;
                             child_cumulative_height += child_h + mb;
                         }
                     }
                 }
-                ++yoga_child_index;
             }
 
-            // Post-pass: if Yoga returned an insane height for this node,
-            // recompute a stable height from extracted child layouts.
-            // This handles cases where Yoga introduces anonymous wrappers or NaN/huge sizes.
             if (height_insane_raw && !style.height.isPixel()) {
                 float max_rel_bottom = 0.0f;
                 for (const auto& ch : dom_node->getChildren()) {
@@ -1810,7 +2011,6 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                         if (node_layout->height != corrected_h) {
                             node_layout->height = corrected_h;
                             node_layout->layout.dimensions[1] = corrected_h;
-                            dirty_rect_.expand(new_x, new_y, new_width, corrected_h);
                         }
                     }
                 }
@@ -1826,6 +2026,33 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
     layoutPositionedElements(layout_root_dom);
     layoutStickyElements(layout_root_dom);
 
+    // Finalize DirtyRect by comparing post-pass final rects against previous frame rects,
+    // and expose final absolute offset rects to DOM APIs.
+    for (const auto& [dom_ptr, dom_node] : live_nodes) {
+        auto it_l = layout_cache.find(dom_ptr);
+        if (it_l == layout_cache.end() || !it_l->second) continue;
+        LayoutNode* ln = it_l->second.get();
+        const bool changed = !ln->has_prev_rect ||
+                             std::abs(ln->x - ln->prev_x) > 0.01f ||
+                             std::abs(ln->y - ln->prev_y) > 0.01f ||
+                             std::abs(ln->width - ln->prev_width) > 0.01f ||
+                             std::abs(ln->height - ln->prev_height) > 0.01f;
+        if (changed) {
+            if (ln->has_prev_rect) {
+                dirty_rect_.expand(ln->prev_x, ln->prev_y, ln->prev_width, ln->prev_height);
+            }
+            dirty_rect_.expand(ln->x, ln->y, ln->width, ln->height);
+        }
+        ln->prev_x = ln->x;
+        ln->prev_y = ln->y;
+        ln->prev_width = ln->width;
+        ln->prev_height = ln->height;
+        ln->has_prev_rect = true;
+        if (dom_node) {
+            dom_node->setOffsetRect(ln->y, ln->x, ln->width, ln->height);
+        }
+    }
+
     if (layout_root_dom.get() != root.get()) {
         auto& doc_layout = layout_cache[root.get()];
         if (!doc_layout) {
@@ -1839,9 +2066,18 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
         doc_layout->layout.position[1] = 0.0f;
         doc_layout->layout.dimensions[0] = width;
         doc_layout->layout.dimensions[1] = height;
+        doc_layout->prev_x = 0.0f;
+        doc_layout->prev_y = 0.0f;
+        doc_layout->prev_width = width;
+        doc_layout->prev_height = height;
+        doc_layout->has_prev_rect = true;
         doc_layout->yoga_node = nullptr;
     }
 
+    last_layout_width_ = width;
+    last_layout_height_ = height;
+    last_root_font_size_ = root_font_size_;
+    last_root_dom_ = layout_root_dom.get();
 }
 
 const LayoutNode* Engine::getLayout(dom::DOMNodePtr node) const {
@@ -1866,113 +2102,127 @@ LayoutNode* Engine::getLayoutMutable(dom::DOMNodePtr node) {
 
 void Engine::markDirty(dom::DOMNodePtr node) {
     if (!node) return;
+    node->markLayoutDirty();
 
-    // Find corresponding Yoga node and mark dirty
-    auto layout = getLayout(node);
-    if (layout && layout->yoga_node) {
+    // Only call YGNodeMarkDirty on leaf nodes with a custom measure function (Yoga precondition).
+    const LayoutNode* layout = getLayout(node);
+    if (layout && layout->yoga_node && YGNodeHasMeasureFunc(layout->yoga_node)) {
         YGNodeMarkDirty(layout->yoga_node);
     }
 }
 
-YGNode* Engine::createYogaNode(dom::DOMNodePtr dom_node) {
+YGNode* Engine::syncYogaSubtree(const dom::DOMNodePtr& dom_node,
+                                const dom::DOMNodePtr& layout_root_dom,
+                                float root_width, float root_height,
+                                bool full_sync,
+                                std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                                std::unordered_set<void*>& live_cache_keys) {
     if (!dom_node || !yoga_config) return nullptr;
 
-    // Reuse existing Yoga node for this DOM node if it already exists in the cache,
-    // otherwise create a new one. This avoids reallocating the Yoga tree on every
-    // layout pass and lets us rely on Yoga's own dirty-marking for subtrees.
+    live_nodes[dom_node.get()] = dom_node;
+    live_cache_keys.insert(dom_node.get());
+
     auto& node_layout = layout_cache[dom_node.get()];
     if (!node_layout) {
         node_layout = std::make_unique<LayoutNode>();
     }
 
     YGNode* yoga_node = node_layout->yoga_node;
-    if (!yoga_node) {
+    const bool is_new = (yoga_node == nullptr);
+    const bool needs_sync = is_new || full_sync || dom_node->isLayoutDirty();
+
+    // Clean subtree with an existing persistent Yoga node: preserve Yoga's layout cache untouched.
+    if (!needs_sync) {
+        markSubtreeLive(dom_node, live_nodes, live_cache_keys);
+        return yoga_node;
+    }
+
+    if (is_new) {
         yoga_node = YGNodeNewWithConfig(yoga_config);
         if (!yoga_node) return nullptr;
         node_layout->yoga_node = yoga_node;
-    } else {
-        // Clear existing children so we can rebuild the hierarchy to match DOM
-        const uint32_t child_count = YGNodeGetChildCount(yoga_node);
-        for (uint32_t i = 0; i < child_count; ++i) {
-            YGNodeRemoveChild(yoga_node, YGNodeGetChild(yoga_node, 0));
-        }
     }
+    YGNodeSetContext(yoga_node, dom_node.get());
 
-    // Apply aspect ratio if specified
+    // 1. Sync children first so we know whether this Yoga node is a leaf (0 Yoga children).
+    syncChildYogaNodes(dom_node, yoga_node, layout_root_dom, root_width, root_height,
+                       full_sync, live_nodes, live_cache_keys);
+
+    const bool use_measure_func = (YGNodeGetChildCount(yoga_node) == 0) && shouldUseTextMeasureFunc(dom_node);
+
+    // 2. Map styles onto scratch_style_node_ and copy via YGNodeCopyStyle so unchanged styles
+    //    do not unnecessarily invalidate Yoga's measurement cache, while removed properties reset cleanly.
+    YGNodeCopyStyle(scratch_style_node_, default_style_node_);
+    applyDOMStylesToYoga(dom_node, scratch_style_node_, use_measure_func);
     if (dom_node->getComputedStyle().aspect_ratio > 0.0f) {
-        resolveAspectRatio(dom_node, yoga_node);
+        resolveAspectRatio(dom_node, scratch_style_node_);
     }
+    if (dom_node.get() == layout_root_dom.get()) {
+        YGNodeStyleSetWidth(scratch_style_node_, root_width);
+        YGNodeStyleSetHeight(scratch_style_node_, root_height);
+    }
+    YGNodeCopyStyle(yoga_node, scratch_style_node_);
 
-    // Apply DOM styles to Yoga node
-    applyDOMStylesToYoga(dom_node, yoga_node);
-
-    // Recursively create Yoga nodes for children (handles anonymous block wrapping)
-    buildChildYogaNodes(dom_node, yoga_node);
+    // 3. Attach/update/clear custom text measure function on leaf Yoga nodes.
+    if (use_measure_func) {
+        if (!YGNodeHasMeasureFunc(yoga_node)) {
+            YGNodeSetMeasureFunc(yoga_node, &yogaTextMeasureCallback);
+        }
+        YGNodeMarkDirty(yoga_node);
+    } else if (YGNodeHasMeasureFunc(yoga_node)) {
+        YGNodeSetMeasureFunc(yoga_node, nullptr);
+    }
 
     return yoga_node;
 }
 
-// ---------------------------------------------------------------------------
-// buildChildYogaNodes: Create Yoga child nodes for a DOM parent.
-//
-// When a block container has mixed block + inline-level children (e.g. <body>
-// with both <div> and <button>), CSS mandates "anonymous block box" generation:
-// consecutive inline-level siblings are wrapped in an anonymous block that
-// establishes an inline formatting context.
-//
-// We implement this by inserting anonymous Yoga wrapper nodes (row + wrap) for
-// each run of consecutive inline-level children. Block-level children are
-// added directly as before.
-// ---------------------------------------------------------------------------
-void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
+void Engine::collectDesiredChildYogaNodes(const dom::DOMNodePtr& dom_node,
+                                          const dom::DOMNodePtr& aux_owner_dom,
+                                          const dom::DOMNodePtr& layout_root_dom,
+                                          float root_width, float root_height,
+                                          bool full_sync,
+                                          std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                                          std::unordered_set<void*>& live_cache_keys,
+                                          std::vector<YGNode*>& desired_children) {
+    if (!dom_node) return;
     const auto& parent_style = dom_node->getComputedStyle();
 
-    // <select> 是 replaced control：其 <option>/<optgroup> 子树不参与常规布局树，
-    // 关闭态/打开态都由专用的 select 渲染与事件逻辑处理。
-    if (dom_node && dom_node->getTagName() == "select") {
+    if (dom_node->getTagName() == "select") {
         return;
     }
 
     const bool parent_is_block_like = (parent_style.layout_mode == dom::LayoutMode::Block);
-    // Inline-only containers also need anonymous wrapping so Yoga can observe
-    // inline-block child sizes before the IFC post-pass runs.
     const bool needs_anon_wrapping =
         parent_is_block_like &&
         (hasMixedBlockInlineChildren(dom_node) || hasInlineLevelChild(dom_node));
 
-    if (dom_node->isContentEditable() && dom_node->getTagName() == "div") {
-        DONG_LOG_WARN("[YOGA-CE] tag=%s children=%zu anon_wrap=%d parent_block=%d display=%s",
-                      dom_node->getTagName().c_str(), dom_node->getChildren().size(),
-                      (int)needs_anon_wrapping, (int)parent_is_block_like, toString(parent_style.display));
-        for (size_t ci = 0; ci < dom_node->getChildren().size(); ++ci) {
-            const auto& ch = dom_node->getChildren()[ci];
-            if (!ch) continue;
-            if (ch->getType() == dom::DOMNode::NodeType::TEXT) {
-                DONG_LOG_WARN("[YOGA-CE]   [%zu] TEXT len=%zu", ci, ch->getRawTextContent().size());
-            } else if (ch->getType() == dom::DOMNode::NodeType::ELEMENT) {
-                const auto& cs = ch->getComputedStyle();
-                DONG_LOG_WARN("[YOGA-CE]   [%zu] <%s> display=%s layout_mode=%d style_attr=\"%s\"",
-                              ci, ch->getTagName().c_str(), toString(cs.display), (int)cs.layout_mode,
-                              ch->hasAttribute("style") ? ch->getAttribute("style").c_str() : "");
-            }
+    auto restoreBaseTopMarginIfClean = [this](const dom::DOMNodePtr& ch, YGNode* ch_yoga) {
+        if (!ch || !ch_yoga || ch->isLayoutDirty()) return;
+        const auto& cs = ch->getComputedStyle();
+        const auto& mt = cs.margin_top;
+        if (mt.isPixel()) {
+            YGNodeStyleSetMargin(ch_yoga, YGEdgeTop, mt.value);
+        } else if (mt.isPercent()) {
+            YGNodeStyleSetMarginPercent(ch_yoga, YGEdgeTop, mt.value);
+        } else if (mt.isAuto()) {
+            YGNodeStyleSetMarginAuto(ch_yoga, YGEdgeTop);
+        } else if (mt.unit == dom::CSSValue::Unit::EM) {
+            YGNodeStyleSetMargin(ch_yoga, YGEdgeTop, mt.value * cs.font_size);
+        } else if (mt.unit == dom::CSSValue::Unit::REM) {
+            YGNodeStyleSetMargin(ch_yoga, YGEdgeTop, mt.value * root_font_size_);
         }
-        if (needs_anon_wrapping) {
-            DONG_LOG_WARN("[YOGA-CE] *** ANON WRAPPING DETECTED FOR CE DIV! THIS LIKELY CAUSES EXTRA LINE! ***");
-        }
-    }
+    };
 
     dom::DOMNodePtr prev_element_child;
     YGNode* prev_child_yoga = nullptr;
 
-    // Helper: flush an anonymous wrapper containing accumulated inline children
     auto flushAnonWrapper = [&](std::vector<dom::DOMNodePtr>& inline_run) {
         if (inline_run.empty()) return;
 
-        // Create the anonymous Yoga wrapper node
         YGNode* anon_yoga = YGNodeNewWithConfig(yoga_config);
         if (!anon_yoga) { inline_run.clear(); return; }
+        YGNodeSetContext(anon_yoga, nullptr);
 
-        // Style the anonymous wrapper: row direction, wrap, no stretch
         YGNodeStyleSetDisplay(anon_yoga, YGDisplayFlex);
         YGNodeStyleSetFlexDirection(anon_yoga, YGFlexDirectionRow);
         YGNodeStyleSetFlexWrap(anon_yoga, YGWrapWrap);
@@ -1980,10 +2230,10 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
 
         bool has_text_child = false;
 
-        // Add inline children to the anonymous wrapper (Yoga only supports ELEMENT nodes here).
         for (const auto& inline_child : inline_run) {
             if (!inline_child) continue;
             if (inline_child->getType() == dom::DOMNode::NodeType::TEXT) {
+                live_cache_keys.insert(inline_child.get());
                 std::string text = collapseWhitespace(inline_child->getRawTextContent());
                 if (!text.empty() && !isWhitespaceOnlyText(text)) {
                     has_text_child = true;
@@ -1991,22 +2241,19 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                 continue;
             }
 
-            YGNode* child_yoga = createYogaNode(inline_child);
+            YGNode* child_yoga = syncYogaSubtree(inline_child, layout_root_dom, root_width, root_height,
+                                                 full_sync, live_nodes, live_cache_keys);
             if (child_yoga) {
-                YGNodeInsertChild(anon_yoga, child_yoga, YGNodeGetChildCount(anon_yoga));
-                auto& child_layout = layout_cache[inline_child.get()];
-                if (!child_layout) {
-                    child_layout = std::make_unique<LayoutNode>();
+                if (YGNode* cur_owner = YGNodeGetOwner(child_yoga)) {
+                    YGNodeRemoveChild(cur_owner, child_yoga);
                 }
-                child_layout->yoga_node = child_yoga;
+                YGNodeInsertChild(anon_yoga, child_yoga, YGNodeGetChildCount(anon_yoga));
             }
         }
 
-        // Text runs have no Yoga children; give the wrapper a min-height so following block
-        // siblings start below the text line (prevents overlap in mixed text + block children).
         if (has_text_child) {
             InlineMetrics metrics{};
-            if (computeInlineMetricsForNode(dom_node, metrics, parent_style.font_size) && metrics.line_height_px > 0.0f) {
+            if (computeInlineMetricsForNode(dom_node, metrics, parent_style.font_size, text_shaper_) && metrics.line_height_px > 0.0f) {
                 YGNodeStyleSetMinHeight(anon_yoga, metrics.line_height_px);
             } else {
                 float fs = parent_style.font_size > 0.0f ? parent_style.font_size : 16.0f;
@@ -2014,18 +2261,17 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
             }
         }
 
-        // Margin collapsing with previous sibling
         if (parent_is_block_like && prev_child_yoga && !inline_run.empty()) {
             collapseVerticalMarginBetweenSiblings(prev_element_child, prev_child_yoga,
                                                   inline_run.front(), anon_yoga);
         }
 
-        YGNodeInsertChild(yoga_node, anon_yoga, YGNodeGetChildCount(yoga_node));
+        desired_children.push_back(anon_yoga);
+        live_cache_keys.insert(static_cast<void*>(anon_yoga));
 
-        // Record this anonymous block for layout extraction
         AnonBlockInfo info;
         info.yoga_node = anon_yoga;
-        info.parent = dom_node;
+        info.parent = aux_owner_dom;
         info.children = inline_run;
         anon_blocks_.push_back(std::move(info));
 
@@ -2034,9 +2280,7 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
         inline_run.clear();
     };
 
-    // If the block has an inline ::before with content and only block children,
-    // inject a phantom Yoga node to reserve space for the ::before text line.
-    // This prevents the first block child from overlapping with the ::before content.
+    // Inject phantom Yoga node for inline ::before in block-only containers
     if (parent_is_block_like && !needs_anon_wrapping) {
         auto pseudo_before = dom_node->getPseudoBefore();
         if (pseudo_before) {
@@ -2044,7 +2288,6 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
             const bool is_inline_pseudo = (ps.display == dom::CSSDisplay::Inline || ps.display == dom::CSSDisplay::InlineBlock);
             const bool has_content = !ps.content_raw.empty() || !ps.content_tokens.empty();
             if (is_inline_pseudo && has_content) {
-                // Check that children are block-only (no inline/mixed children)
                 bool has_block_children = false;
                 for (const auto& child : dom_node->getChildren()) {
                     if (child && child->getType() == dom::DOMNode::NodeType::ELEMENT) {
@@ -2062,15 +2305,16 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                     float phantom_height = before_fs * 1.4f;
 
                     InlineMetrics metrics{};
-                    if (computeInlineMetricsForNode(dom_node, metrics, before_fs) && metrics.line_height_px > 0.0f) {
+                    if (computeInlineMetricsForNode(dom_node, metrics, before_fs, text_shaper_) && metrics.line_height_px > 0.0f) {
                         phantom_height = metrics.line_height_px;
                     }
 
                     YGNode* phantom = YGNodeNewWithConfig(yoga_config);
                     if (phantom) {
+                        YGNodeSetContext(phantom, nullptr);
                         YGNodeStyleSetHeight(phantom, phantom_height);
-                        YGNodeInsertChild(yoga_node, phantom, 0);
-                        pseudo_before_phantom_nodes_.insert(phantom);
+                        desired_children.push_back(phantom);
+                        pseudo_before_phantom_owners_[phantom] = aux_owner_dom.get();
                     }
                 }
             }
@@ -2084,8 +2328,6 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
             if (!child) continue;
 
             if (child->getType() == dom::DOMNode::NodeType::TEXT) {
-                // TEXT 节点属于 inline-level 内容：需要被包进匿名块，才能为文本分配垂直空间。
-                // 但“仅空白”的文本（例如 block 元素之间的缩进/换行）不应引入额外匿名块与间距。
                 std::string text = collapseWhitespace(child->getRawTextContent());
                 if (!text.empty() && !isWhitespaceOnlyText(text)) {
                     current_inline_run.push_back(child);
@@ -2098,86 +2340,121 @@ void Engine::buildChildYogaNodes(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
             const auto& cs = child->getComputedStyle();
             if (cs.display == dom::CSSDisplay::None) continue;
 
-            // display: contents - skip this node, promote children
             if (shouldSkipLayoutNode(cs)) {
-                buildChildYogaNodes(child, yoga_node);
-                layout_cache[child.get()] = nullptr;  // Mark as skipped
+                flushAnonWrapper(current_inline_run);
+                collectDesiredChildYogaNodes(child, aux_owner_dom, layout_root_dom, root_width, root_height,
+                                             full_sync, live_nodes, live_cache_keys, desired_children);
                 continue;
             }
 
-            bool is_inline = isInlineLevelDisplay(cs.display);
-            bool is_out_of_flow = (cs.position == dom::CSSPosition::Absolute || cs.position == dom::CSSPosition::Fixed);
+            const bool is_inline = isInlineLevelDisplay(cs.display);
+            const bool is_out_of_flow = (cs.position == dom::CSSPosition::Absolute || cs.position == dom::CSSPosition::Fixed);
 
             if (is_inline && !is_out_of_flow) {
                 current_inline_run.push_back(child);
             } else {
-                // Flush any pending inline run before this block child
                 flushAnonWrapper(current_inline_run);
 
-                // Add block child directly
-                YGNode* child_yoga = createYogaNode(child);
+                YGNode* child_yoga = syncYogaSubtree(child, layout_root_dom, root_width, root_height,
+                                                     full_sync, live_nodes, live_cache_keys);
                 if (child_yoga) {
-                    if (parent_is_block_like && prev_child_yoga) {
-                        collapseVerticalMarginBetweenSiblings(prev_element_child, prev_child_yoga,
-                                                              child, child_yoga);
+                    if (parent_is_block_like) {
+                        restoreBaseTopMarginIfClean(child, child_yoga);
+                        if (prev_child_yoga) {
+                            collapseVerticalMarginBetweenSiblings(prev_element_child, prev_child_yoga,
+                                                                  child, child_yoga);
+                        }
                     }
-                    YGNodeInsertChild(yoga_node, child_yoga, YGNodeGetChildCount(yoga_node));
-                    auto& child_layout = layout_cache[child.get()];
-                    if (!child_layout) {
-                        child_layout = std::make_unique<LayoutNode>();
-                    }
-                    child_layout->yoga_node = child_yoga;
+                    desired_children.push_back(child_yoga);
                     prev_element_child = child;
                     prev_child_yoga = child_yoga;
                 }
             }
         }
-        // Flush trailing inline run
         flushAnonWrapper(current_inline_run);
     } else {
-        // No mixed content: add all children directly (original behavior)
         const bool parent_is_flex_container = (parent_style.layout_mode == dom::LayoutMode::Flex);
         for (const auto& child : dom_node->getChildren()) {
-            if (child && child->getType() == dom::DOMNode::NodeType::ELEMENT) {
-                const auto& cs = child->getComputedStyle();
+            if (!child || child->getType() != dom::DOMNode::NodeType::ELEMENT) continue;
+            const auto& cs = child->getComputedStyle();
 
-                // Skip inline-level elements in block formatting contexts —
-                // they participate in IFC alongside text nodes and should
-                // NOT get their own Yoga node as a block child.
-                // However, flex items are ALWAYS included regardless of display
-                // value (CSS spec: flex items are blockified).
-                if (!parent_is_flex_container && isInlineLevelDisplay(cs.display)) {
-                    continue;
-                }
+            if (cs.display == dom::CSSDisplay::None) continue;
 
-                // display: contents - skip this node, promote children
-                if (shouldSkipLayoutNode(cs)) {
-                    buildChildYogaNodes(child, yoga_node);
-                    layout_cache[child.get()] = nullptr;  // Mark as skipped
-                    continue;
-                }
+            if (!parent_is_flex_container && isInlineLevelDisplay(cs.display)) {
+                continue;
+            }
 
-                YGNode* child_yoga = createYogaNode(child);
-                if (child_yoga) {
-                    if (parent_is_block_like && prev_child_yoga) {
+            if (shouldSkipLayoutNode(cs)) {
+                collectDesiredChildYogaNodes(child, aux_owner_dom, layout_root_dom, root_width, root_height,
+                                             full_sync, live_nodes, live_cache_keys, desired_children);
+                continue;
+            }
+
+            YGNode* child_yoga = syncYogaSubtree(child, layout_root_dom, root_width, root_height,
+                                                 full_sync, live_nodes, live_cache_keys);
+            if (child_yoga) {
+                if (parent_is_block_like) {
+                    restoreBaseTopMarginIfClean(child, child_yoga);
+                    if (prev_child_yoga) {
                         collapseVerticalMarginBetweenSiblings(prev_element_child, prev_child_yoga,
                                                               child, child_yoga);
                     }
-                    YGNodeInsertChild(yoga_node, child_yoga, YGNodeGetChildCount(yoga_node));
-                    auto& child_layout = layout_cache[child.get()];
-                    if (!child_layout) {
-                        child_layout = std::make_unique<LayoutNode>();
-                    }
-                    child_layout->yoga_node = child_yoga;
-                    prev_element_child = child;
-                    prev_child_yoga = child_yoga;
                 }
+                desired_children.push_back(child_yoga);
+                prev_element_child = child;
+                prev_child_yoga = child_yoga;
             }
         }
     }
 }
 
-void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
+void Engine::syncChildYogaNodes(const dom::DOMNodePtr& dom_node,
+                                YGNode* yoga_node,
+                                const dom::DOMNodePtr& layout_root_dom,
+                                float root_width, float root_height,
+                                bool full_sync,
+                                std::unordered_map<void*, dom::DOMNodePtr>& live_nodes,
+                                std::unordered_set<void*>& live_cache_keys) {
+    if (!dom_node || !yoga_node) return;
+
+    // Release previously owned anonymous wrappers and phantom ::before nodes for this dirty parent.
+    freeOwnedAuxYogaNodes(dom_node.get());
+
+    std::vector<YGNode*> desired_children;
+    desired_children.reserve(dom_node->getChildren().size());
+    collectDesiredChildYogaNodes(dom_node, dom_node, layout_root_dom, root_width, root_height,
+                                 full_sync, live_nodes, live_cache_keys, desired_children);
+
+    // Check if the child pointer sequence is already identical to avoid invalidating Yoga's cache.
+    const uint32_t current_count = YGNodeGetChildCount(yoga_node);
+    bool children_match = (current_count == desired_children.size());
+    if (children_match) {
+        for (uint32_t i = 0; i < current_count; ++i) {
+            if (YGNodeGetChild(yoga_node, i) != desired_children[i]) {
+                children_match = false;
+                break;
+            }
+        }
+    }
+
+    if (!children_match) {
+        // Yoga forbids adding children to a node that has a custom measure function.
+        if (!desired_children.empty() && YGNodeHasMeasureFunc(yoga_node)) {
+            YGNodeSetMeasureFunc(yoga_node, nullptr);
+        }
+        YGNodeRemoveAllChildren(yoga_node);
+        for (size_t i = 0; i < desired_children.size(); ++i) {
+            YGNode* ch = desired_children[i];
+            if (!ch) continue;
+            if (YGNode* cur_owner = YGNodeGetOwner(ch)) {
+                YGNodeRemoveChild(cur_owner, ch);
+            }
+            YGNodeInsertChild(yoga_node, ch, YGNodeGetChildCount(yoga_node));
+        }
+    }
+}
+
+void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node, bool uses_text_measure) {
     if (!dom_node || !yoga_node) return;
 
     const auto& style = dom_node->getComputedStyle();
@@ -2263,7 +2540,7 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
         const bool has_left = style.left.isSet() && !style.left.isAuto();
         const bool has_right = style.right.isSet() && !style.right.isAuto();
         if (!(has_left && has_right)) {
-            const float w = estimateShrinkToFitWidthFromText(dom_node);
+            const float w = estimateShrinkToFitWidthFromText(dom_node, text_shaper_);
             if (w > 0.0f) {
                 YGNodeStyleSetWidth(yoga_node, w);
             }
@@ -2274,7 +2551,7 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
 
     // flex-basis: content — override with computed intrinsic width now that dom_node is available
     if (style.flex_basis.isContent()) {
-        float content_w = computeIntrinsicTextWidth(dom_node);
+        float content_w = computeIntrinsicTextWidth(dom_node, text_shaper_);
         float pad_h = style.padding_left.value + style.padding_right.value;
         float intrinsic = content_w + pad_h;
         if (intrinsic > 0.0f && std::isfinite(intrinsic)) {
@@ -2310,7 +2587,7 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                 ps.justify_items != dom::CSSAlignItems::Stretch &&
                 ps.justify_items != dom::CSSAlignItems::Normal;
             if (parent_is_flex && parent_justify_non_stretch && style.width.isAuto()) {
-                float intrinsic_w = computeIntrinsicTextWidth(dom_node);
+                float intrinsic_w = computeIntrinsicTextWidth(dom_node, text_shaper_);
                 float pad_h = style.padding_left.value + style.padding_right.value;
                 float w = intrinsic_w + pad_h;
                 if (w > 0.0f && std::isfinite(w)) {
@@ -2406,8 +2683,8 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                 YGNodeStyleSetAlignSelf(yoga_node, YGAlignFlexStart);
 
                 // For inline-block with width: auto, set intrinsic width based on text content
-                if (style.width.isAuto()) {
-                    float intrinsic_w = computeIntrinsicTextWidth(dom_node);
+                if (style.width.isAuto() && !uses_text_measure) {
+                    float intrinsic_w = computeIntrinsicTextWidth(dom_node, text_shaper_);
                     if (intrinsic_w > 0.0f && intrinsic_w < 10000.0f && std::isfinite(intrinsic_w)) {
                         YGNodeStyleSetWidth(yoga_node, intrinsic_w);
                     }
@@ -2462,17 +2739,12 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
         }
     }
 
-    // Any block-level element with text content and height:auto needs minHeight from its
-    // text so Yoga can properly size it. Without this, Yoga leaf nodes (no Yoga children
-    // since text nodes aren't represented) collapse to height 0, causing exponential
-    // spacing growth in lists (<li>) and other block containers.
-    //
-    // mapComputedStylesToYoga() already applied CSS min-height (absolute px). Do not
-    // overwrite it with a smaller intrinsic text measurement — that caused contenteditable
-    // blocks with direct text to ignore min-height (~51px) while the same block after
-    // execCommand (only <span> children, intrinsic_h==0) kept CSS min-height (~136px).
-    if (style.layout_mode == dom::LayoutMode::Block && style.height.isAuto()) {
-        float intrinsic_h = computeIntrinsicTextHeight(dom_node, parent_content_w);
+    // For non-leaf block containers that mix direct text with child Yoga nodes,
+    // Yoga cannot attach a leaf YGMeasureFunc, so provide a text min-height fallback.
+    // Text-bearing leaf Yoga nodes use YGNodeSetMeasureFunc instead so Yoga measures
+    // wrapped multiline text at the exact resolved width (including flex/percent/auto widths).
+    if (!uses_text_measure && style.layout_mode == dom::LayoutMode::Block && style.height.isAuto()) {
+        float intrinsic_h = computeIntrinsicTextHeight(dom_node, parent_content_w, text_shaper_);
         if (intrinsic_h > 0.0f && intrinsic_h < 10000.0f) {
             float merged = intrinsic_h;
             const YGValue existing_min = YGNodeStyleGetMinHeight(yoga_node);
@@ -2534,12 +2806,13 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
     // button 默认是 inline-block，尺寸应由内容 + padding 决定。
     // Yoga 树不包含 TEXT 子节点，容易导致按钮高度塌缩为 0；这里给一个合理的最小高度。
     if (tag == "button") {
-        if (style.width.isAuto()) {
-            float intrinsic_w = computeIntrinsicTextWidth(dom_node);
+        if (style.width.isAuto() && !uses_text_measure) {
+            float intrinsic_w = computeIntrinsicTextWidth(dom_node, text_shaper_);
             if (intrinsic_w > 0.0f && intrinsic_w < 10000.0f) {
                 YGNodeStyleSetMinWidth(yoga_node, intrinsic_w);
             }
-            if (std::getenv("DONG_DEBUG_BUTTON_WRAP")) {
+            static const bool kDbgButtonWrap = (std::getenv("DONG_DEBUG_BUTTON_WRAP") != nullptr);
+            if (kDbgButtonWrap) {
                 std::string text = collapseWhitespace(dom_node->getTextContent());
                 DONG_LOG_INFO("[LayoutEngine] button intrinsic_w=%.2f text='%s' display=%s layout_mode=%d width_auto=%d",
                               intrinsic_w,
@@ -2573,7 +2846,7 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
     // 只在没有显式设置 CSS width/height 时使用 rows/cols 计算
     if (tag == "textarea") {
         float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
-        float line_height = computeIntrinsicTextHeight(dom_node);
+        float line_height = computeIntrinsicTextHeight(dom_node, text_shaper_);
         float avg_char_width = computeAverageCharWidth(style);
 
         // 解析 rows 属性（默认值 2）
@@ -2645,8 +2918,14 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
     // concatenated text of every descendant treated as a single text run.
     const bool is_own_flex_container = (style.layout_mode == dom::LayoutMode::Flex);
     const bool needs_text_intrinsic_size = (is_inline_level || parent_is_flex) && !is_own_flex_container;
-    // 为所有包含文本的 inline 元素（或 flex item）设置最小宽度，防止被压缩导致文本截断
-    if (needs_text_intrinsic_size && (style.width.isAuto() || style.height.isAuto())) {
+    // When a leaf text node uses YGNodeSetMeasureFunc, Yoga already queries natural width
+    // (YGMeasureModeUndefined) and wrapped multiline height (YGMeasureModeExactly/AtMost).
+    // Only apply static single-line min-size constraints here when NOT handled by YGMeasureFunc,
+    // or for pure inline / flex-shrink:0 items that must not shrink below their text width.
+    const bool can_shrink_leaf_in_flex = uses_text_measure && parent_is_flex &&
+                                         (style.flex_shrink != 0.0f) &&
+                                         (style.display != dom::CSSDisplay::Inline);
+    if (needs_text_intrinsic_size && !can_shrink_leaf_in_flex && (style.width.isAuto() || style.height.isAuto())) {
         std::string text = collapseWhitespace(dom_node->getTextContent());
         if (!text.empty()) {
             float font_size_px = style.font_size > 0.0f ? style.font_size : 16.0f;
@@ -2654,7 +2933,6 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                 font_size_px = 16.0f;
             }
 
-            TextShaper shaper;
             TextShapeRequest req{};
             req.text = text;
             req.font_family = style.font_family;
@@ -2663,16 +2941,11 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
             req.font_size = font_size_px;
 
             ShapedText shaped{};
-            if (shaper.shape(req, shaped) && !shaped.glyphs.empty() &&
+            if (text_shaper_.shape(req, shaped) && !shaped.glyphs.empty() &&
                 std::isfinite(shaped.scale_to_pixels) && shaped.scale_to_pixels > 0.0f) {
 
                 const float scale = shaped.scale_to_pixels;
 
-                // Compute content width using BOTH glyph-extent and pen-advance metrics,
-                // then take the MAX.  The renderer (painter_text.cpp line 1748) uses
-                // pen-advance (shaped.width_units * scale) to decide wrapping.  If layout
-                // uses the smaller glyph-extent value, the box is too narrow and the last
-                // character wraps.  Taking the max ensures layout never under-allocates.
                 float min_x_units = shaped.glyphs.front().pen_x_units;
                 float max_x_units = shaped.glyphs.front().pen_x_units + shaped.glyphs.front().advance_x_units;
                 for (const auto& g : shaped.glyphs) {
@@ -2686,7 +2959,6 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                 if (content_width_px < 0.0f || !std::isfinite(content_width_px)) {
                     content_width_px = 0.0f;
                 }
-                // Round up to whole pixel — sub-pixel truncation causes last-char wrapping.
                 content_width_px = std::ceil(content_width_px);
 
                 if (style.letter_spacing_em != 0.0f) {
@@ -2722,35 +2994,20 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                 const float pad_b = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
                 const float border_w = style.border_width > 0.0f ? style.border_width : 0.0f;
 
-                // Set min-width (or width) based on flex context:
-                // - For non-flex items or flex-shrink:0 items: set min-width = full text width
-                //   so the item is at least as wide as its text content.
-                // - For flex items that can shrink (flex-shrink != 0): set min-width to the
-                //   longest single-word width (min-content size). This allows the flex algorithm
-                //   to shrink the item and wrap text at word boundaries, while preventing it from
-                //   collapsing to zero width and causing text overflow into sibling items.
                 const bool can_shrink = parent_is_flex && (style.flex_shrink != 0.0f);
                 const bool is_flex_no_shrink = parent_is_flex && (style.flex_shrink == 0.0f);
                 if (style.width.isAuto()) {
                     const float nat_w = content_width_px + pad_l + pad_r + border_w * 2.0f;
                     if (nat_w > 0.0f && nat_w < 100000.0f && std::isfinite(nat_w)) {
                         if (!can_shrink) {
-                            // Non-flex or flex-shrink:0 — use full text width as min-width
                             YGNodeStyleSetMinWidth(yoga_node, nat_w);
-                            // For flex-shrink:0 items also set width (+ 2px rounding buffer)
                             if (is_flex_no_shrink) {
                                 YGNodeStyleSetWidth(yoga_node, nat_w + 2.0f);
                             }
                         } else {
-                            // Flex item that can shrink — set flex-basis to full text width so
-                            // Yoga knows its natural size, and min-width to longest-word width
-                            // so the item can shrink (wrap text at spaces) but not below one word.
-                            // IMPORTANT: Only allow wrapping for inline-block elements, not pure inline.
-                            // Pure inline elements in flex containers should preserve their full text width.
                             const bool is_inline_block_elem = (style.display == dom::CSSDisplay::InlineBlock);
 
                             if (is_inline_block_elem) {
-                                // Inline-block: allow wrapping at word boundaries
                                 float longest_word_width_px = 0.0f;
                                 float word_start_x = shaped.glyphs.front().pen_x_units;
                                 float word_end_x = word_start_x;
@@ -2760,7 +3017,6 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                                     if (is_space) {
                                         float w = (word_end_x - word_start_x) * scale;
                                         if (w > longest_word_width_px) longest_word_width_px = w;
-                                        // Next word starts after this space
                                         if (gi + 1 < shaped.glyphs.size()) {
                                             word_start_x = shaped.glyphs[gi + 1].pen_x_units;
                                             word_end_x = word_start_x;
@@ -2770,7 +3026,6 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                                         if (x_end > word_end_x) word_end_x = x_end;
                                     }
                                 }
-                                // Last word
                                 float w = (word_end_x - word_start_x) * scale;
                                 if (w > longest_word_width_px) longest_word_width_px = w;
 
@@ -2779,20 +3034,17 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
                                     YGNodeStyleSetMinWidth(yoga_node, min_w);
                                 }
                             } else {
-                                // Pure inline (or other display types): use full text width to prevent wrapping
-                                // Also prevent flex-shrink so the item doesn't shrink and wrap
                                 YGNodeStyleSetMinWidth(yoga_node, nat_w);
-                                // Set flex-shrink to 0 so pure inline elements preserve full width in flex containers
                                 YGNodeStyleSetFlexShrink(yoga_node, 0.0f);
                             }
-                            // Set flex-basis to full text width so Yoga proportionally shrinks.
-                            // (Note: for pure inline with shrink:0, this is moot but kept for consistency)
-                            YGNodeStyleSetFlexBasis(yoga_node, nat_w);
+                            if (style.flex == 0.0f && style.flex_basis.isAuto()) {
+                                YGNodeStyleSetFlexBasis(yoga_node, nat_w);
+                            }
                         }
                     }
                 }
 
-                if (style.height.isAuto()) {
+                if (style.height.isAuto() && !uses_text_measure) {
                     float line_height_units = shaped.line_height_units;
                     if (style.line_height > 0.0f) {
                         if (style.line_height_is_unitless) {
@@ -2820,218 +3072,6 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// applyDOMStylesToYoga helper: Fix alignment for inline elements
-// ---------------------------------------------------------------------------
-void Engine::applyYogaInlineAlignmentFixes(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                           const dom::ComputedStyle& style) {
-    // Prevent Yoga from stretching inline-level children in block containers
-    if (style.layout_mode != dom::LayoutMode::Flex) {
-        const bool align_is_default = style.align_items == dom::CSSAlignItems::Stretch ||
-            style.align_items == dom::CSSAlignItems::Stretch ||
-            style.align_items == dom::CSSAlignItems::Normal;
-        if (align_is_default && hasInlineLevelChild(dom_node)) {
-            YGNodeStyleSetAlignItems(yoga_node, YGAlignFlexStart);
-        }
-    }
-
-    // Prevent inline-block elements from being stretched by parent
-    auto parent_node = dom_node->getParent();
-    if (parent_node && parent_node->getType() == dom::DOMNode::NodeType::ELEMENT) {
-        const auto& parent_style = parent_node->getComputedStyle();
-        const bool parent_is_flex = (parent_style.layout_mode == dom::LayoutMode::Flex);
-        const bool is_inline_block = (style.display == dom::CSSDisplay::InlineBlock);
-
-        if (!parent_is_flex && is_inline_block) {
-            YGNodeStyleSetAlignSelf(yoga_node, YGAlignFlexStart);
-            if (style.width.isAuto()) {
-                float intrinsic_w = computeIntrinsicTextWidth(dom_node);
-                if (intrinsic_w > 0.0f && intrinsic_w < 10000.0f && std::isfinite(intrinsic_w)) {
-                    YGNodeStyleSetWidth(yoga_node, intrinsic_w);
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// applyDOMStylesToYoga helper: Propagate width to flex-basis for row flex items
-// ---------------------------------------------------------------------------
-void Engine::applyYogaFlexBasisFromWidth(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                         const dom::ComputedStyle& style,
-                                         bool width_converted_to_max, float converted_width_value) {
-    bool parent_row_flex = false;
-    if (auto parent = dom_node->getParent()) {
-        if (parent->getType() == dom::DOMNode::NodeType::ELEMENT) {
-            const auto& parent_style = parent->getComputedStyle();
-            if (parent_style.layout_mode == dom::LayoutMode::Flex) {
-                if (parent_style.flex_direction == dom::CSSFlexDirection::Row || parent_style.flex_direction == dom::CSSFlexDirection::RowReverse) {
-                    parent_row_flex = true;
-                }
-            }
-        }
-    }
-
-    bool has_explicit_width = style.width.isPixel() || style.width.isPercent() || width_converted_to_max;
-    bool has_custom_flex_basis = style.flex_basis.unit != dom::CSSValue::Unit::AUTO;
-    if (parent_row_flex && has_explicit_width && !has_custom_flex_basis) {
-        if (width_converted_to_max) {
-            YGNodeStyleSetFlexBasis(yoga_node, converted_width_value);
-        } else if (style.width.isPixel()) {
-            YGNodeStyleSetFlexBasis(yoga_node, style.width.value);
-        } else if (style.width.isPercent()) {
-            YGNodeStyleSetFlexBasisPercent(yoga_node, style.width.value);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// applyDOMStylesToYoga helper: Special handling for input elements
-// ---------------------------------------------------------------------------
-void Engine::applyYogaInputElementStyles(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                         const dom::ComputedStyle& style) {
-    bool is_checkbox_or_radio = false;
-    if (dom_node->hasAttribute("type")) {
-        std::string input_type = dom_node->getAttribute("type");
-        std::transform(input_type.begin(), input_type.end(), input_type.begin(),
-                      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        is_checkbox_or_radio = (input_type == "checkbox" || input_type == "radio");
-    }
-
-    if (is_checkbox_or_radio) {
-        YGNodeStyleSetWidth(yoga_node, 13.0f);
-        YGNodeStyleSetHeight(yoga_node, 13.0f);
-    } else {
-        float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
-        float pad_t = style.padding_top.isPixel() ? style.padding_top.value : 2.0f;
-        float pad_b = style.padding_bottom.isPixel() ? style.padding_bottom.value : 2.0f;
-        float border_w = style.border_width > 0.0f ? style.border_width : 1.0f;
-        float input_height = font_size + pad_t + pad_b + border_w * 2.0f;
-        YGNodeStyleSetHeight(yoga_node, input_height);
-
-        if (style.width.isAuto()) {
-            YGNodeStyleSetMinWidth(yoga_node, 150.0f);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// applyDOMStylesToYoga helper: Set min sizes for inline elements with text
-// ---------------------------------------------------------------------------
-void Engine::applyYogaInlineElementMinSizes(dom::DOMNodePtr dom_node, YGNode* yoga_node,
-                                            const dom::ComputedStyle& style) {
-    const bool is_inline_level = (style.display == dom::CSSDisplay::Inline || style.display == dom::CSSDisplay::InlineBlock);
-    if (!is_inline_level || (!style.width.isAuto() && !style.height.isAuto())) {
-        return;
-    }
-
-    std::string text = collapseWhitespace(dom_node->getTextContent());
-    if (text.empty()) return;
-
-    float font_size_px = style.font_size > 0.0f ? style.font_size : 16.0f;
-    if (!std::isfinite(font_size_px) || font_size_px <= 0.0f) {
-        font_size_px = 16.0f;
-    }
-
-    TextShaper shaper;
-    TextShapeRequest req{};
-    req.text = text;
-    req.font_family = style.font_family;
-    req.font_weight = toString(style.font_weight);
-    req.font_style = toString(style.font_style);
-    req.font_size = font_size_px;
-
-    ShapedText shaped{};
-    if (!shaper.shape(req, shaped) || shaped.glyphs.empty() ||
-        !std::isfinite(shaped.scale_to_pixels) || shaped.scale_to_pixels <= 0.0f) {
-        return;
-    }
-
-    const float scale = shaped.scale_to_pixels;
-
-    // Calculate content width
-    float min_x_units = shaped.glyphs.front().pen_x_units;
-    float max_x_units = shaped.glyphs.front().pen_x_units + shaped.glyphs.front().advance_x_units;
-    for (const auto& g : shaped.glyphs) {
-        min_x_units = std::min(min_x_units, g.pen_x_units);
-        max_x_units = std::max(max_x_units, g.pen_x_units + g.advance_x_units);
-    }
-
-    float content_width_px = (max_x_units - min_x_units) * scale;
-    if (content_width_px < 0.0f || !std::isfinite(content_width_px)) {
-        content_width_px = shaped.width_units * scale;
-    }
-    if (content_width_px < 0.0f) content_width_px = 0.0f;
-
-    // Apply letter-spacing
-    if (style.letter_spacing_em != 0.0f) {
-        const float letter_spacing_px = style.letter_spacing_em * font_size_px;
-        const int glyph_count = static_cast<int>(shaped.glyphs.size());
-        if (glyph_count > 1) {
-            content_width_px += letter_spacing_px * static_cast<float>(glyph_count - 1);
-        }
-    }
-
-    // Apply word-spacing
-    if (style.word_spacing_px != 0.0f) {
-        int space_count = 0;
-        for (const auto& g : shaped.glyphs) {
-            if (g.cluster < text.size() && text[g.cluster] == ' ') {
-                ++space_count;
-            }
-        }
-        int effective_spaces = space_count;
-        if (!shaped.glyphs.empty()) {
-            const auto& g_last = shaped.glyphs.back();
-            if (g_last.cluster < text.size() && text[g_last.cluster] == ' ') {
-                effective_spaces = std::max(0, effective_spaces - 1);
-            }
-        }
-        if (effective_spaces > 0) {
-            content_width_px += style.word_spacing_px * static_cast<float>(effective_spaces);
-        }
-    }
-
-    const float pad_l = style.padding_left.isPixel() ? style.padding_left.value : 0.0f;
-    const float pad_r = style.padding_right.isPixel() ? style.padding_right.value : 0.0f;
-    const float pad_t = style.padding_top.isPixel() ? style.padding_top.value : 0.0f;
-    const float pad_b = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
-    const float border_w = style.border_width > 0.0f ? style.border_width : 0.0f;
-
-    if (style.width.isAuto()) {
-        const float min_w = content_width_px + pad_l + pad_r + border_w * 2.0f;
-        if (min_w > 0.0f && min_w < 100000.0f && std::isfinite(min_w)) {
-            YGNodeStyleSetMinWidth(yoga_node, min_w);
-        }
-    }
-
-    if (style.height.isAuto()) {
-        float line_height_units = shaped.line_height_units;
-        if (style.line_height > 0.0f) {
-            if (style.line_height_is_unitless) {
-                float css_line_height_px = style.line_height * font_size_px;
-                line_height_units = css_line_height_px / std::max(scale, 1e-3f);
-            } else {
-                line_height_units = style.line_height / std::max(scale, 1e-3f);
-            }
-        }
-        if (line_height_units <= 0.0f || !std::isfinite(line_height_units)) {
-            line_height_units = font_size_px / std::max(scale, 1e-3f);
-        }
-        const float min_line_height_px = font_size_px * 1.2f;
-        float line_height_px = line_height_units * scale;
-        if (line_height_px < min_line_height_px) {
-            line_height_px = min_line_height_px;
-        }
-
-        const float min_h = line_height_px + pad_t + pad_b + border_w * 2.0f;
-        if (min_h > 0.0f && min_h < 100000.0f && std::isfinite(min_h)) {
-            YGNodeStyleSetMinHeight(yoga_node, min_h);
-        }
-    }
-}
-
 
 void Engine::mapComputedStylesToYoga(const dom::ComputedStyle& style, YGNode* yoga_node,
                                      float parent_content_width_px, float parent_content_height_px) {
@@ -3329,7 +3369,9 @@ void Engine::mapComputedStylesToYoga(const dom::ComputedStyle& style, YGNode* yo
     // Otherwise Yoga will give them a 100% width box, which breaks the
     // expected CSS semantics.
     const bool is_inline_block = (style.display == dom::CSSDisplay::InlineBlock);
+    const bool aspect_ratio_drives_width = has_explicit_height && style.aspect_ratio > 0.0f;
     if (!has_explicit_width &&
+        !aspect_ratio_drives_width &&
         style.layout_mode == dom::LayoutMode::Block &&
         style.position != dom::CSSPosition::Absolute &&
         style.position != dom::CSSPosition::Fixed &&
@@ -3669,293 +3711,6 @@ void Engine::layoutBlockFormattingContext(dom::DOMNodePtr root) {
 }
 
 // ---------------------------------------------------------------------------
-// IFC Helper: Collect inline items from container's children
-// ---------------------------------------------------------------------------
-void Engine::collectInlineItems(const dom::DOMNodePtr& container,
-                                const IFCContext& ctx,
-                                std::vector<InlineItem>& items) {
-    const auto& container_style = container->getComputedStyle();
-
-    for (const auto& child : container->getChildren()) {
-        if (!child) continue;
-
-        // Handle text nodes
-        if (child->getType() == dom::DOMNode::NodeType::TEXT) {
-            InlineMetrics metrics{};
-            if (!computeInlineMetricsForTextNode(child, metrics, container_style.font_size)) {
-                continue;
-            }
-            InlineItem item{};
-            item.node = child;
-            item.preferred_width = metrics.total_width_px > 0.0f ? metrics.total_width_px : metrics.content_width_px;
-            if (item.preferred_width <= 0.0f) item.preferred_width = 1.0f;
-            item.preferred_height = metrics.line_height_px > 0.0f ? metrics.line_height_px :
-                (container_style.font_size > 0.0f ? container_style.font_size * 1.2f : 16.0f);
-            item.line_height_px = item.preferred_height;
-            item.baseline_from_border_top = metrics.baseline_from_content_top_px;
-            item.vertical_align = "baseline";
-            items.push_back(item);
-            continue;
-        }
-
-        if (child->getType() != dom::DOMNode::NodeType::ELEMENT) continue;
-
-        const auto& child_style = child->getComputedStyle();
-        const std::string child_tag = child->getTagName();
-
-        // Skip absolutely positioned elements
-        if (child_style.position == dom::CSSPosition::Absolute) continue;
-        if (!isInlineLevelDisplay(child_style.display)) continue;
-
-        // Handle <br> as line break
-        if (child_tag == "br") {
-            InlineItem item{};
-            item.node = child;
-            item.is_line_break = true;
-            items.push_back(item);
-            continue;
-        }
-
-        InlineMetrics metrics{};
-        bool has_text_metrics = computeInlineMetricsForNode(child, metrics, container_style.font_size);
-
-        bool has_explicit_width = child_style.width.isPixel() || child_style.width.isPercent();
-        bool has_explicit_height = child_style.height.isPixel() || child_style.height.isPercent();
-        bool has_min_width = child_style.min_width.isPixel() || child_style.min_width.isPercent();
-        bool has_min_height = child_style.min_height.isPixel() || child_style.min_height.isPercent();
-
-        if (!has_text_metrics && !has_explicit_width && !has_explicit_height && !has_min_width && !has_min_height) {
-            continue;
-        }
-
-        InlineItem item{};
-        item.node = child;
-        item.margin_left = parsePixelValue(child_style.margin_left, ctx.content_w);
-        item.margin_right = parsePixelValue(child_style.margin_right, ctx.content_w);
-        // Per CSS2.1, percentage margins (including vertical margins) resolve against the containing block width.
-        item.margin_top = parsePixelValue(child_style.margin_top, ctx.content_w);
-        item.margin_bottom = parsePixelValue(child_style.margin_bottom, ctx.content_w);
-
-        float pad_l = child_style.padding_left.isPixel() ? child_style.padding_left.value : 0.0f;
-        float pad_r = child_style.padding_right.isPixel() ? child_style.padding_right.value : 0.0f;
-        float pad_t = child_style.padding_top.isPixel() ? child_style.padding_top.value : 0.0f;
-        float pad_b = child_style.padding_bottom.isPixel() ? child_style.padding_bottom.value : 0.0f;
-        float border_w = child_style.border_width > 0.0f ? child_style.border_width : 0.0f;
-
-        // Calculate width
-        float width_px = 0.0f;
-        if (child_style.width.isPixel()) {
-            width_px = child_style.width.value;
-        } else if (child_style.width.isPercent()) {
-            width_px = parsePercentValue(child_style.width, ctx.content_w);
-        } else if (has_text_metrics) {
-            width_px = metrics.total_width_px + border_w * 2.0f;
-        }
-        if (width_px <= 0.0f && has_text_metrics) width_px = metrics.line_height_px;
-        if (width_px <= 0.0f) width_px = 16.0f;
-
-        // Apply min-width
-        if (child_style.min_width.isPixel() && child_style.min_width.value > width_px) {
-            width_px = child_style.min_width.value;
-        } else if (child_style.min_width.isPercent()) {
-            float min_w = parsePercentValue(child_style.min_width, ctx.content_w);
-            if (min_w > width_px) width_px = min_w;
-        }
-
-        // Calculate height
-        float height_px = 0.0f;
-        if (child_style.height.isPixel()) {
-            height_px = child_style.height.value;
-        } else if (child_style.height.isPercent() && has_text_metrics) {
-            height_px = metrics.line_height_px + pad_t + pad_b + border_w * 2.0f;
-        } else if (has_text_metrics) {
-            height_px = metrics.line_height_px + pad_t + pad_b + border_w * 2.0f;
-        }
-        if (height_px <= 0.0f && has_text_metrics) height_px = metrics.line_height_px;
-        if (height_px <= 0.0f) height_px = 16.0f;
-
-        // Apply min-height
-        if (child_style.min_height.isPixel() && child_style.min_height.value > height_px) {
-            height_px = child_style.min_height.value;
-        }
-
-        item.preferred_width = width_px;
-        item.preferred_height = height_px;
-        item.line_height_px = height_px;
-
-        if (has_text_metrics) {
-            item.baseline_from_border_top = border_w + pad_t + metrics.baseline_from_content_top_px;
-        } else {
-            item.baseline_from_border_top = height_px;
-        }
-        item.vertical_align = toString(child_style.vertical_align);
-        items.push_back(item);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// IFC Helper: Break inline items into lines
-// ---------------------------------------------------------------------------
-void Engine::breakIntoLines(std::vector<InlineItem>& items,
-                           const IFCContext& ctx,
-                           std::vector<LineInfo>& lines) {
-    LineInfo current_line{};
-    if (ctx.has_container_text_metrics) {
-        current_line.max_baseline_from_border_top = ctx.container_baseline_from_border_top;
-        current_line.max_line_height_px = ctx.container_line_height_px;
-    }
-    float current_line_used_w = 0.0f;
-
-    for (size_t i = 0; i < items.size(); ++i) {
-        InlineItem& item = items[i];
-
-        // Handle <br>: force line break
-        if (item.is_line_break) {
-            if (!current_line.item_indices.empty()) {
-                lines.push_back(current_line);
-                current_line = LineInfo{};
-                if (ctx.has_container_text_metrics) {
-                    current_line.max_baseline_from_border_top = ctx.container_baseline_from_border_top;
-                    current_line.max_line_height_px = ctx.container_line_height_px;
-                }
-                current_line_used_w = 0.0f;
-            }
-            continue;
-        }
-
-        float total_w = item.margin_left + item.preferred_width + item.margin_right;
-
-        // Wrap to next line if needed
-        if (!current_line.item_indices.empty() && current_line_used_w + total_w > ctx.content_w + 0.1f) {
-            lines.push_back(current_line);
-            current_line = LineInfo{};
-            if (ctx.has_container_text_metrics) {
-                current_line.max_baseline_from_border_top = ctx.container_baseline_from_border_top;
-                current_line.max_line_height_px = ctx.container_line_height_px;
-            }
-            current_line_used_w = 0.0f;
-        }
-
-        item.offset_x_in_content = current_line_used_w + item.margin_left;
-        current_line.item_indices.push_back(i);
-        current_line_used_w += total_w;
-
-        const float baseline_contrib = item.margin_top + item.baseline_from_border_top;
-        if (baseline_contrib > current_line.max_baseline_from_border_top) {
-            current_line.max_baseline_from_border_top = baseline_contrib;
-        }
-        if (item.line_height_px > current_line.max_line_height_px) {
-            current_line.max_line_height_px = item.line_height_px;
-        }
-    }
-
-    if (!current_line.item_indices.empty()) {
-        lines.push_back(current_line);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// IFC Helper: Layout items within lines (vertical alignment)
-// ---------------------------------------------------------------------------
-void Engine::layoutLineItems(std::vector<InlineItem>& items,
-                            const std::vector<LineInfo>& lines,
-                            const IFCContext& ctx,
-                            const dom::DOMNodePtr& container) {
-    float current_line_top = ctx.content_y;
-
-    for (const LineInfo& line : lines) {
-        float baseline_y = current_line_top + line.max_baseline_from_border_top;
-
-        for (size_t idx : line.item_indices) {
-            InlineItem& item = items[idx];
-            auto it_child_layout = layout_cache.find(item.node.get());
-
-            if (it_child_layout == layout_cache.end() || !it_child_layout->second) {
-                // Create synthetic layout entries for text nodes and inline elements
-                // without existing layout (e.g. dynamically created <span> from editing)
-                if (item.node) {
-                    auto& new_layout = layout_cache[item.node.get()];
-                    new_layout = std::make_unique<LayoutNode>();
-                    it_child_layout = layout_cache.find(item.node.get());
-                } else {
-                    continue;
-                }
-            }
-            LayoutNode* child_layout = it_child_layout->second.get();
-
-            float new_x = ctx.content_x + item.offset_x_in_content;
-            float new_y = 0.0f;
-
-            // Calculate Y based on vertical-align
-            const std::string& va = item.vertical_align;
-            if (va == "top") {
-                // Align margin-box top to line top.
-                new_y = current_line_top + item.margin_top;
-            } else if (va == "bottom") {
-                // Align margin-box bottom to line bottom.
-                new_y = current_line_top + line.max_line_height_px - item.margin_bottom - item.preferred_height;
-            } else if (va == "middle") {
-                // Center the margin-box within the line box.
-                const float margin_box_h = item.line_height_px;
-                const float margin_box_top = current_line_top + (line.max_line_height_px - margin_box_h) * 0.5f;
-                new_y = margin_box_top + item.margin_top;
-            } else {
-                // baseline (default): baseline_y is computed in the line box coordinate system.
-                new_y = baseline_y - item.baseline_from_border_top;
-            }
-
-            bool layout_changed = (child_layout->x != new_x) || (child_layout->y != new_y) ||
-                                  (child_layout->width != item.preferred_width) ||
-                                  (child_layout->height != item.preferred_height);
-
-            // Track the Y delta before updating so we can shift the subtree.
-            const float old_y = child_layout->y;
-            child_layout->x = new_x;
-            child_layout->y = new_y;
-            child_layout->width = item.preferred_width;
-            child_layout->height = item.preferred_height;
-            child_layout->layout.position[0] = child_layout->x;
-            child_layout->layout.position[1] = child_layout->y;
-            child_layout->layout.dimensions[0] = child_layout->width;
-            child_layout->layout.dimensions[1] = child_layout->height;
-
-            if (layout_changed) {
-                dirty_rect_.expand(child_layout->x, child_layout->y,
-                                   child_layout->width, child_layout->height);
-                // Shift the inline-block item's subtree by the Y delta so
-                // children keep their position relative to the item.
-                const float dy = new_y - old_y;
-                if (dy != 0.0f && item.node) {
-                    for (const auto& child_node : item.node->getChildren()) {
-                        if (child_node) {
-                            shiftSubtreeY(child_node, dy);
-                        }
-                    }
-                }
-            }
-        }
-        current_line_top += line.max_line_height_px;
-    }
-
-    // Update container height if needed
-    const auto& container_style = container->getComputedStyle();
-    auto it_container = layout_cache.find(container.get());
-    if (it_container != layout_cache.end() && it_container->second) {
-        LayoutNode* container_layout = it_container->second.get();
-        float total_content_height = current_line_top - ctx.content_y;
-        if (total_content_height > 0.0f) {
-            float new_container_height = ctx.pad_top + total_content_height + ctx.pad_bottom;
-            if (!container_style.height.isPixel() && new_container_height > container_layout->height) {
-                container_layout->height = new_container_height;
-                container_layout->layout.dimensions[1] = new_container_height;
-                dirty_rect_.expand(container_layout->x, container_layout->y,
-                                 container_layout->width, container_layout->height);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Max-height helpers (used by post-pass height propagation)
 // ---------------------------------------------------------------------------
 static float effective_border_side_width(float side_width,
@@ -3988,105 +3743,6 @@ static std::optional<float> max_height_border_box_px(const dong::dom::ComputedSt
         max_h += pad_t + pad_b + effective_border_vertical_px(style);
     }
     return max_h;
-}
-
-// ---------------------------------------------------------------------------
-// IFC Helper: Propagate height changes bottom-up
-// ---------------------------------------------------------------------------
-float Engine::propagateIFCHeights(const dom::DOMNodePtr& node) {
-    if (!node || node->getType() != dom::DOMNode::NodeType::ELEMENT) {
-        return 0.0f;
-    }
-
-    const auto& style = node->getComputedStyle();
-    if (style.display == dom::CSSDisplay::None) return 0.0f;
-
-    auto it = layout_cache.find(node.get());
-    if (it == layout_cache.end() || !it->second) return 0.0f;
-    LayoutNode* layout = it->second.get();
-
-    if (style.position == dom::CSSPosition::Absolute || style.position == dom::CSSPosition::Fixed) return 0.0f;
-
-    // Table heights are managed by layoutTableElements post-pass.
-    // Don't propagate child heights into tables as collapsed tbodys may report
-    // their unreduced Yoga heights and grow the table incorrectly.
-    if (style.display == dom::CSSDisplay::Table || style.display == dom::CSSDisplay::InlineTable) {
-        return layout->y + layout->height;
-    }
-
-    float max_child_bottom = 0.0f;
-    for (const auto& child : node->getChildren()) {
-        if (!child || child->getType() != dom::DOMNode::NodeType::ELEMENT) continue;
-        const auto& child_style = child->getComputedStyle();
-        if (child_style.display == dom::CSSDisplay::None ||
-            child_style.position == dom::CSSPosition::Absolute ||
-            child_style.position == dom::CSSPosition::Fixed) continue;
-
-        float child_bottom = propagateIFCHeights(child);
-        if (child_bottom > max_child_bottom) max_child_bottom = child_bottom;
-    }
-
-    if (max_child_bottom > 0.0f && !style.height.isPixel()) {
-        float pad_bottom = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
-        float border_bottom = effective_border_side_width(style.border_bottom_width, style.border_bottom_style,
-                                                          style.border_width, style.border_style);
-        float required_height = max_child_bottom - layout->y + pad_bottom + border_bottom;
-
-        // Important: Yoga already applies max-height, but our post-pass propagation must not override it.
-        if (auto max_h = max_height_border_box_px(style)) {
-            if (required_height > *max_h) {
-                required_height = *max_h;
-            }
-            if (layout->height > *max_h) {
-                layout->height = *max_h;
-                layout->layout.dimensions[1] = *max_h;
-                dirty_rect_.expand(layout->x, layout->y, layout->width, layout->height);
-            }
-        }
-
-        if (required_height > layout->height) {
-            layout->height = required_height;
-            layout->layout.dimensions[1] = required_height;
-            dirty_rect_.expand(layout->x, layout->y, layout->width, layout->height);
-        }
-    }
-
-    return layout->y + layout->height;
-}
-
-// ---------------------------------------------------------------------------
-// IFC Helper: Adjust sibling positions after IFC height changes
-// ---------------------------------------------------------------------------
-void Engine::adjustPositionsAfterIFC(const dom::DOMNodePtr& node, float parent_delta_y) {
-    if (!node || node->getType() != dom::DOMNode::NodeType::ELEMENT) return;
-
-    const auto& style = node->getComputedStyle();
-    if (style.display == dom::CSSDisplay::None) return;
-
-    auto it = layout_cache.find(node.get());
-    if (it == layout_cache.end() || !it->second) return;
-    LayoutNode* layout = it->second.get();
-
-    if (std::abs(parent_delta_y) > 0.1f) {
-        layout->y += parent_delta_y;
-        layout->layout.position[1] = layout->y;
-        dirty_rect_.expand(layout->x, layout->y, layout->width, layout->height);
-    }
-
-    for (const auto& child : node->getChildren()) {
-        if (child && child->getType() == dom::DOMNode::NodeType::ELEMENT) {
-            const auto& child_style = child->getComputedStyle();
-            if (child_style.display != dom::CSSDisplay::None &&
-                child_style.position != dom::CSSPosition::Absolute &&
-                child_style.position != dom::CSSPosition::Fixed) {
-                adjustPositionsAfterIFC(child, 0.0f);
-            }
-        }
-    }
-
-    if (style.display != dom::CSSDisplay::Flex && style.display != dom::CSSDisplay::InlineFlex) {
-        adjustSiblingYPositions(node, layout, style);
-    }
 }
 
 void Engine::layoutInlineFormattingContexts(dom::DOMNodePtr root) {
@@ -4144,7 +3800,7 @@ void Engine::layoutInlineFormattingContexts(dom::DOMNodePtr root) {
                 }
 
                 InlineMetrics container_metrics{};
-                bool has_container_text_metrics = computeInlineMetricsForNode(node, container_metrics, container_style.font_size);
+                bool has_container_text_metrics = computeInlineMetricsForNode(node, container_metrics, container_style.font_size, text_shaper_);
                 float container_baseline_from_border_top = 0.0f;
                 float container_line_height_px = 0.0f;
                 if (has_container_text_metrics) {
@@ -4192,7 +3848,7 @@ void Engine::layoutInlineFormattingContexts(dom::DOMNodePtr root) {
                     }
                     if (child->getType() == dom::DOMNode::NodeType::TEXT) {
                         InlineMetrics metrics{};
-                        if (!computeInlineMetricsForTextNode(child, metrics, container_style.font_size)) {
+                        if (!computeInlineMetricsForTextNode(child, metrics, container_style.font_size, text_shaper_)) {
                             continue;
                         }
 
@@ -4237,7 +3893,7 @@ void Engine::layoutInlineFormattingContexts(dom::DOMNodePtr root) {
                     }
 
                     InlineMetrics metrics{};
-                    bool has_text_metrics = computeInlineMetricsForNode(child, metrics, container_style.font_size);
+                    bool has_text_metrics = computeInlineMetricsForNode(child, metrics, container_style.font_size, text_shaper_);
 
                     // 鍗充娇娌℃湁鏂囨湰搴﹂噺锛屽彧瑕佹湁鏄惧紡 width/height锛屼篃搴旇鍙備笌甯冨眬
                     bool has_explicit_width = child_style.width.isPixel() || child_style.width.isPercent();
@@ -5164,7 +4820,7 @@ void Engine::layoutPositionedElements(dom::DOMNodePtr root) {
                     const bool has_left_spec = style.left.isSet() && !style.left.isAuto();
                     const bool has_right_spec = style.right.isSet() && !style.right.isAuto();
                     if (abs_width_auto && !(has_left_spec && has_right_spec)) {
-                        const float w = estimateShrinkToFitWidthFromText(node);
+                        const float w = estimateShrinkToFitWidthFromText(node, text_shaper_);
                         if (w > 0.0f) {
                             layout->width = w;
                             layout->layout.dimensions[0] = layout->width;

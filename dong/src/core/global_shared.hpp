@@ -21,6 +21,8 @@
 #include <atomic>
 #include <vector>
 
+#include "dong.h"
+
 // Forward declarations
 struct DongGPUDriver;
 
@@ -59,28 +61,28 @@ public:
     };
 
     // 获取单例实例（未初始化时返回 nullptr）
-    static GlobalShared* instance();
+    DONG_API static GlobalShared* instance();
     
     // 初始化全局共享资源（线程安全，只能调用一次）
-    static bool initialize(DongGPUDriver* driver);
+    DONG_API static bool initialize(DongGPUDriver* driver);
     
     // 关闭全局共享资源（等待所有引用释放）
-    static void shutdown();
+    DONG_API static void shutdown();
     
     // 检查是否已初始化
-    static bool isInitialized();
+    DONG_API static bool isInitialized();
     
     // 引用计数管理
-    void addRef();
-    void release();
-    int refCount() const;
+    DONG_API void addRef();
+    DONG_API void release();
+    DONG_API int refCount() const;
     
     // 访问共享 GlyphAtlas Tier
     // bitmap_px: 目标位图分辨率 (128, 192, 256, 384)
-    GlyphAtlasTier* getGlyphAtlasTier(uint32_t bitmap_px);
+    DONG_API GlyphAtlasTier* getGlyphAtlasTier(uint32_t bitmap_px);
     
     // 根据字体大小自动选择合适的 tier
-    GlyphAtlasTier* getGlyphAtlasTierForFontSize(float font_size);
+    DONG_API GlyphAtlasTier* getGlyphAtlasTierForFontSize(float font_size);
     
     // 获取 GPU Driver
     DongGPUDriver* gpuDriver() { return gpu_driver_; }
@@ -93,14 +95,14 @@ public:
         int view_ref_count = 0;
         int glyph_atlas_tier_count = 0;
     };
-    Stats getStats() const;
+    DONG_API Stats getStats() const;
     
     // 禁止拷贝
     GlobalShared(const GlobalShared&) = delete;
     GlobalShared& operator=(const GlobalShared&) = delete;
     
 public:
-    ~GlobalShared();
+    DONG_API ~GlobalShared();
     
 private:
     GlobalShared() = default;

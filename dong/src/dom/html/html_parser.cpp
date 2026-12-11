@@ -28,7 +28,13 @@ HTMLParser::~HTMLParser() {
 DOMNodePtr HTMLParser::parse(const std::string& html) {
     DONG_PROFILE_SCOPE_CAT("HTMLParser::parse", "parse");
     DONG_LOG_INFO("[HTMLParser::parse] Entry, html length=%zu", html.length());
-    
+
+    // Destroy any previously retained Lexbor document before creating a new one
+    if (doc_) {
+        lxb_html_document_destroy(doc_);
+        doc_ = nullptr;
+    }
+
     doc_ = lxb_html_document_create();
     if (!doc_) {
         DONG_LOG_INFO("[HTMLParser::parse] Failed to create Lexbor HTML document");
@@ -55,11 +61,17 @@ DOMNodePtr HTMLParser::parse(const std::string& html) {
     if (!root) {
         DONG_LOG_INFO("[HTMLParser::parse] Failed to get root node");
         std::cerr << "Failed to get root node from Lexbor document" << std::endl;
+        lxb_html_document_destroy(doc_);
+        doc_ = nullptr;
         return nullptr;
     }
 
     auto dom_root = lexborNodeToDOMNode(root);
-    
+
+    // Release Lexbor arena immediately after converting to DOMNode tree
+    lxb_html_document_destroy(doc_);
+    doc_ = nullptr;
+
     if (dom_root) {
         applyDefaultStyles(dom_root);
         parseInlineStyles(dom_root);
@@ -137,11 +149,12 @@ DOMNodePtr HTMLParser::parseFragment(const std::string& html, DOMNodePtr context
     // Create a document fragment to hold the children
     auto fragment = std::make_shared<DOMNode>(DOMNode::NodeType::DOCUMENT_FRAGMENT);
 
-    // Find the target element and move its children to fragment
+    // Find the target element and move its children to fragment (no redundant clone)
     std::function<bool(DOMNodePtr)> findTarget = [&](DOMNodePtr node) -> bool {
         if (node->getTagName() == extract_tag) {
-            for (const auto& child : node->getChildren()) {
-                fragment->appendChild(child->cloneNode(true));
+            auto children_copy = node->getChildren();
+            for (const auto& child : children_copy) {
+                fragment->appendChild(child);
             }
             return true;
         }

@@ -89,6 +89,26 @@ public:
     // Called from inline rendering helpers (e.g. for open-quote/close-quote in <q>).
     std::string evaluateContentText(const dom::ComputedStyle& style, const dom::DOMNodePtr& node = nullptr);
 
+    // Per-frame transient paint flags (replaces all DOM attribute mutations during paint
+    // so painting stays strictly read-only on the DOM tree).
+    struct PaintFrameContext {
+        std::unordered_set<const void*> inline_rendered;
+        std::unordered_map<const void*, float> inside_marker_width;
+        std::unordered_set<const void*> pseudo_before_inflow;
+        std::unordered_set<const void*> pseudo_after_inflow;
+        std::unordered_set<const void*> editing_bypass_nodes;
+
+        void clear() {
+            inline_rendered.clear();
+            inside_marker_width.clear();
+            pseudo_before_inflow.clear();
+            pseudo_after_inflow.clear();
+            editing_bypass_nodes.clear();
+        }
+    };
+
+    PaintFrameContext& paintFrameContext() { return frame_ctx_; }
+
 private:
     RenderSurface* surface_;
     layout::Engine* layout_engine_;
@@ -104,6 +124,9 @@ private:
     // Editing state for input/textarea caret/selection rendering
     dom::DOMNodePtr focused_input_;
     bool input_caret_visible_ = false;
+
+    // Per-frame read-only paint context (cleared at the start of every buildDisplayList)
+    PaintFrameContext frame_ctx_;
 
     // DisplayList / LayerTree 构建器
     DisplayListBuilder display_list_builder_;
@@ -222,58 +245,26 @@ private:
     bool isNodeInDirtyRect(const layout::LayoutNode* layout_node) const;
     bool isRectInDirtyRect(const Rect& rect) const;
 
-    // --- buildDisplayListNode 重构辅助方法 ---
-    struct LayerDecision {
-        bool needs_layer = false;
-        bool has_isolation = false;
-        bool is_scroll_container = false;
-        bool pushed_layer = false;
-        bool content_dirty = false;
-        float clamped_opacity = 1.0f;
-    };
+    // Scoped caret & selection helpers (called inside the owning node's clip/scroll scope)
+    void paintFocusedInputCaretAndSelection(const dom::DOMNodePtr& node,
+                                            const Rect& node_rect,
+                                            const dom::ComputedStyle& style,
+                                            bool already_clipped,
+                                            DisplayListBuilder& builder);
+    void paintFocusedEditableCaretAndSelection(const dom::DOMNodePtr& node,
+                                               DisplayListBuilder& builder);
 
-    // 阶段 1: 检查是否需要跳过此节点
-    bool shouldSkipNode(const dom::DOMNodePtr& node, const dom::ComputedStyle& style) const;
-
-    // 阶段 2: Layer 相关决策和设置
-    LayerDecision decideLayerNeeds(const dom::DOMNodePtr& node,
-                                   const layout::LayoutNode* layout_node,
-                                   const dom::ComputedStyle& style,
-                                   const Rect& node_rect,
-                                   bool has_layout_rect,
-                                   DisplayListBuilder& builder);
-
-    Rect computeLayerBounds(const Rect& node_rect, bool has_layout_rect,
-                            float builder_tx, float builder_ty) const;
-
-    LayerTransform computeLayerTransform(const dom::ComputedStyle& style,
-                                         const Rect& layer_bounds) const;
-
-    bool shouldSkipCachedLayer(const LayerDecision& decision) const;
-
-    // 阶段 3: 边框计算
     struct BorderWidths {
         float top = 0, right = 0, bottom = 0, left = 0, max = 0;
     };
-    BorderWidths computeBorderWidths(const dom::ComputedStyle& style) const;
 
-    // 阶段 4: 阴影绘制
-    void paintBoxShadow(const Rect& rect, const dom::ComputedStyle& style,
-                        DisplayListBuilder& builder) const;
-
-    // 阶段 5: 背景和边框绘制
-    void paintBackgroundAndBorder(const Rect& rect,
-                                  const BorderWidths& bw,
-                                  const dom::ComputedStyle& style,
-                                  DisplayListBuilder& builder);
-
-    // 阶段 6: Checkbox/Radio 标记
+    // Checkbox/Radio 标记
     void paintCheckboxMark(const dom::DOMNodePtr& node,
                            const Rect& rect,
                            const BorderWidths& bw,
                            DisplayListBuilder& builder) const;
 
-    // 阶段 7: textarea resize handle（仅绘制可视把手，不做交互拖拽）
+    // textarea resize handle（仅绘制可视把手，不做交互拖拽）
     void paintTextareaResizeHandle(const dom::DOMNodePtr& node,
                                    const Rect& rect,
                                    const BorderWidths& bw,

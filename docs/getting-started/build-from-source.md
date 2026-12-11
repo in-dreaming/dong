@@ -7,26 +7,25 @@
 ```bash
 cd dong
 
-zig build                    # 构建全部（deps + core + examples）
+zig build                    # 构建全部（tsfg SDK + deps + dong + dong_gpu_backend + appcore + examples + tsfg-ui）
 zig build examples           # 构建示例到 zig-out/bin
 zig build deps               # 仅第三方依赖
+zig build tsfg-sdk           # 拉取/校验 tsfg v1.0.0-rc.2 Binary SDK
+zig build tsfg-ui            # 编译 @dong/ui (dong_ui.tpkg) 与 tsfg 示例/测试 (.tbc)
+zig build -Dtsfg-aot=true    # 额外编译 AOT 原生 hot-dll / hot-so
 ```
 
 ### 图形后端（`-Dbackend`）
 
 | 值 | 说明 |
 |----|------|
-| `sdl`（桌面默认） | SDL3 + `dong_sdl_backend` + 全部 examples |
-| `gpu` | `dong_gpu_backend` stub + Core（**无** SDL examples） |
-| `none` | 仅 `dong_core` 与第三方静态库 |
+| `gpu`（桌面默认） | 唯一官方 GPU 后端：`in-dreaming/gpu` + Slang（`dong_gpu_backend` + `dong_appcore` + 全部 examples） |
+| `none` | 仅平台无关 `dong_core` 与第三方静态库（移动目标 / `libs-only` / 自定义游戏引擎嵌入） |
 
 ```bash
-zig build examples -Dbackend=sdl          # 默认
-zig build dong-core -Dbackend=none
-zig build gpu-backend -Dbackend=gpu
+zig build examples -Dbackend=gpu          # 默认
+zig build dong-core -Dbackend=none        # 无头/纯 Core
 ```
-
-`-Dsdl=false` 已废弃，请改用 `-Dbackend=none`。
 
 外部 Zig 项目集成见 [Zig Package 集成](../guide/integrations/zig-package.md)。
 
@@ -36,10 +35,7 @@ zig build gpu-backend -Dbackend=gpu
 git submodule update --init --recursive
 ```
 
-- SDL：`dong/third_party/sdl` 跟踪分支 **`enjin/gpu/main`**
-- GPU：`dong/third_party/gpu` 跟踪分支 **`main`**（仓库无 `master` 分支）
-
-`gpu` 含嵌套子模块，必须 `--recursive`。
+- GPU：`dong/third_party/gpu` 跟踪分支 **`main`**（`in-dreaming/gpu` 含嵌套子模块，必须 `--recursive`）。
 
 优化级别：
 
@@ -53,25 +49,14 @@ zig build examples -Doptimize-size=true   # 二进制体积优化
 
 | 命令 | 说明 |
 |------|------|
-| `zig build quickjs` | QuickJS |
+| `zig build tsfg-sdk` | `tsfg v1.0.0-rc.2` Binary SDK（静态 `tsfg_runtime` + `tsfgc`） |
 | `zig build lexbor` | HTML 解析 |
 | `zig build yoga` | Flexbox 布局 |
 | `zig build freetype` | 字体 |
 | `zig build harfbuzz` | 文本整形 |
 | `zig build msdfgen` | MSDF 字体 |
-| `zig build sdl3` | SDL3（CMake） |
-| `zig build dong-core` | Dong Core 库 |
-| `zig build sdl-backend` | SDL 后端（`-Dbackend=sdl`） |
-| `zig build gpu-backend` | GPU 后端 stub（`-Dbackend=gpu`） |
-
-## React / Preact
-
-预构建 bundle 在 `zig build examples` 时自动复制。从源码构建需 Node.js：
-
-```bash
-zig build react    # React 示例 bundle
-zig build preact   # Preact 示例 bundle
-```
+| `zig build dong-core` | Dong Core 库（纯 Zig） |
+| `zig build tsfg-ui` | 编译 `@dong/ui` 与 TypeScript 示例 |
 
 ## 配置文件
 
@@ -85,20 +70,14 @@ zig build preact   # Preact 示例 bundle
 | `build.env.ios.example` | iOS |
 | `build.env.ohos.example` | HarmonyOS |
 
-常用变量：`VULKAN_SDK_PATH`、`DXC_LIB_PATH` 等。
+常用变量：`VULKAN_SDK_PATH`（供 `in-dreaming/gpu` 与 Slang 使用）。
 
 ## Windows 注意事项
 
 - 使用 `clang-cl` + Ninja 进行 CMake 构建
 - WSL 中若找不到 zig，使用 `cmd.exe /c zig build`
-- Release 模式构建以避免 `_ITERATOR_DEBUG_LEVEL` 不匹配
-- DXC 库默认路径：`third_party/dxc_2025_07_14/lib/x64`
-
-下载 DXC：
-
-```bash
-python scripts/download_dxc.py --version 2025_07_14
-```
+- 默认 Release 模式构建以避免 `_ITERATOR_DEBUG_LEVEL` 不匹配
+- 需要安装 Vulkan SDK 并配置 `VULKAN_SDK` 环境变量
 
 ## 交叉编译
 
@@ -120,33 +99,30 @@ python scripts/cross_compile.py list
 
 macOS/iOS 交叉编译需要 macOS SDK（仅在 macOS 主机可用）。
 
-移动目标自动进入 `libs-only` 模式，输出静态库供原生 App 集成。
+移动目标自动进入 `libs-only` 模式（`-Dbackend=none`），输出静态库供原生 App 集成。
 
-## 着色器预编译
+## 着色器管线（Slang）
 
-移动平台 SPIRV 预编译：
+Dong 统一使用 Slang（`dong/backends/gpu/shaders/*.slang`）作为唯一着色器源码，由 `in-dreaming/gpu`（`slang-rhi`）按活跃后端编译到 SPIR-V / DXIL / Metal MSL，并支持加载预编译着色器字节码。
 
-```bash
-python scripts/precompile_shaders.py --vulkan
-python scripts/precompile_shaders.py --vulkan --header
-python scripts/precompile_shaders.py --metal   # 需要 spirv-cross
-```
-
-## 开发工具
+## 开发工具与测试
 
 ```bash
+zig build run-tsfg-unit-tests   # tsfg C++ VM + AOT 单元测试
 zig build run-feature-tests     # 功能测试套件
 zig build render-all-tests      # 批量渲染 examples/data/tests/
-zig build run-html-test -- <html> [out.bmp] [w] [h]
+zig build run-html-test -- <html> [out.bmp] [w] [h] [--frames N] [--call-after-frame0 <export>[:args]]
 ```
 
 ## 依赖构建方式
 
 | 依赖 | 构建方式 |
 |------|----------|
-| QuickJS, Lexbor, Yoga, FreeType, HarfBuzz, msdfgen | Pure Zig |
-| Dong Core, SDL Backend | Pure Zig (C++20) |
-| SDL3 | CMake |
+| Lexbor, Yoga, FreeType, HarfBuzz, msdfgen | Pure Zig |
+| tsfg_runtime (`v1.0.0-rc.2`) | Binary SDK (`scripts/download_tsfg_sdk.py`) |
+| Dong Core (`dong.dll`) | Pure Zig (`dong-core`) 或 CMake（单次编译） |
+| GPU Backend (`dong_gpu_backend.dll`) & `in-dreaming/gpu` | CMake (`slang-rhi` + Slang) |
+| AppCore (`dong_appcore.dll`) | CMake |
 
 ## 输出路径
 

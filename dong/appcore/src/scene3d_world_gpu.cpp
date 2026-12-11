@@ -20,9 +20,22 @@
 #endif
 
 namespace {
-// Debug-only: dumps the just-rendered (pre-present) backbuffer to a BMP so the composited 3D
-// scene can be pixel-verified without relying on OS screen capture (unreliable over RDP/virtual
-// desktops). Enable with DONG_GPU_DUMP_WORLD_DIR=<dir> [DONG_GPU_DUMP_WORLD_EVERY=<N>, default 30].
+
+GpuShaderTarget selectNativeShaderTarget(GpuDevice device) {
+    switch (gpuGetBackendType(device)) {
+    case GPU_BACKEND_D3D12:
+    case GPU_BACKEND_D3D11:
+        return GPU_SHADER_TARGET_DXIL;
+    case GPU_BACKEND_METAL:
+        return GPU_SHADER_TARGET_MSL;
+    case GPU_BACKEND_WGPU:
+        return GPU_SHADER_TARGET_WGSL;
+    case GPU_BACKEND_VULKAN:
+    default:
+        return GPU_SHADER_TARGET_SPIRV;
+    }
+}
+
 bool writeWorldDebugBMP(const char* path, uint32_t width, uint32_t height, const uint8_t* rgba) {
     if (!path || !rgba || width == 0 || height == 0) {
         return false;
@@ -84,8 +97,6 @@ void maybeDumpWorldBackbuffer(GpuDevice device, GpuCommandQueue queue, GpuSurfac
         return;
     }
 
-    // readTexture() reads whatever is currently in the resource; the just-submitted draw/blit
-    // must be finished on the GPU first or the readback races the render and captures stale data.
     if (queue) {
         gpuQueueWaitOnHost(queue);
     }
@@ -104,6 +115,7 @@ void maybeDumpWorldBackbuffer(GpuDevice device, GpuCommandQueue queue, GpuSurfac
         std::fprintf(stderr, "[Scene3DWorldGpu] dumped world backbuffer -> %s\n", path);
     }
 }
+
 } // namespace
 
 struct Scene3DWorldGpu {
@@ -197,7 +209,7 @@ static bool compile_world_pipeline(Scene3DWorldGpu* world, const char* shader_di
     compile_desc.sourcePath = shader_path;
     compile_desc.entryPoint = "vsMain";
     compile_desc.fragmentEntryPoint = "fsMain";
-    compile_desc.target = GPU_SHADER_TARGET_SPIRV;
+    compile_desc.target = selectNativeShaderTarget(world->device);
     if (gpuCompileShader(world->compiler, &compile_desc, &world->program) != GPU_SUCCESS) {
         DONG_LOG_ERROR("scene3d_world: shader compile failed: %s",
                        gpuGetShaderCompileDiagnostic(world->compiler));
@@ -299,89 +311,131 @@ extern "C" int scene3d_world_gpu_render(Scene3DWorldGpu* world, const Scene3DWor
         return 0;
     }
 
-    GpuRenderPassColorAttachment color_att = {};
-    color_att.attachment = backbuffer;
-    color_att.loadOp = GPU_LOAD_OP_CLEAR;
-    color_att.storeOp = GPU_STORE_OP_STORE;
-    color_att.clearValue[0] = frame->bg_r;
-    color_att.clearValue[1] = frame->bg_g;
-    color_att.clearValue[2] = frame->bg_b;
-    color_att.clearValue[3] = frame->bg_a;
+    // Pass 1: 3D HTML screens (with depth attachment)
+    {
+        GpuRenderPassColorAttachment color_att = {};
+        color_att.attachment = backbuffer;
+        color_att.loadOp = GPU_LOAD_OP_CLEAR;
+        color_att.storeOp = GPU_STORE_OP_STORE;
+        color_att.clearValue[0] = frame->bg_r;
+        color_att.clearValue[1] = frame->bg_g;
+        color_att.clearValue[2] = frame->bg_b;
+        color_att.clearValue[3] = frame->bg_a;
 
-    GpuRenderPassDepthAttachment depth_att = {};
-    const GpuRenderPassDepthAttachment* depth_ptr = nullptr;
-    if (frame->depth_test && world->depth_view.index != 0) {
-        depth_att.textureHandle = world->depth_tex;
-        depth_att.viewHandle = world->depth_view;
-        depth_att.depthLoadOp = GPU_LOAD_OP_CLEAR;
-        depth_att.depthStoreOp = GPU_STORE_OP_DONT_CARE;
-        depth_att.clearDepth = 1.0f;
-        depth_ptr = &depth_att;
-    }
-
-    GpuRenderPassDesc rp_desc = {};
-    rp_desc.colorAttachmentCount = 1;
-    rp_desc.colorAttachments = &color_att;
-    rp_desc.depthAttachment = depth_ptr;
-
-    GpuRenderPassEncoder pass = gpuCmdBeginRenderPass(encoder, &rp_desc);
-    if (!pass) {
-        gpuSurfaceTextureRelease(backbuffer);
-        return 0;
-    }
-
-    gpuCmdSetViewport(pass, 0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh));
-    gpuCmdBindRenderPipeline(pass, world->pipeline);
-
-    static const bool s_debug_scene3d = std::getenv("DONG_SCENE3D_DEBUG") != nullptr;
-    int null_tex = 0, view_fail = 0, bind_fail = 0, drawn = 0;
-    for (int i = 0; i < frame->screen_count; ++i) {
-        const Scene3DWorldScreenDraw& scr = frame->screens[i];
-        if (!scr.texture) {
-            ++null_tex;
-            continue;
-        }
-        DongGpuTextureViewHandle view_handle{};
-        if (!dong_gpu_backend_get_texture_shader_view(static_cast<DongGPUDriver*>(frame->driver),
-                                                      static_cast<DongGPUTexture>(scr.texture),
-                                                      &view_handle)) {
-            ++view_fail;
-            continue;
+        GpuRenderPassDepthAttachment depth_att = {};
+        const GpuRenderPassDepthAttachment* depth_ptr = nullptr;
+        if (frame->depth_test && world->depth_view.index != 0) {
+            depth_att.textureHandle = world->depth_tex;
+            depth_att.viewHandle = world->depth_view;
+            depth_att.depthLoadOp = GPU_LOAD_OP_CLEAR;
+            depth_att.depthStoreOp = GPU_STORE_OP_DONT_CARE;
+            depth_att.clearDepth = 1.0f;
+            depth_ptr = &depth_att;
         }
 
-        Scene3DWorldUniforms u{};
-        std::memcpy(u.mvp, scr.mvp, sizeof(u.mvp));
-        std::memcpy(u.model, scr.model, sizeof(u.model));
-        u.color[0] = u.color[1] = u.color[2] = u.color[3] = 1.0f;
-        u.highlight[0] = scr.highlighted ? 1.0f : 0.0f;
+        GpuRenderPassDesc rp_desc = {};
+        rp_desc.colorAttachmentCount = 1;
+        rp_desc.colorAttachments = &color_att;
+        rp_desc.depthAttachment = depth_ptr;
 
-        if (s_debug_scene3d && i == 0) {
-            std::fprintf(stderr, "[Scene3DWorldGpu] screen[0] mvp row0=(%.3f,%.3f,%.3f,%.3f)\n", u.mvp[0], u.mvp[1],
-                         u.mvp[2], u.mvp[3]);
+        GpuRenderPassEncoder pass = gpuCmdBeginRenderPass(encoder, &rp_desc);
+        if (!pass) {
+            gpuCancelCommandEncoder(encoder);
+            gpuSurfaceTextureRelease(backbuffer);
+            return 0;
         }
 
-        if (!dong_gpu_backend_scene3d_bind_textured_draw(world->device, pass, &world->sampler, &view_handle, &u,
-                                                           sizeof(u))) {
-            ++bind_fail;
-            continue;
+        gpuCmdSetViewport(pass, 0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh));
+        gpuCmdBindRenderPipeline(pass, world->pipeline);
+
+        static const bool s_debug_scene3d = std::getenv("DONG_SCENE3D_DEBUG") != nullptr;
+        int null_tex = 0, view_fail = 0, bind_fail = 0, drawn = 0;
+        for (int i = 0; i < frame->screen_count; ++i) {
+            const Scene3DWorldScreenDraw& scr = frame->screens[i];
+            if (!scr.texture) {
+                ++null_tex;
+                continue;
+            }
+            DongGpuTextureViewHandle view_handle{};
+            if (!dong_gpu_backend_get_texture_shader_view(static_cast<DongGPUDriver*>(frame->driver),
+                                                          static_cast<DongGPUTexture>(scr.texture),
+                                                          &view_handle)) {
+                ++view_fail;
+                continue;
+            }
+
+            Scene3DWorldUniforms u{};
+            std::memcpy(u.mvp, scr.mvp, sizeof(u.mvp));
+            std::memcpy(u.model, scr.model, sizeof(u.model));
+            u.color[0] = u.color[1] = u.color[2] = u.color[3] = 1.0f;
+            u.highlight[0] = scr.highlighted ? 1.0f : 0.0f;
+
+            if (s_debug_scene3d && i == 0) {
+                std::fprintf(stderr, "[Scene3DWorldGpu] screen[0] mvp row0=(%.3f,%.3f,%.3f,%.3f)\n", u.mvp[0], u.mvp[1],
+                             u.mvp[2], u.mvp[3]);
+            }
+
+            if (!dong_gpu_backend_scene3d_bind_textured_draw(world->device, pass, &world->sampler, &view_handle, &u,
+                                                             sizeof(u))) {
+                ++bind_fail;
+                continue;
+            }
+            ++drawn;
+            gpuCmdDraw(pass, 6, 1, 0, 0);
         }
-        ++drawn;
-        gpuCmdDraw(pass, 6, 1, 0, 0);
-    }
-    if (s_debug_scene3d) {
-        std::fprintf(stderr,
-                     "[Scene3DWorldGpu] screen_count=%d drawn=%d null_tex=%d view_fail=%d bind_fail=%d\n",
-                     frame->screen_count, drawn, null_tex, view_fail, bind_fail);
+        if (s_debug_scene3d) {
+            std::fprintf(stderr,
+                         "[Scene3DWorldGpu] screen_count=%d drawn=%d null_tex=%d view_fail=%d bind_fail=%d\n",
+                         frame->screen_count, drawn, null_tex, view_fail, bind_fail);
+        }
+
+        gpuCmdEndRenderPass(pass);
     }
 
-    gpuCmdEndRenderPass(pass);
+    // Pass 2: HUD Overlays (alpha-blended, no depth attachment)
+    if (frame->overlay_count > 0 && frame->overlays && frame->driver) {
+        GpuRenderPassColorAttachment ov_color = {};
+        ov_color.attachment = backbuffer;
+        ov_color.loadOp = GPU_LOAD_OP_LOAD;
+        ov_color.storeOp = GPU_STORE_OP_STORE;
+
+        GpuRenderPassDesc ov_rp = {};
+        ov_rp.colorAttachmentCount = 1;
+        ov_rp.colorAttachments = &ov_color;
+        ov_rp.depthAttachment = nullptr;
+
+        GpuRenderPassEncoder ov_pass = gpuCmdBeginRenderPass(encoder, &ov_rp);
+        if (ov_pass) {
+            gpuCmdSetViewport(ov_pass, 0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh));
+            for (int i = 0; i < frame->overlay_count; ++i) {
+                const Scene3DWorldOverlayDraw& ov = frame->overlays[i];
+                if (!ov.texture || ov.width == 0 || ov.height == 0) {
+                    continue;
+                }
+                (void)dong_gpu_backend_blit_texture_rect(
+                    static_cast<DongGPUDriver*>(frame->driver),
+                    ov_pass,
+                    static_cast<DongGPUTexture>(ov.texture),
+                    static_cast<float>(ov.pos_x),
+                    static_cast<float>(ov.pos_y),
+                    static_cast<float>(ov.width),
+                    static_cast<float>(ov.height),
+                    static_cast<float>(rw),
+                    static_cast<float>(rh),
+                    ov.opacity,
+                    1);
+            }
+            gpuCmdEndRenderPass(ov_pass);
+        }
+    }
+
     GpuCommandBuffer cmd = gpuFinishCommandEncoder(encoder);
     if (cmd) {
         gpuQueueSubmit(static_cast<GpuCommandQueue>(frame->queue), 1, &cmd);
     }
 
     maybeDumpWorldBackbuffer(static_cast<GpuDevice>(frame->device), static_cast<GpuCommandQueue>(frame->queue),
-                              backbuffer, rw, rh);
+                             backbuffer, rw, rh);
 
     gpuSurfacePresent(static_cast<GpuSurface>(frame->surface));
     gpuSurfaceTextureRelease(backbuffer);

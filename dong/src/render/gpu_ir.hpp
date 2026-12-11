@@ -210,9 +210,9 @@ public:
         auto apply_opacity = [](const Color& base_color, float opacity) {
             Color result = base_color;
             float clamped = std::clamp(opacity, 0.0f, 1.0f);
-            result.r *= clamped;
-            result.g *= clamped;
-            result.b *= clamped;
+            // Keep colors in straight-alpha space; GPU pipelines apply alpha blending
+            // (and text.slang premultiplies by alpha in-shader), so premultiplying RGB
+            // here would double-darken opacity < 1 elements by opacity^2.
             result.a *= clamped;
             return result;
         };
@@ -307,7 +307,7 @@ public:
             }
         }
         const char* uber_env = std::getenv("DONG_DONT_USE_UBER_QUAD");
-        const bool uber_enabled_by_env = (!uber_env || uber_env[0] != '0');
+        const bool uber_enabled_by_env = (!uber_env || uber_env[0] == '0' || uber_env[0] == '\0');
         // Mask-general path relies on isolated-layer-local coordinates. Temporarily
         // bypass uber batching for those lists to avoid coordinate-space mismatch.
         const bool emit_uber_batches = uber_enabled_by_env && !has_mask_conic_apply;

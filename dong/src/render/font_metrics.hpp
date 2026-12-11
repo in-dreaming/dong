@@ -3,6 +3,7 @@
 #include <string>
 #include <unordered_map>
 #include <cstdint>
+#include <mutex>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -38,6 +39,9 @@ bool initializeFontLibrary();
 
 // 获取共享的 FreeType 库句柄，如未初始化则返回 nullptr。
 FT_Library getSharedFreeTypeLibrary();
+
+// 保护共享 FT_Library 以及共享 FT_Face 访问的全局互斥锁。
+std::mutex& getSharedFreeTypeMutex();
 
 // 获取或创建指定字体的 FT_Face（无缩放，design units 模式）
 // 返回的 FT_Face 由本模块持有与回收，调用方不应调用 FT_Done_Face。

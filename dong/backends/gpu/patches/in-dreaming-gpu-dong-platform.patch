@@ -1,0 +1,482 @@
+diff --git a/src/gpu/platform/gpu_platform.h b/src/gpu/platform/gpu_platform.h
+index de03d6d..d3c883f 100644
+--- a/src/gpu/platform/gpu_platform.h
++++ b/src/gpu/platform/gpu_platform.h
+@@ -25,7 +25,13 @@ void gpuDestroyWindow(GpuWindow window);
+ 
+ uint32_t gpuWindowGetWidth(GpuWindow window);
+ uint32_t gpuWindowGetHeight(GpuWindow window);
++uint32_t gpuWindowGetWidthInPixels(GpuWindow window);
++uint32_t gpuWindowGetHeightInPixels(GpuWindow window);
+ void* gpuWindowGetHandle(GpuWindow window);
++void gpuWindowSetTitle(GpuWindow window, const char* title);
++void gpuWindowStartTextInput(GpuWindow window);
++void gpuWindowStopTextInput(GpuWindow window);
++void gpuWindowSetCursor(GpuWindow window, const char* cssCursor);
+ 
+ typedef enum {
+     GPU_PLATFORM_EVENT_QUIT = 0,
+@@ -35,14 +41,20 @@ typedef enum {
+     GPU_PLATFORM_EVENT_MOUSE_MOVE = 4,
+     GPU_PLATFORM_EVENT_MOUSE_BUTTON_DOWN = 5,
+     GPU_PLATFORM_EVENT_MOUSE_BUTTON_UP = 6,
++    GPU_PLATFORM_EVENT_MOUSE_WHEEL = 7,
++    GPU_PLATFORM_EVENT_TEXT_INPUT = 8,
++    GPU_PLATFORM_EVENT_TEXT_EDITING = 9,
+ } GpuPlatformEventType;
+ 
+ typedef struct {
+     GpuPlatformEventType type;
+     union {
+         struct { uint32_t width; uint32_t height; } resize;
+-        struct { uint32_t keycode; } key;
++        struct { uint32_t keycode; uint32_t scancode; bool repeat; } key;
+         struct { int32_t x; int32_t y; int32_t dx; int32_t dy; uint32_t button; } mouse;
++        struct { int32_t x; int32_t y; float delta_x; float delta_y; } wheel;
++        struct { char text[64]; } text_input;
++        struct { char text[64]; int32_t start; int32_t length; } text_editing;
+     };
+ } GpuPlatformEvent;
+ 
+diff --git a/src/gpu/platform/gpu_platform_sdl.cpp b/src/gpu/platform/gpu_platform_sdl.cpp
+index 9f8e8f8..28a83f0 100644
+--- a/src/gpu/platform/gpu_platform_sdl.cpp
++++ b/src/gpu/platform/gpu_platform_sdl.cpp
+@@ -2,8 +2,22 @@
+ 
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_video.h>
++#include <cstring>
+ 
+ static bool s_platformInitialized = false;
++static SDL_Cursor* s_systemCursors[SDL_SYSTEM_CURSOR_COUNT] = {};
++static int s_activeCursorId = -1;
++
++static void destroyCachedCursors(void)
++{
++    for (int i = 0; i < (int)SDL_SYSTEM_CURSOR_COUNT; ++i) {
++        if (s_systemCursors[i]) {
++            SDL_DestroyCursor(s_systemCursors[i]);
++            s_systemCursors[i] = nullptr;
++        }
++    }
++    s_activeCursorId = -1;
++}
+ 
+ GpuResult gpuPlatformInit(void)
+ {
+@@ -18,6 +32,7 @@ GpuResult gpuPlatformInit(void)
+ void gpuPlatformShutdown(void)
+ {
+     if (s_platformInitialized) {
++        destroyCachedCursors();
+         SDL_Quit();
+         s_platformInitialized = false;
+     }
+@@ -38,6 +53,7 @@ GpuResult gpuCreateWindow(const GpuWindowDesc* desc, GpuWindow* outWindow)
+     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, desc->width);
+     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, desc->height);
+     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, desc->resizable);
++    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+ 
+     if (desc->fullscreen) {
+         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+@@ -69,33 +85,165 @@ void gpuDestroyWindow(GpuWindow window)
+ uint32_t gpuWindowGetWidth(GpuWindow window)
+ {
+     if (!window) return 0;
+-    int w;
++    int w = 0;
+     SDL_GetWindowSize(window->sdlWindow, &w, nullptr);
+-    window->width = (uint32_t)w;
++    window->width = (uint32_t)(w > 0 ? w : 0);
+     return window->width;
+ }
+ 
+ uint32_t gpuWindowGetHeight(GpuWindow window)
+ {
+     if (!window) return 0;
+-    int h;
++    int h = 0;
+     SDL_GetWindowSize(window->sdlWindow, nullptr, &h);
+-    window->height = (uint32_t)h;
++    window->height = (uint32_t)(h > 0 ? h : 0);
+     return window->height;
+ }
+ 
++uint32_t gpuWindowGetWidthInPixels(GpuWindow window)
++{
++    if (!window || !window->sdlWindow) return 0;
++    int w = 0;
++    if (SDL_GetWindowSizeInPixels(window->sdlWindow, &w, nullptr) && w > 0) {
++        return (uint32_t)w;
++    }
++    return gpuWindowGetWidth(window);
++}
++
++uint32_t gpuWindowGetHeightInPixels(GpuWindow window)
++{
++    if (!window || !window->sdlWindow) return 0;
++    int h = 0;
++    if (SDL_GetWindowSizeInPixels(window->sdlWindow, nullptr, &h) && h > 0) {
++        return (uint32_t)h;
++    }
++    return gpuWindowGetHeight(window);
++}
++
+ void* gpuWindowGetHandle(GpuWindow window)
+ {
+     if (!window) return nullptr;
+     return window->sdlWindow;
+ }
+ 
++void gpuWindowSetTitle(GpuWindow window, const char* title)
++{
++    if (!window || !window->sdlWindow || !title) return;
++    SDL_SetWindowTitle(window->sdlWindow, title);
++}
++
++void gpuWindowStartTextInput(GpuWindow window)
++{
++    if (!window || !window->sdlWindow) return;
++    SDL_StartTextInput(window->sdlWindow);
++}
++
++void gpuWindowStopTextInput(GpuWindow window)
++{
++    if (!window || !window->sdlWindow) return;
++    SDL_StopTextInput(window->sdlWindow);
++}
++
++static SDL_SystemCursor mapCssCursor(const char* cssCursor)
++{
++    if (!cssCursor || !cssCursor[0] ||
++        std::strcmp(cssCursor, "auto") == 0 ||
++        std::strcmp(cssCursor, "default") == 0) {
++        return SDL_SYSTEM_CURSOR_DEFAULT;
++    }
++    if (std::strcmp(cssCursor, "pointer") == 0) return SDL_SYSTEM_CURSOR_POINTER;
++    if (std::strcmp(cssCursor, "text") == 0 || std::strcmp(cssCursor, "vertical-text") == 0) {
++        return SDL_SYSTEM_CURSOR_TEXT;
++    }
++    if (std::strcmp(cssCursor, "wait") == 0) return SDL_SYSTEM_CURSOR_WAIT;
++    if (std::strcmp(cssCursor, "progress") == 0) return SDL_SYSTEM_CURSOR_PROGRESS;
++    if (std::strcmp(cssCursor, "crosshair") == 0 || std::strcmp(cssCursor, "cell") == 0) {
++        return SDL_SYSTEM_CURSOR_CROSSHAIR;
++    }
++    if (std::strcmp(cssCursor, "not-allowed") == 0 || std::strcmp(cssCursor, "no-drop") == 0) {
++        return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
++    }
++    if (std::strcmp(cssCursor, "move") == 0 || std::strcmp(cssCursor, "all-scroll") == 0 ||
++        std::strcmp(cssCursor, "grab") == 0 || std::strcmp(cssCursor, "grabbing") == 0) {
++        return SDL_SYSTEM_CURSOR_MOVE;
++    }
++    if (std::strcmp(cssCursor, "ew-resize") == 0 || std::strcmp(cssCursor, "e-resize") == 0 ||
++        std::strcmp(cssCursor, "w-resize") == 0 || std::strcmp(cssCursor, "col-resize") == 0) {
++        return SDL_SYSTEM_CURSOR_EW_RESIZE;
++    }
++    if (std::strcmp(cssCursor, "ns-resize") == 0 || std::strcmp(cssCursor, "n-resize") == 0 ||
++        std::strcmp(cssCursor, "s-resize") == 0 || std::strcmp(cssCursor, "row-resize") == 0) {
++        return SDL_SYSTEM_CURSOR_NS_RESIZE;
++    }
++    if (std::strcmp(cssCursor, "nesw-resize") == 0 || std::strcmp(cssCursor, "ne-resize") == 0 ||
++        std::strcmp(cssCursor, "sw-resize") == 0) {
++        return SDL_SYSTEM_CURSOR_NESW_RESIZE;
++    }
++    if (std::strcmp(cssCursor, "nwse-resize") == 0 || std::strcmp(cssCursor, "nw-resize") == 0 ||
++        std::strcmp(cssCursor, "se-resize") == 0) {
++        return SDL_SYSTEM_CURSOR_NWSE_RESIZE;
++    }
++    return SDL_SYSTEM_CURSOR_DEFAULT;
++}
++
++void gpuWindowSetCursor(GpuWindow window, const char* cssCursor)
++{
++    (void)window;
++    if (cssCursor && std::strcmp(cssCursor, "none") == 0) {
++        SDL_HideCursor();
++        s_activeCursorId = -2;
++        return;
++    }
++    if (s_activeCursorId == -2) {
++        SDL_ShowCursor();
++    }
++    const SDL_SystemCursor sys = mapCssCursor(cssCursor);
++    const int id = (int)sys;
++    if (id == s_activeCursorId) return;
++    if (id < 0 || id >= (int)SDL_SYSTEM_CURSOR_COUNT) return;
++    if (!s_systemCursors[id]) {
++        s_systemCursors[id] = SDL_CreateSystemCursor(sys);
++    }
++    if (s_systemCursors[id]) {
++        SDL_SetCursor(s_systemCursors[id]);
++        s_activeCursorId = id;
++    }
++}
++
++static float getWindowPixelScale(SDL_WindowID windowId)
++{
++    SDL_Window* win = SDL_GetWindowFromID(windowId);
++    if (!win) return 1.0f;
++    float density = SDL_GetWindowPixelDensity(win);
++    return density > 0.0f ? density : 1.0f;
++}
++
++static void copyBoundedUtf8(char* dst, size_t dstSize, const char* src)
++{
++    if (!dst || dstSize == 0) return;
++    if (!src) {
++        dst[0] = '\0';
++        return;
++    }
++    size_t len = std::strlen(src);
++    if (len >= dstSize) {
++        len = dstSize - 1;
++        // Avoid splitting a multi-byte UTF-8 sequence at the boundary.
++        while (len > 0 && ((unsigned char)src[len] & 0xC0u) == 0x80u) {
++            --len;
++        }
++    }
++    std::memcpy(dst, src, len);
++    dst[len] = '\0';
++}
++
+ static GpuPlatformEventType translateEventType(SDL_EventType type)
+ {
+     switch (type) {
+     case SDL_EVENT_QUIT:
+         return GPU_PLATFORM_EVENT_QUIT;
+     case SDL_EVENT_WINDOW_RESIZED:
++    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+         return GPU_PLATFORM_EVENT_RESIZE;
+     case SDL_EVENT_KEY_DOWN:
+         return GPU_PLATFORM_EVENT_KEY_DOWN;
+@@ -107,6 +255,12 @@ static GpuPlatformEventType translateEventType(SDL_EventType type)
+         return GPU_PLATFORM_EVENT_MOUSE_BUTTON_DOWN;
+     case SDL_EVENT_MOUSE_BUTTON_UP:
+         return GPU_PLATFORM_EVENT_MOUSE_BUTTON_UP;
++    case SDL_EVENT_MOUSE_WHEEL:
++        return GPU_PLATFORM_EVENT_MOUSE_WHEEL;
++    case SDL_EVENT_TEXT_INPUT:
++        return GPU_PLATFORM_EVENT_TEXT_INPUT;
++    case SDL_EVENT_TEXT_EDITING:
++        return GPU_PLATFORM_EVENT_TEXT_EDITING;
+     default:
+         return (GpuPlatformEventType)-1;
+     }
+@@ -121,31 +275,64 @@ bool gpuPollEvent(GpuPlatformEvent* outEvent)
+         GpuPlatformEventType type = translateEventType((SDL_EventType)sdlEvent.type);
+         if ((int32_t)type == -1) continue;
+ 
++        std::memset(outEvent, 0, sizeof(*outEvent));
+         outEvent->type = type;
+         switch (type) {
+-        case GPU_PLATFORM_EVENT_RESIZE:
+-            outEvent->resize.width = (uint32_t)sdlEvent.window.data1;
+-            outEvent->resize.height = (uint32_t)sdlEvent.window.data2;
++        case GPU_PLATFORM_EVENT_RESIZE: {
++            SDL_Window* win = SDL_GetWindowFromID(sdlEvent.window.windowID);
++            int pw = 0, ph = 0;
++            if (win && SDL_GetWindowSizeInPixels(win, &pw, &ph) && pw > 0 && ph > 0) {
++                outEvent->resize.width = (uint32_t)pw;
++                outEvent->resize.height = (uint32_t)ph;
++            } else {
++                outEvent->resize.width = (uint32_t)(sdlEvent.window.data1 > 0 ? sdlEvent.window.data1 : 0);
++                outEvent->resize.height = (uint32_t)(sdlEvent.window.data2 > 0 ? sdlEvent.window.data2 : 0);
++            }
+             return true;
++        }
+         case GPU_PLATFORM_EVENT_KEY_DOWN:
+         case GPU_PLATFORM_EVENT_KEY_UP:
+             outEvent->key.keycode = (uint32_t)sdlEvent.key.key;
++            outEvent->key.scancode = (uint32_t)sdlEvent.key.scancode;
++            outEvent->key.repeat = sdlEvent.key.repeat;
+             return true;
+-        case GPU_PLATFORM_EVENT_MOUSE_MOVE:
+-            outEvent->mouse.x = (int32_t)sdlEvent.motion.x;
+-            outEvent->mouse.y = (int32_t)sdlEvent.motion.y;
+-            outEvent->mouse.dx = (int32_t)sdlEvent.motion.xrel;
+-            outEvent->mouse.dy = (int32_t)sdlEvent.motion.yrel;
++        case GPU_PLATFORM_EVENT_MOUSE_MOVE: {
++            const float scale = getWindowPixelScale(sdlEvent.motion.windowID);
++            outEvent->mouse.x = (int32_t)(sdlEvent.motion.x * scale);
++            outEvent->mouse.y = (int32_t)(sdlEvent.motion.y * scale);
++            outEvent->mouse.dx = (int32_t)(sdlEvent.motion.xrel * scale);
++            outEvent->mouse.dy = (int32_t)(sdlEvent.motion.yrel * scale);
+             outEvent->mouse.button = 0;
+             return true;
++        }
+         case GPU_PLATFORM_EVENT_MOUSE_BUTTON_DOWN:
+-        case GPU_PLATFORM_EVENT_MOUSE_BUTTON_UP:
+-            outEvent->mouse.x = (int32_t)sdlEvent.button.x;
+-            outEvent->mouse.y = (int32_t)sdlEvent.button.y;
++        case GPU_PLATFORM_EVENT_MOUSE_BUTTON_UP: {
++            const float scale = getWindowPixelScale(sdlEvent.button.windowID);
++            outEvent->mouse.x = (int32_t)(sdlEvent.button.x * scale);
++            outEvent->mouse.y = (int32_t)(sdlEvent.button.y * scale);
+             outEvent->mouse.dx = 0;
+             outEvent->mouse.dy = 0;
+             outEvent->mouse.button = (uint32_t)sdlEvent.button.button;
+             return true;
++        }
++        case GPU_PLATFORM_EVENT_MOUSE_WHEEL: {
++            const float scale = getWindowPixelScale(sdlEvent.wheel.windowID);
++            outEvent->wheel.x = (int32_t)(sdlEvent.wheel.mouse_x * scale);
++            outEvent->wheel.y = (int32_t)(sdlEvent.wheel.mouse_y * scale);
++            outEvent->wheel.delta_x = sdlEvent.wheel.x;
++            // Dong convention: positive delta_y = scroll down (content moves up).
++            // SDL wheel.y is positive when scrolling up, so negate it here.
++            outEvent->wheel.delta_y = -sdlEvent.wheel.y;
++            return true;
++        }
++        case GPU_PLATFORM_EVENT_TEXT_INPUT:
++            copyBoundedUtf8(outEvent->text_input.text, sizeof(outEvent->text_input.text), sdlEvent.text.text);
++            return true;
++        case GPU_PLATFORM_EVENT_TEXT_EDITING:
++            copyBoundedUtf8(outEvent->text_editing.text, sizeof(outEvent->text_editing.text), sdlEvent.edit.text);
++            outEvent->text_editing.start = (int32_t)sdlEvent.edit.start;
++            outEvent->text_editing.length = (int32_t)sdlEvent.edit.length;
++            return true;
+         case GPU_PLATFORM_EVENT_QUIT:
+             return true;
+         default:
+diff --git a/src/gpu/platform/gpu_surface.cpp b/src/gpu/platform/gpu_surface.cpp
+index 9c2dea3..d8e5565 100644
+--- a/src/gpu/platform/gpu_surface.cpp
++++ b/src/gpu/platform/gpu_surface.cpp
+@@ -2,6 +2,9 @@
+ #include "gpu/platform/gpu_platform.h"
+ #include "gpu/core/gpu_device.h"
+ #include "gpu/core/gpu_internal.h"
++#include "gpu/resource/gpu_readback.h"
++
++#include <cstring>
+ 
+ #include <slang-rhi.h>
+ 
+@@ -183,3 +186,106 @@ GpuResult gpuSurfacePresent(GpuSurface surface)
+     if (!surface || !surface->configured) return GPU_ERROR_INVALID_ARGS;
+     return SLANG_SUCCEEDED(surface->rhiSurface->present()) ? GPU_SUCCESS : GPU_ERROR_INTERNAL;
+ }
++
++GpuResult gpuSurfaceTextureReadbackRGBA(
++    GpuDevice device,
++    GpuSurfaceTexture texture,
++    uint8_t* outRgba,
++    size_t outRgbaBytes,
++    uint32_t* outWidth,
++    uint32_t* outHeight)
++{
++    if (!device || !texture || !texture->rhiTexture || !outRgba) {
++        return GPU_ERROR_INVALID_ARGS;
++    }
++
++    rhi::ITexture* rhiTex = texture->rhiTexture.get();
++    const auto& texDesc = rhiTex->getDesc();
++    const uint32_t width = texDesc.size.width;
++    const uint32_t height = texDesc.size.height;
++    if (width == 0 || height == 0) {
++        return GPU_ERROR_INVALID_ARGS;
++    }
++    if (outRgbaBytes < (size_t)width * height * 4u) {
++        return GPU_ERROR_INVALID_ARGS;
++    }
++
++    GpuTextureFootprint footprint = {};
++    GpuResult fpRes = gpuGetSurfaceTextureReadbackFootprint(texture, 0, &footprint);
++    if (fpRes != GPU_SUCCESS || footprint.totalSize == 0) {
++        return fpRes != GPU_SUCCESS ? fpRes : GPU_ERROR_INTERNAL;
++    }
++
++    GpuBufferHandle readbackBuf = GPU_NULL_HANDLE;
++    GpuResult bufRes = gpuCreateReadbackBuffer(device, footprint.totalSize, &readbackBuf);
++    if (bufRes != GPU_SUCCESS) {
++        return bufRes;
++    }
++
++    rhi::IBuffer* rhiDst = device->bufferPool.resolve(readbackBuf.index, readbackBuf.generation);
++    if (!rhiDst || !device->graphicsQueue) {
++        gpuDestroyBuffer(device, readbackBuf);
++        return GPU_ERROR_INTERNAL;
++    }
++
++    rhi::ComPtr<rhi::ICommandEncoder> encoder;
++    if (SLANG_FAILED(device->graphicsQueue->createCommandEncoder(encoder.writeRef())) || !encoder) {
++        gpuDestroyBuffer(device, readbackBuf);
++        return GPU_ERROR_INTERNAL;
++    }
++
++    encoder->setTextureState(rhiTex, rhi::ResourceState::CopySource);
++    encoder->setBufferState(rhiDst, rhi::ResourceState::CopyDestination);
++    encoder->globalBarrier();
++    encoder->copyTextureToBuffer(
++        rhiDst, 0, footprint.totalSize, footprint.rowPitch,
++        rhiTex, 0, 0,
++        {0, 0, 0},
++        {width, height, 1});
++    encoder->setTextureState(rhiTex, rhi::ResourceState::Present);
++    encoder->globalBarrier();
++
++    rhi::ComPtr<rhi::ICommandBuffer> cmdBuf;
++    if (SLANG_FAILED(encoder->finish(cmdBuf.writeRef())) || !cmdBuf) {
++        gpuDestroyBuffer(device, readbackBuf);
++        return GPU_ERROR_INTERNAL;
++    }
++
++    rhi::ICommandBuffer* cmds[] = { cmdBuf.get() };
++    rhi::SubmitDesc submit = {};
++    submit.commandBuffers = cmds;
++    submit.commandBufferCount = 1;
++    device->graphicsQueue->submit(submit);
++    device->graphicsQueue->waitOnHost();
++
++    void* mapped = nullptr;
++    if (gpuMapReadbackBuffer(device, readbackBuf, &mapped) != GPU_SUCCESS || !mapped) {
++        gpuDestroyBuffer(device, readbackBuf);
++        return GPU_ERROR_INTERNAL;
++    }
++
++    const bool isBgra =
++        (texDesc.format == rhi::Format::BGRA8Unorm || texDesc.format == rhi::Format::BGRA8UnormSrgb);
++    const uint8_t* src = static_cast<const uint8_t*>(mapped);
++    for (uint32_t y = 0; y < height; ++y) {
++        const uint8_t* srcRow = src + (size_t)y * footprint.rowPitch;
++        uint8_t* dstRow = outRgba + (size_t)y * width * 4u;
++        if (isBgra) {
++            for (uint32_t x = 0; x < width; ++x) {
++                dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
++                dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
++                dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
++                dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
++            }
++        } else {
++            std::memcpy(dstRow, srcRow, (size_t)width * 4u);
++        }
++    }
++
++    gpuUnmapReadbackBuffer(device, readbackBuf);
++    gpuDestroyBuffer(device, readbackBuf);
++
++    if (outWidth) *outWidth = width;
++    if (outHeight) *outHeight = height;
++    return GPU_SUCCESS;
++}
+diff --git a/src/gpu/platform/gpu_surface.h b/src/gpu/platform/gpu_surface.h
+index 81c7176..956646b 100644
+--- a/src/gpu/platform/gpu_surface.h
++++ b/src/gpu/platform/gpu_surface.h
+@@ -35,6 +35,14 @@ void gpuSurfaceTextureRelease(GpuSurfaceTexture texture);
+ 
+ GpuResult gpuSurfacePresent(GpuSurface surface);
+ 
++GpuResult gpuSurfaceTextureReadbackRGBA(
++    GpuDevice device,
++    GpuSurfaceTexture texture,
++    uint8_t* outRgba,
++    size_t outRgbaBytes,
++    uint32_t* outWidth,
++    uint32_t* outHeight);
++
+ #ifdef __cplusplus
+ }
+ #endif

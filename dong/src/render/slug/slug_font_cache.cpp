@@ -1,5 +1,6 @@
 #include "slug_font_cache.hpp"
 #include "slug_outline_loader.hpp"
+#include "../font_metrics.hpp"
 #include "../../core/log.h"
 
 #include <ft2build.h>
@@ -21,30 +22,32 @@ BBox computeGlyphBBox(const std::vector<QuadraticBezier>& curves) {
 
 } // namespace
 
+SlugFontCache::~SlugFontCache() {
+    clear();
+}
+
 FT_Face SlugFontCache::getOrOpenFace(const std::string& font_path) {
     auto it = face_cache_.find(font_path);
-    if (it != face_cache_.end()) return it->second.face;
+    if (it != face_cache_.end()) return it->second;
 
-    FT_Library lib = nullptr;
-    FT_Error err = FT_Init_FreeType(&lib);
-    if (err) {
-        DONG_LOG_ERROR("[SlugFontCache] FT_Init_FreeType failed: %d", err);
+    FT_Library lib = getSharedFreeTypeLibrary();
+    if (!lib) {
+        DONG_LOG_ERROR("[SlugFontCache] Shared FT_Library is unavailable");
         return nullptr;
     }
 
     FT_Face face = nullptr;
-    err = FT_New_Face(lib, font_path.c_str(), 0, &face);
-    if (err) {
-        DONG_LOG_WARN("[SlugFontCache] FT_New_Face failed for '%s': %d",
-                      font_path.c_str(), err);
-        FT_Done_FreeType(lib);
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        FT_Error err = FT_New_Face(lib, font_path.c_str(), 0, &face);
+        if (err || !face) {
+            DONG_LOG_WARN("[SlugFontCache] FT_New_Face failed for '%s': %d",
+                          font_path.c_str(), err);
+            return nullptr;
+        }
     }
 
-    FaceEntry entry;
-    entry.face = face;
-    entry.ft_library = lib;
-    face_cache_[font_path] = entry;
+    face_cache_[font_path] = face;
     return face;
 }
 
@@ -143,7 +146,11 @@ const PreparedGlyph* SlugFontCache::prepareGlyph(const std::string& font_path,
         return nullptr;
     }
 
-    auto curves = loadGlyphOutline(face, glyph_id);
+    std::vector<QuadraticBezier> curves;
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        curves = loadGlyphOutline(face, glyph_id);
+    }
     if (curves.empty()) {
         glyph_cache_[key] = PreparedGlyph{};
         return nullptr;
@@ -260,9 +267,11 @@ void SlugFontCache::clear() {
     curve_dirty_ = false;
     band_dirty_ = false;
 
-    for (auto& [path, entry] : face_cache_) {
-        if (entry.face) FT_Done_Face(entry.face);
-        if (entry.ft_library) FT_Done_FreeType(static_cast<FT_Library>(entry.ft_library));
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        for (auto& [path, face] : face_cache_) {
+            if (face) FT_Done_Face(face);
+        }
     }
     face_cache_.clear();
 }

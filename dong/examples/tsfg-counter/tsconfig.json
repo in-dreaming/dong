@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@dong/ui": ["../../packages/dong-ui/src/index.ts"]
+    }
+  },
+  "files": [
+    "../../third_party/tsfg_sdk/stdlib/tsfg-prelude.d.ts"
+  ],
+  "include": [
+    "src/**/*.ts"
+  ]
+}

@@ -34,9 +34,8 @@ def run_benchmark(exe: Path, html: Path, timeout_s: float = 60.0) -> str:
     env = os.environ.copy()
     env["DONG_BENCH_AUTOSTOP"] = "1"
     env["DONG_BENCH_WARMUP_MS"] = "500"
-    env["DONG_BENCH_RUN_MS"] = "30000"  # Give JS time to complete
+    env["DONG_BENCH_RUN_MS"] = "30000"  # Give script time to complete
     env["DONG_LOG_TO_STDOUT"] = "1"
-    env["DONG_SCRIPT_TIMEOUT_MS"] = "60000"
 
     cmd = [str(exe), "--html", str(html)]
     proc = subprocess.run(
@@ -99,9 +98,9 @@ def merge_results(all_runs: list[dict]) -> dict:
 def generate_markdown_report(results: dict, machine: str, num_runs: int) -> str:
     """Generate a markdown formatted report."""
     lines = [
-        "# Dong JS Engine Benchmark Report",
+        "# Dong Script Engine Benchmark Report",
         "",
-        f"**Engine**: QuickJS (baseline)",
+        f"**Engine**: tsfg",
         f"**Machine**: {machine}",
         f"**Timestamp**: {datetime.now().isoformat()}",
         f"**Runs**: {num_runs}",
@@ -218,7 +217,7 @@ def main():
     # Save JSON
     if args.output:
         out_data = {
-            "engine": "quickjs",
+            "engine": "tsfg",
             "machine": machine,
             "timestamp": datetime.now().isoformat(),
             "runs": args.runs,

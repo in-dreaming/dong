@@ -71,8 +71,14 @@ public:
     void selectByValue(const std::string& value);
 
     bool isOptionDisabled(size_t index) const;
+    bool isOptionSelectable(size_t index) const;
 
     void setHoverIndex(int index) { hover_index_ = index; }
+
+    // Dropdown geometry helpers (consistent kSelectOptgroupHeight vs kSelectOptionHeight)
+    float computeContentHeight() const;
+    float computeDropdownHeight() const;
+    std::optional<size_t> hitTestContentY(float y_in_content) const;
 
     // dropdown scroll
     void scrollBy(float dy_px, float viewport_height_px);

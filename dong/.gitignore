@@ -32,3 +32,18 @@ third_party/*/build-zig/
 
 # DXC binaries (auto-downloaded during build)
 third_party/dxc/
+
+# tsfg Binary SDK (auto-downloaded during build)
+third_party/tsfg_sdk/
+third_party/tsfg_sdk.tmp.*/
+third_party/tsfg_sdk.old.*/
+.tsfg-cache/
+packages/dong-ui/.tsfg-cache/
+__pycache__/
+*.pyc
+*.backup
+*.backup.*
+*.working
+*.fixed
+
+

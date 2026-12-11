@@ -43,6 +43,12 @@ void EventDispatcher::removeEventListener(DOMNodePtr target, EventType type, uin
             [listener_id](const ListenerEntry& entry) { return entry.id == listener_id; }),
         entries.end()
     );
+    if (entries.empty()) {
+        type_listeners.erase(it);
+    }
+    if (type_listeners.empty()) {
+        listeners.erase(target_it);
+    }
 }
 
 void EventDispatcher::removeEventListener(DOMNodePtr target, const std::string& type_name, uint64_t listener_id) {
@@ -52,13 +58,38 @@ void EventDispatcher::removeEventListener(DOMNodePtr target, const std::string& 
     }
 }
 
-void EventDispatcher::dispatch(const Event& orig_event) {
-    if (!orig_event.target) return;
+void EventDispatcher::removeAllListenersForNode(const DOMNode* node) {
+    if (!node) return;
+    listeners.erase(reinterpret_cast<uintptr_t>(node));
+}
+
+bool EventDispatcher::eventTypeBubbles(EventType type) {
+    switch (type) {
+        // Non-bubbling events per W3C DOM / UI Events / Pointer Events / HTML specs
+        case EventType::FOCUS:
+        case EventType::BLUR:
+        case EventType::MOUSE_ENTER:
+        case EventType::MOUSE_LEAVE:
+        case EventType::POINTER_ENTER:
+        case EventType::POINTER_LEAVE:
+        case EventType::SCROLL:
+        case EventType::RESIZE:
+        case EventType::TOGGLE:
+        case EventType::CLOSE:
+        case EventType::CANCEL:
+            return false;
+        default:
+            return true;
+    }
+}
+
+void EventDispatcher::dispatch(Event& event) {
+    if (!event.target) return;
 
     // Inert elements do not receive user-interaction events
-    if (orig_event.target->isInert()) {
+    if (event.target->isInert()) {
         // Allow lifecycle events (scroll, resize, DOMContentLoaded) through
-        switch (orig_event.type) {
+        switch (event.type) {
             case EventType::SCROLL:
             case EventType::RESIZE:
             case EventType::DOM_CONTENT_LOADED:
@@ -68,37 +99,48 @@ void EventDispatcher::dispatch(const Event& orig_event) {
         }
     }
 
-    // Create mutable copy to update current_target
-    Event event = orig_event;
+    const bool should_bubble =
+        event.bubbles && (event.type == EventType::CUSTOM || eventTypeBubbles(event.type));
+    const int type_key = static_cast<int>(event.type);
 
-    // Walk up the DOM tree and dispatch to all parents
+    // Helper: check if listener_id is still registered (handles mid-dispatch removals cleanly)
+    auto isListenerActive = [&](uintptr_t node_key, uint64_t id) -> bool {
+        auto nit = listeners.find(node_key);
+        if (nit == listeners.end()) return false;
+        auto tit = nit->second.find(type_key);
+        if (tit == nit->second.end()) return false;
+        for (const auto& e : tit->second) {
+            if (e.id == id) return true;
+        }
+        return false;
+    };
+
+    // Dispatch at target, and bubble up ancestors only if the event bubbles
     DOMNodePtr current = event.target;
 
-    while (current && !event.stopped) {
-        // Set currentTarget to the element currently handling the event
+    while (current && !event.stopped && !event.stopped_immediate) {
         event.current_target = current;
 
         uintptr_t key = reinterpret_cast<uintptr_t>(current.get());
-        auto it = listeners.find(key);
-        if (it != listeners.end()) {
-            auto& type_listeners = it->second;
-            auto type_it = type_listeners.find(static_cast<int>(event.type));
-
-            if (type_it != type_listeners.end()) {
-                for (const auto& entry : type_it->second) {
-                    // Check both stopped and stopped_immediate
-                    if (event.stopped_immediate) {
-                        break;  // Stop calling any more listeners on this element
-                    }
-                    if (!event.stopped) {
-                        entry.callback(event);
-                    }
-                }
+        std::vector<ListenerEntry> snapshot;
+        if (auto it = listeners.find(key); it != listeners.end()) {
+            if (auto type_it = it->second.find(type_key); type_it != it->second.end()) {
+                // Snapshot listener vector so add/remove inside callbacks never invalidates iterators
+                snapshot = type_it->second;
             }
         }
 
-        // stopImmediatePropagation also stops propagation to parent elements
-        if (event.stopped_immediate) {
+        for (const auto& entry : snapshot) {
+            if (event.stopped_immediate) {
+                break;
+            }
+            if (!isListenerActive(key, entry.id)) {
+                continue;
+            }
+            entry.callback(event);
+        }
+
+        if (!should_bubble || event.stopped || event.stopped_immediate) {
             break;
         }
 
@@ -106,9 +148,15 @@ void EventDispatcher::dispatch(const Event& orig_event) {
     }
 }
 
+void EventDispatcher::dispatch(const Event& orig_event) {
+    Event copy = orig_event;
+    dispatch(copy);
+}
+
 Event EventDispatcher::createEvent(EventType type) {
     Event event;
     event.type = type;
+    event.bubbles = eventTypeBubbles(type);
     
     // Map type to name
     switch (type) {

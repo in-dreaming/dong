@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, dev]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test-windows:
+    name: Windows (x64, in-dreaming/gpu)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: dong
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip pillow
+
+      - name: Build Dong (core, in-dreaming/gpu backend, AppCore, examples, tsfg-ui)
+        run: zig build
+
+      - name: Run tsfg VM + AOT unit tests
+        run: zig build run-tsfg-unit-tests
+
+      - name: Run headless render smoke test
+        run: |
+          zig build run-html-test -- data/tests/background_clip_test.html zig-out/tmp/ci_smoke.bmp 800 600
+          if (!(Test-Path "zig-out/tmp/ci_smoke.bmp")) { throw "Smoke BMP was not created" }
+
+      - name: Run headless multi-frame determinism check
+        run: |
+          python scripts/tools/run_multiframe_regress.py `
+            --case background_clip_test `
+            --case cursor_test `
+            --frames 4 `
+            --frame-ms 0 `
+            --out-dir zig-out/tmp/ci_multiframe
+
+  build-and-test-linux:
+    name: Linux (x64, in-dreaming/gpu + Lavapipe)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dong
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install system build and headless Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            clang \
+            mesa-vulkan-drivers \
+            libvulkan-dev \
+            vulkan-tools \
+            xvfb \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libwayland-dev \
+            libxkbcommon-dev
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pip pillow
+
+      - name: Build Dong (core, in-dreaming/gpu backend, AppCore, examples, tsfg-ui)
+        run: zig build
+
+      - name: Run tsfg VM + AOT unit tests
+        run: zig build run-tsfg-unit-tests
+
+      - name: Run headless render and determinism regression checks (Lavapipe)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: |
+          xvfb-run -a zig build run-html-test -- data/tests/background_clip_test.html zig-out/tmp/ci_smoke.bmp 800 600
+          test -s zig-out/tmp/ci_smoke.bmp
+          xvfb-run -a python3 scripts/tools/run_multiframe_regress.py \
+            --case background_clip_test \
+            --case cursor_test \
+            --frames 4 \
+            --frame-ms 0 \
+            --out-dir zig-out/tmp/ci_multiframe

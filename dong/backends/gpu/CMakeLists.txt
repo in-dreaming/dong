@@ -50,10 +50,38 @@ target_compile_definitions(dong_gpu_backend PRIVATE
 )
 
 if(DONG_GPU_EMBED_IN_DREAMING)
+    # Dong-side platform helpers for in-dreaming/gpu (DPI pixel size, text input/IME,
+    # cursor, title, wheel/text events, swapchain readback). Applied idempotently on
+    # top of the pinned submodule until they land upstream.
+    set(_dong_gpu_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/in-dreaming-gpu-dong-platform.patch")
+    set(_dong_gpu_root "${CMAKE_SOURCE_DIR}/third_party/gpu")
+    find_package(Git QUIET)
+    if(GIT_FOUND AND EXISTS "${_dong_gpu_patch}" AND EXISTS "${_dong_gpu_root}/src/gpu")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" apply --reverse --check --ignore-whitespace "${_dong_gpu_patch}"
+            WORKING_DIRECTORY "${_dong_gpu_root}"
+            RESULT_VARIABLE _dong_gpu_patch_applied
+            OUTPUT_QUIET ERROR_QUIET)
+        if(NOT _dong_gpu_patch_applied EQUAL 0)
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace --whitespace=nowarn "${_dong_gpu_patch}"
+                WORKING_DIRECTORY "${_dong_gpu_root}"
+                RESULT_VARIABLE _dong_gpu_patch_result
+                ERROR_VARIABLE _dong_gpu_patch_error)
+            if(NOT _dong_gpu_patch_result EQUAL 0)
+                message(FATAL_ERROR "Failed to apply ${_dong_gpu_patch} to third_party/gpu: ${_dong_gpu_patch_error}")
+            endif()
+            message(STATUS "Applied in-dreaming/gpu Dong platform patch")
+        endif()
+    endif()
     set(GPU_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(GPU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(GPU_INSTALL OFF CACHE BOOL "" FORCE)
-    set(GPU_ENABLE_METAL OFF CACHE BOOL "" FORCE)
+    if(APPLE)
+        set(GPU_ENABLE_METAL ON CACHE BOOL "" FORCE)
+    else()
+        set(GPU_ENABLE_METAL OFF CACHE BOOL "" FORCE)
+    endif()
 
     add_subdirectory(
         ${CMAKE_SOURCE_DIR}/third_party/gpu
@@ -98,14 +126,7 @@ if(DONG_GPU_EMBED_IN_DREAMING)
     endif()
 endif()
 
-target_link_libraries(dong_gpu_backend PUBLIC dong dong_render)
-
-if(EXISTS "${CMAKE_SOURCE_DIR}/zig-out/sdl3/lib")
-    set(SDL3_PREFIX "${CMAKE_SOURCE_DIR}/zig-out/sdl3")
-    target_include_directories(dong_gpu_backend PRIVATE "${SDL3_PREFIX}/include")
-    target_link_directories(dong_gpu_backend PRIVATE "${SDL3_PREFIX}/lib")
-    target_link_libraries(dong_gpu_backend PRIVATE SDL3)
-endif()
+target_link_libraries(dong_gpu_backend PUBLIC dong)
 
 if(DONG_OPTIMIZE_SIZE)
     if(WIN32 AND NOT MINGW)

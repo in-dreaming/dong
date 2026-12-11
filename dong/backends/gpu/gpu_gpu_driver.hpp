@@ -14,6 +14,7 @@
 #include "../../src/render/text_renderer_selector.hpp"
 #include "../../src/render/slug/slug_font_cache.hpp"
 
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -41,7 +42,11 @@ inline GpuFormat stripSrgbFormat(GpuFormat fmt) {
 }
 
 struct ExternalImageGpu {
+    bool is_yuv = false;
     DongGPUTexture texture = nullptr;
+    DongGPUTexture tex_y = nullptr;
+    DongGPUTexture tex_u = nullptr;
+    DongGPUTexture tex_v = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
 };
@@ -50,6 +55,23 @@ struct ImageAtlasEntryGpu {
     DongAtlasEntry entry{};
     uint32_t width = 0;
     uint32_t height = 0;
+};
+
+struct PooledLayerTexture {
+    DongGPUTexture texture = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t cached_layer_id = 0;
+    bool cache_valid = false;
+    bool in_use_this_frame = false;
+    uint64_t last_used_frame = 0;
+    GpuResourceState resource_state = GPU_RESOURCE_STATE_COMMON;
+};
+
+struct IsolatedLayerPassPayload {
+    GpuGPUDriverImpl* impl = nullptr;
+    const dong::render::GPUCommandList* list = nullptr;
+    size_t plan_index = 0;
 };
 #endif
 
@@ -95,6 +117,18 @@ public:
     render::TextRendererSelector& textRendererSelector() { return text_renderer_selector_; }
     void flushUploadPass(GpuGraphPassContext* ctx);
     void executeUiMainPass(GpuGraphPassContext* ctx, const DongUiPassBundle* bundle);
+    void executeIsolatedLayerPass(GpuGraphPassContext* ctx, const render::GPUCommandList* list, size_t plan_index);
+
+    void registerIsolatedLayerPasses(GpuGraph graph, const render::GPUCommandList& list,
+                                     std::vector<GpuGraphResource>& out_top_level_reads);
+
+    DongGPUBuffer uberInstanceBuffer() const { return uber_instance_buffer_; }
+    bool uploadUberInstancePool(const render::GPUCommandList& list);
+
+    bool blitTextureRect(GpuRenderPassEncoder pass, DongGPUTexture texture,
+                         float dst_x, float dst_y, float dst_w, float dst_h,
+                         float viewport_w, float viewport_h, float opacity,
+                         bool use_present_pipeline);
 
     bool updateExternalImageRGBA(const std::string& key, const uint8_t* rgba, uint32_t width, uint32_t height,
                                  uint32_t stride_bytes);
@@ -113,6 +147,13 @@ public:
 #endif
 
 private:
+#ifdef DONG_HAS_IN_DREAMING_GPU
+    size_t acquireLayerPoolSlot(uint64_t layer_id, uint32_t width, uint32_t height,
+                                bool want_cache_reuse, bool& out_reused_cache);
+    void pruneLayerTexturePool();
+    void destroyExternalImageSlot(ExternalImageGpu& slot);
+#endif
+
     DongGPUDriver api_driver_{};
     std::unique_ptr<PipelineRegistry> pipeline_registry_;
     std::unique_ptr<ExecuteDispatcher> execute_dispatcher_;
@@ -144,6 +185,7 @@ private:
     uint32_t intermediate_width_ = 0;
     uint32_t intermediate_height_ = 0;
     DongImageAtlas* image_atlas_ = nullptr;
+    bool use_global_shared_glyph_atlas_ = false;
     std::vector<std::unique_ptr<render::GlyphAtlas>> glyph_atlas_tiers_;
     std::unique_ptr<render::slug::SlugFontCache> slug_font_cache_;
     render::TextRendererSelector text_renderer_selector_;
@@ -153,14 +195,28 @@ private:
     uint32_t slug_band_texture_height_ = 0;
     // Bump-allocated per-frame vertex buffer for Slug text draws. Buffers are recorded into the
     // render graph but only actually consumed by the GPU once the whole graph is submitted, so a
-    // freshly created-and-destroyed-per-draw buffer would be released (via the immediate,
-    // non-frame-context release path) before the GPU ever reads it, corrupting the rest of the
-    // pass. Instead we keep one growable buffer alive for the driver's lifetime and hand out
-    // non-overlapping offsets within it, resetting the offset once per execute() call.
+    // freshly created-and-destroyed-per-draw buffer would be released before the GPU ever reads it.
     DongGPUBuffer slug_vertex_buffer_ = nullptr;
     uint32_t slug_vertex_buffer_capacity_ = 0;
     uint32_t slug_vertex_write_offset_ = 0;
     std::vector<DongGPUBuffer> retired_slug_vertex_buffers_;
+
+    // Growable per-frame GPU instance buffer for UberQuadBatch (48-byte UberQuadInstance stride).
+    DongGPUBuffer uber_instance_buffer_ = nullptr;
+    uint32_t uber_instance_buffer_capacity_ = 0;
+    struct RetiredBuffer {
+        DongGPUBuffer buffer = nullptr;
+        uint64_t retired_at_execute = 0;
+    };
+    std::vector<RetiredBuffer> retired_uber_instance_buffers_;
+    uint64_t execute_counter_ = 0;
+
+    // Pooled offscreen render targets for BeginIsolatedLayer/EndIsolatedLayer (G2).
+    std::vector<PooledLayerTexture> layer_texture_pool_;
+    std::vector<IsolatedLayerPlan> active_frame_layers_;
+    std::unordered_map<size_t, const IsolatedLayerPlan*> active_layer_by_begin_cmd_;
+    std::deque<IsolatedLayerPassPayload> active_layer_payloads_;
+
     std::unordered_map<std::string, ImageAtlasEntryGpu> image_atlas_entries_;
     std::unordered_map<std::string, ExternalImageGpu> external_images_;
     std::string resource_root_;

@@ -3,12 +3,11 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <list>
 #include <unordered_map>
 #include <functional>
 #include <mutex>
-#include <thread>
-#include <atomic>
-#include <condition_variable>
+#include <utility>
 
 namespace dong::render {
 
@@ -52,6 +51,8 @@ struct ShapedText {
     std::vector<ShapedGlyph> glyphs;
 };
 
+// Lightweight handle for HarfBuzz text shaping.
+// Holds no per-instance threads or mutexes so stack-local construction is free.
 class TextShaper {
 public:
     TextShaper() = default;
@@ -59,125 +60,21 @@ public:
 
     bool shape(const TextShapeRequest& request, ShapedText& out_text);
 
-    // P1-8: Pre-warm the shape cache with multiple requests.
-    // Call before paint phase to ensure all text is shaped in batch.
+    // Pre-warm the shared shaped-text LRU cache with multiple requests.
     // Returns the number of cache misses (newly shaped texts).
-    size_t prewarmCache(const std::vector<TextShapeRequest>& requests) {
-        size_t misses = 0;
-        ShapedText dummy;
-        for (const auto& req : requests) {
-            ShapedCacheKey key{req.text, req.font_family, req.font_weight, req.font_style, req.font_size, req.lang};
-            {
-                std::lock_guard<std::mutex> lock(getShapeMutex());
-                auto& cache = getShapedCache();
-                if (cache.find(key) != cache.end()) continue;
-            }
-            if (shape(req, dummy)) {
-                ++misses;
-            }
-        }
-        return misses;
-    }
+    size_t prewarmCache(const std::vector<TextShapeRequest>& requests);
 
-    // P2-9: Submit shape requests for background processing.
-    // Results will be available in the cache when paint phase needs them.
-    void submitBackgroundRequests(std::vector<TextShapeRequest> requests) {
-        std::lock_guard<std::mutex> lock(bg_mutex_);
-        bg_requests_.insert(bg_requests_.end(),
-                           std::make_move_iterator(requests.begin()),
-                           std::make_move_iterator(requests.end()));
-        bg_cv_.notify_one();
-    }
+    // Optional shared background shaping worker (lazily started on demand).
+    void submitBackgroundRequests(std::vector<TextShapeRequest> requests);
+    void startBackgroundThread();
+    void stopBackgroundThread();
+    bool isBackgroundThreadRunning() const;
 
-    // P2-9: Start background shaping thread.
-    void startBackgroundThread() {
-        if (bg_thread_running_) return;
-        bg_thread_running_ = true;
-        bg_thread_ = std::thread([this]() { backgroundThreadFunc(); });
-    }
-
-    // P2-9: Stop background shaping thread.
-    void stopBackgroundThread() {
-        if (!bg_thread_running_) return;
-        bg_thread_running_ = false;
-        bg_cv_.notify_one();
-        if (bg_thread_.joinable()) bg_thread_.join();
-    }
-
-    bool isBackgroundThreadRunning() const { return bg_thread_running_; }
-
-    void clearShapedCache() {
-        std::lock_guard<std::mutex> lock(getShapeMutex());
-        getShapedCache().clear();
-    }
-    size_t shapedCacheSize() const {
-        std::lock_guard<std::mutex> lock(getShapeMutex());
-        return getShapedCache().size();
-    }
+    void clearShapedCache();
+    size_t shapedCacheSize() const;
 
 private:
-    struct ShapedCacheKey {
-        std::string text;
-        std::string font_family;
-        std::string font_weight;
-        std::string font_style;
-        float font_size;
-        std::string lang;
-
-        bool operator==(const ShapedCacheKey& o) const {
-            return text == o.text && font_family == o.font_family &&
-                   font_weight == o.font_weight && font_style == o.font_style &&
-                   font_size == o.font_size && lang == o.lang;
-        }
-    };
-    struct ShapedCacheKeyHash {
-        std::size_t operator()(const ShapedCacheKey& k) const {
-            std::size_t h = std::hash<std::string>{}(k.text);
-            h ^= std::hash<std::string>{}(k.font_family) + 0x9e3779b9 + (h << 6) + (h >> 2);
-            h ^= std::hash<std::string>{}(k.font_weight) + 0x9e3779b9 + (h << 6) + (h >> 2);
-            h ^= std::hash<std::string>{}(k.font_style)  + 0x9e3779b9 + (h << 6) + (h >> 2);
-            h ^= std::hash<float>{}(k.font_size)         + 0x9e3779b9 + (h << 6) + (h >> 2);
-            h ^= std::hash<std::string>{}(k.lang)        + 0x9e3779b9 + (h << 6) + (h >> 2);
-            return h;
-        }
-    };
-    static std::unordered_map<ShapedCacheKey, ShapedText, ShapedCacheKeyHash>& getShapedCache() {
-        static std::unordered_map<ShapedCacheKey, ShapedText, ShapedCacheKeyHash> cache;
-        return cache;
-    }
-    static std::mutex& getShapeMutex() {
-        static std::mutex mtx;
-        return mtx;
-    }
     static constexpr size_t kMaxShapedCacheEntries = 2048;
-
-    // P2-9: Background shaping thread state
-    std::mutex bg_mutex_;
-    std::condition_variable bg_cv_;
-    std::vector<TextShapeRequest> bg_requests_;
-    std::thread bg_thread_;
-    std::atomic<bool> bg_thread_running_{false};
-
-    void backgroundThreadFunc() {
-        while (bg_thread_running_) {
-            std::vector<TextShapeRequest> batch;
-            {
-                std::unique_lock<std::mutex> lock(bg_mutex_);
-                bg_cv_.wait(lock, [this]() {
-                    return !bg_requests_.empty() || !bg_thread_running_;
-                });
-                if (!bg_thread_running_) break;
-                batch = std::move(bg_requests_);
-                bg_requests_.clear();
-            }
-            // Shape all requests in the batch
-            ShapedText dummy;
-            for (const auto& req : batch) {
-                if (!bg_thread_running_) break;
-                shape(req, dummy);
-            }
-        }
-    }
 };
 
 // 优化策略4：文本测量缓存
@@ -235,11 +132,13 @@ public:
         return cache;
     }
     
-    // 查找缓存，如果命中返回 true 并填充 result
+    // 查找缓存，如果命中返回 true 并填充 result（并更新 LRU 顺序）
     bool lookup(const TextMeasureCacheKey& key, TextMeasureResult& result) const {
+        std::lock_guard<std::mutex> lock(mutex_);
         auto it = cache_.find(key);
         if (it != cache_.end()) {
-            result = it->second;
+            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+            result = it->second->second;
             ++hit_count_;
             return true;
         }
@@ -247,35 +146,70 @@ public:
         return false;
     }
     
-    // 插入缓存
+    // 插入缓存（有界 O(1) LRU 淘汰，避免整表清空抖动）
     void insert(const TextMeasureCacheKey& key, const TextMeasureResult& result) {
-        // 简单的 LRU 策略：如果缓存太大，清空一半
-        if (cache_.size() > max_entries_) {
-            cache_.clear();  // 简单起见直接清空，可以改成真正的 LRU
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (max_entries_ == 0) {
+            return;
         }
-        cache_[key] = result;
+        auto it = cache_.find(key);
+        if (it != cache_.end()) {
+            it->second->second = result;
+            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+            return;
+        }
+        while (cache_.size() >= max_entries_ && !lru_list_.empty()) {
+            cache_.erase(lru_list_.back().first);
+            lru_list_.pop_back();
+        }
+        lru_list_.emplace_front(key, result);
+        cache_[lru_list_.front().first] = lru_list_.begin();
     }
     
     // 清空缓存
     void clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
         cache_.clear();
+        lru_list_.clear();
     }
     
     // 统计信息
-    size_t size() const { return cache_.size(); }
-    size_t hitCount() const { return hit_count_; }
-    size_t missCount() const { return miss_count_; }
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return cache_.size();
+    }
+    size_t hitCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return hit_count_;
+    }
+    size_t missCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return miss_count_;
+    }
     float hitRate() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         size_t total = hit_count_ + miss_count_;
         return total > 0 ? static_cast<float>(hit_count_) / total : 0.0f;
     }
     
-    void setMaxEntries(size_t max) { max_entries_ = max; }
+    void setMaxEntries(size_t max) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        max_entries_ = max;
+        while (cache_.size() > max_entries_ && !lru_list_.empty()) {
+            cache_.erase(lru_list_.back().first);
+            lru_list_.pop_back();
+        }
+    }
     
 private:
     TextMeasureCache() = default;
-    
-    std::unordered_map<TextMeasureCacheKey, TextMeasureResult, TextMeasureCacheKeyHash> cache_;
+
+    using LruEntry = std::pair<TextMeasureCacheKey, TextMeasureResult>;
+    using LruList = std::list<LruEntry>;
+
+    mutable std::mutex mutex_;
+    mutable LruList lru_list_;
+    std::unordered_map<TextMeasureCacheKey, LruList::iterator, TextMeasureCacheKeyHash> cache_;
     size_t max_entries_ = 10000;
     mutable size_t hit_count_ = 0;
     mutable size_t miss_count_ = 0;

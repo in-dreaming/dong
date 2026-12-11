@@ -1,11 +1,19 @@
 #include "gpu_pipeline_registry.hpp"
 
 #include "gpu/core/gpu_internal.h"
+#include "gpu/core/gpu_backend.h"
 
 #include "../../src/core/log.h"
 
+#include <slang.h>
+
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace dong::gpu_backend {
 
@@ -13,7 +21,179 @@ namespace dong::gpu_backend {
 
 namespace {
 
-enum class BlendPreset { None, Alpha, MaskMultiply };
+enum class BlendPreset { None, Alpha, PremultipliedAlpha, MaskMultiply };
+
+std::mutex g_precompiled_mutex;
+std::vector<PrecompiledShaderEntry> g_precompiled_entries;
+
+const char* targetSubdir(GpuShaderTarget target) {
+    switch (target) {
+    case GPU_SHADER_TARGET_SPIRV: return "spirv";
+    case GPU_SHADER_TARGET_DXIL:  return "dxil";
+    case GPU_SHADER_TARGET_MSL:   return "msl";
+    case GPU_SHADER_TARGET_WGSL:  return "wgsl";
+    case GPU_SHADER_TARGET_CUDA:  return "cuda";
+    default:                      return "spirv";
+    }
+}
+
+const char* targetExtension(GpuShaderTarget target) {
+    switch (target) {
+    case GPU_SHADER_TARGET_SPIRV: return "spv";
+    case GPU_SHADER_TARGET_DXIL:  return "dxil";
+    case GPU_SHADER_TARGET_MSL:   return "metal";
+    case GPU_SHADER_TARGET_WGSL:  return "wgsl";
+    case GPU_SHADER_TARGET_CUDA:  return "ptx";
+    default:                      return "spv";
+    }
+}
+
+bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    if (sz <= 0) {
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+bool buildPrecompiledProgram(GpuDevice device, const char* module_name,
+                             const char* vs_entry, const char* fs_entry,
+                             const uint8_t* ir_data, size_t ir_size,
+                             const uint8_t* vs_data, size_t vs_size,
+                             const uint8_t* fs_data, size_t fs_size,
+                             GpuShaderProgram* out_program) {
+    if (!device || !device->rhiDevice || !out_program ||
+        !ir_data || ir_size == 0 || !vs_data || vs_size == 0 || !fs_data || fs_size == 0) {
+        return false;
+    }
+
+    rhi::ComPtr<slang::ISession> slang_session;
+    if (SLANG_FAILED(device->rhiDevice->getSlangSession(slang_session.writeRef())) || !slang_session) {
+        return false;
+    }
+
+    rhi::ComPtr<ISlangBlob> module_blob(slang_createBlob(ir_data, ir_size));
+    if (!module_blob) {
+        return false;
+    }
+
+    rhi::ComPtr<ISlangBlob> diagnostics;
+    rhi::ComPtr<slang::IModule> module(
+        slang_session->loadModuleFromIRBlob(module_name, module_name, module_blob, diagnostics.writeRef()));
+    if (!module) {
+        return false;
+    }
+
+    rhi::ComPtr<slang::IEntryPoint> vs_ep;
+    rhi::ComPtr<slang::IEntryPoint> fs_ep;
+    if (SLANG_FAILED(module->findEntryPointByName(vs_entry, vs_ep.writeRef())) ||
+        SLANG_FAILED(module->findEntryPointByName(fs_entry, fs_ep.writeRef()))) {
+        return false;
+    }
+
+    slang::IComponentType* module_components[] = {module.get()};
+    rhi::ComPtr<slang::IComponentType> global_scope;
+    rhi::ComPtr<ISlangBlob> link_diag;
+    if (SLANG_FAILED(slang_session->createCompositeComponentType(
+            module_components, 1, global_scope.writeRef(), link_diag.writeRef())) ||
+        !global_scope) {
+        return false;
+    }
+
+    slang::IComponentType* entry_points[2] = {vs_ep.get(), fs_ep.get()};
+    rhi::ShaderEntryPointCode precompiled_code[2] = {
+        {vs_data, vs_size},
+        {fs_data, fs_size},
+    };
+
+    rhi::ShaderProgramDesc program_desc{};
+    program_desc.slangGlobalScope = global_scope.get();
+    program_desc.slangEntryPoints = entry_points;
+    program_desc.slangEntryPointCount = 2;
+    program_desc.precompiledEntryPointCode = precompiled_code;
+    program_desc.precompiledEntryPointCodeCount = 2;
+
+    rhi::ComPtr<rhi::IShaderProgram> rhi_program;
+    rhi::ComPtr<ISlangBlob> prog_diag;
+    if (SLANG_FAILED(device->rhiDevice->createShaderProgram(
+            program_desc, rhi_program.writeRef(), prog_diag.writeRef())) ||
+        !rhi_program) {
+        return false;
+    }
+
+    auto* program = new GpuShaderProgram_t();
+    program->rhiProgram = rhi_program;
+    program->linkedProgram = global_scope;
+    *out_program = program;
+    return true;
+}
+
+bool tryLoadPrecompiledShader(GpuDevice device, const char* shader_name,
+                              const char* vs_entry, const char* fs_entry,
+                              GpuShaderTarget target, const char* shader_dir,
+                              GpuShaderProgram* out_program) {
+    if (!shader_name || !out_program) {
+        return false;
+    }
+
+    // 1. Check embedded / caller-registered precompiled binaries first.
+    {
+        std::lock_guard<std::mutex> lock(g_precompiled_mutex);
+        for (const auto& entry : g_precompiled_entries) {
+            if (entry.name && entry.target == target && std::strcmp(entry.name, shader_name) == 0) {
+                if (buildPrecompiledProgram(device, shader_name, vs_entry, fs_entry,
+                                            entry.module_ir, entry.module_ir_size,
+                                            entry.vs_code, entry.vs_size,
+                                            entry.fs_code, entry.fs_size, out_program)) {
+                    DONG_LOG_INFO("PipelineRegistry: loaded embedded precompiled shader '%s' (%s)",
+                                  shader_name, targetSubdir(target));
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Check on-disk precompiled cache (<DONG_GPU_SHADER_CACHE_DIR> or <shader_dir>/precompiled).
+    const char* cache_env = std::getenv("DONG_GPU_SHADER_CACHE_DIR");
+    std::string base_dir;
+    if (cache_env && cache_env[0]) {
+        base_dir = cache_env;
+    } else if (shader_dir && shader_dir[0]) {
+        base_dir = std::string(shader_dir) + "/precompiled";
+    } else {
+        return false;
+    }
+
+    const std::string target_dir = base_dir + "/" + targetSubdir(target);
+    const std::string ext = targetExtension(target);
+    const std::string ir_path = target_dir + "/" + shader_name + ".slang-module";
+    const std::string vs_path = target_dir + "/" + shader_name + ".vs." + ext;
+    const std::string fs_path = target_dir + "/" + shader_name + ".fs." + ext;
+
+    std::vector<uint8_t> ir_bytes, vs_bytes, fs_bytes;
+    if (readFileBytes(ir_path, ir_bytes) &&
+        readFileBytes(vs_path, vs_bytes) &&
+        readFileBytes(fs_path, fs_bytes)) {
+        if (buildPrecompiledProgram(device, shader_name, vs_entry, fs_entry,
+                                    ir_bytes.data(), ir_bytes.size(),
+                                    vs_bytes.data(), vs_bytes.size(),
+                                    fs_bytes.data(), fs_bytes.size(), out_program)) {
+            DONG_LOG_INFO("PipelineRegistry: loaded precompiled shader '%s' from %s",
+                          shader_name, target_dir.c_str());
+            return true;
+        }
+        DONG_LOG_WARN("PipelineRegistry: precompiled shader '%s' failed to load; falling back to Slang compile",
+                      shader_name);
+    }
+
+    return false;
+}
 
 rhi::ColorTargetDesc makeTarget(GpuFormat format, BlendPreset preset) {
     rhi::ColorTargetDesc target{};
@@ -21,6 +201,14 @@ rhi::ColorTargetDesc makeTarget(GpuFormat format, BlendPreset preset) {
     if (preset == BlendPreset::Alpha) {
         target.enableBlend = true;
         target.color.srcFactor = rhi::BlendFactor::SrcAlpha;
+        target.color.dstFactor = rhi::BlendFactor::InvSrcAlpha;
+        target.color.op = rhi::BlendOp::Add;
+        target.alpha.srcFactor = rhi::BlendFactor::One;
+        target.alpha.dstFactor = rhi::BlendFactor::InvSrcAlpha;
+        target.alpha.op = rhi::BlendOp::Add;
+    } else if (preset == BlendPreset::PremultipliedAlpha) {
+        target.enableBlend = true;
+        target.color.srcFactor = rhi::BlendFactor::One;
         target.color.dstFactor = rhi::BlendFactor::InvSrcAlpha;
         target.color.op = rhi::BlendOp::Add;
         target.alpha.srcFactor = rhi::BlendFactor::One;
@@ -83,6 +271,36 @@ rhi::ComPtr<rhi::IInputLayout> createSlugInputLayout(GpuDevice device) {
     return layout;
 }
 
+rhi::ComPtr<rhi::IInputLayout> createUberQuadInputLayout(GpuDevice device) {
+    if (!device || !device->rhiDevice) {
+        return nullptr;
+    }
+    rhi::InputElementDesc elements[3]{};
+    for (int i = 0; i < 3; ++i) {
+        elements[i].semanticName = "TEXCOORD";
+        elements[i].semanticIndex = static_cast<uint32_t>(i);
+        elements[i].format = rhi::Format::RGBA32Float;
+        elements[i].offset = static_cast<uint32_t>(i * 16);
+        elements[i].bufferSlotIndex = 0;
+    }
+    rhi::VertexStreamDesc stream{};
+    stream.stride = 48; // sizeof(dong::render::UberQuadInstance)
+    stream.slotClass = rhi::InputSlotClass::PerInstance;
+    stream.instanceDataStepRate = 1;
+
+    rhi::InputLayoutDesc layout_desc{};
+    layout_desc.inputElements = elements;
+    layout_desc.inputElementCount = 3;
+    layout_desc.vertexStreams = &stream;
+    layout_desc.vertexStreamCount = 1;
+
+    rhi::ComPtr<rhi::IInputLayout> layout;
+    if (SLANG_FAILED(device->rhiDevice->createInputLayout(layout_desc, layout.writeRef()))) {
+        return nullptr;
+    }
+    return layout;
+}
+
 GpuRenderPipeline createSlugRhiPipeline(GpuDevice device, GpuShaderProgram program, GpuFormat color_format,
                                         const char* label) {
     auto input_layout = createSlugInputLayout(device);
@@ -98,12 +316,69 @@ GpuRenderPipeline createSlugRhiPipeline(GpuDevice device, GpuShaderProgram progr
     return pipeline;
 }
 
+GpuRenderPipeline createUberQuadRhiPipeline(GpuDevice device, GpuShaderProgram program, GpuFormat color_format,
+                                            const char* label) {
+    auto input_layout = createUberQuadInputLayout(device);
+    if (!input_layout) {
+        DONG_LOG_ERROR("PipelineRegistry: UberQuad instanced input layout creation failed");
+        return nullptr;
+    }
+    auto pipeline = createRhiPipeline(device, program, color_format, BlendPreset::Alpha, label,
+                                      rhi::PrimitiveTopology::TriangleStrip, input_layout.get());
+    if (!pipeline) {
+        DONG_LOG_ERROR("PipelineRegistry: UberQuad instanced render pipeline creation failed");
+    }
+    return pipeline;
+}
+
 } // namespace
+
+void PipelineRegistry::registerPrecompiledShaders(const PrecompiledShaderEntry* entries, size_t count) {
+    if (!entries || count == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_precompiled_mutex);
+    for (size_t i = 0; i < count; ++i) {
+        if (!entries[i].name) {
+            continue;
+        }
+        bool updated = false;
+        for (auto& existing : g_precompiled_entries) {
+            if (existing.name && existing.target == entries[i].target &&
+                std::strcmp(existing.name, entries[i].name) == 0) {
+                existing = entries[i];
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            g_precompiled_entries.push_back(entries[i]);
+        }
+    }
+}
+
+GpuShaderTarget PipelineRegistry::selectNativeShaderTarget(GpuDevice device) {
+    switch (gpuGetBackendType(device)) {
+    case GPU_BACKEND_D3D12:
+    case GPU_BACKEND_D3D11:
+        return GPU_SHADER_TARGET_DXIL;
+    case GPU_BACKEND_METAL:
+        return GPU_SHADER_TARGET_MSL;
+    case GPU_BACKEND_WGPU:
+        return GPU_SHADER_TARGET_WGSL;
+    case GPU_BACKEND_CUDA:
+        return GPU_SHADER_TARGET_CUDA;
+    case GPU_BACKEND_VULKAN:
+    default:
+        return GPU_SHADER_TARGET_SPIRV;
+    }
+}
 
 GpuRenderPipeline PipelineRegistry::pipeline(GpuPipelineKind kind) const {
     switch (kind) {
     case GpuPipelineKind::Rect: return rect_pipeline_;
     case GpuPipelineKind::Image: return image_pipeline_;
+    case GpuPipelineKind::LayerComposite: return layer_composite_pipeline_;
     case GpuPipelineKind::Text:
     case GpuPipelineKind::Msdf: return text_pipeline_;
     case GpuPipelineKind::Slug: return slug_pipeline_;
@@ -113,18 +388,14 @@ GpuRenderPipeline PipelineRegistry::pipeline(GpuPipelineKind kind) const {
     case GpuPipelineKind::ConicGradient: return conic_pipeline_;
     case GpuPipelineKind::MaskApplyConic: return mask_apply_conic_pipeline_;
     case GpuPipelineKind::NineSlice: return nineslice_pipeline_;
+    case GpuPipelineKind::UberQuadInstanced: return uber_quad_pipeline_;
+    case GpuPipelineKind::VideoYuv: return video_yuv_pipeline_;
     }
     return nullptr;
 }
 
-bool PipelineRegistry::compilePipeline(GpuPipelineKind kind, const char* slang_file, const char* vs_entry,
-                                       const char* fs_entry, GpuFormat color_format) {
-    GpuShaderCompileDesc compile_desc{};
-    compile_desc.sourcePath = slang_file;
-    compile_desc.entryPoint = vs_entry;
-    compile_desc.fragmentEntryPoint = fs_entry;
-    compile_desc.target = GPU_SHADER_TARGET_SPIRV;
-
+bool PipelineRegistry::compilePipeline(GpuPipelineKind kind, const char* shader_name, const char* slang_file,
+                                       const char* vs_entry, const char* fs_entry, GpuFormat color_format) {
     GpuShaderProgram* program_slot = nullptr;
     GpuRenderPipeline* pipeline_slot = nullptr;
     BlendPreset preset = BlendPreset::Alpha;
@@ -139,12 +410,20 @@ bool PipelineRegistry::compilePipeline(GpuPipelineKind kind, const char* slang_f
     case GpuPipelineKind::Image:
         program_slot = &image_program_;
         pipeline_slot = &image_pipeline_;
+        preset = BlendPreset::PremultipliedAlpha;
         label = "dong_image";
+        break;
+    case GpuPipelineKind::LayerComposite:
+        program_slot = &image_program_;
+        pipeline_slot = &layer_composite_pipeline_;
+        preset = BlendPreset::PremultipliedAlpha;
+        label = "dong_layer_composite";
         break;
     case GpuPipelineKind::Text:
     case GpuPipelineKind::Msdf:
         program_slot = &text_program_;
         pipeline_slot = &text_pipeline_;
+        preset = BlendPreset::PremultipliedAlpha;
         label = "dong_text";
         break;
     case GpuPipelineKind::Slug:
@@ -181,19 +460,53 @@ bool PipelineRegistry::compilePipeline(GpuPipelineKind kind, const char* slang_f
     case GpuPipelineKind::NineSlice:
         program_slot = &nineslice_program_;
         pipeline_slot = &nineslice_pipeline_;
+        preset = BlendPreset::PremultipliedAlpha;
         label = "dong_nineslice";
+        break;
+    case GpuPipelineKind::UberQuadInstanced:
+        program_slot = &uber_quad_program_;
+        pipeline_slot = &uber_quad_pipeline_;
+        label = "dong_uber_quad_instanced";
+        break;
+    case GpuPipelineKind::VideoYuv:
+        program_slot = &video_yuv_program_;
+        pipeline_slot = &video_yuv_pipeline_;
+        label = "dong_video_yuv";
         break;
     }
 
-    if (gpuCompileShader(compiler_, &compile_desc, program_slot) != GPU_SUCCESS) {
-        DONG_LOG_ERROR("PipelineRegistry: compile failed for %s: %s", slang_file,
-                       gpuGetShaderCompileDiagnostic(compiler_));
+    if (!program_slot || !pipeline_slot) {
         return false;
     }
 
-    *pipeline_slot = (kind == GpuPipelineKind::Slug)
-                         ? createSlugRhiPipeline(device_, *program_slot, color_format, label)
-                         : createRhiPipeline(device_, *program_slot, color_format, preset, label);
+    // Reuse an already-compiled shader program when multiple blend presets share one .slang module
+    // (e.g. Image + LayerComposite, ConicGradient + MaskApplyConic).
+    if (!*program_slot) {
+        if (!tryLoadPrecompiledShader(device_, shader_name, vs_entry, fs_entry,
+                                      shader_target_, shader_dir_, program_slot)) {
+            GpuShaderCompileDesc compile_desc{};
+            compile_desc.sourcePath = slang_file;
+            compile_desc.entryPoint = vs_entry;
+            compile_desc.fragmentEntryPoint = fs_entry;
+            compile_desc.target = shader_target_;
+
+            if (gpuCompileShader(compiler_, &compile_desc, program_slot) != GPU_SUCCESS) {
+                DONG_LOG_ERROR("PipelineRegistry: compile failed for %s (target=%s): %s",
+                               slang_file, targetSubdir(shader_target_),
+                               gpuGetShaderCompileDiagnostic(compiler_));
+                return false;
+            }
+        }
+    }
+
+    if (kind == GpuPipelineKind::Slug) {
+        *pipeline_slot = createSlugRhiPipeline(device_, *program_slot, color_format, label);
+    } else if (kind == GpuPipelineKind::UberQuadInstanced) {
+        *pipeline_slot = createUberQuadRhiPipeline(device_, *program_slot, color_format, label);
+    } else {
+        *pipeline_slot = createRhiPipeline(device_, *program_slot, color_format, preset, label);
+    }
+
     if (!*pipeline_slot) {
         DONG_LOG_ERROR("PipelineRegistry: pipeline creation failed for %s", slang_file);
         return false;
@@ -208,19 +521,25 @@ bool PipelineRegistry::initialize(GpuDevice device, GpuFormat color_format, cons
         return false;
     }
     device_ = device;
+    shader_dir_ = shader_dir;
+    shader_target_ = selectNativeShaderTarget(device_);
+
     if (gpuCreateShaderCompiler(device_, &compiler_) != GPU_SUCCESS) {
         return false;
     }
 
-    std::snprintf(shader_path_rect_, sizeof(shader_path_rect_), "%s/rect.slang", shader_dir);
-    std::snprintf(shader_path_image_, sizeof(shader_path_image_), "%s/image.slang", shader_dir);
-    std::snprintf(shader_path_text_, sizeof(shader_path_text_), "%s/text.slang", shader_dir);
-    std::snprintf(shader_path_slug_, sizeof(shader_path_slug_), "%s/slug_text.slang", shader_dir);
-    std::snprintf(shader_path_round_rect_, sizeof(shader_path_round_rect_), "%s/round_rect.slang", shader_dir);
-    std::snprintf(shader_path_shadow_, sizeof(shader_path_shadow_), "%s/shadow.slang", shader_dir);
-    std::snprintf(shader_path_gradient_, sizeof(shader_path_gradient_), "%s/gradient.slang", shader_dir);
-    std::snprintf(shader_path_conic_, sizeof(shader_path_conic_), "%s/conic_gradient.slang", shader_dir);
-    std::snprintf(shader_path_nineslice_, sizeof(shader_path_nineslice_), "%s/nineslice.slang", shader_dir);
+    const std::string dir(shader_dir);
+    const std::string path_rect = dir + "/rect.slang";
+    const std::string path_image = dir + "/image.slang";
+    const std::string path_text = dir + "/text.slang";
+    const std::string path_slug = dir + "/slug_text.slang";
+    const std::string path_round_rect = dir + "/round_rect.slang";
+    const std::string path_shadow = dir + "/shadow.slang";
+    const std::string path_gradient = dir + "/gradient.slang";
+    const std::string path_conic = dir + "/conic_gradient.slang";
+    const std::string path_nineslice = dir + "/nineslice.slang";
+    const std::string path_uber_quad = dir + "/uber_quad_instanced.slang";
+    const std::string path_video_yuv = dir + "/video_yuv.slang";
 
     GpuSamplerDesc linear_desc{};
     linear_desc.minFilter = GPU_FILTER_LINEAR;
@@ -244,20 +563,31 @@ bool PipelineRegistry::initialize(GpuDevice device, GpuFormat color_format, cons
         return false;
     }
 
-    if (!compilePipeline(GpuPipelineKind::Rect, shader_path_rect_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::Image, shader_path_image_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::Text, shader_path_text_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::RoundRect, shader_path_round_rect_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::Shadow, shader_path_shadow_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::Gradient, shader_path_gradient_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::ConicGradient, shader_path_conic_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::MaskApplyConic, shader_path_conic_, "vsMain", "fsMain", color_format) ||
-        !compilePipeline(GpuPipelineKind::NineSlice, shader_path_nineslice_, "vsMain", "fsMain", color_format)) {
+    if (!compilePipeline(GpuPipelineKind::Rect, "rect", path_rect.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::Image, "image", path_image.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::LayerComposite, "image", path_image.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::Text, "text", path_text.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::RoundRect, "round_rect", path_round_rect.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::Shadow, "shadow", path_shadow.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::Gradient, "gradient", path_gradient.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::ConicGradient, "conic_gradient", path_conic.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::MaskApplyConic, "conic_gradient", path_conic.c_str(), "vsMain", "fsMain", color_format) ||
+        !compilePipeline(GpuPipelineKind::NineSlice, "nineslice", path_nineslice.c_str(), "vsMain", "fsMain", color_format)) {
         shutdown();
         return false;
     }
 
-    if (!compilePipeline(GpuPipelineKind::Slug, shader_path_slug_, "vsMain", "fsMain", color_format)) {
+    if (!compilePipeline(GpuPipelineKind::UberQuadInstanced, "uber_quad_instanced", path_uber_quad.c_str(),
+                         "vsMain", "fsMain", color_format)) {
+        DONG_LOG_WARN("PipelineRegistry: UberQuad instanced pipeline unavailable; CPU unroll fallback");
+    }
+
+    if (!compilePipeline(GpuPipelineKind::VideoYuv, "video_yuv", path_video_yuv.c_str(),
+                         "vsMain", "fsMain", color_format)) {
+        DONG_LOG_WARN("PipelineRegistry: VideoYuv pipeline unavailable");
+    }
+
+    if (!compilePipeline(GpuPipelineKind::Slug, "slug_text", path_slug.c_str(), "vsMain", "fsMain", color_format)) {
         DONG_LOG_WARN("PipelineRegistry: Slug text pipeline unavailable; MSDF fallback only");
     }
 
@@ -267,8 +597,8 @@ bool PipelineRegistry::initialize(GpuDevice device, GpuFormat color_format, cons
             shutdown();
             return false;
         }
-        present_image_pipeline_ =
-            createRhiPipeline(device_, image_program_, present_color_format, BlendPreset::Alpha, "dong_present_blit");
+        present_image_pipeline_ = createRhiPipeline(device_, image_program_, present_color_format,
+                                                    BlendPreset::PremultipliedAlpha, "dong_present_blit");
         if (!present_image_pipeline_) {
             DONG_LOG_ERROR("PipelineRegistry: present blit pipeline creation failed");
             shutdown();
@@ -278,7 +608,8 @@ bool PipelineRegistry::initialize(GpuDevice device, GpuFormat color_format, cons
     }
 
     ready_ = true;
-    DONG_LOG_INFO("GpuPipelineRegistry: rect/image/text/slug/round/shadow/gradient/conic/mask/nineslice pipelines ready");
+    DONG_LOG_INFO("GpuPipelineRegistry: ready (backend=%s target=%s)",
+                  gpuBackendToString(gpuGetBackendType(device_)), targetSubdir(shader_target_));
     return true;
 }
 
@@ -291,6 +622,7 @@ void PipelineRegistry::shutdown() {
     };
     destroy(rect_pipeline_);
     destroy(image_pipeline_);
+    destroy(layer_composite_pipeline_);
     destroy(present_image_pipeline_);
     destroy(text_pipeline_);
     destroy(slug_pipeline_);
@@ -300,6 +632,8 @@ void PipelineRegistry::shutdown() {
     destroy(conic_pipeline_);
     destroy(mask_apply_conic_pipeline_);
     destroy(nineslice_pipeline_);
+    destroy(uber_quad_pipeline_);
+    destroy(video_yuv_pipeline_);
 
     auto release_program = [&](GpuShaderProgram& p) {
         if (p) {
@@ -316,6 +650,8 @@ void PipelineRegistry::shutdown() {
     release_program(gradient_program_);
     release_program(conic_program_);
     release_program(nineslice_program_);
+    release_program(uber_quad_program_);
+    release_program(video_yuv_program_);
 
     if (compiler_) {
         gpuDestroyShaderCompiler(compiler_);
@@ -330,6 +666,7 @@ void PipelineRegistry::shutdown() {
         nearest_sampler_ = {};
     }
     device_ = nullptr;
+    shader_dir_ = nullptr;
     ready_ = false;
 }
 

@@ -5,9 +5,6 @@
 namespace dong {
 namespace dom {
 
-// 全局 details 状态存储（简化实现；DOM 重载时必须 clearAllDetailsStates()）
-static std::unordered_map<void*, std::unique_ptr<DetailsElementState> > g_details_states;
-
 DetailsElementState::DetailsElementState() {
     // 默认构造函数
 }
@@ -86,22 +83,20 @@ bool DetailsElementState::handleClick(const DOMNodePtr& target_node) {
     return false;
 }
 
-// 辅助函数实现
+// 辅助函数实现（状态存储在 DOMNode 稀有数据中，随节点销毁自动释放）
 
 DetailsElementState* getDetailsState(DOMNodePtr node) {
     if (!node || !isDetailsElement(node)) return nullptr;
 
-    void* key = node.get();
-    std::unordered_map<void*, std::unique_ptr<DetailsElementState> >::iterator it = g_details_states.find(key);
-    if (it == g_details_states.end()) {
-        std::unique_ptr<DetailsElementState> state(new DetailsElementState());
-        state->syncFromDOM(node);
-        DetailsElementState* ptr = state.get();
-        g_details_states[key] = std::move(state);
-        return ptr;
+    if (auto* existing = node->getDetailsStatePtr()) {
+        return existing;
     }
 
-    return it->second.get();
+    auto state = std::make_unique<DetailsElementState>();
+    state->syncFromDOM(node);
+    DetailsElementState* ptr = state.get();
+    node->setDetailsStatePtr(std::move(state));
+    return ptr;
 }
 
 bool isDetailsElement(const DOMNodePtr& node) {
@@ -118,12 +113,11 @@ bool isSummaryElement(const DOMNodePtr& node) {
 
 void removeDetailsState(DOMNodePtr node) {
     if (!node) return;
-    void* key = node.get();
-    g_details_states.erase(key);
+    node->setDetailsStatePtr(nullptr);
 }
 
 void clearAllDetailsStates() {
-    g_details_states.clear();
+    // No-op: DetailsElementState is owned per-DOMNode and freed automatically in ~DOMNode().
 }
 
 } // namespace dom

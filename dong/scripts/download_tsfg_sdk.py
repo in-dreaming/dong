@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""
+tsfg Binary SDK Download & Verification Script
+
+Downloads the official pre-compiled tsfg Binary SDK from GitHub Releases,
+verifies archive SHA-256 and sdk-manifest.json integrity, normalizes the
+unpacked directory layout, and writes an idempotent .installed.stamp file.
+
+Uses Python 3 standard library only (zero third-party dependencies).
+
+Usage:
+    python scripts/download_tsfg_sdk.py [options]
+
+Options:
+    --version VERSION          Release tag (default: v1.0.0-rc.2)
+    --platform PLATFORM        Target platform: windows-x64 | linux-x64 (auto-detected)
+    --output DIR               Install directory (default: third_party/tsfg_sdk)
+    --sha256 HEX               Override expected archive SHA-256 hex digest
+    --local-zip PATH           Use a local SDK archive instead of downloading
+    --verify-only              Verify an existing SDK installation without downloading
+    --force                    Re-download and reinstall even if .installed.stamp matches
+
+Environment variables:
+    TSFG_SDK_MIRROR_BASE       Optional mirror base URL (replaces GitHub releases base)
+    GITHUB_TOKEN               Optional GitHub bearer token for authenticated downloads
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform as py_platform
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+TSFG_REPO = "xuelongling/tsfg"
+DEFAULT_VERSION = "v1.0.0-rc.2"
+DEFAULT_OUTPUT = "third_party/tsfg_sdk"
+GITHUB_RELEASE_BASE = "https://github.com"
+STAMP_FILENAME = ".installed.stamp"
+MANIFEST_FILENAME = "sdk-manifest.json"
+CHUNK_SIZE = 1024 * 1024  # 1 MiB
+
+# Locked release checksums & asset names per (version, platform).
+KNOWN_RELEASES: Dict[Tuple[str, str], Dict[str, Optional[str]]] = {
+    ("v1.0.0-rc.2", "windows-x64"): {
+        "asset": "tsfg-windows-x64-sdk.zip",
+        "archive_ext": ".zip",
+        "archive_sha256": "72215c5d1205d5b7b3bc32423fea7cdadac7afdf5d886d0d3e06db520faaa4e9",
+        "manifest_sha256": "d1fe36e5faa2b9b83676753a398b9063fca06dfcae762e67cfa1322d79f201da",
+    },
+    ("v1.0.0-rc.2", "linux-x64"): {
+        "asset": "tsfg-linux-x64-sdk.tar.gz",
+        "archive_ext": ".tar.gz",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+    },
+    ("v1.0.0-rc.1", "windows-x64"): {
+        "asset": "tsfg-windows-x64-sdk.zip",
+        "archive_ext": ".zip",
+        "archive_sha256": "ff8d9acad53e1ef5a09a4172134c156905fb626c1828d0794b36e4279e86cb1f",
+        "manifest_sha256": "76b6c7040f7f0357899c775be740b78ade274641e244a552d7a73439af7150ea",
+    },
+    ("v1.0.0-rc.1", "linux-x64"): {
+        "asset": "tsfg-linux-x64-sdk.tar.gz",
+        "archive_ext": ".tar.gz",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+    },
+}
+
+
+def detect_platform() -> str:
+    """Detect current host platform string (windows-x64 | linux-x64)."""
+    system = py_platform.system().lower()
+    machine = py_platform.machine().lower()
+
+    arch_map = {
+        "x86_64": "x64",
+        "amd64": "x64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+    }
+    arch = arch_map.get(machine, machine)
+
+    if system == "windows":
+        os_name = "windows"
+    elif system == "linux":
+        os_name = "linux"
+    elif system == "darwin":
+        os_name = "macos"
+    else:
+        raise RuntimeError(f"Unsupported host OS: {system}")
+
+    plat = f"{os_name}-{arch}"
+    if plat not in ("windows-x64", "linux-x64"):
+        raise RuntimeError(
+            f"Unsupported host platform for prebuilt tsfg Binary SDK: {plat} "
+            "(supported: windows-x64, linux-x64)"
+        )
+    return plat
+
+
+def get_release_spec(version: str, plat: str, sha256_override: Optional[str]) -> Dict[str, Optional[str]]:
+    """Resolve asset metadata and expected hashes for (version, platform)."""
+    known = KNOWN_RELEASES.get((version, plat))
+    if known is not None:
+        spec = dict(known)
+    else:
+        if plat == "windows-x64":
+            spec = {
+                "asset": "tsfg-windows-x64-sdk.zip",
+                "archive_ext": ".zip",
+                "archive_sha256": None,
+                "manifest_sha256": None,
+            }
+        elif plat == "linux-x64":
+            spec = {
+                "asset": "tsfg-linux-x64-sdk.tar.gz",
+                "archive_ext": ".tar.gz",
+                "archive_sha256": None,
+                "manifest_sha256": None,
+            }
+        else:
+            raise RuntimeError(f"Unsupported platform: {plat}")
+
+    if sha256_override:
+        spec["archive_sha256"] = strip_sha256_prefix(sha256_override)
+    return spec
+
+
+def required_core_files(plat: str) -> List[str]:
+    """Return relative paths that must exist in a valid unpacked SDK."""
+    if plat.startswith("windows"):
+        return [
+            "bin/tsfgc.exe",
+            "include/tsfg_runtime.h",
+            "lib/tsfg_runtime.lib",
+            "stdlib/tsfg-prelude.d.ts",
+            MANIFEST_FILENAME,
+        ]
+    return [
+        "bin/tsfgc",
+        "include/tsfg_runtime.h",
+        "lib/libtsfg_runtime.a",
+        "stdlib/tsfg-prelude.d.ts",
+        MANIFEST_FILENAME,
+    ]
+
+
+def sha256_file(path: Path) -> str:
+    """Compute lowercase SHA-256 hex digest of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def canonical_json_sha256(data: object) -> str:
+    """Compute SHA-256 of canonical compact sorted JSON (UTF-8, no trailing newline)."""
+    encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest().lower()
+
+
+def strip_sha256_prefix(digest: str) -> str:
+    """Normalize 'sha256:<hex>' or '<hex>' to lowercase hex string."""
+    s = digest.strip().lower()
+    if s.startswith("sha256:"):
+        return s[len("sha256:"):]
+    return s
+
+
+def build_download_url(version: str, asset_name: str) -> Tuple[str, bool]:
+    """Return (download_url, is_github)."""
+    mirror = os.environ.get("TSFG_SDK_MIRROR_BASE", "").strip()
+    if mirror:
+        return f"{mirror.rstrip('/')}/{version}/{asset_name}", False
+    return f"{GITHUB_RELEASE_BASE}/{TSFG_REPO}/releases/download/{version}/{asset_name}", True
+
+
+def _normalized_origin(url: str) -> Tuple[str, str, Optional[int]]:
+    """Return canonical (scheme, host, port) tuple for redirect origin checks."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, host, port)
+
+
+class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header when following cross-origin redirects (e.g. GitHub -> S3)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if _normalized_origin(req.full_url) != _normalized_origin(new_req.full_url):
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdr_dict if k.lower() == "authorization"]:
+                    del hdr_dict[key]
+        return new_req
+
+
+def _build_url_opener() -> urllib.request.OpenerDirector:
+    """Create a URL opener that strips Authorization headers across cross-host redirects."""
+    return urllib.request.build_opener(_AuthStrippingRedirectHandler())
+
+
+def _download_github_api_asset(version: str, asset_name: str, dest_path: Path, token: str) -> str:
+    """Download a release asset via GitHub Releases API (supports private repos)."""
+    api_url = f"https://api.github.com/repos/{TSFG_REPO}/releases/tags/{version}"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "User-Agent": "dong-download-tsfg-sdk/1.0",
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    opener = _build_url_opener()
+    with opener.open(req, timeout=60) as resp:
+        release = json.loads(resp.read().decode("utf-8"))
+
+    asset_url = None
+    for asset in release.get("assets", []):
+        if asset.get("name") == asset_name:
+            asset_url = asset.get("url")
+            break
+    if not asset_url:
+        raise RuntimeError(f"Asset '{asset_name}' not found in release '{version}' via GitHub API")
+
+    return _stream_download(
+        asset_url,
+        dest_path,
+        {
+            "User-Agent": "dong-download-tsfg-sdk/1.0",
+            "Accept": "application/octet-stream",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+
+
+def _stream_download(url: str, dest_path: Path, headers: Dict[str, str]) -> str:
+    """Stream-download URL to dest_path and return computed SHA-256 hex digest."""
+    print(f"[tsfg-sdk] Downloading: {url}")
+    req = urllib.request.Request(url, headers=headers)
+    h = hashlib.sha256()
+    downloaded = 0
+    last_reported_mb = -1
+
+    opener = _build_url_opener()
+    with opener.open(req, timeout=180) as resp:
+        total_hdr = resp.headers.get("Content-Length")
+        total_bytes = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
+
+        with open(dest_path, "wb") as out:
+            while True:
+                chunk = resp.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                out.write(chunk)
+                h.update(chunk)
+                downloaded += len(chunk)
+
+                mb = downloaded // (20 * 1024 * 1024)
+                if mb > last_reported_mb:
+                    last_reported_mb = mb
+                    if total_bytes > 0:
+                        pct = (downloaded * 100.0) / total_bytes
+                        print(
+                            f"[tsfg-sdk]   {downloaded / (1024 * 1024):.1f} / "
+                            f"{total_bytes / (1024 * 1024):.1f} MiB ({pct:.1f}%)",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[tsfg-sdk]   {downloaded / (1024 * 1024):.1f} MiB downloaded",
+                            flush=True,
+                        )
+
+    print(f"[tsfg-sdk] Downloaded {downloaded:,} bytes.")
+    return h.hexdigest().lower()
+
+
+def download_and_hash(url: str, dest_path: Path, is_github: bool, version: str, asset_name: str) -> str:
+    """Stream-download URL (with GitHub API fallback when GITHUB_TOKEN is set) and return SHA-256."""
+    headers = {
+        "User-Agent": "dong-download-tsfg-sdk/1.0",
+        "Accept": "application/octet-stream",
+    }
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token and is_github:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        return _stream_download(url, dest_path, headers)
+    except urllib.error.HTTPError as e:
+        if dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+        if e.code == 404 and is_github and token:
+            print("[tsfg-sdk] Direct release URL returned 404; retrying via GitHub Releases API...")
+            try:
+                return _download_github_api_asset(version, asset_name, dest_path, token)
+            except Exception as api_err:
+                if dest_path.exists():
+                    dest_path.unlink(missing_ok=True)
+                raise RuntimeError(f"GitHub API download failed for {asset_name}: {api_err}") from api_err
+        raise RuntimeError(f"HTTP {e.code} while downloading {url}: {e.reason}") from e
+    except Exception as e:
+        if dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Failed to download {url}: {e}") from e
+
+
+def _is_within_dir(base: Path, target: Path) -> bool:
+    base_resolved = base.resolve()
+    target_resolved = target.resolve()
+    try:
+        target_resolved.relative_to(base_resolved)
+        return True
+    except ValueError:
+        return False
+
+
+def _has_unsafe_path_syntax(member_name: str) -> bool:
+    """Return True if an archive or manifest path is absolute or contains '..' segments."""
+    norm = member_name.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        return True
+    if ".." in norm.split("/"):
+        return True
+    return False
+
+
+def _validate_tar_member(member: tarfile.TarInfo, dest_dir: Path) -> None:
+    """Reject symlinks, hardlinks, device/FIFO nodes, and path traversal in tar archives."""
+    if member.issym() or member.islnk():
+        raise RuntimeError(f"Unsafe tar link member rejected: {member.name}")
+    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+        raise RuntimeError(f"Unsafe tar special/device member rejected: {member.name}")
+    if not (member.isreg() or member.isdir()):
+        raise RuntimeError(f"Unsupported tar member type rejected: {member.name}")
+    if _has_unsafe_path_syntax(member.name):
+        raise RuntimeError(f"Unsafe tar member path: {member.name}")
+    target = dest_dir / member.name
+    if not _is_within_dir(dest_dir, target):
+        raise RuntimeError(f"Unsafe tar member path: {member.name}")
+
+
+def _normalize_manifest_relpath(rel_path: str) -> str:
+    """Strip only leading './' segments without mangling dotfiles."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def extract_archive(archive_path: Path, dest_dir: Path) -> None:
+    """Safely extract .zip or .tar.gz archive into dest_dir."""
+    print(f"[tsfg-sdk] Extracting archive to staging dir: {dest_dir}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    name_lower = archive_path.name.lower()
+    if name_lower.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for member in zf.infolist():
+                zip_mode = (member.external_attr >> 16) & 0o170000
+                if zip_mode == stat.S_IFLNK:
+                    raise RuntimeError(f"Unsafe zip symlink member rejected: {member.filename}")
+                if _has_unsafe_path_syntax(member.filename):
+                    raise RuntimeError(f"Unsafe zip member path: {member.filename}")
+                target = dest_dir / member.filename
+                if not _is_within_dir(dest_dir, target):
+                    raise RuntimeError(f"Unsafe zip member path: {member.filename}")
+            zf.extractall(dest_dir)
+    elif name_lower.endswith((".tar.gz", ".tgz", ".tar")):
+        mode = "r:gz" if name_lower.endswith((".tar.gz", ".tgz")) else "r:"
+        with tarfile.open(archive_path, mode) as tf:
+            for member in tf.getmembers():
+                _validate_tar_member(member, dest_dir)
+            if sys.version_info >= (3, 12):
+                tf.extractall(dest_dir, filter="data")
+            else:
+                tf.extractall(dest_dir)
+    else:
+        raise RuntimeError(f"Unsupported archive format: {archive_path.name}")
+
+
+def normalize_top_level(staging_dir: Path) -> None:
+    """Flatten single top-level wrapper directory (e.g. tsfg-windows-x64-sdk/)."""
+    for _ in range(3):
+        if (staging_dir / "include" / "tsfg_runtime.h").is_file() or (
+            staging_dir / MANIFEST_FILENAME
+        ).is_file():
+            return
+
+        entries = [p for p in staging_dir.iterdir() if p.name != "__MACOSX"]
+        if len(entries) != 1 or not entries[0].is_dir():
+            return
+
+        inner = entries[0]
+        print(f"[tsfg-sdk] Flattening top-level directory: {inner.name}/")
+        for child in list(inner.iterdir()):
+            target = staging_dir / child.name
+            if target.exists():
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            shutil.move(str(child), str(target))
+        inner.rmdir()
+
+
+def restore_posix_permissions(sdk_dir: Path, plat: str) -> None:
+    """Ensure bin/* binaries are executable on Linux/POSIX."""
+    if plat.startswith("windows") or os.name == "nt":
+        return
+    bin_dir = sdk_dir / "bin"
+    if not bin_dir.is_dir():
+        return
+    for item in bin_dir.iterdir():
+        if item.is_file():
+            current = item.stat().st_mode
+            item.chmod(current | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | 0o755)
+
+
+def extract_manifest_entries(manifest_data: object) -> List[Tuple[str, str]]:
+    """Extract (relative_path, expected_sha256) pairs from sdk-manifest.json."""
+    entries: List[Tuple[str, str]] = []
+    if not isinstance(manifest_data, dict):
+        return entries
+
+    # Support multiple common manifest schemas:
+    # 1) {"files": [{"path": "...", "sha256": "..."}, ...]}
+    # 2) {"files": {"rel/path": "hex" | {"sha256": "hex"}}}
+    # 3) {"artifacts": [...]} or {"entries": [...]}
+    for key in ("files", "artifacts", "entries"):
+        container = manifest_data.get(key)
+        if isinstance(container, list):
+            for item in container:
+                if isinstance(item, dict):
+                    rel = item.get("path") or item.get("file") or item.get("relpath")
+                    digest = item.get("sha256") or item.get("hash")
+                    if isinstance(rel, str) and isinstance(digest, str) and digest:
+                        entries.append((rel, strip_sha256_prefix(digest)))
+            if entries:
+                return entries
+        elif isinstance(container, dict):
+            for rel, val in container.items():
+                if isinstance(val, str) and val:
+                    entries.append((str(rel), strip_sha256_prefix(val)))
+                elif isinstance(val, dict):
+                    digest = val.get("sha256") or val.get("hash")
+                    if isinstance(digest, str) and digest:
+                        entries.append((str(rel), strip_sha256_prefix(digest)))
+            if entries:
+                return entries
+
+    return entries
+
+
+def verify_sdk_tree(
+    sdk_dir: Path,
+    plat: str,
+    expected_manifest_sha256: Optional[str],
+    verify_manifest_files: bool = True,
+) -> Tuple[bool, str, Optional[str]]:
+    """
+    Verify core files, sdk-manifest.json digest, and manifest file hashes.
+    Returns (ok, error_message, actual_manifest_sha256).
+    """
+    missing = [rel for rel in required_core_files(plat) if not (sdk_dir / rel).is_file()]
+    if missing:
+        return False, f"Missing required SDK files: {', '.join(missing)}", None
+
+    manifest_path = sdk_dir / MANIFEST_FILENAME
+    try:
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return False, f"Failed to parse {MANIFEST_FILENAME}: {e}", None
+
+    raw_manifest_sha = sha256_file(manifest_path)
+    canon_manifest_sha = canonical_json_sha256(manifest_data)
+    actual_manifest_sha = canon_manifest_sha
+
+    if expected_manifest_sha256:
+        exp = strip_sha256_prefix(expected_manifest_sha256)
+        if canon_manifest_sha == exp:
+            actual_manifest_sha = canon_manifest_sha
+        elif raw_manifest_sha == exp:
+            actual_manifest_sha = raw_manifest_sha
+        else:
+            return (
+                False,
+                f"{MANIFEST_FILENAME} SHA-256 mismatch: expected {exp}, "
+                f"got canonical={canon_manifest_sha} raw={raw_manifest_sha}",
+                canon_manifest_sha,
+            )
+
+    if verify_manifest_files:
+        manifest_entries = extract_manifest_entries(manifest_data)
+        verified_count = 0
+        for rel_path, expected_hex in manifest_entries:
+            norm_rel = _normalize_manifest_relpath(rel_path)
+            if not norm_rel or _has_unsafe_path_syntax(norm_rel):
+                return (
+                    False,
+                    f"Unsafe path in {MANIFEST_FILENAME}: {rel_path}",
+                    actual_manifest_sha,
+                )
+            if norm_rel == MANIFEST_FILENAME:
+                continue
+            full = sdk_dir / norm_rel
+            if not _is_within_dir(sdk_dir, full):
+                return (
+                    False,
+                    f"Path escapes SDK directory in {MANIFEST_FILENAME}: {rel_path}",
+                    actual_manifest_sha,
+                )
+            if not full.is_file():
+                return (
+                    False,
+                    f"File listed in {MANIFEST_FILENAME} is missing: {norm_rel}",
+                    actual_manifest_sha,
+                )
+            actual_hex = sha256_file(full)
+            if actual_hex != expected_hex:
+                return (
+                    False,
+                    f"SHA-256 mismatch for {norm_rel}: expected {expected_hex}, got {actual_hex}",
+                    actual_manifest_sha,
+                )
+            verified_count += 1
+        print(
+            f"[tsfg-sdk] Verified {MANIFEST_FILENAME} "
+            f"(sha256={actual_manifest_sha[:12]}..., {verified_count} manifest entries)."
+        )
+
+    return True, "", actual_manifest_sha
+
+
+def check_fast_stamp(
+    output_dir: Path,
+    version: str,
+    plat: str,
+    expected_archive_sha256: Optional[str],
+    expected_manifest_sha256: Optional[str],
+) -> bool:
+    """Fast idempotent check (<10 ms) against .installed.stamp and required core files."""
+    stamp_path = output_dir / STAMP_FILENAME
+    if not stamp_path.is_file():
+        return False
+
+    try:
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+
+    if stamp.get("version") != version or stamp.get("platform") != plat:
+        return False
+
+    if expected_archive_sha256 and stamp.get("archive_sha256") != strip_sha256_prefix(expected_archive_sha256):
+        return False
+
+    if expected_manifest_sha256 and stamp.get("manifest_sha256") != strip_sha256_prefix(expected_manifest_sha256):
+        return False
+
+    for rel in required_core_files(plat):
+        if not (output_dir / rel).is_file():
+            return False
+
+    return True
+
+
+def write_stamp(
+    output_dir: Path,
+    version: str,
+    plat: str,
+    asset: str,
+    archive_sha256: str,
+    manifest_sha256: Optional[str],
+) -> None:
+    """Atomically write .installed.stamp into output_dir."""
+    stamp_data = {
+        "repo": TSFG_REPO,
+        "version": version,
+        "platform": plat,
+        "asset": asset,
+        "archive_sha256": archive_sha256,
+        "manifest_sha256": manifest_sha256 or "",
+    }
+    stamp_path = output_dir / STAMP_FILENAME
+    tmp_stamp = output_dir / f"{STAMP_FILENAME}.tmp.{os.getpid()}"
+    tmp_stamp.write_text(json.dumps(stamp_data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_stamp, stamp_path)
+
+
+def atomic_activate(staging_dir: Path, output_dir: Path) -> None:
+    """Replace output_dir with staging_dir cleanly with rollback on failure."""
+    backup_dir: Optional[Path] = None
+    if output_dir.exists():
+        backup_dir = output_dir.parent / f"{output_dir.name}.old.{os.getpid()}"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        os.replace(output_dir, backup_dir)
+
+    try:
+        os.replace(staging_dir, output_dir)
+    except Exception:
+        if backup_dir and backup_dir.exists() and not output_dir.exists():
+            os.replace(backup_dir, output_dir)
+        raise
+    else:
+        if backup_dir and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Download and verify prebuilt tsfg Binary SDK."
+    )
+    parser.add_argument(
+        "--version",
+        default=DEFAULT_VERSION,
+        help=f"tsfg release tag (default: {DEFAULT_VERSION})",
+    )
+    parser.add_argument(
+        "--platform",
+        default=None,
+        choices=["windows-x64", "linux-x64"],
+        help="Target SDK platform (default: auto-detect host)",
+    )
+    parser.add_argument(
+        "--output",
+        default=DEFAULT_OUTPUT,
+        help=f"SDK installation directory (default: {DEFAULT_OUTPUT})",
+    )
+    parser.add_argument(
+        "--sha256",
+        default=None,
+        help="Override expected archive SHA-256 hex digest",
+    )
+    parser.add_argument(
+        "--local-zip",
+        default=None,
+        help="Use a local SDK archive (.zip or .tar.gz) instead of downloading",
+    )
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify existing installation without downloading",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-download and re-install even if stamp matches",
+    )
+
+    args = parser.parse_args()
+
+    try:
+        plat = args.platform or detect_platform()
+        spec = get_release_spec(args.version, plat, args.sha256)
+    except RuntimeError as e:
+        print(f"[tsfg-sdk] ERROR: {e}", file=sys.stderr)
+        return 1
+
+    output_dir = Path(args.output)
+    expected_archive_sha = spec["archive_sha256"]
+    expected_manifest_sha = spec["manifest_sha256"]
+    asset_name = spec["asset"] or ""
+
+    # Mode 1: --verify-only performs full tree + manifest + stamp integrity check.
+    if args.verify_only:
+        if not output_dir.is_dir():
+            print(f"[tsfg-sdk] ERROR: SDK directory not found: {output_dir}", file=sys.stderr)
+            return 1
+        if not check_fast_stamp(
+            output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha
+        ):
+            print(
+                f"[tsfg-sdk] ERROR: {output_dir / STAMP_FILENAME} missing or mismatched "
+                f"for {args.version} ({plat})",
+                file=sys.stderr,
+            )
+            return 1
+        ok, err, _ = verify_sdk_tree(
+            output_dir, plat, expected_manifest_sha, verify_manifest_files=True
+        )
+        if not ok:
+            print(f"[tsfg-sdk] ERROR: {err}", file=sys.stderr)
+            return 1
+        print(f"[tsfg-sdk] OK: verified {args.version} ({plat}) at {output_dir}")
+        return 0
+
+    # Mode 2: Fast idempotent check (<10 ms) unless --force.
+    if not args.force and check_fast_stamp(
+        output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha
+    ):
+        print(f"[tsfg-sdk] Up to date: {args.version} ({plat}) at {output_dir}")
+        return 0
+
+    # Mode 3: Acquire archive (local fallback or streaming download) and verify SHA-256.
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = output_dir.parent / f"{output_dir.name}.tmp.{os.getpid()}"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+
+    local_zip = args.local_zip or os.environ.get("TSFG_SDK_LOCAL_ZIP", "").strip() or None
+    tmp_download_dir: Optional[str] = None
+    try:
+        if local_zip:
+            archive_path = Path(local_zip)
+            if not archive_path.is_file():
+                print(f"[tsfg-sdk] ERROR: Local archive not found: {archive_path}", file=sys.stderr)
+                return 1
+            print(f"[tsfg-sdk] Using local archive: {archive_path}")
+            actual_archive_sha = sha256_file(archive_path)
+        else:
+            tmp_download_dir = tempfile.mkdtemp(prefix="tsfg_sdk_dl_")
+            archive_path = Path(tmp_download_dir) / asset_name
+            url, is_github = build_download_url(args.version, asset_name)
+            actual_archive_sha = download_and_hash(
+                url, archive_path, is_github, args.version, asset_name
+            )
+
+        if expected_archive_sha:
+            exp_archive_sha = strip_sha256_prefix(expected_archive_sha)
+            if actual_archive_sha != exp_archive_sha:
+                if tmp_download_dir and archive_path.exists():
+                    archive_path.unlink(missing_ok=True)
+                print(
+                    f"[tsfg-sdk] ERROR: Archive SHA-256 mismatch!\n"
+                    f"  expected: {exp_archive_sha}\n"
+                    f"  actual:   {actual_archive_sha}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"[tsfg-sdk] Archive SHA-256 verified: {actual_archive_sha}")
+        else:
+            print(f"[tsfg-sdk] Archive SHA-256 computed (unpinned): {actual_archive_sha}")
+
+        # Extract into same-volume staging directory and normalize top-level layout.
+        extract_archive(archive_path, staging_dir)
+        normalize_top_level(staging_dir)
+        restore_posix_permissions(staging_dir, plat)
+
+        # Verify manifest + unpacked binaries before atomic activation.
+        ok, err, actual_manifest_sha = verify_sdk_tree(
+            staging_dir, plat, expected_manifest_sha, verify_manifest_files=True
+        )
+        if not ok:
+            print(f"[tsfg-sdk] ERROR: Unpacked SDK verification failed: {err}", file=sys.stderr)
+            return 1
+
+        # Atomically activate output_dir and write .installed.stamp last.
+        atomic_activate(staging_dir, output_dir)
+        write_stamp(
+            output_dir=output_dir,
+            version=args.version,
+            plat=plat,
+            asset=asset_name,
+            archive_sha256=actual_archive_sha,
+            manifest_sha256=actual_manifest_sha,
+        )
+        print(f"[tsfg-sdk] Installed {args.version} ({plat}) to {output_dir}")
+        return 0
+    except Exception as e:
+        print(f"[tsfg-sdk] ERROR: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if tmp_download_dir and os.path.exists(tmp_download_dir):
+            shutil.rmtree(tmp_download_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,47 +2,48 @@
 
 ## 设计原则
 
-**Core 层无 SDL 依赖**：`dong.dll` 平台无关，平台能力通过 Plugin 注入 Backend。
+**Core 层完全平台无关**：`dong.dll` 单次编译包含全部核心模块，平台图形与窗口能力通过 Plugin 接口注入。
 
 ```
-Applications (dong_app / 游戏引擎)
+Applications (dong_app / dong_appcore / 游戏引擎)
          │
-    dong.dll (Core: DOM/CSS/Layout/Script)
+    dong.dll (Core: DOM/CSS/Animation/Layout/Script/Render IR/GlobalShared)
          │ Platform Singleton (接口注入点)
          │  - DongGPUDriver*
          │  - DongImageDecoder*
          │  - DongFileSystem*
          │
-    backends/sdl/ (SDL GPU 实现)
+    backends/gpu/ (in-dreaming/gpu + Slang 唯一官方 GPU 后端)
 ```
 
 ## 库职责
 
 | 库 | 职责 |
 |----|------|
-| **dong.dll** | 平台无关 Core：DOM、CSS、Layout、Script、绘制命令生成 |
-| **dong_sdl_backend.dll** | SDL GPU 驱动、着色器、窗口 |
-| **dong_appcore.dll** | 高层 C API：`dong_app`、`dong_scene3d` |
-| **dong_plugin_sdl.dll** | 平台插件（视频/FFmpeg 等） |
+| **dong.dll** | 平台无关 Core：DOM、CSS、Animation、Layout、tsfg 脚本引擎、Render IR、UI Graph、GlobalShared、GTC |
+| **dong_gpu_backend.dll** | 唯一官方 GPU 后端：`in-dreaming/gpu`（`slang-rhi`）驱动、Slang 着色器、窗口与输入平台 |
+| **dong_appcore.dll** | 高层 C API：`dong_app`、`dong_scene3d`、`dong_overlay`、`dong_dock` |
 
 ## 渲染管线
 
 1. **HTML 解析** — Lexbor → DOM 树
-2. **CSS 处理** — 选择器匹配、样式计算
-3. **布局** — Yoga Flexbox / Grid 扩展
-4. **Display List** — Painter 遍历生成 GPU 命令
-5. **GPU 执行** — SDL_GPU + HLSL 着色器
+2. **CSS 处理** — 选择器匹配、`var(--*)` / `@media` 解析、样式计算与过渡/关键帧动画覆盖
+3. **布局** — 持久化增量 Yoga Flexbox / Grid 引擎
+4. **Display List** — Painter 只读遍历生成平台无关 GPU IR 命令
+5. **GPU 执行** — `in-dreaming/gpu`（`slang-rhi`）+ Slang 着色器（SPIR-V / DXIL / MSL）
 
 ## Core 模块
 
 | 目录 | 职责 |
 |------|------|
 | `src/core/` | EngineView、GlobalShared、热重载 |
-| `src/dom/` | DOM 树、HTML/CSS 解析 |
-| `src/layout/` | Yoga 封装、Grid、sticky、aspect-ratio |
-| `src/script/` | QuickJS 绑定 |
-| `src/render/` | Painter、DisplayList、OverlayDraw |
-| `backends/sdl/` | GPU 驱动、着色器、输入适配 |
+| `src/dom/` | DOM 树、HTML/CSS 解析、事件与焦点系统 |
+| `src/animation/` | 每 View 独立 `AnimationController`（transition / `@keyframes`） |
+| `src/layout/` | 持久化 Yoga 封装、Grid、sticky、aspect-ratio |
+| `src/script/` | `tsfg v1.0.0-rc.2` 静态 TypeScript 引擎（`ScriptEngine`、`ScriptHostBridge`、`TsfgModuleSlot`、`TsfgCmdDecoder`） |
+| `packages/dong-ui/` | `@dong/ui` 官方 TypeScript UI 标准包（`Signal`、DOM、SceneGraph、零 GC DirectDraw） |
+| `src/render/` | Painter、DisplayList、GlyphAtlas、Slug、UI Graph、GTC、OverlayDraw |
+| `backends/gpu/` | `in-dreaming/gpu` GPU 驱动、Slang 着色器（`shaders/*.slang`）、输入/窗口平台 |
 | `include/` | 公开 C API |
 
 ## 公开 C API
@@ -52,10 +53,11 @@ Applications (dong_app / 游戏引擎)
 ```c
 dong_engine_create(desc, &engine);
 dong_engine_load_html(engine, html);
+dong_engine_load_tsfg_module(engine, "app.tbc");
 dong_engine_tick(engine);
 dong_engine_resize(engine, w, h);
 dong_engine_send_mouse_move(engine, x, y);
-dong_engine_eval_script(engine, code);
+dong_engine_call_tsfg(engine, "onAction", args, argc, &result);
 dong_engine_destroy(engine);
 ```
 
@@ -79,20 +81,19 @@ dong_scene3d_render(scene);
 
 ## GlobalShared
 
-同进程多 View 共享 GlyphAtlas，避免每 View 独立字图集。C API：`dong_global_shared.h`。
+同进程多 View 共享 GlyphAtlas，避免每 View 独立字图集。`GlobalShared` 由 `dong.dll` 唯一拥有并导出 `DONG_API`。C API：`dong_global_shared.h`。
 
 ## 使用场景
 
 | 场景 | 推荐方案 |
 |------|----------|
-| 独立应用 | `dong_app` + `dong.dll` + SDL backend |
-| 游戏引擎集成 | `dong.dll` + 自定义 plugin |
-| 3D 内嵌 UI | 离屏渲染 / DrawList C ABI |
-| 快速原型 | `dong_legacy.lib`（SDL 耦合路径） |
+| 独立应用 | `dong_app` + `dong_appcore.dll` + `dong.dll` + `dong_gpu_backend.dll` |
+| 游戏引擎集成 | `dong.dll`（`-Dbackend=none`）+ 自定义 `DongGPUDriver` 插件或 Tier-2 UI Graph |
+| 3D 内嵌 UI | `dong_scene3d` / 离屏纹理 / DrawList C ABI |
 
 ## 输入约定
 
-滚轮语义：`delta_y` 正值 = 向下滚动（内容向上移动）。调用方需转换平台原始值。
+滚轮语义：`delta_y` 正值 = 向下滚动（内容向上移动）。键盘事件使用平台中立的 `dong_key_code_t`（定义于 `include/dong.h`）。调用方需转换平台原始值。
 
 ## 相关文档
 
@@ -100,4 +101,4 @@ dong_scene3d_render(scene);
 - [渲染模式](../guide/render-modes.md)
 - [Dong 扩展](../reference/extensions.md)
 
-更详细的架构图与 legacy 库说明见 [developer/arch/libraries-and-legacy.md](../developer/arch/libraries-and-legacy.md)。
+更详细的库职责与分层图见 [developer/arch/libraries-and-legacy.md](../developer/arch/libraries-and-legacy.md)。

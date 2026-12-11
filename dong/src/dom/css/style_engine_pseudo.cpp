@@ -48,8 +48,11 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
     std::vector<PseudoRuleRef> selection_rules;
     std::vector<PseudoRuleRef> backdrop_rules;
 
-    for (const auto& sheet : stylesheets_) {
-        for (const auto& rule : sheet.getRules()) {
+    if (index_dirty_) {
+        rebuildRuleIndex();
+    }
+
+    for (const auto& rule : all_rules_) {
             // ::before
             if (rule.selector.find("::before") != std::string::npos || rule.selector.find(":before") != std::string::npos) {
                 std::string base_selector = extractBaseSelector(rule.selector, "::before", ":before");
@@ -100,7 +103,6 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
                     backdrop_rules.push_back(PseudoRuleRef{&rule});
                 }
             }
-        }
     }
 
     auto buildPseudoStyle = [&](const std::vector<PseudoRuleRef>& rules) -> std::pair<bool, ComputedStyle> {
@@ -111,6 +113,10 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
 
         // Pseudo-elements inherit from their originating element.
         ComputedStyle s = node->getComputedStyle();
+        // Copy custom variables if present so pseudo rules don't mutate parent's shared map.
+        if (s.css_variables) {
+            s.css_variables = std::make_shared<CSSVariables>(*s.css_variables);
+        }
         // But counters are not inherited; keep them off the pseudo so we don't double-apply.
         s.counter_resets.clear();
         s.counter_increments.clear();
@@ -120,7 +126,11 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
         s.clearExplicitlySet();
 
         for (const auto& rr : sorted) {
+            if (rr.rule->style.css_variables && !rr.rule->style.css_variables->empty()) {
+                s.getVariables().mergeFrom(*rr.rule->style.css_variables);
+            }
             style_engine_internal::applyRuleProperties(rr.rule->style, s);
+            style_engine_internal::applyRuleVarDeclarations(rr.rule->style, s, false);
         }
         return {true, s};
     };
@@ -233,6 +243,7 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
                     std::sort(sorted.begin(), sorted.end(), ruleLess);
                     for (const auto& rr : sorted) {
                         style_engine_internal::applyRuleProperties(rr.rule->style, pseudo->getComputedStyle());
+                        style_engine_internal::applyRuleVarDeclarations(rr.rule->style, pseudo->getComputedStyle(), false);
                     }
                 }
 
@@ -262,6 +273,7 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
                     std::sort(sorted.begin(), sorted.end(), ruleLess);
                     for (const auto& rr : sorted) {
                         style_engine_internal::applyRuleProperties(rr.rule->style, pseudo->getComputedStyle());
+                        style_engine_internal::applyRuleVarDeclarations(rr.rule->style, pseudo->getComputedStyle(), false);
                     }
                 }
 

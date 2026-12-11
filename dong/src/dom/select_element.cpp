@@ -7,9 +7,6 @@
 
 namespace dong::dom {
 
-// 全局 select 状态存储（简化实现；DOM 重载时必须 clearAllSelectStates()）
-static std::unordered_map<void*, std::unique_ptr<SelectElementState>> g_select_states;
-
 namespace {
 
 bool pointInRect(float px, float py, const Rect& r) {
@@ -100,8 +97,7 @@ void SelectElementState::close() {
 }
 
 void SelectElementState::selectOption(size_t index) {
-    if (index >= options_.size()) return;
-    if (options_[index].disabled) return;
+    if (!isOptionSelectable(index)) return;
     selected_index_ = index;
     if (!is_open_) {
         hover_index_ = -1;
@@ -116,7 +112,39 @@ void SelectElementState::selectByValue(const std::string& value) {
 
 bool SelectElementState::isOptionDisabled(size_t index) const {
     if (index >= options_.size()) return true;
-    return options_[index].disabled;
+    return options_[index].disabled || options_[index].type != SelectItemType::Option;
+}
+
+bool SelectElementState::isOptionSelectable(size_t index) const {
+    return index < options_.size() &&
+           options_[index].type == SelectItemType::Option &&
+           !options_[index].disabled;
+}
+
+float SelectElementState::computeContentHeight() const {
+    float content_h = 0.0f;
+    for (const auto& opt : options_) {
+        content_h += getItemHeight(opt.type);
+    }
+    return content_h;
+}
+
+float SelectElementState::computeDropdownHeight() const {
+    return std::min(computeContentHeight(), kSelectDropdownMaxHeight);
+}
+
+std::optional<size_t> SelectElementState::hitTestContentY(float y_in_content) const {
+    if (y_in_content < 0.0f || options_.empty()) return std::nullopt;
+
+    float acc_y = 0.0f;
+    for (size_t i = 0; i < options_.size(); ++i) {
+        const float item_h = getItemHeight(options_[i].type);
+        if (y_in_content < acc_y + item_h) {
+            return i;
+        }
+        acc_y += item_h;
+    }
+    return std::nullopt;
 }
 
 void SelectElementState::scrollBy(float dy_px, float viewport_height_px) {
@@ -125,21 +153,11 @@ void SelectElementState::scrollBy(float dy_px, float viewport_height_px) {
         return;
     }
 
-    // 计算实际内容高度（考虑 optgroup 的高度）
-    float content_h = 0.0f;
-    for (const auto& opt : options_) {
-        if (opt.type == SelectItemType::Optgroup) {
-            content_h += kSelectOptgroupHeight;
-        } else {
-            content_h += kSelectOptionHeight;
-        }
-    }
-
+    const float content_h = computeContentHeight();
     const float max_scroll = std::max(0.0f, content_h - std::max(0.0f, viewport_height_px));
 
-    // 使用 std::min/std::max 自定义 clamp 实现（兼容 C++11）
     const float new_offset = scroll_offset_ + dy_px;
-    scroll_offset_ = (new_offset < 0.0f) ? 0.0f : ((new_offset > max_scroll) ? max_scroll : new_offset);
+    scroll_offset_ = std::clamp(new_offset, 0.0f, max_scroll);
 }
 
 void SelectElementState::syncFromDOM(const DOMNodePtr& node) {
@@ -242,26 +260,40 @@ void SelectElementState::applySelectionToDOM(const DOMNodePtr& select_node) cons
     if (!select_node) return;
 
     // 同步 select.value
-    if (selected_index_ < options_.size()) {
+    if (selected_index_ < options_.size() && options_[selected_index_].type == SelectItemType::Option) {
         select_node->setAttribute("value", options_[selected_index_].value);
     } else {
         select_node->removeAttribute("value");
     }
 
-    // 同步 option[selected]
-    size_t opt_index = 0;
-    for (const auto& child : select_node->getChildren()) {
-        if (!child) continue;
-        if (child->getType() != DOMNode::NodeType::ELEMENT) continue;
-        if (child->getTagName() != "option") continue;
+    // 同步 option[selected]（递归遍历 <optgroup> 子节点，与 syncFromDOM 索引严格对齐）
+    size_t item_index = 0;
+    std::function<void(const std::vector<DOMNodePtr>&)> syncChildren =
+        [&](const std::vector<DOMNodePtr>& children) {
+            for (const auto& child : children) {
+                if (!child) continue;
+                if (child->getType() != DOMNode::NodeType::ELEMENT) continue;
+                const std::string& tag = child->getTagName();
 
-        if (opt_index == selected_index_) {
-            child->setAttribute("selected", "");
-        } else {
-            child->removeAttribute("selected");
-        }
-        ++opt_index;
-    }
+                if (tag == "optgroup") {
+                    const std::string optgroup_label = child->hasAttribute("label")
+                        ? child->getAttribute("label") : "";
+                    if (!optgroup_label.empty()) {
+                        ++item_index; // matches Optgroup header entry inserted in syncFromDOM
+                    }
+                    syncChildren(child->getChildren());
+                } else if (tag == "option") {
+                    if (item_index == selected_index_) {
+                        child->setAttribute("selected", "");
+                    } else {
+                        child->removeAttribute("selected");
+                    }
+                    ++item_index;
+                }
+            }
+        };
+
+    syncChildren(select_node->getChildren());
 }
 
 bool SelectElementState::handleClick(const Point& pos, const Rect& dropdown_bounds) {
@@ -277,13 +309,12 @@ bool SelectElementState::handleClick(const Point& pos, const Rect& dropdown_boun
 
     const float local_y = py - dropdown_bounds.y;
     const float y_in_content = local_y + scroll_offset_;
-    if (y_in_content < 0.0f) return true;
+    auto hit = hitTestContentY(y_in_content);
+    if (!hit) return true;
 
-    const size_t idx = static_cast<size_t>(std::floor(y_in_content / kSelectOptionHeight));
-    if (idx >= options_.size()) return true;
-
+    const size_t idx = *hit;
     // optgroup 标题不可选中，disabled 的 option 也不可选中
-    if (options_[idx].type == SelectItemType::Option && !options_[idx].disabled) {
+    if (isOptionSelectable(idx)) {
         selectOption(idx);
         close();
         return true;
@@ -293,14 +324,18 @@ bool SelectElementState::handleClick(const Point& pos, const Rect& dropdown_boun
 }
 
 bool SelectElementState::handleKeyDown(uint32_t key_code) {
-    constexpr uint32_t SDLK_RETURN = 13;
-    constexpr uint32_t SDLK_ESCAPE = 27;
-    constexpr uint32_t SDLK_UP = 0x40000052;
-    constexpr uint32_t SDLK_DOWN = 0x40000051;
+    // Platform-neutral dong_key_code_t values (from dong.h) + legacy fallback
+    constexpr uint32_t kKeyReturn = 13;
+    constexpr uint32_t kKeyKpEnter = 0x109;
+    constexpr uint32_t kKeyEscape = 27;
+    constexpr uint32_t kKeyUp = 0x107;
+    constexpr uint32_t kKeyDown = 0x108;
+    constexpr uint32_t kLegacyUp = 0x40000052;
+    constexpr uint32_t kLegacyDown = 0x40000051;
 
     if (options_.empty()) return false;
 
-    if (key_code == SDLK_ESCAPE) {
+    if (key_code == kKeyEscape) {
         if (is_open_) {
             close();
             return true;
@@ -308,25 +343,27 @@ bool SelectElementState::handleKeyDown(uint32_t key_code) {
         return false;
     }
 
-    if (key_code == SDLK_RETURN) {
+    if (key_code == kKeyReturn || key_code == kKeyKpEnter) {
         toggle();
         return true;
     }
 
-    if (key_code != SDLK_UP && key_code != SDLK_DOWN) return false;
+    const bool is_up = (key_code == kKeyUp || key_code == kLegacyUp);
+    const bool is_down = (key_code == kKeyDown || key_code == kLegacyDown);
+    if (!is_up && !is_down) return false;
 
     // closed: move selection; open: move hover
     const bool move_hover = is_open_;
 
     size_t idx = move_hover && hover_index_ >= 0 ? static_cast<size_t>(hover_index_) : selected_index_;
-    const int dir = (key_code == SDLK_DOWN) ? 1 : -1;
+    const int dir = is_down ? 1 : -1;
 
     for (size_t step = 0; step < options_.size(); ++step) {
         const int next_i = static_cast<int>(idx) + dir;
         if (next_i < 0 || next_i >= static_cast<int>(options_.size())) break;
         idx = static_cast<size_t>(next_i);
         // 跳过 optgroup 标题和 disabled 的 option
-        if (options_[idx].type == SelectItemType::Option && !options_[idx].disabled) {
+        if (isOptionSelectable(idx)) {
             if (move_hover) {
                 hover_index_ = static_cast<int>(idx);
             } else {
@@ -339,22 +376,20 @@ bool SelectElementState::handleKeyDown(uint32_t key_code) {
     return true;
 }
 
-// 辅助函数实现
+// 辅助函数实现（状态存储在 DOMNode 稀有数据中，多视图完全隔离，节点销毁自动释放）
 
 SelectElementState* getSelectState(DOMNodePtr node) {
     if (!node || !isSelectElement(node)) return nullptr;
 
-    void* key = node.get();
-    auto it = g_select_states.find(key);
-    if (it == g_select_states.end()) {
-        auto state = std::make_unique<SelectElementState>();
-        state->syncFromDOM(node);
-        auto* ptr = state.get();
-        g_select_states[key] = std::move(state);
-        return ptr;
+    if (auto* existing = node->getSelectStatePtr()) {
+        return existing;
     }
 
-    return it->second.get();
+    auto state = std::make_unique<SelectElementState>();
+    state->syncFromDOM(node);
+    auto* ptr = state.get();
+    node->setSelectStatePtr(std::move(state));
+    return ptr;
 }
 
 bool isSelectElement(const DOMNodePtr& node) {
@@ -365,12 +400,12 @@ bool isSelectElement(const DOMNodePtr& node) {
 
 void removeSelectState(DOMNodePtr node) {
     if (!node) return;
-    void* key = node.get();
-    g_select_states.erase(key);
+    node->setSelectStatePtr(nullptr);
 }
 
 void clearAllSelectStates() {
-    g_select_states.clear();
+    // No-op: SelectElementState is owned per-DOMNode and freed automatically in ~DOMNode(),
+    // so reloading one view never wipes sibling views.
 }
 
 } // namespace dong::dom

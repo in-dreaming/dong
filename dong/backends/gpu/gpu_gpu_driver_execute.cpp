@@ -2,19 +2,20 @@
 #include "gpu_gpu_driver_ui_graph.hpp"
 #include "gpu_shader_bindings.hpp"
 
+#include "../../src/core/global_shared.hpp"
 #include "../../src/core/log.h"
 #include "../../src/render/gpu_ir.hpp"
 #include "../../src/render/glyph_atlas.hpp"
 #include "../../src/render/font_resolver.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <unordered_set>
 
 #include "dong_image_atlas.h"
-
-#include <cmath>
-#include <unordered_set>
 
 #ifdef DONG_HAS_IN_DREAMING_GPU
 #include "gpu/gpu.h"
@@ -67,26 +68,74 @@ void GpuGPUDriverImpl::syncSurfaceToWindow() {
     gpuSurfaceConfigure(surf, pw, ph, swapchain_format_, true);
 }
 
+void GpuGPUDriverImpl::destroyExternalImageSlot(ExternalImageGpu& slot) {
+    if (slot.texture) {
+        resources_.destroyTexture(slot.texture);
+        slot.texture = nullptr;
+    }
+    if (slot.tex_y) {
+        resources_.destroyTexture(slot.tex_y);
+        slot.tex_y = nullptr;
+    }
+    if (slot.tex_u) {
+        resources_.destroyTexture(slot.tex_u);
+        slot.tex_u = nullptr;
+    }
+    if (slot.tex_v) {
+        resources_.destroyTexture(slot.tex_v);
+        slot.tex_v = nullptr;
+    }
+    slot.is_yuv = false;
+    slot.width = 0;
+    slot.height = 0;
+}
+
 const ExternalImageGpu* GpuGPUDriverImpl::findExternalImage(const std::string& key) const {
     auto it = external_images_.find(key);
     return it != external_images_.end() ? &it->second : nullptr;
 }
 
 render::GlyphAtlas* GpuGPUDriverImpl::glyphAtlasForFontSize(float font_size) {
+    // G6: Prefer process-wide GlobalShared GlyphAtlas whenever initialized (covers both
+    // pre-init and post-init registration orders in multi-view 3D scenes).
+    if (dong::GlobalShared::isInitialized()) {
+        auto* global_shared = dong::GlobalShared::instance();
+        if (global_shared) {
+            if (!use_global_shared_glyph_atlas_) {
+                use_global_shared_glyph_atlas_ = true;
+                global_shared->addRef();
+                glyph_atlas_tiers_.clear();
+                DONG_LOG_INFO("GpuGPUDriver: attached to GlobalShared GlyphAtlas");
+            }
+            if (auto* tier = global_shared->getGlyphAtlasTierForFontSize(font_size)) {
+                return tier->atlas.get();
+            }
+        }
+    }
+
+    // Lazily create only the needed local tier on first use when GlobalShared is inactive.
+    static const uint32_t kGlyphTiers[] = {32, 48, 64, 96, 128};
     uint32_t best_tier = 64;
     float best_diff = 1e9f;
-    for (const auto& atlas : glyph_atlas_tiers_) {
-        const uint32_t tier = atlas->getGlyphBitmapSize();
+    for (uint32_t tier : kGlyphTiers) {
         const float diff = std::fabs(static_cast<float>(tier) - font_size);
         if (diff < best_diff) {
             best_diff = diff;
             best_tier = tier;
         }
     }
+
     for (auto& atlas : glyph_atlas_tiers_) {
         if (atlas->getGlyphBitmapSize() == best_tier) {
             return atlas.get();
         }
+    }
+
+    auto atlas = std::make_unique<render::GlyphAtlas>(&api_driver_);
+    if (atlas->initialize(2048, 2048, best_tier, 8.0f)) {
+        render::GlyphAtlas* ptr = atlas.get();
+        glyph_atlas_tiers_.push_back(std::move(atlas));
+        return ptr;
     }
     return glyph_atlas_tiers_.empty() ? nullptr : glyph_atlas_tiers_.front().get();
 }
@@ -112,10 +161,6 @@ bool GpuGPUDriverImpl::ensureImageInAtlas(const std::string& src, ImageAtlasEntr
         return false;
     }
 
-    // Downscale oversized images so they can still fit a single atlas page (mirrors the SDL
-    // backend's behavior in sdl_gpu_driver_resources.cpp). Without this, images larger than the
-    // atlas page (e.g. a 2560x1707 poster into a 2048x2048 atlas) fail allocation outright and
-    // silently disappear from rendering.
     const uint32_t atlas_w = image_atlas_->config.width;
     const uint32_t atlas_h = image_atlas_->config.height;
     if (width > atlas_w || height > atlas_h) {
@@ -184,10 +229,8 @@ bool GpuGPUDriverImpl::updateExternalImageRGBA(const std::string& key, const uin
         return false;
     }
     auto& slot = external_images_[key];
-    if (!slot.texture || slot.width != width || slot.height != height) {
-        if (slot.texture) {
-            resources_.destroyTexture(slot.texture);
-        }
+    if (slot.is_yuv || !slot.texture || slot.width != width || slot.height != height) {
+        destroyExternalImageSlot(slot);
         DongGPUTextureDesc desc{};
         desc.width = width;
         desc.height = height;
@@ -196,6 +239,7 @@ bool GpuGPUDriverImpl::updateExternalImageRGBA(const std::string& key, const uin
         desc.mip_levels = 1;
         desc.debug_name = "external_rgba";
         slot.texture = resources_.createTexture(&desc);
+        slot.is_yuv = false;
         slot.width = width;
         slot.height = height;
     }
@@ -212,36 +256,393 @@ bool GpuGPUDriverImpl::updateExternalImageYUV420P(const std::string& key, const 
         return false;
     }
 
-    // Convert YUV420P (3 separate planes) to interleaved RGBA8 on the CPU, then reuse the
-    // RGBA external-image upload path. BT.601 full-range-ish conversion (U/V centered at 128).
-    std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint32_t uv_row = y >> 1;
-        for (uint32_t x = 0; x < width; ++x) {
-            const uint32_t uv_col = x >> 1;
-            const float yv = static_cast<float>(plane_y[y * stride_y + x]);
-            const float u = static_cast<float>(plane_u[uv_row * stride_u + uv_col]) - 128.0f;
-            const float v = static_cast<float>(plane_v[uv_row * stride_v + uv_col]) - 128.0f;
+    // G6: Upload 3 separate R8_UNORM planes directly to the GPU and convert in video_yuv.slang.
+    const uint32_t uv_w = std::max<uint32_t>(1, (width + 1) / 2);
+    const uint32_t uv_h = std::max<uint32_t>(1, (height + 1) / 2);
 
-            float r = yv + 1.402f * v;
-            float g = yv - 0.344f * u - 0.714f * v;
-            float b = yv + 1.772f * u;
+    auto& slot = external_images_[key];
+    if (!slot.is_yuv || !slot.tex_y || !slot.tex_u || !slot.tex_v ||
+        slot.width != width || slot.height != height) {
+        destroyExternalImageSlot(slot);
 
-            auto clamp8 = [](float c) -> uint8_t {
-                if (c < 0.0f) return 0;
-                if (c > 255.0f) return 255;
-                return static_cast<uint8_t>(c + 0.5f);
-            };
+        DongGPUTextureDesc y_desc{};
+        y_desc.width = width;
+        y_desc.height = height;
+        y_desc.format = DONG_GPU_TEXTURE_FORMAT_R8_UNORM;
+        y_desc.usage = DONG_GPU_TEXTURE_USAGE_SAMPLER | DONG_GPU_TEXTURE_USAGE_TRANSFER_DST;
+        y_desc.mip_levels = 1;
+        y_desc.debug_name = "external_yuv_y";
 
-            const size_t idx = (static_cast<size_t>(y) * width + x) * 4;
-            rgba[idx + 0] = clamp8(r);
-            rgba[idx + 1] = clamp8(g);
-            rgba[idx + 2] = clamp8(b);
-            rgba[idx + 3] = 255;
+        DongGPUTextureDesc uv_desc = y_desc;
+        uv_desc.width = uv_w;
+        uv_desc.height = uv_h;
+        uv_desc.debug_name = "external_yuv_u";
+
+        slot.tex_y = resources_.createTexture(&y_desc);
+        slot.tex_u = resources_.createTexture(&uv_desc);
+        uv_desc.debug_name = "external_yuv_v";
+        slot.tex_v = resources_.createTexture(&uv_desc);
+        if (!slot.tex_y || !slot.tex_u || !slot.tex_v) {
+            destroyExternalImageSlot(slot);
+            return false;
+        }
+        slot.is_yuv = true;
+        slot.width = width;
+        slot.height = height;
+    }
+
+    const int ok_y = resources_.uploadTextureSubrect(slot.tex_y, plane_y, 0, 0, width, height,
+                                                     stride_y ? stride_y : width, nullptr);
+    const int ok_u = resources_.uploadTextureSubrect(slot.tex_u, plane_u, 0, 0, uv_w, uv_h,
+                                                     stride_u ? stride_u : uv_w, nullptr);
+    const int ok_v = resources_.uploadTextureSubrect(slot.tex_v, plane_v, 0, 0, uv_w, uv_h,
+                                                     stride_v ? stride_v : uv_w, nullptr);
+    return ok_y == 0 && ok_u == 0 && ok_v == 0;
+}
+
+bool GpuGPUDriverImpl::uploadUberInstancePool(const render::GPUCommandList& list) {
+    // Free grown-out instance buffers once enough frames have elapsed that no in-flight
+    // submission can still reference them.
+    constexpr uint64_t kRetireDelayFrames = 8;
+    if (!retired_uber_instance_buffers_.empty()) {
+        auto it = retired_uber_instance_buffers_.begin();
+        while (it != retired_uber_instance_buffers_.end()) {
+            if (execute_counter_ >= it->retired_at_execute + kRetireDelayFrames) {
+                resources_.destroyBuffer(it->buffer);
+                it = retired_uber_instance_buffers_.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
-    return updateExternalImageRGBA(key, rgba.data(), width, height, width * 4);
+    if (list.uber_instance_pool.empty()) {
+        return true;
+    }
+    if (!pipelines().pipeline(GpuPipelineKind::UberQuadInstanced)) {
+        return false;
+    }
+
+    const uint32_t needed_bytes = static_cast<uint32_t>(
+        list.uber_instance_pool.size() * sizeof(render::UberQuadInstance));
+    if (!uber_instance_buffer_ || uber_instance_buffer_capacity_ < needed_bytes) {
+        uint32_t new_capacity = std::max(needed_bytes, uber_instance_buffer_capacity_ * 2u);
+        new_capacity = std::max(new_capacity, 64u * 1024u);
+
+        DongGPUBufferDesc desc{};
+        desc.size = new_capacity;
+        desc.usage = DONG_GPU_BUFFER_USAGE_VERTEX | DONG_GPU_BUFFER_USAGE_TRANSFER_DST;
+        desc.debug_name = "uber_quad_instances";
+        DongGPUBuffer new_buf = resources_.createBuffer(&desc);
+        if (!new_buf) {
+            DONG_LOG_ERROR("GpuGPUDriver: failed to grow UberQuad instance buffer to %u bytes", new_capacity);
+            return false;
+        }
+        if (uber_instance_buffer_) {
+            retired_uber_instance_buffers_.push_back(RetiredBuffer{uber_instance_buffer_, execute_counter_});
+        }
+        uber_instance_buffer_ = new_buf;
+        uber_instance_buffer_capacity_ = new_capacity;
+    }
+
+    return resources_.uploadBuffer(uber_instance_buffer_, list.uber_instance_pool.data(), needed_bytes, 0) == 0;
+}
+
+size_t GpuGPUDriverImpl::acquireLayerPoolSlot(uint64_t layer_id, uint32_t width, uint32_t height,
+                                              bool want_cache_reuse, bool& out_reused_cache) {
+    out_reused_cache = false;
+
+    // 1. Exact cached layer reuse when clean & matching size.
+    if (want_cache_reuse && layer_id != 0) {
+        for (size_t i = 0; i < layer_texture_pool_.size(); ++i) {
+            auto& slot = layer_texture_pool_[i];
+            if (!slot.in_use_this_frame && slot.texture && slot.cache_valid &&
+                slot.cached_layer_id == layer_id && slot.width == width && slot.height == height) {
+                slot.in_use_this_frame = true;
+                slot.last_used_frame = frame_index_;
+                out_reused_cache = true;
+                return i;
+            }
+        }
+    }
+
+    // 2. Reuse the same layer_id's existing slot (now dirty) if same dimensions.
+    if (layer_id != 0) {
+        for (size_t i = 0; i < layer_texture_pool_.size(); ++i) {
+            auto& slot = layer_texture_pool_[i];
+            if (!slot.in_use_this_frame && slot.texture &&
+                slot.cached_layer_id == layer_id && slot.width == width && slot.height == height) {
+                slot.in_use_this_frame = true;
+                slot.cache_valid = false;
+                slot.last_used_frame = frame_index_;
+                return i;
+            }
+        }
+    }
+
+    // 3. Reuse any free matching-size slot (preferring uncached / oldest).
+    size_t best_free = static_cast<size_t>(-1);
+    for (size_t i = 0; i < layer_texture_pool_.size(); ++i) {
+        auto& slot = layer_texture_pool_[i];
+        if (!slot.in_use_this_frame && slot.texture && slot.width == width && slot.height == height) {
+            if (best_free == static_cast<size_t>(-1)) {
+                best_free = i;
+            } else {
+                const auto& cur_best = layer_texture_pool_[best_free];
+                if (!slot.cache_valid && cur_best.cache_valid) {
+                    best_free = i;
+                } else if (slot.cache_valid == cur_best.cache_valid &&
+                           slot.last_used_frame < cur_best.last_used_frame) {
+                    best_free = i;
+                }
+            }
+        }
+    }
+    if (best_free != static_cast<size_t>(-1)) {
+        auto& slot = layer_texture_pool_[best_free];
+        slot.in_use_this_frame = true;
+        slot.cached_layer_id = layer_id;
+        slot.cache_valid = false;
+        slot.last_used_frame = frame_index_;
+        return best_free;
+    }
+
+    // 4. Allocate a new pooled render target texture.
+    DongGPUTextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = DONG_GPU_TEXTURE_FORMAT_RGBA8_UNORM;
+    desc.usage = DONG_GPU_TEXTURE_USAGE_COLOR_TARGET | DONG_GPU_TEXTURE_USAGE_SAMPLER;
+    desc.mip_levels = 1;
+    desc.debug_name = "isolated_layer_rt";
+    DongGPUTexture tex = resources_.createTexture(&desc);
+    if (!tex) {
+        return static_cast<size_t>(-1);
+    }
+
+    PooledLayerTexture entry{};
+    entry.texture = tex;
+    entry.width = width;
+    entry.height = height;
+    entry.cached_layer_id = layer_id;
+    entry.cache_valid = false;
+    entry.in_use_this_frame = true;
+    entry.last_used_frame = frame_index_;
+    entry.resource_state = GPU_RESOURCE_STATE_COMMON;
+    layer_texture_pool_.push_back(entry);
+    return layer_texture_pool_.size() - 1;
+}
+
+void GpuGPUDriverImpl::pruneLayerTexturePool() {
+    constexpr size_t kMaxPoolSize = 32;
+    constexpr uint64_t kStaleFrames = 120;
+    if (layer_texture_pool_.size() <= kMaxPoolSize) {
+        return;
+    }
+    auto it = layer_texture_pool_.begin();
+    while (it != layer_texture_pool_.end() && layer_texture_pool_.size() > kMaxPoolSize) {
+        if (!it->in_use_this_frame && frame_index_ > it->last_used_frame + kStaleFrames) {
+            if (it->texture) {
+                resources_.destroyTexture(it->texture);
+            }
+            it = layer_texture_pool_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void GpuGPUDriverImpl::registerIsolatedLayerPasses(GpuGraph graph, const render::GPUCommandList& list,
+                                                   std::vector<GpuGraphResource>& out_top_level_reads) {
+    out_top_level_reads.clear();
+    active_frame_layers_.clear();
+    active_layer_by_begin_cmd_.clear();
+    active_layer_payloads_.clear();
+
+    for (auto& slot : layer_texture_pool_) {
+        slot.in_use_this_frame = false;
+    }
+
+    // 1. Parse balanced BeginIsolatedLayer / EndIsolatedLayer spans into a layer tree.
+    std::vector<size_t> open_stack;
+    std::vector<size_t> top_level_indices;
+
+    for (size_t i = 0; i < list.commands.size(); ++i) {
+        const auto& cmd = list.commands[i];
+        if (cmd.type == render::GPUCommandType::BeginIsolatedLayer) {
+            IsolatedLayerPlan plan{};
+            plan.begin_cmd_idx = i;
+            plan.end_cmd_idx = i;
+            plan.parent_index = open_stack.empty() ? -1 : static_cast<int>(open_stack.back());
+            plan.bounds = cmd.rect;
+            plan.opacity = cmd.layer_opacity;
+            std::memcpy(plan.transform, cmd.layer_transform, sizeof(plan.transform));
+            plan.layer_id = cmd.layer_id;
+            plan.dirty = cmd.layer_dirty;
+
+            const size_t idx = active_frame_layers_.size();
+            active_frame_layers_.push_back(std::move(plan));
+            if (open_stack.empty()) {
+                top_level_indices.push_back(idx);
+            } else {
+                active_frame_layers_[open_stack.back()].direct_children.push_back(idx);
+            }
+            open_stack.push_back(idx);
+        } else if (cmd.type == render::GPUCommandType::EndIsolatedLayer) {
+            if (!open_stack.empty()) {
+                const size_t idx = open_stack.back();
+                active_frame_layers_[idx].end_cmd_idx = i;
+                open_stack.pop_back();
+            }
+        }
+    }
+
+    if (active_frame_layers_.empty()) {
+        pruneLayerTexturePool();
+        return;
+    }
+
+    uint32_t max_tex_size = 8192;
+    resources_.getCapabilities(&max_tex_size);
+
+    // 2. Acquire pooled textures and register GpuGraph passes in post-order (children before parents).
+    // Reverse iteration over pre-order `active_frame_layers_` visits every child strictly before its parent.
+    for (size_t rev = active_frame_layers_.size(); rev > 0; --rev) {
+        const size_t idx = rev - 1;
+        auto& plan = active_frame_layers_[idx];
+        if (plan.end_cmd_idx <= plan.begin_cmd_idx) {
+            continue;
+        }
+        if (plan.bounds.width <= 0.0f || plan.bounds.height <= 0.0f) {
+            continue;
+        }
+
+        const uint32_t tex_w = std::clamp(static_cast<uint32_t>(std::ceil(plan.bounds.width)), 1u, max_tex_size);
+        const uint32_t tex_h = std::clamp(static_cast<uint32_t>(std::ceil(plan.bounds.height)), 1u, max_tex_size);
+
+        bool child_dirty = false;
+        for (size_t child_idx : plan.direct_children) {
+            const auto& child = active_frame_layers_[child_idx];
+            if (!child.valid_offscreen || !child.reused_cache) {
+                child_dirty = true;
+                break;
+            }
+        }
+
+        // Painter clears layout-dirty before paint, so `layer_dirty` alone cannot detect paint-only
+        // changes inside a layer. Cross-frame reuse stays opt-in via DONG_LAYER_CACHE=1 (same gate as
+        // painter.cpp); default re-rasterizes every isolated layer every frame.
+        static const bool kLayerCacheEnabled = []() {
+            const char* v = std::getenv("DONG_LAYER_CACHE");
+            return v && v[0] == '1';
+        }();
+        const bool want_cache_reuse = kLayerCacheEnabled && !plan.dirty && !child_dirty;
+        bool reused_cache = false;
+        const size_t slot_idx = acquireLayerPoolSlot(plan.layer_id, tex_w, tex_h, want_cache_reuse, reused_cache);
+        if (slot_idx == static_cast<size_t>(-1)) {
+            continue;
+        }
+
+        auto& slot = layer_texture_pool_[slot_idx];
+        plan.pool_slot = slot_idx;
+        plan.texture = slot.texture;
+        plan.tex_width = tex_w;
+        plan.tex_height = tex_h;
+        plan.reused_cache = reused_cache;
+        plan.valid_offscreen = true;
+
+        const GpuTextureHandle tex_handle = resources_.gpuTextureHandle(plan.texture);
+        plan.graph_res = gpuGraphImportTextureEx(
+            graph, tex_handle, slot.resource_state, GPU_RESOURCE_STATE_SHADER_RESOURCE, "Dong.LayerRT");
+        if (plan.graph_res == GPU_GRAPH_NULL_RESOURCE) {
+            plan.valid_offscreen = false;
+            continue;
+        }
+        // After this graph executes, finalState guarantees the texture ends in SHADER_RESOURCE.
+        slot.resource_state = GPU_RESOURCE_STATE_SHADER_RESOURCE;
+
+        if (!plan.reused_cache) {
+            GpuGraphPass layer_pass = gpuGraphAddRenderPass(graph, "Dong.LayerRaster");
+            GpuGraphColorAttachment ca{};
+            ca.resource = plan.graph_res;
+            ca.loadOp = GPU_LOAD_OP_CLEAR;
+            ca.storeOp = GPU_STORE_OP_STORE;
+            ca.clearColor[0] = 0.0f;
+            ca.clearColor[1] = 0.0f;
+            ca.clearColor[2] = 0.0f;
+            ca.clearColor[3] = 0.0f;
+            gpuGraphPassSetColorAttachments(layer_pass, 1, &ca);
+
+            for (size_t child_idx : plan.direct_children) {
+                const auto& child = active_frame_layers_[child_idx];
+                if (child.valid_offscreen && child.graph_res != GPU_GRAPH_NULL_RESOURCE) {
+                    gpuGraphPassRead(layer_pass, child.graph_res);
+                }
+            }
+
+            active_layer_payloads_.push_back(IsolatedLayerPassPayload{this, &list, idx});
+            IsolatedLayerPassPayload* payload_ptr = &active_layer_payloads_.back();
+            gpuGraphPassSetCallback(
+                layer_pass,
+                [](GpuGraphPassContext* pass_ctx, void* user_data) {
+                    const auto* p = static_cast<const IsolatedLayerPassPayload*>(user_data);
+                    if (p && p->impl && p->list) {
+                        p->impl->executeIsolatedLayerPass(pass_ctx, p->list, p->plan_index);
+                    }
+                },
+                payload_ptr);
+        }
+    }
+
+    for (const auto& plan : active_frame_layers_) {
+        if (plan.valid_offscreen) {
+            active_layer_by_begin_cmd_[plan.begin_cmd_idx] = &plan;
+        }
+    }
+
+    for (size_t top_idx : top_level_indices) {
+        const auto& top = active_frame_layers_[top_idx];
+        if (top.valid_offscreen && top.graph_res != GPU_GRAPH_NULL_RESOURCE) {
+            out_top_level_reads.push_back(top.graph_res);
+        }
+    }
+}
+
+void GpuGPUDriverImpl::executeIsolatedLayerPass(GpuGraphPassContext* ctx, const render::GPUCommandList* list,
+                                                size_t plan_index) {
+    if (!ctx || !ctx->renderPass || !list || plan_index >= active_frame_layers_.size()) {
+        return;
+    }
+    const auto& plan = active_frame_layers_[plan_index];
+    if (!plan.valid_offscreen || plan.end_cmd_idx <= plan.begin_cmd_idx) {
+        return;
+    }
+
+    GpuExecuteContext exec{};
+    exec.pass = ctx->renderPass;
+    exec.device = static_cast<GpuDevice>(gpu_device_);
+    exec.viewport_w = plan.tex_width;
+    exec.viewport_h = plan.tex_height;
+    // Translate parent layout coordinates into this offscreen texture's local [0..tex_w, 0..tex_h] space.
+    exec.transform[0] = 1.0f;
+    exec.transform[1] = 0.0f;
+    exec.transform[2] = -plan.bounds.x;
+    exec.transform[3] = 0.0f;
+    exec.transform[4] = 1.0f;
+    exec.transform[5] = -plan.bounds.y;
+    exec.layer_opacity = 1.0f;
+    exec.planned_layers = &active_layer_by_begin_cmd_;
+
+    execute_dispatcher_->dispatchRange(*this, exec, *list, plan.begin_cmd_idx + 1, plan.end_cmd_idx);
+
+    if (plan.layer_id != 0 && plan.texture) {
+        for (auto& slot : layer_texture_pool_) {
+            if (slot.texture == plan.texture) {
+                slot.cache_valid = true;
+                break;
+            }
+        }
+    }
 }
 
 bool GpuGPUDriverImpl::ensureIntermediateTexture(uint32_t width, uint32_t height) {
@@ -273,21 +674,20 @@ bool GpuGPUDriverImpl::ensureIntermediateTexture(uint32_t width, uint32_t height
     return intermediate_texture_ != nullptr;
 }
 
-void GpuGPUDriverImpl::executeSwapchainBlitPass(GpuGraphPassContext* ctx, DongGPUTexture intermediate,
-                                                uint32_t width, uint32_t height) {
-    if (!ctx || !ctx->renderPass || !intermediate || width == 0 || height == 0) {
-        DONG_LOG_ERROR("GpuGPUDriver: SwapchainBlit skipped (ctx=%p renderPass=%p intermediate=%p w=%u h=%u)",
-                       static_cast<void*>(ctx), ctx ? static_cast<void*>(ctx->renderPass) : nullptr,
-                       static_cast<void*>(intermediate), width, height);
-        return;
+bool GpuGPUDriverImpl::blitTextureRect(GpuRenderPassEncoder pass, DongGPUTexture texture,
+                                       float dst_x, float dst_y, float dst_w, float dst_h,
+                                       float viewport_w, float viewport_h, float opacity,
+                                       bool use_present_pipeline) {
+    if (!pass || !texture || !gpu_device_ || viewport_w <= 0.0f || viewport_h <= 0.0f) {
+        return false;
     }
-    auto pipe = pipelines().presentImagePipeline();
+    GpuRenderPipeline pipe = use_present_pipeline ? pipelines().presentImagePipeline()
+                                                  : pipelines().pipeline(GpuPipelineKind::LayerComposite);
     if (!pipe) {
         pipe = pipelines().pipeline(GpuPipelineKind::Image);
     }
     if (!pipe) {
-        DONG_LOG_ERROR("GpuGPUDriver: SwapchainBlit has no pipeline (present or image) - backbuffer stays cleared");
-        return;
+        return false;
     }
 
     struct ImageUniformData {
@@ -300,40 +700,49 @@ void GpuGPUDriverImpl::executeSwapchainBlitPass(GpuGraphPassContext* ctx, DongGP
         float clip_radii[4];
         float clip_meta[4];
     } u{};
-    u.rect[0] = 0.0f;
-    u.rect[1] = 0.0f;
-    u.rect[2] = static_cast<float>(width);
-    u.rect[3] = static_cast<float>(height);
+    u.rect[0] = dst_x;
+    u.rect[1] = dst_y;
+    u.rect[2] = dst_w;
+    u.rect[3] = dst_h;
     u.uv_rect[0] = 0.0f;
     u.uv_rect[1] = 0.0f;
     u.uv_rect[2] = 1.0f;
     u.uv_rect[3] = 1.0f;
-    u.viewport[0] = static_cast<float>(width);
-    u.viewport[1] = static_cast<float>(height);
-    u.viewport[2] = 0.0f;
-    u.viewport[3] = 0.0f;
-    // uTransform is a 2x3 affine matrix packed as two float4 rows: row0 = (a, b, tx, _),
-    // row1 = (c, d, ty, _), so identity requires transform[0]=a=1 AND transform[5]=d=1 (NOT
-    // transform[4], which is c - the x-contributes-to-y shear term). Setting transform[4] instead
-    // of transform[5] collapsed every quad vertex's y coordinate to its x coordinate, producing a
-    // zero-area quad that rasterized nothing - the backbuffer stayed at its black clear color
-    // while the intermediate texture (rendered by a different, correctly-configured pass)
-    // remained pixel-perfect. This is the root cause of the "black window" symptom.
+    u.viewport[0] = viewport_w;
+    u.viewport[1] = viewport_h;
     u.transform[0] = 1.0f;
     u.transform[5] = 1.0f;
     u.tint[0] = 1.0f;
     u.tint[1] = 1.0f;
     u.tint[2] = 1.0f;
-    u.tint[3] = 1.0f;
+    u.tint[3] = std::clamp(opacity, 0.0f, 1.0f);
 
-    gpuCmdSetViewport(ctx->renderPass, 0, 0, static_cast<float>(width), static_cast<float>(height));
-    gpuCmdBindRenderPipeline(ctx->renderPass, pipe);
-    gpuPassSetCbuffer(ctx->renderPass, "ImageUniforms", &u, sizeof(u));
-    auto tex_handle = resources_.gpuTextureHandle(intermediate);
-    gpuPassBindTexture(static_cast<GpuDevice>(gpu_device_), ctx->renderPass, "imageTexture", tex_handle);
-    gpuPassBindSampler(static_cast<GpuDevice>(gpu_device_), ctx->renderPass, "imageSampler",
-                       pipelines().linearSampler());
-    gpuCmdDraw(ctx->renderPass, 4, 1, 0, 0);
+    gpuCmdBindRenderPipeline(pass, pipe);
+    gpuPassSetCbuffer(pass, "ImageUniforms", &u, sizeof(u));
+    auto tex_handle = resources_.gpuTextureHandle(texture);
+    gpuPassBindTexture(static_cast<GpuDevice>(gpu_device_), pass, "imageTexture", tex_handle);
+    gpuPassBindSampler(static_cast<GpuDevice>(gpu_device_), pass, "imageSampler", pipelines().linearSampler());
+    gpuPassApplyRenderState(static_cast<GpuDevice>(gpu_device_), pass,
+                            0.0f, 0.0f, viewport_w, viewport_h,
+                            0, 0, static_cast<int32_t>(viewport_w), static_cast<int32_t>(viewport_h));
+    gpuCmdDraw(pass, 4, 1, 0, 0);
+    return true;
+}
+
+void GpuGPUDriverImpl::executeSwapchainBlitPass(GpuGraphPassContext* ctx, DongGPUTexture intermediate,
+                                                uint32_t width, uint32_t height) {
+    if (!ctx || !ctx->renderPass || !intermediate || width == 0 || height == 0) {
+        DONG_LOG_ERROR("GpuGPUDriver: SwapchainBlit skipped (ctx=%p renderPass=%p intermediate=%p w=%u h=%u)",
+                       static_cast<void*>(ctx), ctx ? static_cast<void*>(ctx->renderPass) : nullptr,
+                       static_cast<void*>(intermediate), width, height);
+        return;
+    }
+    if (!blitTextureRect(ctx->renderPass, intermediate,
+                         0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height),
+                         static_cast<float>(width), static_cast<float>(height),
+                         1.0f, true)) {
+        DONG_LOG_ERROR("GpuGPUDriver: SwapchainBlit failed - backbuffer stays cleared");
+    }
 }
 
 namespace {
@@ -460,7 +869,7 @@ void GpuGPUDriverImpl::executeUiMainPass(GpuGraphPassContext* ctx, const DongUiP
     exec.pass = ctx->renderPass;
     exec.device = static_cast<GpuDevice>(gpu_device_);
     queryFramebufferSize(exec.viewport_w, exec.viewport_h);
-    gpuCmdSetViewport(exec.pass, 0, 0, static_cast<float>(exec.viewport_w), static_cast<float>(exec.viewport_h));
+    exec.planned_layers = &active_layer_by_begin_cmd_;
     execute_dispatcher_->dispatch(*this, exec, *list);
 }
 
@@ -473,13 +882,26 @@ void GpuGPUDriverImpl::prepareResourcesImpl(const void* command_list) {
         return;
     }
 
-    std::unordered_map<uint32_t, std::vector<render::GlyphAtlas::GlyphRequest>> tier_requests;
+    // G3: Upload the entire UberQuad instance pool once before the render graph runs.
+    uploadUberInstancePool(*list);
+
+    // G4: Prepare Slug glyphs FIRST so the MSDF loop below skips redundant MSDF rasterization
+    // for every glyph that Slug already handles.
+    const bool slug_ready = (slug_font_cache_ != nullptr) && (pipelines().pipeline(GpuPipelineKind::Slug) != nullptr);
+    if (slug_ready) {
+        prepareSlugResources(*list);
+    }
+
+    std::unordered_map<render::GlyphAtlas*, std::vector<render::GlyphAtlas::GlyphRequest>> atlas_requests;
     std::unordered_set<std::string> seen;
 
     for (const auto& cmd : list->commands) {
         if (cmd.type != render::GPUCommandType::DrawText || cmd.glyphs.empty()) {
             continue;
         }
+        const auto selection = text_renderer_selector_.resolve(cmd.text_renderer_mode);
+        const bool cmd_uses_slug = slug_ready && (selection.resolved == render::TextRendererMode::Slug);
+
         std::string font_path = cmd.font_path;
         if (font_path.empty() && !cmd.font_paths.empty()) {
             font_path = cmd.font_paths[0];
@@ -503,6 +925,13 @@ void GpuGPUDriverImpl::prepareResourcesImpl(const void* command_list) {
             if (!cmd.font_paths.empty() && glyph.font_path_index < cmd.font_paths.size()) {
                 glyph_font = cmd.font_paths[glyph.font_path_index];
             }
+            // G4: Skip redundant MSDF rasterization when Slug handles this glyph (or color bitmap already cached).
+            if (cmd_uses_slug && slug_font_cache_->getGlyph(glyph_font, glyph.glyph_id) != nullptr) {
+                continue;
+            }
+            if (atlas->getGlyph(glyph.glyph_id, glyph_font) != nullptr) {
+                continue;
+            }
             const std::string key = glyph_font + "#" + std::to_string(glyph.glyph_id) + "#" + std::to_string(tier);
             if (!seen.insert(key).second) {
                 continue;
@@ -510,19 +939,13 @@ void GpuGPUDriverImpl::prepareResourcesImpl(const void* command_list) {
             render::GlyphAtlas::GlyphRequest req{};
             req.glyph_id = glyph.glyph_id;
             req.font_path = glyph_font;
-            tier_requests[tier].push_back(std::move(req));
+            atlas_requests[atlas].push_back(std::move(req));
         }
     }
 
-    for (auto& [tier, requests] : tier_requests) {
-        if (requests.empty()) {
-            continue;
-        }
-        for (auto& atlas : glyph_atlas_tiers_) {
-            if (atlas->getGlyphBitmapSize() == tier) {
-                atlas->addGlyphsBatched(requests);
-                break;
-            }
+    for (auto& [atlas, requests] : atlas_requests) {
+        if (atlas && !requests.empty()) {
+            atlas->addGlyphsBatched(requests);
         }
     }
 
@@ -532,10 +955,6 @@ void GpuGPUDriverImpl::prepareResourcesImpl(const void* command_list) {
             ImageAtlasEntryGpu tmp{};
             ensureImageInAtlas(cmd.image_src, tmp);
         }
-    }
-
-    if (slug_font_cache_ && pipelines().pipeline(GpuPipelineKind::Slug)) {
-        prepareSlugResources(*list);
     }
 }
 #endif
@@ -574,12 +993,10 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
         return 0;
     }
 
-    // Reset the per-frame Slug vertex bump allocator. Must happen before prepareResources()/the
-    // pass callbacks below run, since drawTextSlug() hands out offsets into slug_vertex_buffer_.
     slug_vertex_write_offset_ = 0;
+    ++execute_counter_;
 
     dong_ui_graph_prepare(&ui_graph_, command_list);
-    // Align with SDL bridge: glyph/atlas/Slug textures must be ready before draw passes.
     prepareResources(command_list);
 
     if (api_driver_.embedded_mode) {
@@ -615,6 +1032,7 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
     if (window_mode) {
         if (!ensureIntermediateTexture(fb_w, fb_h)) {
             gpuGraphDestroy(graph);
+    pruneLayerTexturePool();
             return 0;
         }
         auto tex = resources_.gpuTextureHandle(intermediate_texture_);
@@ -669,11 +1087,6 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
             blit_ca.clearColor[2] = 0.0f;
             blit_ca.clearColor[3] = 1.0f;
             gpuGraphPassSetColorAttachments(blit, 1, &blit_ca);
-            // The intermediate texture is sampled (not attached) in this pass; without an
-            // explicit read declaration the graph's automatic barrier pass has no way to know
-            // this pass depends on it, so it never transitions it out of RENDER_TARGET state.
-            // Sampling a texture still in RENDER_TARGET state is undefined on most backends and
-            // manifests as flicker / a hazy, semi-garbage overlay - exactly the symptom reported.
             gpuGraphPassRead(blit, color_target);
             gpuGraphPassSetCallback(
                 blit,
@@ -681,7 +1094,7 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
                     const auto* payload = static_cast<const BlitPassPayload*>(user_data);
                     if (payload && payload->impl) {
                         payload->impl->executeSwapchainBlitPass(ctx, payload->intermediate, payload->width,
-                                                                  payload->height);
+                                                                payload->height);
                     }
                 },
                 &blit_payload);
@@ -693,14 +1106,6 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
         GpuGraphPass present = gpuGraphAddRenderPass(graph, "Dong.Present");
         gpuGraphPassPresent(present, color_target);
     } else if (offscreen_.active && color_target != GPU_GRAPH_NULL_RESOURCE) {
-        // Offscreen render targets (used by e.g. scene3d's per-screen textures) are sampled
-        // *after* this graph is destroyed by raw, non-GpuGraph code (scene3d_world_gpu_render's
-        // gpuCmdBeginRenderPass + gpuPassBindTexture) with no barrier of its own. Without this
-        // explicit read declaration the texture is left behind in RENDER_TARGET state from the
-        // UI passes above, so sampling it as a shader resource reads an undefined/garbage GPU
-        // layout - this manifests as an all-black quad (the "3d_screens_simple 黑屏" symptom).
-        // Declaring the read here forces the graph's barrier system to transition it to
-        // GPU_RESOURCE_STATE_SHADER_RESOURCE before gpuGraphExecute() returns.
         GpuGraphPass export_pass = gpuGraphAddRenderPass(graph, "Dong.OffscreenExport");
         gpuGraphPassRead(export_pass, color_target);
     }
@@ -714,15 +1119,11 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
                        (int)compile_result, (int)window_mode, (int)color_target, (int)backbuffer_res);
     }
     gpuGraphDestroy(graph);
+    pruneLayerTexturePool();
 
     if (window_mode) {
         uint64_t dump_frame_index = 0;
         if (shouldDumpThisFrame(&dump_frame_index)) {
-            // Order matters: the backbuffer must be read back before gpuSurfacePresent()/
-            // gpuSurfaceTextureRelease() below invalidate it. Dumping both the intermediate
-            // (post-UI-pass) and backbuffer (post-blit, pre-present) textures for the same
-            // frame_index lets us tell apart "UI rendering is wrong" from "blit/present to the
-            // swapchain is wrong" - the two candidate causes of an all-black window.
             maybeDumpWindowFrame(fb_w, fb_h, dump_frame_index);
             maybeDumpBackbuffer(backbuffer, fb_w, fb_h, dump_frame_index);
         }

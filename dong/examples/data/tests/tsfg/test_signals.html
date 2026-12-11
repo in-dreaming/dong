@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>tsfg Test: Signal Reactivity</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { padding: 24px; background: #111827; color: #f3f4f6; font-family: Arial, sans-serif; }
+    h1 { font-size: 22px; color: #34d399; margin-bottom: 16px; }
+    .card { padding: 16px; background: #1f2937; border-radius: 10px; margin-bottom: 12px; }
+    .metric { font-size: 24px; font-weight: bold; color: #60a5fa; margin: 6px 0; }
+    #status { font-size: 15px; color: #fde047; margin-top: 10px; }
+  </style>
+  <script type="application/tsfg" src="test_signals.tbc" data-aot="test_signals.dll"></script>
+</head>
+<body>
+  <h1>tsfg Signal & Computed Reactivity</h1>
+  <div class="card">
+    <div id="sig-base" class="metric">Base: 0</div>
+    <div id="sig-double" class="metric">Double: 0</div>
+    <div id="sig-sum" class="metric">Sum: 0</div>
+    <div id="status">PENDING</div>
+  </div>
+</body>
+</html>

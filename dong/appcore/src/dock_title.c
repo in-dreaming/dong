@@ -205,14 +205,14 @@ static const uint8_t s_font_8x16[95][16] = {
 
 // Render a pane's title to a GPU texture (cached, re-rendered on change)
 void dock_render_title_texture(dong_dock_t* dock, dong_dock_pane_t* pane) {
-    if (!pane->alive || !pane->title[0]) return;
+    if (!dock || !dock->driver || !pane || !pane->alive || !pane->title[0]) return;
 
     // Skip if title hasn't changed
     if (pane->title_tex && strcmp(pane->title, pane->title_rendered) == 0) return;
 
     // Release old texture
     if (pane->title_tex) {
-        SDL_ReleaseGPUTexture(dock->gpu_device, pane->title_tex);
+        dong_gpu_destroy_texture(dock->driver, pane->title_tex);
         pane->title_tex = NULL;
     }
 
@@ -222,19 +222,10 @@ void dock_render_title_texture(dong_dock_t* dock, dong_dock_pane_t* pane) {
     uint32_t th = 16;                     // 1x scale: 16px height
     if (tw == 0) return;
 
-    // Render to RGBA buffer at 1x scale
+    // Render to RGBA buffer at 1x scale (transparent background, alpha-blended on composite)
     uint32_t buf_size = tw * th * 4;
-    uint8_t* buf = (uint8_t*)malloc(buf_size);
+    uint8_t* buf = (uint8_t*)calloc(1, buf_size);
     if (!buf) return;
-
-    // Fill with transparent (will be blitted over already-drawn tab bg)
-    // Use matching background so blit (which has no alpha blend) looks clean
-    for (uint32_t i = 0; i < tw * th; i++) {
-        buf[i * 4 + 0] = 0x3c; // R  (matches tex_tab_active #3c3c3c)
-        buf[i * 4 + 1] = 0x3c; // G
-        buf[i * 4 + 2] = 0x3c; // B
-        buf[i * 4 + 3] = 0xff; // A
-    }
 
     for (size_t ci = 0; ci < len; ci++) {
         unsigned char ch = (unsigned char)pane->title[ci];
@@ -257,61 +248,27 @@ void dock_render_title_texture(dong_dock_t* dock, dong_dock_pane_t* pane) {
         }
     }
 
-    // Create GPU texture
-    SDL_GPUTextureCreateInfo ti = {0};
-    ti.type = SDL_GPU_TEXTURETYPE_2D;
-    ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    ti.width = tw;
-    ti.height = th;
-    ti.layer_count_or_depth = 1;
-    ti.num_levels = 1;
-    ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    DongGPUTextureDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.width = tw;
+    desc.height = th;
+    desc.format = DONG_GPU_TEXTURE_FORMAT_RGBA8_UNORM;
+    desc.usage = DONG_GPU_TEXTURE_USAGE_SAMPLER | DONG_GPU_TEXTURE_USAGE_TRANSFER_DST;
+    desc.mip_levels = 1;
+    desc.debug_name = "dock_title_text";
 
-    SDL_GPUTexture* tex = SDL_CreateGPUTexture(dock->gpu_device, &ti);
-    if (!tex) { free(buf); return; }
-
-    // Upload via transfer buffer
-    SDL_GPUTransferBufferCreateInfo tbi = {0};
-    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tbi.size = buf_size;
-    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(dock->gpu_device, &tbi);
-    if (!tb) {
-        SDL_ReleaseGPUTexture(dock->gpu_device, tex);
+    DongGPUTexture tex = dong_gpu_create_texture(dock->driver, &desc);
+    if (!tex) {
         free(buf);
         return;
     }
 
-    uint8_t* ptr = (uint8_t*)SDL_MapGPUTransferBuffer(dock->gpu_device, tb, 0);
-    if (!ptr) {
-        SDL_ReleaseGPUTransferBuffer(dock->gpu_device, tb);
-        SDL_ReleaseGPUTexture(dock->gpu_device, tex);
+    if (dong_gpu_upload_texture_subrect(dock->driver, tex, buf, 0, 0, tw, th, tw * 4, NULL) != 0) {
+        dong_gpu_destroy_texture(dock->driver, tex);
         free(buf);
         return;
     }
-    memcpy(ptr, buf, buf_size);
-    SDL_UnmapGPUTransferBuffer(dock->gpu_device, tb);
     free(buf);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dock->gpu_device);
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
-
-    SDL_GPUTextureTransferInfo src = {0};
-    src.transfer_buffer = tb;
-    src.offset = 0;
-    src.pixels_per_row = tw;
-    src.rows_per_layer = th;
-
-    SDL_GPUTextureRegion dst = {0};
-    dst.texture = tex;
-    dst.w = tw;
-    dst.h = th;
-    dst.d = 1;
-
-    SDL_UploadToGPUTexture(cp, &src, &dst, 0);
-    SDL_EndGPUCopyPass(cp);
-    SDL_SubmitGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(dock->gpu_device, tb);
 
     pane->title_tex = tex;
     pane->title_tex_w = tw;

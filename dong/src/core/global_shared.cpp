@@ -164,6 +164,7 @@ GlobalShared::GlyphAtlasTier* GlobalShared::getGlyphAtlasTierForFontSize(float f
 GlobalShared::Stats GlobalShared::getStats() const {
     Stats stats;
     stats.view_ref_count = ref_count_.load();
+    stats.glyph_atlas_tier_count = static_cast<int>(glyph_atlas_tiers_.size());
     
     // 计算 GlyphAtlas 内存使用
     for (const auto& tier : glyph_atlas_tiers_) {

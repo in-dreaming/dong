@@ -434,6 +434,15 @@ struct ComputedStyle {
 
     // CSS custom properties (variables)
     std::shared_ptr<CSSVariables> css_variables;
+
+    // Deferred declarations containing var(...) to be resolved during cascade
+    // once custom properties have been inherited and cascaded for the target node.
+    struct VarDeclaration {
+        std::string property;
+        std::string value;
+        bool important = false;
+    };
+    std::vector<VarDeclaration> var_declarations;
     
     // Get or create CSS variables storage
     CSSVariables& getVariables() {

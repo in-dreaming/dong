@@ -9,39 +9,61 @@ namespace dong::render::slug {
 
 namespace {
 
-// Convert a cubic Bezier to two quadratic approximations.
-// This is the standard midpoint-splitting approach.
+// Convert a cubic Bezier to C1-continuous quadratic Bezier segments via
+// standard midpoint subdivision with adaptive de Casteljau splitting.
+// For a cubic (p0, c0, c1, p1):
+//   q1 = (p0 + 3*c0) / 4,  q2 = (p1 + 3*c1) / 4,  m = (q1 + q2) / 2 == C(0.5)
+// The two quadratics (p0, q1, m) and (m, q2, p1) preserve the exact endpoint
+// tangents at p0 and p1 and share the exact tangent (q2 - q1) at midpoint m.
+void cubicToQuadraticsRecursive(Point2D p0, Point2D c0, Point2D c1, Point2D p1,
+                                float scale,
+                                int depth,
+                                std::vector<QuadraticBezier>& out) {
+    // Deviation vector of the cubic from a degree-elevated quadratic, in em space.
+    const float dx = (p1.x - 3.0f * c1.x + 3.0f * c0.x - p0.x) * scale;
+    const float dy = (p1.y - 3.0f * c1.y + 3.0f * c0.y - p0.y) * scale;
+    // Max error of two-segment midpoint quadratic approximation is ||d|| / (36 * sqrt(3)) ~ ||d|| / 62.35.
+    // Subdivide when max error exceeds 0.001 em (i.e. ||d||^2 > (0.06235)^2).
+    constexpr float kSubdivideThresholdSq = 0.06235f * 0.06235f;
+    constexpr int kMaxSubdivDepth = 4;
+
+    if (depth < kMaxSubdivDepth && (dx * dx + dy * dy) > kSubdivideThresholdSq) {
+        auto mid = [](Point2D a, Point2D b) -> Point2D {
+            return {(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+        };
+        const Point2D m01 = mid(p0, c0);
+        const Point2D m12 = mid(c0, c1);
+        const Point2D m23 = mid(c1, p1);
+        const Point2D m012 = mid(m01, m12);
+        const Point2D m123 = mid(m12, m23);
+        const Point2D m0123 = mid(m012, m123);
+
+        cubicToQuadraticsRecursive(p0, m01, m012, m0123, scale, depth + 1, out);
+        cubicToQuadraticsRecursive(m0123, m123, m23, p1, scale, depth + 1, out);
+        return;
+    }
+
+    const Point2D q1_ctrl = {(p0.x + 3.0f * c0.x) * 0.25f, (p0.y + 3.0f * c0.y) * 0.25f};
+    const Point2D q2_ctrl = {(p1.x + 3.0f * c1.x) * 0.25f, (p1.y + 3.0f * c1.y) * 0.25f};
+    const Point2D join_mid = {(q1_ctrl.x + q2_ctrl.x) * 0.5f, (q1_ctrl.y + q2_ctrl.y) * 0.5f};
+
+    QuadraticBezier q1;
+    q1.p0 = {p0.x * scale, p0.y * scale};
+    q1.p1 = {q1_ctrl.x * scale, q1_ctrl.y * scale};
+    q1.p2 = {join_mid.x * scale, join_mid.y * scale};
+    out.push_back(q1);
+
+    QuadraticBezier q2;
+    q2.p0 = {join_mid.x * scale, join_mid.y * scale};
+    q2.p1 = {q2_ctrl.x * scale, q2_ctrl.y * scale};
+    q2.p2 = {p1.x * scale, p1.y * scale};
+    out.push_back(q2);
+}
+
 void cubicToQuadratics(Point2D p0, Point2D c0, Point2D c1, Point2D p1,
                        float scale,
                        std::vector<QuadraticBezier>& out) {
-    // Simple midpoint approximation: split at t=0.5, approximate each half
-    // as a quadratic by computing the midpoint of the cubic control segment.
-    auto mid = [](Point2D a, Point2D b) -> Point2D {
-        return {(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
-    };
-
-    Point2D m01 = mid(p0, c0);
-    Point2D m12 = mid(c0, c1);
-    Point2D m23 = mid(c1, p1);
-    Point2D m012 = mid(m01, m12);
-    Point2D m123 = mid(m12, m23);
-    Point2D m0123 = mid(m012, m123);
-
-    // First half: p0 -> m0123 with control m01
-    // Quadratic control point = 2*midpoint_of_cubic_controls - 0.5*(start+end)
-    // Simplified: use m01 as approx control for first half
-    QuadraticBezier q1;
-    q1.p0 = {p0.x * scale, p0.y * scale};
-    q1.p1 = {m01.x * scale, m01.y * scale};
-    q1.p2 = {m0123.x * scale, m0123.y * scale};
-    out.push_back(q1);
-
-    // Second half: m0123 -> p1 with control m23
-    QuadraticBezier q2;
-    q2.p0 = {m0123.x * scale, m0123.y * scale};
-    q2.p1 = {m23.x * scale, m23.y * scale};
-    q2.p2 = {p1.x * scale, p1.y * scale};
-    out.push_back(q2);
+    cubicToQuadraticsRecursive(p0, c0, c1, p1, scale, 0, out);
 }
 
 // Process a single contour from the outline.

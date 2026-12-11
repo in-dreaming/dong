@@ -46,3 +46,15 @@ tmp/
 tmp_check/
 dump_2d/
 dong/third_party/harfbuzz/build-zig/
+dong/third_party/tsfg_sdk/
+dong/third_party/tsfg_sdk.tmp.*/
+dong/third_party/tsfg_sdk.old.*/
+.tsfg-cache/
+packages/dong-ui/.tsfg-cache/
+.codebuddy/chats/
+*.backup
+*.backup.*
+*.working
+*.fixed
+*.pyc
+

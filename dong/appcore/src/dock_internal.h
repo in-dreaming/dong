@@ -3,9 +3,12 @@
 
 #include "dong_dock.h"
 #include "dong_gpu_driver.h"
+#include "dong_gpu_backend_driver.h"
+#include "dong_gpu_app_platform.h"
 
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_gpu.h>
+#include "gpu/gpu.h"
+#include "gpu/platform/gpu_platform.h"
+#include "gpu/platform/gpu_surface.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,7 +41,7 @@ extern "C" {
 #define DOCK_WIN_EDGE_BAND     40
 
 // Divider hit-test constants
-#define DOCK_DIVIDER_HALF_W    4   // 卤4px hit zone from divider center
+#define DOCK_DIVIDER_HALF_W    4   // +/-4px hit zone from divider center
 #define DOCK_DIVIDER_THICKNESS 4   // Visual divider line thickness
 #define DOCK_MIN_PANE_SIZE     120 // Minimum pane dimension in pixels
 
@@ -54,9 +57,9 @@ typedef enum {
 
 typedef struct {
     dock_divider_state_t state;
-    struct dock_node_t* node;         // The split node whose divider is being dragged
-    int window_index;          // Which window the divider belongs to
-    uint64_t last_click_time;  // For double-click detection (ms)
+    struct dock_node_t* node;            // Split node whose divider is being dragged
+    int window_index;                    // Which window the divider belongs to
+    uint64_t last_click_time;            // For double-click detection (ms)
     struct dock_node_t* last_click_node; // Node clicked last time (for double-click)
 } dock_divider_drag_t;
 
@@ -109,8 +112,7 @@ typedef struct {
     int source_pane_index;      // Pane being dragged
     int source_window_index;    // Window it came from
     int source_tab_index;       // Tab index within its leaf at drag start
-    int32_t start_x, start_y;  // Mouse position at drag start (window-local)
-    int32_t start_global_x, start_global_y; // Global mouse at drag start
+    int32_t start_x, start_y;   // Mouse position at drag start (window-local)
     int32_t current_x, current_y; // Current mouse position (window-local)
     int hover_window_index;     // Window mouse is over (-1 = none)
     dock_drop_zone_t drop_zone;
@@ -161,7 +163,7 @@ struct dong_dock_pane_t {
     int alive;
     int index;
     dong_engine_t* engine;
-    SDL_GPUTexture* offscreen_tex;
+    DongGPUTexture offscreen_tex;
     uint32_t tex_w, tex_h;
     char title[DOCK_MAX_TITLE];
     char resource_root[1024];
@@ -169,7 +171,7 @@ struct dong_dock_pane_t {
     int window_index;               // Which window this pane belongs to
 
     // Cached title texture (bitmap font rendered)
-    SDL_GPUTexture* title_tex;
+    DongGPUTexture title_tex;
     uint32_t title_tex_w, title_tex_h;
     char title_rendered[DOCK_MAX_TITLE]; // Last rendered title (dirty check)
 };
@@ -181,7 +183,8 @@ struct dong_dock_pane_t {
 struct dong_dock_window_t {
     int alive;
     int index;
-    SDL_Window* sdl_window;
+    void* window;                   // GpuWindow handle
+    void* surface;                  // GpuSurface handle
     dock_node_t* root;
     uint32_t width, height;
     int is_primary;
@@ -192,11 +195,11 @@ struct dong_dock_window_t {
 // =============================================================================
 
 struct dong_dock_t {
-    SDL_GPUDevice* gpu_device;
+    DongGpuAppPlatform platform;
     DongGPUDriver* driver;
     int running;
     float delta_time;
-    uint64_t last_frame_time;
+    double last_frame_sec;
 
     dong_dock_window_t* windows;
     int window_count, window_cap;
@@ -211,21 +214,18 @@ struct dong_dock_t {
     dong_dock_window_close_fn window_close_cb;
     void* window_close_ud;
 
-    // Primary window reference (always windows[0])
-    SDL_Window* primary_window;
-
     // Chrome textures (1x1 solid colors, stretched via blit)
-    SDL_GPUTexture* tex_tab_bg;         // #2b2b2b
-    SDL_GPUTexture* tex_tab_active;     // #3c3c3c
-    SDL_GPUTexture* tex_drop_indicator; // #224488
-    SDL_GPUTexture* tex_focus_border;   // #0078d4
-    SDL_GPUTexture* tex_btn_close;      // #c42b1c (red)
-    SDL_GPUTexture* tex_btn_maximize;   // #555555
-    SDL_GPUTexture* tex_btn_minimize;   // #555555
-    SDL_GPUTexture* tex_btn_hover;      // #444444 (hover highlight)
-    SDL_GPUTexture* tex_divider;        // #555555 (divider default)
-    SDL_GPUTexture* tex_divider_hover;  // #0078d4 (divider hover/drag)
-    SDL_GPUTexture* tex_close_hover_bg; // #c42b1c80 (tab close hover bg)
+    DongGPUTexture tex_tab_bg;         // #2b2b2b
+    DongGPUTexture tex_tab_active;     // #3c3c3c
+    DongGPUTexture tex_drop_indicator; // #224488
+    DongGPUTexture tex_focus_border;   // #0078d4
+    DongGPUTexture tex_btn_close;      // #c42b1c (red)
+    DongGPUTexture tex_btn_maximize;   // #555555
+    DongGPUTexture tex_btn_minimize;   // #555555
+    DongGPUTexture tex_btn_hover;      // #444444 (hover highlight)
+    DongGPUTexture tex_divider;        // #555555 (divider default)
+    DongGPUTexture tex_divider_hover;  // #0078d4 (divider hover/drag)
+    DongGPUTexture tex_close_hover_bg; // #c42b1c (tab close hover bg)
 
     // Drag state
     dock_drag_t drag;
@@ -236,10 +236,8 @@ struct dong_dock_t {
     // Divider drag state
     dock_divider_drag_t divider;
 
-    // Cursors for divider resize
-    SDL_Cursor* cursor_default;
-    SDL_Cursor* cursor_ew_resize;  // For SPLIT_H dividers (vertical line)
-    SDL_Cursor* cursor_ns_resize;  // For SPLIT_V dividers (horizontal line)
+    // Last CSS cursor set on the platform window (avoid redundant calls)
+    const char* current_cursor;
 };
 
 // =============================================================================
@@ -257,24 +255,23 @@ static inline void dock_leaf_content_rect(const dock_node_t* leaf,
 }
 
 // =============================================================================
-// =============================================================================
 // Dock drag helpers (dock_drag.c)
 // =============================================================================
 
 uint32_t dock_tab_width(const dock_node_t* node);
-void dock_update_drag(dong_dock_t* dock);
+void dock_update_drag(dong_dock_t* dock, int window_index, int32_t mx, int32_t my);
 void dock_finish_drag(dong_dock_t* dock);
 
+// =============================================================================
 // Dock window helpers (dock_window.c)
 // =============================================================================
 
 int dock_alloc_pane_slot(dong_dock_t* dock);
 int dock_alloc_window_slot(dong_dock_t* dock);
-dong_dock_window_t* dock_find_window_by_sdl_id(dong_dock_t* dock, SDL_WindowID wid);
+void dock_destroy_secondary_window(dong_dock_t* dock, dong_dock_window_t* win);
 void dock_window_remove_pane_index(dong_dock_t* dock, dong_dock_window_t* win, int pane_index);
-SDL_HitTestResult SDLCALL dock_hit_test_callback(
-    SDL_Window* win, const SDL_Point* area, void* data);
 
+// =============================================================================
 // Dock pane orchestration helpers (dock_pane.c)
 // =============================================================================
 
@@ -285,14 +282,16 @@ dong_dock_pane_t* dock_split_impl(
     dong_dock_edge_t edge, float ratio,
     const dong_dock_pane_config_t* config);
 
+// =============================================================================
 // Dock lifecycle helpers (dock_lifecycle.c)
 // =============================================================================
 
 dong_engine_t* dock_create_engine(dong_dock_t* dock,
                                   uint32_t w, uint32_t h,
-                                  dong_engine_t* shared_js,
+                                  dong_engine_t* shared_script,
                                   const char* view_name);
 
+// =============================================================================
 // Dock title rendering (dock_title.c)
 // =============================================================================
 

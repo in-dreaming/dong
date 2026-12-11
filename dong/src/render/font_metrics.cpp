@@ -59,11 +59,18 @@ bool ensureLibraryInitialized() {
 
 } // namespace
 
+std::mutex& getSharedFreeTypeMutex() {
+    static std::mutex s_ft_mutex;
+    return s_ft_mutex;
+}
+
 bool initializeFontLibrary() {
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
     return ensureLibraryInitialized();
 }
 
 FT_Library getSharedFreeTypeLibrary() {
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
     if (!ensureLibraryInitialized()) {
         return nullptr;
     }
@@ -74,6 +81,7 @@ FT_Face getOrCreateDesignUnitsFace(const std::string& font_path) {
     if (font_path.empty()) {
         return nullptr;
     }
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
     if (!ensureLibraryInitialized()) {
         return nullptr;
     }
@@ -193,6 +201,10 @@ FT_Face getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size) {
     if (font_path.empty()) {
         return nullptr;
     }
+    if (pixel_size == 0) {
+        pixel_size = 64;
+    }
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
     if (!ensureLibraryInitialized()) {
         return nullptr;
     }
@@ -207,12 +219,23 @@ FT_Face getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size) {
     }
 
     FT_Face face = nullptr;
-    if (FT_New_Face(g_ft_library, font_path.c_str(), 0, &face) != 0) {
+    if (FT_New_Face(g_ft_library, font_path.c_str(), 0, &face) != 0 || !face) {
         DONG_LOG_INFO("FontMetrics: failed to load font face '%s'", font_path.c_str());
         return nullptr;
     }
 
-    FT_Set_Pixel_Sizes(face, 0, pixel_size);
+    if (FT_Set_Pixel_Sizes(face, 0, pixel_size) != 0 && face->num_fixed_sizes > 0) {
+        int best_idx = 0;
+        int best_diff = std::abs(static_cast<int>(face->available_sizes[0].height) - static_cast<int>(pixel_size));
+        for (int i = 1; i < face->num_fixed_sizes; ++i) {
+            int diff = std::abs(static_cast<int>(face->available_sizes[i].height) - static_cast<int>(pixel_size));
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_idx = i;
+            }
+        }
+        (void)FT_Select_Size(face, best_idx);
+    }
 
     g_pixel_face_cache.emplace(key, face);
     g_pixel_face_last_used[key] = g_face_usage_counter;

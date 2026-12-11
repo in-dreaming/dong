@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dong + tsfg Counter</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      width: 100%;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background-color: #ecf0f1;
+      font-family: 'Segoe UI', Arial, sans-serif;
+    }
+    .card {
+      background-color: #ffffff;
+      border-radius: 16px;
+      padding: 32px 44px;
+      box-shadow: 0 12px 36px rgba(44, 62, 80, 0.14);
+      width: 400px;
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: bold;
+      letter-spacing: 1px;
+      color: #2980b9;
+      background-color: #eaf4fb;
+      padding: 5px 14px;
+      border-radius: 12px;
+      margin-bottom: 14px;
+    }
+    h1 {
+      color: #2c3e50;
+      font-size: 24px;
+      margin-bottom: 16px;
+    }
+    #count-label {
+      font-size: 64px;
+      font-weight: bold;
+      color: #27ae60;
+      margin-bottom: 8px;
+    }
+    #count-status {
+      font-size: 14px;
+      color: #7f8c8d;
+      margin-bottom: 24px;
+    }
+    .btn-row {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+    }
+    button {
+      padding: 12px 24px;
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      font-size: 16px;
+      font-weight: bold;
+      cursor: pointer;
+      min-width: 72px;
+    }
+    #btn-dec { background-color: #e74c3c; }
+    #btn-reset { background-color: #7f8c8d; }
+    #btn-inc { background-color: #27ae60; }
+  </style>
+  <script type="application/tsfg" src="counter.tbc" data-aot="counter.dll"></script>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">TSFG + @DONG/UI</div>
+    <h1>tsfg Reactive Counter</h1>
+    <div id="count-label">0</div>
+    <div id="count-status">State: Neutral</div>
+    <div class="btn-row">
+      <button id="btn-dec">-</button>
+      <button id="btn-reset">Reset</button>
+      <button id="btn-inc">+</button>
+    </div>
+  </div>
+</body>
+</html>

@@ -6,15 +6,13 @@
 #include <string.h>
 
 int dock_alloc_pane_slot(dong_dock_t* dock) {
-    // Try to find a dead slot
     for (int i = 0; i < dock->pane_count; i++) {
         if (!dock->panes[i].alive) return i;
     }
-    // Grow array
     if (dock->pane_count >= dock->pane_cap) {
         int new_cap = dock->pane_cap ? dock->pane_cap * 2 : 4;
         dong_dock_pane_t* arr = (dong_dock_pane_t*)realloc(
-            dock->panes, sizeof(dong_dock_pane_t) * new_cap);
+            dock->panes, sizeof(dong_dock_pane_t) * (size_t)new_cap);
         if (!arr) return -1;
         dock->panes = arr;
         dock->pane_cap = new_cap;
@@ -31,19 +29,19 @@ DONG_APPCORE_API void dong_dock_remove_pane(dong_dock_t* dock, dong_dock_pane_t*
     // Callback veto
     if (dock->pane_close_cb) {
         if (!dock->pane_close_cb(pane, dock->pane_close_ud))
-            return; // vetoed
+            return;
     }
 
     // Remove from split tree
     dong_dock_window_t* wn = &dock->windows[pane->window_index];
     dock_window_remove_pane_index(dock, wn, pi);
 
-    // Destroy engine and texture
+    // Destroy engine and textures
     if (pane->engine) dong_engine_destroy(pane->engine);
-    if (pane->offscreen_tex)
-        SDL_ReleaseGPUTexture(dock->gpu_device, pane->offscreen_tex);
-    if (pane->title_tex)
-        SDL_ReleaseGPUTexture(dock->gpu_device, pane->title_tex);
+    if (pane->offscreen_tex && dock->driver)
+        dong_gpu_destroy_texture(dock->driver, pane->offscreen_tex);
+    if (pane->title_tex && dock->driver)
+        dong_gpu_destroy_texture(dock->driver, pane->title_tex);
 
     pane->alive = 0;
     pane->engine = NULL;

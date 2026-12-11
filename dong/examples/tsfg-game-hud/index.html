@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dong + tsfg Game HUD</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+    }
+    body {
+      background-color: #0a1628;
+      font-family: 'Segoe UI', Arial, sans-serif;
+      color: #ecf0f1;
+      position: relative;
+      overflow: hidden;
+    }
+    .top-left {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      width: 236px;
+      background-color: rgba(15, 29, 52, 0.90);
+      border: 1px solid #244068;
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .bar-block { margin-bottom: 8px; }
+    .bar-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #a9c2de;
+      margin-bottom: 4px;
+    }
+    .bar-track {
+      width: 204px;
+      height: 10px;
+      background-color: #1c2f4a;
+      border-radius: 5px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 5px;
+    }
+    #hp-fill { width: 85%; background-color: #27ae60; }
+    #mp-fill { width: 60%; background-color: #3498db; }
+    .hud-actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+      width: 204px;
+    }
+    .hud-btn {
+      flex: 1;
+      padding: 6px 4px;
+      font-size: 11px;
+      font-weight: bold;
+      color: #ffffff;
+      border: none;
+      border-radius: 5px;
+      cursor: pointer;
+      text-align: center;
+    }
+    #btn-damage { background-color: #e74c3c; }
+    #btn-heal { background-color: #27ae60; }
+    #btn-cast { background-color: #2980b9; }
+    .center-banner {
+      position: absolute;
+      top: 14px;
+      left: 266px;
+      width: 268px;
+      text-align: center;
+      padding: 8px 12px;
+      background-color: rgba(15, 29, 52, 0.86);
+      border: 1px solid #244068;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: bold;
+      color: #7cd4fd;
+    }
+    .top-right {
+      position: absolute;
+      top: 14px;
+      right: 14px;
+      width: 210px;
+      text-align: right;
+      background-color: rgba(15, 29, 52, 0.90);
+      border: 1px solid #244068;
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    .score-title { font-size: 11px; color: #7f9bb8; letter-spacing: 1px; }
+    #score-value { font-size: 26px; font-weight: bold; color: #f8fafc; }
+    #hud-telemetry { font-size: 11px; color: #56c2ff; margin-top: 2px; }
+    .bottom-center {
+      position: absolute;
+      bottom: 14px;
+      left: 118px;
+      width: 404px;
+      display: flex;
+      gap: 6px;
+      background-color: rgba(15, 29, 52, 0.90);
+      border: 1px solid #244068;
+      border-radius: 10px;
+      padding: 8px;
+    }
+    .slot {
+      width: 43px;
+      height: 44px;
+      background-color: #162844;
+      border: 1px solid #2c4a75;
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      padding: 2px;
+    }
+    .slot.active {
+      border-color: #f1c40f;
+      background-color: #213a61;
+    }
+    .slot-key {
+      font-size: 9px;
+      line-height: 11px;
+      color: #7f9bb8;
+      text-align: center;
+    }
+    .slot-label {
+      font-size: 11px;
+      line-height: 14px;
+      font-weight: bold;
+      color: #e2e8f0;
+      text-align: center;
+    }
+    .minimap-box {
+      position: absolute;
+      bottom: 14px;
+      right: 14px;
+      width: 136px;
+      height: 136px;
+      background-color: rgba(12, 24, 42, 0.92);
+      border: 2px solid #2e4f7c;
+      border-radius: 8px;
+    }
+    .minimap-label {
+      position: absolute;
+      bottom: 6px;
+      left: 8px;
+      width: 116px;
+      text-align: right;
+      font-size: 10px;
+      font-weight: bold;
+      color: #7f9bb8;
+      letter-spacing: 1px;
+    }
+  </style>
+  <script type="application/tsfg" src="game_hud.tbc" data-aot="game_hud.dll"></script>
+</head>
+<body>
+  <div class="top-left">
+    <div class="bar-block">
+      <div class="bar-header"><span>HP</span><span id="hp-text">85/100</span></div>
+      <div class="bar-track"><div id="hp-fill" class="bar-fill"></div></div>
+    </div>
+    <div class="bar-block">
+      <div class="bar-header"><span>MP</span><span id="mp-text">60/100</span></div>
+      <div class="bar-track"><div id="mp-fill" class="bar-fill"></div></div>
+    </div>
+    <div class="hud-actions">
+      <button id="btn-damage" class="hud-btn">Damage</button>
+      <button id="btn-heal" class="hud-btn">Heal</button>
+      <button id="btn-cast" class="hud-btn">Cast</button>
+    </div>
+  </div>
+
+  <div class="center-banner">TSFG Zero-GC Direct Draw HUD</div>
+
+  <div class="top-right">
+    <div class="score-title">SCORE</div>
+    <div id="score-value">12750</div>
+    <div id="hud-telemetry">DirectDraw: 0 frames</div>
+  </div>
+
+  <div class="bottom-center">
+    <div class="slot active"><div class="slot-key">1</div><div class="slot-label">SWD</div></div>
+    <div class="slot"><div class="slot-key">2</div><div class="slot-label">SHD</div></div>
+    <div class="slot"><div class="slot-key">3</div><div class="slot-label">POT</div></div>
+    <div class="slot"><div class="slot-key">4</div><div class="slot-label">ORB</div></div>
+    <div class="slot"><div class="slot-key">5</div><div class="slot-label">BOW</div></div>
+    <div class="slot"><div class="slot-key">6</div><div class="slot-label">FLK</div></div>
+    <div class="slot"><div class="slot-key">7</div><div class="slot-label">MAP</div></div>
+    <div class="slot"><div class="slot-key">8</div><div class="slot-label">KEY</div></div>
+  </div>
+
+  <div class="minimap-box">
+    <div class="minimap-label">RADAR</div>
+  </div>
+</body>
+</html>

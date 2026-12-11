@@ -10,7 +10,6 @@
 
 // DOM components
 #include "dom/dom_node.hpp"
-#include "dom/observer.hpp"
 
 // HTML components
 #include "html/html_parser.hpp"

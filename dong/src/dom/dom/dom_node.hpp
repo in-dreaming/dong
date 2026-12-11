@@ -11,8 +11,44 @@ namespace dong::dom {
 
 // Forward declarations
 class DOMNode;
+class FocusManager;
+class EventDispatcher;
+class InputElementState;
+class SelectElementState;
+class DetailsElementState;
+class DialogElementState;
 using DOMNodePtr = std::shared_ptr<DOMNode>;
 using DOMNodeWeakPtr = std::weak_ptr<DOMNode>;
+
+// Per-document / per-view runtime context shared across all DOMNodes in a document.
+// Replaces the legacy process-wide static globals on DOMNode for multi-view isolation.
+struct DocumentContext {
+    std::string current_fragment;
+    DOMNodeWeakPtr pointer_capture;
+    DOMNodeWeakPtr modal_dialog_root;
+
+    void setFocusManager(FocusManager* fm);
+    FocusManager* getFocusManager() const;
+
+    void setEventDispatcher(EventDispatcher* ed);
+    EventDispatcher* getEventDispatcher() const;
+
+    void setCurrentFragment(const std::string& fragment) { current_fragment = fragment; }
+    const std::string& getCurrentFragment() const { return current_fragment; }
+
+    void setPointerCapture(const DOMNodePtr& element);
+    void releasePointerCapture(const DOMNodePtr& element);
+    DOMNodePtr getPointerCapture() const { return pointer_capture.lock(); }
+
+    void setModalDialogRoot(const DOMNodePtr& root) { modal_dialog_root = root; }
+    DOMNodePtr getModalDialogRoot() const { return modal_dialog_root.lock(); }
+
+private:
+    FocusManager* focus_manager_ = nullptr;
+    std::weak_ptr<int> focus_manager_alive_;
+    EventDispatcher* event_dispatcher_ = nullptr;
+    std::weak_ptr<int> event_dispatcher_alive_;
+};
 
 // ClassList helper class for classList API
 class ClassList {
@@ -52,7 +88,7 @@ public:
     };
 
     DOMNode(NodeType type, const std::string& name = "");
-    virtual ~DOMNode() = default;
+    virtual ~DOMNode();
 
     // Node interface
     NodeType getNodeType() const { return type_; }
@@ -151,6 +187,25 @@ public:
     void setInlineStyleAttrString(const std::string& s) { inline_style_attr_ = s; }
     ComputedStyle& getComputedStyle() { return computed_style_; }
     const ComputedStyle& getComputedStyle() const { return computed_style_; }
+    bool hasComputedStyle() const { return has_computed_style_; }
+    void setHasComputedStyle(bool v) { has_computed_style_ = v; }
+
+    // Non-destructive animated style overrides (applied after cascade; never clobbers inline styles)
+    bool hasAnimatedStyleOverrides() const;
+    const std::unordered_map<std::string, std::string>& getAnimatedStyleOverrides() const;
+    void setAnimatedStyleOverride(const std::string& property, const std::string& value);
+    void removeAnimatedStyleOverride(const std::string& property);
+    void clearAnimatedStyleOverrides();
+
+    // Per-node form element rare data (auto-freed in ~DOMNode())
+    InputElementState* getInputStatePtr() const;
+    void setInputStatePtr(std::unique_ptr<InputElementState> state);
+    SelectElementState* getSelectStatePtr() const;
+    void setSelectStatePtr(std::unique_ptr<SelectElementState> state);
+    DetailsElementState* getDetailsStatePtr() const;
+    void setDetailsStatePtr(std::unique_ptr<DetailsElementState> state);
+    DialogElementState* getDialogStatePtr() const;
+    void setDialogStatePtr(std::unique_ptr<DialogElementState> state);
     
     // Pseudo-elements (::before/::after/::marker/::placeholder/::selection/::backdrop)
     DOMNodePtr getPseudoBefore() const { return pseudo_before_; }
@@ -269,24 +324,16 @@ public:
     // ContentEditable: returns true if this element or any ancestor has contenteditable="true"
     bool isContentEditable() const;
 
-    // Modal dialog root tracking (set by EngineView when modal dialog is active)
-    static void setModalDialogRoot(DOMNodePtr root) { s_modal_dialog_root_ = root; }
-    static DOMNodePtr getModalDialogRoot() { return s_modal_dialog_root_; }
-    
-    // Static accessors for focus manager and event dispatcher (set by View)
-    static void setFocusManager(class FocusManager* fm) { s_focus_manager_ = fm; }
-    static void setEventDispatcher(class EventDispatcher* ed) { s_event_dispatcher_ = ed; }
+    // Per-view DocumentContext (replaces process-wide DOMNode statics)
+    std::shared_ptr<DocumentContext> getDocumentContext() const;
+    void setDocumentContext(const std::shared_ptr<DocumentContext>& ctx) { doc_ctx_ = ctx; }
+    void setDocumentContextRecursive(const std::shared_ptr<DocumentContext>& ctx);
 
-    // Set current URL fragment for :target pseudo-class matching
-    static void setCurrentFragment(const std::string& fragment) { s_current_fragment_ = fragment; }
-
-    // Get current URL fragment for :target pseudo-class matching
-    static const std::string& getCurrentFragment() { return s_current_fragment_; }
-
-    // Pointer capture (minimal, mouse-only for now)
-    static void setPointerCapture(const DOMNodePtr& element);
-    static void releasePointerCapture(const DOMNodePtr& element);
-    static DOMNodePtr getPointerCapture();
+    const std::string& getCurrentFragment() const;
+    DOMNodePtr getModalDialogRoot() const;
+    void setPointerCapture();
+    void releasePointerCapture();
+    DOMNodePtr getPointerCapture() const;
 
 
     // Runtime interaction states for pseudo-classes (:hover/:active/:focus/:focus-visible)
@@ -333,6 +380,7 @@ protected:
     bool style_dirty_ = true;
     bool style_subtree_dirty_ = false;
     bool paint_dirty_ = false;  // P0-6 S4: paint-only dirty (cleared after display list gen)
+    bool has_computed_style_ = false;
 
 
     // Interaction states (used by selector matcher for :hover/:active/:focus/:focus-visible)
@@ -385,19 +433,14 @@ protected:
     DOMNodePtr pseudo_backdrop_;
 
     std::unique_ptr<ClassList> class_list_;
-    
-    // Static pointers to FocusManager and EventDispatcher (set by View)
-    static class FocusManager* s_focus_manager_;
-    static class EventDispatcher* s_event_dispatcher_;
 
-    // Current URL fragment for :target pseudo-class matching
-    static std::string s_current_fragment_;
+    // Per-view document context (weak to avoid cycles and survive manager destruction safely)
+    std::weak_ptr<DocumentContext> doc_ctx_;
 
-    // Pointer capture (mouse-only)
-    static DOMNodeWeakPtr s_pointer_capture_;
-
-    // Modal dialog root (for implicit inert)
-    static DOMNodePtr s_modal_dialog_root_;
+    // Rare data: form element states and active animated style overrides (allocated on demand)
+    struct RareData;
+    std::unique_ptr<RareData> rare_data_;
+    RareData& ensureRareData();
 };
 
 } // namespace dong::dom

@@ -1,12 +1,9 @@
 // Dialog element state implementation
 
 #include "dialog_element.hpp"
-#include <unordered_map>
+#include <memory>
 
 namespace dong::dom {
-
-// Global state storage (same pattern as SelectElementState)
-static std::unordered_map<void*, DialogElementState> g_dialog_states;
 
 DialogElementState::DialogElementState() = default;
 
@@ -31,22 +28,22 @@ void DialogElementState::close(const std::string& return_value) {
 
 DialogElementState* getDialogState(DOMNodePtr node) {
     if (!node) return nullptr;
-    void* key = node.get();
-    auto it = g_dialog_states.find(key);
-    if (it != g_dialog_states.end()) {
-        return &it->second;
+    if (auto* existing = node->getDialogStatePtr()) {
+        return existing;
     }
-    auto [inserted, _] = g_dialog_states.emplace(key, DialogElementState{});
-    return &inserted->second;
+    auto state = std::make_unique<DialogElementState>();
+    auto* ptr = state.get();
+    node->setDialogStatePtr(std::move(state));
+    return ptr;
 }
 
 void removeDialogState(DOMNodePtr node) {
     if (!node) return;
-    g_dialog_states.erase(node.get());
+    node->setDialogStatePtr(nullptr);
 }
 
 void clearAllDialogStates() {
-    g_dialog_states.clear();
+    // No-op: DialogElementState is owned per-DOMNode and freed automatically in ~DOMNode().
 }
 
 } // namespace dong::dom

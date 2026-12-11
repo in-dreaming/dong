@@ -44,6 +44,20 @@ DONG_GPU_BACKEND_API int dong_gpu_backend_readback_texture_rgba(DongGPUDriver* d
                                                                 uint8_t* out_rgba,
                                                                 size_t out_rgba_bytes);
 
+DONG_GPU_BACKEND_API int dong_gpu_backend_blit_texture_rect(DongGPUDriver* driver,
+                                                            void* pass_encoder,
+                                                            DongGPUTexture texture,
+                                                            float dst_x, float dst_y,
+                                                            float dst_w, float dst_h,
+                                                            float viewport_w, float viewport_h,
+                                                            float opacity,
+                                                            int use_present_pipeline);
+
+DONG_GPU_BACKEND_API void* dong_gpu_backend_create_overlay_quad_pipeline(void* device,
+                                                                         void* shader_program,
+                                                                         uint32_t color_format,
+                                                                         int premultiplied_alpha);
+
 #ifdef __cplusplus
 }
 #endif

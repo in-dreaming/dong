@@ -1,140 +1,87 @@
-// dock_lifecycle.c - Dock plugin/bootstrap/create/destroy
+// dock_lifecycle.c - Dock bootstrap, creation, and teardown (in-dreaming/gpu native)
 
 #include "dock_internal.h"
+#include "appcore_time.h"
 #include "dong.h"
-#include "dong_plugin_api.h"
-#include "dong_sdl_platform.h"
-#include "dong_sdl_gpu_formats.h"
 #include "dong_platform.h"
 
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_gpu.h>
-
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-
-// =============================================================================
-// Plugin loading (shared with app.c pattern)
-// =============================================================================
-
-static const dong_plugin_vtable_t* s_dock_plugin_vtable = NULL;
-static void* s_dock_plugin_module = NULL;
-
-static const dong_plugin_vtable_t* dock_try_load_plugin(void) {
-    if (s_dock_plugin_vtable) return s_dock_plugin_vtable;
-    if (s_dock_plugin_module) return NULL;
-
-    const char* filename =
-#if defined(_WIN32)
-        "dong_plugin_sdl.dll";
-#elif defined(__APPLE__)
-        "libdong_plugin_sdl.dylib";
-#else
-        "libdong_plugin_sdl.so";
-#endif
-
-    const char* base_path = SDL_GetBasePath();
-    if (!base_path) return NULL;
-
-    char path[1024];
-    SDL_snprintf(path, sizeof(path), "%s%s", base_path, filename);
-
-    s_dock_plugin_module = SDL_LoadObject(path);
-    if (!s_dock_plugin_module) {
-        s_dock_plugin_module = (void*)1;
-        return NULL;
-    }
-
-    typedef const dong_plugin_vtable_t* (*get_api_fn)(void);
-    get_api_fn fn = (get_api_fn)SDL_LoadFunction(
-        (SDL_SharedObject*)s_dock_plugin_module, "dong_plugin_get_api");
-    if (!fn) {
-        SDL_UnloadObject((SDL_SharedObject*)s_dock_plugin_module);
-        s_dock_plugin_module = (void*)1;
-        return NULL;
-    }
-
-    s_dock_plugin_vtable = fn();
-    return s_dock_plugin_vtable;
-}
 
 // =============================================================================
 // Helpers
 // =============================================================================
 
-static SDL_GPUTexture* dock_create_solid_texture(
-    SDL_GPUDevice* device, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+static DongGPUTexture dock_create_solid_texture(
+    DongGPUDriver* driver, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
-    SDL_GPUTextureCreateInfo ti = {0};
-    ti.type = SDL_GPU_TEXTURETYPE_2D;
-    ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    ti.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    ti.width = 1;
-    ti.height = 1;
-    ti.layer_count_or_depth = 1;
-    ti.num_levels = 1;
-    ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    if (!driver) return NULL;
 
-    SDL_GPUTexture* tex = SDL_CreateGPUTexture(device, &ti);
+    DongGPUTextureDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.width = 1;
+    desc.height = 1;
+    desc.format = DONG_GPU_TEXTURE_FORMAT_RGBA8_UNORM;
+    desc.usage = DONG_GPU_TEXTURE_USAGE_SAMPLER | DONG_GPU_TEXTURE_USAGE_TRANSFER_DST;
+    desc.mip_levels = 1;
+    desc.debug_name = "dock_chrome_1x1";
+
+    DongGPUTexture tex = dong_gpu_create_texture(driver, &desc);
     if (!tex) return NULL;
 
-    // Upload the single pixel via transfer buffer
-    SDL_GPUTransferBufferCreateInfo tbi = {0};
-    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tbi.size = 4;
-    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device, &tbi);
-    if (!tb) { SDL_ReleaseGPUTexture(device, tex); return NULL; }
-
-    uint8_t* ptr = (uint8_t*)SDL_MapGPUTransferBuffer(device, tb, 0);
-    if (!ptr) {
-        SDL_ReleaseGPUTransferBuffer(device, tb);
-        SDL_ReleaseGPUTexture(device, tex);
+    uint8_t pixel[4] = {r, g, b, a};
+    if (dong_gpu_upload_texture_subrect(driver, tex, pixel, 0, 0, 1, 1, 4, NULL) != 0) {
+        dong_gpu_destroy_texture(driver, tex);
         return NULL;
     }
-    ptr[0] = r; ptr[1] = g; ptr[2] = b; ptr[3] = a;
-    SDL_UnmapGPUTransferBuffer(device, tb);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
-
-    SDL_GPUTextureTransferInfo src = {0};
-    src.transfer_buffer = tb;
-    src.offset = 0;
-    src.pixels_per_row = 1;
-    src.rows_per_layer = 1;
-
-    SDL_GPUTextureRegion dst = {0};
-    dst.texture = tex;
-    dst.w = 1;
-    dst.h = 1;
-    dst.d = 1;
-
-    SDL_UploadToGPUTexture(cp, &src, &dst, 0);
-    SDL_EndGPUCopyPass(cp);
-    SDL_SubmitGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(device, tb);
 
     return tex;
 }
 
+static void dock_destroy_chrome_textures(dong_dock_t* dock) {
+    if (!dock || !dock->driver) return;
+
+    DongGPUTexture* textures[] = {
+        &dock->tex_tab_bg,
+        &dock->tex_tab_active,
+        &dock->tex_drop_indicator,
+        &dock->tex_focus_border,
+        &dock->tex_btn_close,
+        &dock->tex_btn_maximize,
+        &dock->tex_btn_minimize,
+        &dock->tex_btn_hover,
+        &dock->tex_divider,
+        &dock->tex_divider_hover,
+        &dock->tex_close_hover_bg,
+    };
+
+    for (size_t i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {
+        if (*textures[i]) {
+            dong_gpu_destroy_texture(dock->driver, *textures[i]);
+            *textures[i] = NULL;
+        }
+    }
+}
+
 dong_engine_t* dock_create_engine(dong_dock_t* dock,
                                   uint32_t w, uint32_t h,
-                                  dong_engine_t* shared_js,
+                                  dong_engine_t* shared_script,
                                   const char* view_name) {
+    if (!dock) return NULL;
+
     dong_engine_desc_t desc;
     memset(&desc, 0, sizeof(desc));
     desc.api_version = DONG_API_VERSION;
     desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
-    desc.plugin = dock_try_load_plugin();
-    desc.width = w;
-    desc.height = h;
+    desc.width = w > 0 ? w : 1;
+    desc.height = h > 0 ? h : 1;
 
     dong_engine_t* engine = NULL;
     dong_result_t rc;
 
-    if (shared_js) {
-        rc = dong_engine_create_shared_js(&desc, shared_js, view_name, &engine);
+    if (shared_script) {
+        rc = dong_engine_create_shared_script(&desc, shared_script, view_name, &engine);
     } else {
         rc = dong_engine_create(&desc, &engine);
     }
@@ -144,7 +91,7 @@ dong_engine_t* dock_create_engine(dong_dock_t* dock,
         return NULL;
     }
 
-    if (dong_engine_set_gpu(engine, dock->gpu_device, dock->primary_window) != DONG_OK) {
+    if (dong_engine_set_gpu(engine, dock->platform.device, dock->platform.window) != DONG_OK) {
         fprintf(stderr, "[DongDock] dong_engine_set_gpu failed\n");
         dong_engine_destroy(engine);
         return NULL;
@@ -163,75 +110,44 @@ DONG_APPCORE_API dong_dock_t* dong_dock_create(const dong_dock_config_t* config)
     dong_dock_t* dock = (dong_dock_t*)calloc(1, sizeof(dong_dock_t));
     if (!dock) return NULL;
 
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
-        fprintf(stderr, "[DongDock] SDL_Init failed: %s\n", SDL_GetError());
-        free(dock);
-        return NULL;
-    }
-
     uint32_t w = config->width  ? config->width  : 1280;
     uint32_t h = config->height ? config->height : 720;
     const char* title = config->title ? config->title : "Dong Dock";
 
-    SDL_Window* win = SDL_CreateWindow(title, w, h,
-        SDL_WINDOW_BORDERLESS | SDL_WINDOW_RESIZABLE);
-    if (!win) {
-        fprintf(stderr, "[DongDock] SDL_CreateWindow failed: %s\n", SDL_GetError());
-        SDL_Quit();
+    DongGpuAppPlatformConfig pcfg;
+    memset(&pcfg, 0, sizeof(pcfg));
+    pcfg.title = title;
+    pcfg.width = w;
+    pcfg.height = h;
+    pcfg.vsync = 1;
+    pcfg.resizable = 1;
+    pcfg.fullscreen = 0;
+
+    if (!dong_gpu_app_platform_init(&dock->platform, &pcfg)) {
+        fprintf(stderr, "[DongDock] dong_gpu_app_platform_init failed\n");
         free(dock);
         return NULL;
     }
 
-    SDL_GPUDevice* dev = SDL_CreateGPUDevice(
-        dong_sdl_default_shader_formats(),
-        false, NULL);
-    if (!dev) {
-        fprintf(stderr, "[DongDock] SDL_CreateGPUDevice failed: %s\n", SDL_GetError());
-        SDL_DestroyWindow(win);
-        SDL_Quit();
-        free(dock);
-        return NULL;
-    }
-
-    if (!SDL_ClaimWindowForGPUDevice(dev, win)) {
-        fprintf(stderr, "[DongDock] SDL_ClaimWindowForGPUDevice failed: %s\n", SDL_GetError());
-        SDL_DestroyGPUDevice(dev);
-        SDL_DestroyWindow(win);
-        SDL_Quit();
-        free(dock);
-        return NULL;
-    }
-
-    // Platform init (once per process)
-    if (!dong_sdl_platform_init(dev, win)) {
-        fprintf(stderr, "[DongDock] dong_sdl_platform_init failed\n");
-        SDL_DestroyGPUDevice(dev);
-        SDL_DestroyWindow(win);
-        SDL_Quit();
-        free(dock);
-        return NULL;
-    }
-
-    dock->gpu_device = dev;
-    dock->driver = dong_platform_get_gpu_driver(dong_platform_get());
-    dock->primary_window = win;
+    dock->driver = dock->platform.driver;
     dock->running = 1;
-    dock->last_frame_time = SDL_GetPerformanceCounter();
+    dock->last_frame_sec = appcore_now_sec();
     dock->delta_time = 0.016f;
     dock->focused_pane_index = -1;
+    dock->current_cursor = "default";
 
     // Create chrome textures (1x1 solid colors)
-    dock->tex_tab_bg         = dock_create_solid_texture(dev, 0x2b, 0x2b, 0x2b, 0xff);
-    dock->tex_tab_active     = dock_create_solid_texture(dev, 0x3c, 0x3c, 0x3c, 0xff);
-    dock->tex_drop_indicator = dock_create_solid_texture(dev, 0x22, 0x44, 0x88, 0xff);
-    dock->tex_focus_border   = dock_create_solid_texture(dev, 0x00, 0x78, 0xd4, 0xff);
-    dock->tex_btn_close      = dock_create_solid_texture(dev, 0xc4, 0x2b, 0x1c, 0xff);
-    dock->tex_btn_maximize   = dock_create_solid_texture(dev, 0x55, 0x55, 0x55, 0xff);
-    dock->tex_btn_minimize   = dock_create_solid_texture(dev, 0x55, 0x55, 0x55, 0xff);
-    dock->tex_btn_hover      = dock_create_solid_texture(dev, 0x44, 0x44, 0x44, 0xff);
-    dock->tex_divider        = dock_create_solid_texture(dev, 0x55, 0x55, 0x55, 0xff);
-    dock->tex_divider_hover  = dock_create_solid_texture(dev, 0x00, 0x78, 0xd4, 0xff);
-    dock->tex_close_hover_bg = dock_create_solid_texture(dev, 0xc4, 0x2b, 0x1c, 0xff);
+    dock->tex_tab_bg         = dock_create_solid_texture(dock->driver, 0x2b, 0x2b, 0x2b, 0xff);
+    dock->tex_tab_active     = dock_create_solid_texture(dock->driver, 0x3c, 0x3c, 0x3c, 0xff);
+    dock->tex_drop_indicator = dock_create_solid_texture(dock->driver, 0x22, 0x44, 0x88, 0xb0);
+    dock->tex_focus_border   = dock_create_solid_texture(dock->driver, 0x00, 0x78, 0xd4, 0xff);
+    dock->tex_btn_close      = dock_create_solid_texture(dock->driver, 0xc4, 0x2b, 0x1c, 0xff);
+    dock->tex_btn_maximize   = dock_create_solid_texture(dock->driver, 0x55, 0x55, 0x55, 0xff);
+    dock->tex_btn_minimize   = dock_create_solid_texture(dock->driver, 0x55, 0x55, 0x55, 0xff);
+    dock->tex_btn_hover      = dock_create_solid_texture(dock->driver, 0x44, 0x44, 0x44, 0xff);
+    dock->tex_divider        = dock_create_solid_texture(dock->driver, 0x55, 0x55, 0x55, 0xff);
+    dock->tex_divider_hover  = dock_create_solid_texture(dock->driver, 0x00, 0x78, 0xd4, 0xff);
+    dock->tex_close_hover_bg = dock_create_solid_texture(dock->driver, 0xe8, 0x11, 0x23, 0xff);
 
     // Init hover state
     dock->hover.type = DOCK_HOVER_NONE;
@@ -242,6 +158,7 @@ DONG_APPCORE_API dong_dock_t* dong_dock_create(const dong_dock_config_t* config)
     // Init drag state
     dock->drag.state = DOCK_DRAG_NONE;
     dock->drag.source_pane_index = -1;
+    dock->drag.source_window_index = -1;
     dock->drag.source_tab_index = -1;
     dock->drag.hover_window_index = -1;
     dock->drag.reorder_insert_pos = -1;
@@ -253,103 +170,68 @@ DONG_APPCORE_API dong_dock_t* dong_dock_create(const dong_dock_config_t* config)
     dock->divider.last_click_time = 0;
     dock->divider.last_click_node = NULL;
 
-    // Create cursors for divider resize
-    dock->cursor_default   = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
-    dock->cursor_ew_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
-    dock->cursor_ns_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
-
     // Allocate primary window slot
     int wi = dock_alloc_window_slot(dock);
     if (wi < 0) {
-        dong_sdl_platform_shutdown();
-        SDL_DestroyGPUDevice(dev);
-        SDL_DestroyWindow(win);
-        SDL_Quit();
+        dock_destroy_chrome_textures(dock);
+        dong_gpu_app_platform_shutdown(&dock->platform);
         free(dock);
         return NULL;
     }
 
     dock->windows[wi].alive = 1;
     dock->windows[wi].index = wi;
-    dock->windows[wi].sdl_window = win;
+    dock->windows[wi].window = dock->platform.window;
+    dock->windows[wi].surface = dock->platform.surface;
     dock->windows[wi].root = NULL;
-    dock->windows[wi].width = w;
-    dock->windows[wi].height = h;
+    dock->windows[wi].width = dock->platform.width;
+    dock->windows[wi].height = dock->platform.height;
     dock->windows[wi].is_primary = 1;
 
-    // Register hit-test for borderless window (enables OS drag + resize)
-    SDL_SetWindowHitTest(win, dock_hit_test_callback, dock);
-
-    printf("[DongDock] Created (%ux%u)\n", w, h);
+    printf("[DongDock] Created (%ux%u, backend=gpu)\n",
+           dock->windows[wi].width, dock->windows[wi].height);
     return dock;
 }
 
 DONG_APPCORE_API void dong_dock_destroy(dong_dock_t* dock) {
     if (!dock) return;
 
+    if (dock->platform.queue) {
+        gpuQueueWaitOnHost((GpuCommandQueue)dock->platform.queue);
+    }
+
     // Destroy all panes
     for (int i = 0; i < dock->pane_count; i++) {
         dong_dock_pane_t* p = &dock->panes[i];
         if (!p->alive) continue;
         if (p->engine) dong_engine_destroy(p->engine);
-        if (p->offscreen_tex)
-            SDL_ReleaseGPUTexture(dock->gpu_device, p->offscreen_tex);
-        if (p->title_tex)
-            SDL_ReleaseGPUTexture(dock->gpu_device, p->title_tex);
+        if (p->offscreen_tex && dock->driver)
+            dong_gpu_destroy_texture(dock->driver, p->offscreen_tex);
+        if (p->title_tex && dock->driver)
+            dong_gpu_destroy_texture(dock->driver, p->title_tex);
         p->alive = 0;
     }
     free(dock->panes);
+    dock->panes = NULL;
 
-    // Destroy all windows (free split trees, destroy SDL windows)
+    // Destroy all windows (free split trees, destroy secondary GPU surfaces/windows)
     for (int i = 0; i < dock->window_count; i++) {
         dong_dock_window_t* wn = &dock->windows[i];
         if (!wn->alive) continue;
         dock_node_free(wn->root);
-        if (!wn->is_primary && wn->sdl_window) {
-            SDL_ReleaseWindowFromGPUDevice(dock->gpu_device, wn->sdl_window);
-            SDL_DestroyWindow(wn->sdl_window);
+        wn->root = NULL;
+        if (!wn->is_primary) {
+            dock_destroy_secondary_window(dock, wn);
+        } else {
+            wn->alive = 0;
         }
-        wn->alive = 0;
     }
     free(dock->windows);
+    dock->windows = NULL;
 
-    // Release cursors
-    if (dock->cursor_default)   SDL_DestroyCursor(dock->cursor_default);
-    if (dock->cursor_ew_resize) SDL_DestroyCursor(dock->cursor_ew_resize);
-    if (dock->cursor_ns_resize) SDL_DestroyCursor(dock->cursor_ns_resize);
+    // Release chrome textures before shutting down the GPU driver
+    dock_destroy_chrome_textures(dock);
 
-    // Release chrome textures
-    if (dock->tex_tab_bg)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_tab_bg);
-    if (dock->tex_tab_active)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_tab_active);
-    if (dock->tex_drop_indicator)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_drop_indicator);
-    if (dock->tex_focus_border)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_focus_border);
-    if (dock->tex_btn_close)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_btn_close);
-    if (dock->tex_btn_maximize)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_btn_maximize);
-    if (dock->tex_btn_minimize)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_btn_minimize);
-    if (dock->tex_btn_hover)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_btn_hover);
-    if (dock->tex_divider)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_divider);
-    if (dock->tex_divider_hover)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_divider_hover);
-    if (dock->tex_close_hover_bg)
-        SDL_ReleaseGPUTexture(dock->gpu_device, dock->tex_close_hover_bg);
-
-    dong_sdl_platform_shutdown();
-
-    if (dock->gpu_device) {
-        SDL_ReleaseWindowFromGPUDevice(dock->gpu_device, dock->primary_window);
-        SDL_DestroyGPUDevice(dock->gpu_device);
-    }
-    if (dock->primary_window) SDL_DestroyWindow(dock->primary_window);
-
-    SDL_Quit();
+    dong_gpu_app_platform_shutdown(&dock->platform);
     free(dock);
 }

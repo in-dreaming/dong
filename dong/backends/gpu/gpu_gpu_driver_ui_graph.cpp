@@ -3,8 +3,11 @@
 #include "gpu_gpu_driver.hpp"
 
 #include "../../src/core/log.h"
+#include "../../src/render/gpu_ir.hpp"
 
 #include "dong_ui_graph.h"
+
+#include <vector>
 
 #ifdef DONG_HAS_IN_DREAMING_GPU
 #include "gpu/gpu.h"
@@ -42,11 +45,6 @@ void gpu_register_ui_passes_on_graph(GpuGraph graph,
         return;
     }
 
-    // The swapchain backbuffer (and a freshly imported offscreen target) has undefined
-    // contents at frame start. The FIRST render pass that writes the color target must
-    // CLEAR it; subsequent passes LOAD to composite on top. Using LOAD on the first pass
-    // reads garbage from the previous frame / present engine, causing flicker and a hazy
-    // "overlay" look when semi-transparent UI is composited over the stale contents.
     bool color_target_initialized = false;
     auto bindColorTarget = [&](GpuGraphPass pass) {
         if (color_target == GPU_GRAPH_NULL_RESOURCE) {
@@ -60,8 +58,6 @@ void gpu_register_ui_passes_on_graph(GpuGraph graph,
             ca.clearColor[0] = 0.0f;
             ca.clearColor[1] = 0.0f;
             ca.clearColor[2] = 0.0f;
-            // Swapchain surfaces need opaque alpha; clearing to 0 lets the compositor
-            // treat the buffer as transparent and blend stale desktop pixels underneath.
             ca.clearColor[3] = 1.0f;
             color_target_initialized = true;
         } else {
@@ -74,16 +70,27 @@ void gpu_register_ui_passes_on_graph(GpuGraph graph,
         GpuGraphPass upload = gpuGraphAddCopyPass(graph, "Dong.ResourceUpload");
         gpuGraphPassSetCallback(upload, upload_pass_callback, impl);
     }
-    if (bundle->has_layer_raster) {
-        GpuGraphPass layer = gpuGraphAddRenderPass(graph, "Dong.LayerRaster");
-        bindColorTarget(layer);
+
+    // G2: Plan and register post-order offscreen passes for all BeginIsolatedLayer/EndIsolatedLayer
+    // blocks BEFORE Dong.UIMain so every child layer is rasterized & transitioned to SHADER_RESOURCE
+    // before its parent pass composites it.
+    std::vector<GpuGraphResource> top_level_layer_reads;
+    if (impl && bundle->command_list) {
+        const auto* list = static_cast<const render::GPUCommandList*>(bundle->command_list);
+        if (list) {
+            impl->registerIsolatedLayerPasses(graph, *list, top_level_layer_reads);
+        }
     }
+
     if (bundle->has_ui_main && impl) {
         static thread_local UiMainPassPayload payload;
         payload.impl = impl;
         payload.bundle = bundle;
         GpuGraphPass ui = gpuGraphAddRenderPass(graph, "Dong.UIMain");
         bindColorTarget(ui);
+        for (GpuGraphResource layer_res : top_level_layer_reads) {
+            gpuGraphPassRead(ui, layer_res);
+        }
         gpuGraphPassSetCallback(ui, ui_main_pass_callback, &payload);
     }
 }

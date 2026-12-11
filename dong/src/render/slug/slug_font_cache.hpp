@@ -25,7 +25,10 @@ struct PreparedGlyph {
 class SlugFontCache {
 public:
     SlugFontCache() = default;
-    ~SlugFontCache() = default;
+    ~SlugFontCache();
+
+    SlugFontCache(const SlugFontCache&) = delete;
+    SlugFontCache& operator=(const SlugFontCache&) = delete;
 
     // Prepare a glyph. Returns null if the glyph has no outline.
     // Results are cached by (font_path, glyph_id).
@@ -104,12 +107,8 @@ private:
     bool curve_dirty_ = false;
     bool band_dirty_ = false;
 
-    // FreeType face cache (font_path -> face)
-    struct FaceEntry {
-        FT_Face face = nullptr;
-        void* ft_library = nullptr;  // Owns the library instance
-    };
-    std::unordered_map<std::string, FaceEntry> face_cache_;
+    // FreeType face cache (font_path -> face, opened on the shared FT_Library)
+    std::unordered_map<std::string, FT_Face> face_cache_;
 };
 
 } // namespace dong::render::slug

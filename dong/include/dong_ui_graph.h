@@ -8,6 +8,20 @@
 extern "C" {
 #endif
 
+#ifndef DONG_API
+#if defined(_WIN32) || defined(_WIN64)
+    #ifdef DONG_BUILDING_DLL
+        #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
+    #else
+        #define DONG_API __declspec(dllimport)
+    #endif
+#else
+    #define DONG_API __attribute__((visibility("default")))
+#endif
+#endif
+
 struct DongGPUDriver;
 typedef struct DongGPUDriver DongGPUDriver;
 
@@ -50,30 +64,30 @@ typedef struct DongGtcGraphContext {
     DongHostGpuDevice device;
 } DongGtcGraphContext;
 
-void dong_ui_graph_context_init(DongUiGraphContext* ctx);
+DONG_API void dong_ui_graph_context_init(DongUiGraphContext* ctx);
 
-void dong_ui_graph_prepare(DongUiGraphContext* ctx, const void* command_list);
-void dong_ui_graph_add_passes(DongUiGraphContext* ctx);
-DongUiGraphResource dong_ui_graph_get_output(const DongUiGraphContext* ctx);
-const DongUiPassBundle* dong_ui_graph_get_pass_bundle(const DongUiGraphContext* ctx);
+DONG_API void dong_ui_graph_prepare(DongUiGraphContext* ctx, const void* command_list);
+DONG_API void dong_ui_graph_add_passes(DongUiGraphContext* ctx);
+DONG_API DongUiGraphResource dong_ui_graph_get_output(const DongUiGraphContext* ctx);
+DONG_API const DongUiPassBundle* dong_ui_graph_get_pass_bundle(const DongUiGraphContext* ctx);
 
-void dong_ui_graph_set_host_view_callback(DongUiGraphContext* ctx,
-                                            DongHostViewDrawFn fn,
-                                            void* userdata);
+DONG_API void dong_ui_graph_set_host_view_callback(DongUiGraphContext* ctx,
+                                                   DongHostViewDrawFn fn,
+                                                   void* userdata);
 
-void dong_ui_graph_reset(DongUiGraphContext* ctx);
+DONG_API void dong_ui_graph_reset(DongUiGraphContext* ctx);
 
-void dong_gtc_graph_add_passes(DongGtcGraphContext* gtc_ctx);
+DONG_API void dong_gtc_graph_add_passes(DongGtcGraphContext* gtc_ctx);
 
-void dong_gpu_driver_set_external_device(DongGPUDriver* driver,
-                                         DongHostGpuDevice device,
-                                         int owns_device);
-void dong_gpu_driver_set_external_swapchain(DongGPUDriver* driver,
-                                            void* surface,
-                                            void* queue,
-                                            int owns_surface);
-void dong_gpu_driver_set_embedded_mode(DongGPUDriver* driver, int embedded);
-int dong_gpu_driver_is_embedded_mode(const DongGPUDriver* driver);
+DONG_API void dong_gpu_driver_set_external_device(DongGPUDriver* driver,
+                                                  DongHostGpuDevice device,
+                                                  int owns_device);
+DONG_API void dong_gpu_driver_set_external_swapchain(DongGPUDriver* driver,
+                                                     void* surface,
+                                                     void* queue,
+                                                     int owns_surface);
+DONG_API void dong_gpu_driver_set_embedded_mode(DongGPUDriver* driver, int embedded);
+DONG_API int dong_gpu_driver_is_embedded_mode(const DongGPUDriver* driver);
 
 #ifdef __cplusplus
 }

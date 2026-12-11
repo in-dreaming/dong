@@ -19,6 +19,20 @@
 extern "C" {
 #endif
 
+#ifndef DONG_API
+#if defined(_WIN32) || defined(_WIN64)
+    #ifdef DONG_BUILDING_DLL
+        #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
+    #else
+        #define DONG_API __declspec(dllimport)
+    #endif
+#else
+    #define DONG_API __attribute__((visibility("default")))
+#endif
+#endif
+
 // Forward declaration
 struct DongGPUDriver;
 typedef struct DongGPUDriver DongGPUDriver;
@@ -30,39 +44,39 @@ typedef struct DongGPUDriver DongGPUDriver;
  * @param driver The GPU driver to use for creating shared resources
  * @return 1 on success, 0 on failure
  */
-int dong_global_shared_initialize(DongGPUDriver* driver);
+DONG_API int dong_global_shared_initialize(DongGPUDriver* driver);
 
 /**
  * Check if GlobalShared is initialized
  * @return 1 if initialized, 0 otherwise
  */
-int dong_global_shared_is_initialized(void);
+DONG_API int dong_global_shared_is_initialized(void);
 
 /**
  * Add a reference to GlobalShared (call when creating a new View/Engine)
  */
-void dong_global_shared_add_ref(void);
+DONG_API void dong_global_shared_add_ref(void);
 
 /**
  * Release a reference to GlobalShared (call when destroying a View/Engine)
  */
-void dong_global_shared_release(void);
+DONG_API void dong_global_shared_release(void);
 
 /**
  * Get current reference count
  * @return Current reference count, or 0 if not initialized
  */
-int dong_global_shared_get_ref_count(void);
+DONG_API int dong_global_shared_get_ref_count(void);
 
 /**
  * Shutdown GlobalShared (call at application exit)
  */
-void dong_global_shared_shutdown(void);
+DONG_API void dong_global_shared_shutdown(void);
 
 /**
  * Log current memory stats
  */
-void dong_global_shared_log_stats(void);
+DONG_API void dong_global_shared_log_stats(void);
 
 #ifdef __cplusplus
 }

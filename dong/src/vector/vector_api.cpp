@@ -87,27 +87,33 @@ void dong_vector_draw(DongVectorAnimation* va, float x, float y, float w, float 
     (void)x; (void)y; (void)w; (void)h;
 }
 
+namespace {
+
+RiveAnimation* asRiveAnimation(DongVectorAnimation* va) {
+    if (!va || !va->impl || va->format != DONG_VECTOR_RIVE) return nullptr;
+    if (va->impl->kind() != AnimationKind::Rive) return nullptr;
+    return static_cast<RiveAnimation*>(va->impl.get());
+}
+
+} // namespace
+
 // Rive state machine
 int dong_vector_rive_play_state_machine(DongVectorAnimation* va, const char* name) {
-    if (!va || !va->impl || va->format != DONG_VECTOR_RIVE) return -1;
-    auto* rive = dynamic_cast<RiveAnimation*>(va->impl.get());
+    auto* rive = asRiveAnimation(va);
     return rive ? rive->playStateMachine(name) : -1;
 }
 
 int dong_vector_rive_set_input_bool(DongVectorAnimation* va, const char* name, int value) {
-    if (!va || !va->impl || va->format != DONG_VECTOR_RIVE) return -1;
-    auto* rive = dynamic_cast<RiveAnimation*>(va->impl.get());
+    auto* rive = asRiveAnimation(va);
     return rive ? rive->setInputBool(name, value != 0) : -1;
 }
 
 int dong_vector_rive_set_input_number(DongVectorAnimation* va, const char* name, double value) {
-    if (!va || !va->impl || va->format != DONG_VECTOR_RIVE) return -1;
-    auto* rive = dynamic_cast<RiveAnimation*>(va->impl.get());
+    auto* rive = asRiveAnimation(va);
     return rive ? rive->setInputNumber(name, value) : -1;
 }
 
 int dong_vector_rive_fire_trigger(DongVectorAnimation* va, const char* name) {
-    if (!va || !va->impl || va->format != DONG_VECTOR_RIVE) return -1;
-    auto* rive = dynamic_cast<RiveAnimation*>(va->impl.get());
+    auto* rive = asRiveAnimation(va);
     return rive ? rive->fireTrigger(name) : -1;
 }

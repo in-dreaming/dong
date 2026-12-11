@@ -10,6 +10,7 @@
 #include "gpu/core/gpu_command.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -38,7 +39,7 @@ struct SlugFragUniformData {
 std::vector<render::slug::SlugVertex> expandSlugMeshTriangleList(const render::slug::SlugMeshData& mesh) {
     std::vector<render::slug::SlugVertex> expanded;
     expanded.reserve(mesh.indices.size());
-    for (uint16_t index : mesh.indices) {
+    for (uint32_t index : mesh.indices) {
         expanded.push_back(mesh.vertices[index]);
     }
     return expanded;
@@ -50,10 +51,6 @@ uint32_t alignUp(uint32_t value, uint32_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
-// Grows (never shrinks) the shared Slug vertex buffer to fit `needed_bytes` starting at the
-// current bump offset. The previous buffer, if any, is kept alive in `retired` (destroyed only at
-// driver shutdown) since draws already recorded this frame may still reference it once the render
-// graph is actually submitted to the GPU.
 bool ensureSlugVertexBufferCapacity(GpuGPUDriverImpl& driver, DongGPUBuffer& buffer, uint32_t& capacity,
                                     uint32_t& write_offset, uint32_t needed_bytes,
                                     std::vector<DongGPUBuffer>& retired) {
@@ -73,8 +70,6 @@ bool ensureSlugVertexBufferCapacity(GpuGPUDriverImpl& driver, DongGPUBuffer& buf
         return false;
     }
     if (buffer) {
-        // Old buffer may still be referenced by draws already recorded earlier this frame; keep
-        // it alive until shutdown rather than risk a use-after-free once the graph is submitted.
         retired.push_back(buffer);
     }
     buffer = new_buffer;
@@ -115,6 +110,69 @@ DongGPUTexture ensureSlugTexture(GpuGPUDriverImpl& driver, DongGPUTexture& textu
     return texture;
 }
 
+void appendSlugTextShadowParams(const render::GPUCommand& cmd, float layer_opacity,
+                                const std::vector<render::slug::SlugGlyphParams>& fg_glyphs,
+                                std::vector<render::slug::SlugGlyphParams>& out_all) {
+    if (!cmd.has_text_shadow || fg_glyphs.empty()) {
+        return;
+    }
+    const float blur = cmd.text_shadow_blur;
+    const float base_off_x = cmd.text_shadow_offset_x;
+    const float base_off_y = cmd.text_shadow_offset_y;
+    const float sr = cmd.text_shadow_color.r;
+    const float sg = cmd.text_shadow_color.g;
+    const float sb = cmd.text_shadow_color.b;
+    const float sa = cmd.text_shadow_color.a * layer_opacity;
+    if (sa <= 0.0f) {
+        return;
+    }
+
+    auto emitPass = [&](float off_x, float off_y, float alpha_scale) {
+        const float a = std::clamp(sa * alpha_scale, 0.0f, 1.0f);
+        if (a <= 0.001f) {
+            return;
+        }
+        for (const auto& g : fg_glyphs) {
+            render::slug::SlugGlyphParams s = g;
+            s.pos_x += off_x;
+            s.pos_y += off_y;
+            s.color_r = sr;
+            s.color_g = sg;
+            s.color_b = sb;
+            s.color_a = a;
+            out_all.push_back(s);
+        }
+    };
+
+    if (blur <= 0.0f) {
+        emitPass(base_off_x, base_off_y, 1.0f);
+        return;
+    }
+
+    const int num_layers = std::min(3, std::max(2, static_cast<int>(std::ceil(blur / 3.0f))));
+    const bool use_8_dirs = (blur >= 3.0f);
+    static constexpr float kDirs8[8][2] = {
+        {1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f},
+        {0.7071f, 0.7071f}, {-0.7071f, 0.7071f}, {0.7071f, -0.7071f}, {-0.7071f, -0.7071f},
+    };
+    static constexpr float kDirs4[4][2] = {
+        {1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f},
+    };
+    const int dir_count = use_8_dirs ? 8 : 4;
+    const float (*dirs)[2] = use_8_dirs ? kDirs8 : kDirs4;
+
+    // Outer rings first, inner core last, with normalized energy so blurred shadows stay smooth.
+    for (int layer = num_layers - 1; layer >= 0; --layer) {
+        const float t = static_cast<float>(layer + 1) / static_cast<float>(num_layers);
+        const float radius = blur * 0.5f * t;
+        const float weight = (1.0f - 0.55f * t) / static_cast<float>(dir_count * num_layers) * 1.8f;
+        for (int d = 0; d < dir_count; ++d) {
+            emitPass(base_off_x + dirs[d][0] * radius, base_off_y + dirs[d][1] * radius, weight);
+        }
+    }
+    emitPass(base_off_x, base_off_y, 0.45f / static_cast<float>(num_layers));
+}
+
 } // namespace
 
 void GpuGPUDriverImpl::prepareSlugResources(const render::GPUCommandList& commands) {
@@ -146,6 +204,8 @@ void GpuGPUDriverImpl::prepareSlugResources(const render::GPUCommandList& comman
             continue;
         }
 
+        render::GlyphAtlas* color_atlas = glyphAtlasForFontSize(cmd.font_size > 0.0f ? cmd.font_size : 16.0f);
+
         for (const auto& glyph : cmd.glyphs) {
             if (glyph.glyph_id == 0) {
                 continue;
@@ -153,6 +213,11 @@ void GpuGPUDriverImpl::prepareSlugResources(const render::GPUCommandList& comman
             const std::string* glyph_font = font_path;
             if (!cmd.font_paths.empty() && glyph.font_path_index < cmd.font_paths.size()) {
                 glyph_font = &cmd.font_paths[glyph.font_path_index];
+            }
+            // Color emoji fonts (COLR/CBDT/sbix, e.g. Segoe UI Emoji) often also carry monochrome
+            // fallback outlines in glyf. Route color glyphs to MSDF color bitmap instead of Slug.
+            if (color_atlas && color_atlas->addColorGlyph(glyph.glyph_id, *glyph_font) != nullptr) {
+                continue;
             }
             slug_font_cache_->prepareGlyph(*glyph_font, glyph.glyph_id);
         }
@@ -206,7 +271,7 @@ void GpuGPUDriverImpl::uploadSlugTextures() {
 }
 
 void GpuGPUDriverImpl::drawTextSlug(GpuExecuteContext& ctx, const render::GPUCommand& cmd) {
-    if (!ctx.pass || cmd.glyphs.empty()) {
+    if (!ctx.pass || ctx.skip_draw_depth > 0 || cmd.glyphs.empty() || ctx.activeScissor().empty()) {
         return;
     }
     auto slug_pipe = pipelines().pipeline(GpuPipelineKind::Slug);
@@ -231,12 +296,14 @@ void GpuGPUDriverImpl::drawTextSlug(GpuExecuteContext& ctx, const render::GPUCom
 
     const float font_size = cmd.font_size > 0.0f ? cmd.font_size : 16.0f;
     const float scale_to_px = cmd.scale_to_pixels;
+    render::GlyphAtlas* color_atlas = glyphAtlasForFontSize(font_size);
 
-    std::vector<render::slug::SlugGlyphParams> glyph_params;
-    glyph_params.reserve(cmd.glyphs.size());
-    bool has_unhandled_glyphs = false;
+    std::vector<render::slug::SlugGlyphParams> fg_glyph_params;
+    fg_glyph_params.reserve(cmd.glyphs.size());
+    std::vector<size_t> unhandled_indices;
 
-    for (const auto& glyph : cmd.glyphs) {
+    for (size_t idx = 0; idx < cmd.glyphs.size(); ++idx) {
+        const auto& glyph = cmd.glyphs[idx];
         if (glyph.glyph_id == 0) {
             continue;
         }
@@ -244,6 +311,12 @@ void GpuGPUDriverImpl::drawTextSlug(GpuExecuteContext& ctx, const render::GPUCom
         const std::string* glyph_font = default_font_path;
         if (!cmd.font_paths.empty() && glyph.font_path_index < cmd.font_paths.size()) {
             glyph_font = &cmd.font_paths[glyph.font_path_index];
+        }
+
+        // Color glyphs (emoji) are routed to MSDF color bitmap fallback only.
+        if (color_atlas && color_atlas->addColorGlyph(glyph.glyph_id, *glyph_font) != nullptr) {
+            unhandled_indices.push_back(idx);
+            continue;
         }
 
         const float pen_x = glyph.pen_x_units * scale_to_px + cmd.baseline_x;
@@ -259,25 +332,47 @@ void GpuGPUDriverImpl::drawTextSlug(GpuExecuteContext& ctx, const render::GPUCom
             p.color_r = cmd.color.r;
             p.color_g = cmd.color.g;
             p.color_b = cmd.color.b;
-            p.color_a = cmd.color.a;
-            glyph_params.push_back(p);
+            p.color_a = cmd.color.a * ctx.layer_opacity;
+            fg_glyph_params.push_back(p);
         } else {
-            has_unhandled_glyphs = true;
+            unhandled_indices.push_back(idx);
         }
     }
 
-    if (glyph_params.empty()) {
-        if (has_unhandled_glyphs) {
-            drawTextMsdf(*this, ctx, cmd);
+    auto emitUnhandledMsdfFallback = [&]() {
+        if (unhandled_indices.empty()) {
+            return;
         }
+        if (unhandled_indices.size() == cmd.glyphs.size()) {
+            drawTextMsdf(*this, ctx, cmd);
+            return;
+        }
+        render::GPUCommand fallback_cmd = cmd;
+        fallback_cmd.glyphs.clear();
+        fallback_cmd.glyphs.reserve(unhandled_indices.size());
+        for (size_t idx : unhandled_indices) {
+            fallback_cmd.glyphs.push_back(cmd.glyphs[idx]);
+        }
+        drawTextMsdf(*this, ctx, fallback_cmd);
+    };
+
+    if (fg_glyph_params.empty()) {
+        emitUnhandledMsdfFallback();
         return;
     }
 
-    auto mesh = render::slug::buildSlugMesh(glyph_params.data(), static_cast<uint32_t>(glyph_params.size()));
+    std::vector<render::slug::SlugGlyphParams> all_glyph_params;
+    if (cmd.has_text_shadow) {
+        all_glyph_params.reserve(fg_glyph_params.size() * 2);
+        appendSlugTextShadowParams(cmd, ctx.layer_opacity, fg_glyph_params, all_glyph_params);
+        all_glyph_params.insert(all_glyph_params.end(), fg_glyph_params.begin(), fg_glyph_params.end());
+    } else {
+        all_glyph_params = std::move(fg_glyph_params);
+    }
+
+    auto mesh = render::slug::buildSlugMesh(all_glyph_params.data(), static_cast<uint32_t>(all_glyph_params.size()));
     if (mesh.vertices.empty() || mesh.indices.empty()) {
-        if (has_unhandled_glyphs) {
-            drawTextMsdf(*this, ctx, cmd);
-        }
+        emitUnhandledMsdfFallback();
         return;
     }
 
@@ -286,17 +381,13 @@ void GpuGPUDriverImpl::drawTextSlug(GpuExecuteContext& ctx, const render::GPUCom
 
     if (!ensureSlugVertexBufferCapacity(*this, slug_vertex_buffer_, slug_vertex_buffer_capacity_,
                                         slug_vertex_write_offset_, vb_size, retired_slug_vertex_buffers_)) {
-        if (has_unhandled_glyphs) {
-            drawTextMsdf(*this, ctx, cmd);
-        }
+        emitUnhandledMsdfFallback();
         return;
     }
     const uint32_t vb_offset = slug_vertex_write_offset_;
 
     if (resources().uploadBuffer(slug_vertex_buffer_, expanded.data(), vb_size, vb_offset) != 0) {
-        if (has_unhandled_glyphs) {
-            drawTextMsdf(*this, ctx, cmd);
-        }
+        emitUnhandledMsdfFallback();
         return;
     }
     slug_vertex_write_offset_ = alignUp(vb_offset + vb_size, kSlugVertexBufferAlignment);
@@ -354,15 +445,12 @@ void GpuGPUDriverImpl::drawTextSlug(GpuExecuteContext& ctx, const render::GPUCom
     gpuPassBindTexture(ctx.device, ctx.pass, "bandTexture", resources().gpuTextureHandle(slug_band_texture_));
     gpuPassBindSampler(ctx.device, ctx.pass, "curveSampler", pipelines().nearestSampler());
     gpuPassBindSampler(ctx.device, ctx.pass, "bandSampler", pipelines().nearestSampler());
-    // Plain gpuCmdSetVertexBuffer() would clobber the pass's viewport/scissor (see helper doc
-    // comment in gpu_shader_bindings.hpp) and blank out every draw recorded after this one.
-    gpuPassSetVertexBufferWithViewport(ctx.device, ctx.pass, 0, resources().gpuBufferHandle(slug_vertex_buffer_),
-                                       vb_offset, 0.0f, 0.0f, vw, vh);
+    // Commit viewport + intersected hardware scissor + Slug vertex buffer together in one
+    // rhi::RenderState call so neither scissor clipping nor vertex binding is overwritten.
+    ctx.commitRenderState(resources().gpuBufferHandle(slug_vertex_buffer_), vb_offset);
     gpuCmdDraw(ctx.pass, static_cast<uint32_t>(expanded.size()), 1, 0, 0);
 
-    if (has_unhandled_glyphs) {
-        drawTextMsdf(*this, ctx, cmd);
-    }
+    emitUnhandledMsdfFallback();
 }
 
 #endif

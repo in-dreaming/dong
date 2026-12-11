@@ -134,6 +134,7 @@ struct Event {
     // Web Event flags
     bool is_trusted = false;   // Event.isTrusted
     bool repeat = false;       // KeyboardEvent.repeat
+    bool bubbles = true;       // Event.bubbles (initialized per EventType in createEvent)
 
     // Drag & Drop specific data
     std::string data_transfer;  // Simplified data transfer (for Phase 1)
@@ -151,8 +152,9 @@ struct Event {
     }
 };
 
-// Event listener callback
-using EventListener = std::function<void(const Event&)>;
+// Event listener callback (mutable Event& allows preventDefault/stopPropagation;
+// lambdas taking `const Event&` still convert implicitly)
+using EventListener = std::function<void(Event&)>;
 
 // Event dispatcher
 class EventDispatcher {
@@ -168,8 +170,18 @@ public:
     void removeEventListener(DOMNodePtr target, EventType type, uint64_t listener_id);
     void removeEventListener(DOMNodePtr target, const std::string& type_name, uint64_t listener_id);
 
-    // Dispatch event
+    // Remove all listeners associated with a destroyed DOMNode
+    void removeAllListenersForNode(const DOMNode* node);
+
+    // Dispatch event (mutable overload lets listeners & callers observe preventDefault/stopPropagation)
+    void dispatch(Event& event);
     void dispatch(const Event& event);
+
+    // Per-EventType bubbling table (W3C DOM / HTML / UI Events spec)
+    static bool eventTypeBubbles(EventType type);
+
+    // Lifetime token used by DocumentContext to guard against reverse destruction order
+    std::shared_ptr<int> aliveToken() const { return alive_token_; }
 
     // Create and dispatch event
     Event createEvent(EventType type);
@@ -185,9 +197,10 @@ private:
         EventListener callback;
     };
 
-    // Use raw pointers as keys since DOMNodePtr is a shared_ptr
+    // Use raw pointers as keys since DOMNodePtr is a shared_ptr; cleaned up in ~DOMNode()
     std::unordered_map<uintptr_t, std::unordered_map<int, std::vector<ListenerEntry>>> listeners;
     uint64_t next_listener_id = 1;
+    std::shared_ptr<int> alive_token_ = std::make_shared<int>(1);
 
     // Event handler registry
     std::unordered_map<std::string, EventType> event_type_map = {

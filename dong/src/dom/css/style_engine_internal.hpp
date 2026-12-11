@@ -14,6 +14,7 @@ void applyLogicalProperties(ComputedStyle& style);
 void resolveTextAlignForDirection(ComputedStyle& style);
 void applyRuleProperties(const ComputedStyle& rs, ComputedStyle& computed);
 void applyImportantPropertiesOnly(const ComputedStyle& rs, ComputedStyle& computed);
+void applyRuleVarDeclarations(const ComputedStyle& rs, ComputedStyle& computed, bool important_only);
 
 void applyInlineStyleAttributeIfAny(DOMNodePtr node);
 void applyPresentationalAttributesIfAny(DOMNodePtr node);

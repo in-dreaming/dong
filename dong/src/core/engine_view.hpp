@@ -4,11 +4,18 @@
 #include <memory>
 #include <string>
 
-#include "dong_plugin_api.h"
+#include "dong.h"
+#include "dong_drawlist.h"
 #include "../render/text_renderer_mode.hpp"
 
 namespace dong::script {
 class ScriptEngine;
+}
+
+namespace dong::world {
+class WorldTextManager;
+class DecalManager;
+class WorldOverlayManager;
 }
 
 namespace dong {
@@ -19,7 +26,7 @@ class EngineView {
 public:
     EngineView(uint32_t width, uint32_t height);
 
-    // Create a view that shares another view's ScriptEngine (multi-view-1-JS).
+    // Create a view that shares another view's ScriptEngine (multi-view shared script).
     // The shared_script_engine must outlive this view.
     EngineView(uint32_t width, uint32_t height,
                dong::script::ScriptEngine* shared_script_engine);
@@ -68,10 +75,18 @@ public:
     // URL fragment management for :target pseudo-class
     void setCurrentFragment(const std::string& fragment);
 
-    // Script
-    bool evalScript(const char* code);
+    // tsfg Script Engine
+    bool loadTsfgModule(const char* module_path, const char* aot_path = nullptr);
+    bool loadTsfgBytecode(const char* module_name, const uint8_t* bytecode_ptr, size_t bytecode_len);
+    bool callTsfg(const char* export_name,
+                  const dong_script_arg_t* args,
+                  uint32_t argc,
+                  int64_t* out_i64_result);
+    uint64_t getGcAllocCount() const;
+    int32_t getLastTsfgTrap() const;
+    std::string exportTsfgProfileJson() const;
 
-    // Set a name for this view (used by dong.getView(name) in JS).
+    // Set a name for this view (used by getView(name) in TypeScript).
     void setViewName(const char* name);
 
     // Get the raw ScriptEngine pointer (for sharing with other views).
@@ -79,7 +94,13 @@ public:
 
     // Rendering
     const void* getCommandList() const;
+    const dong_draw_cmd_t* getDrawListCommands(uint32_t* out_count);
     void invalidateCommands();
+
+    // Per-engine world-space managers (owned by EngineView::Impl; shared_ptr for safe C-handle weak refs)
+    std::shared_ptr<world::WorldTextManager> getWorldTextManager() const;
+    std::shared_ptr<world::DecalManager> getDecalManager() const;
+    std::shared_ptr<world::WorldOverlayManager> getWorldOverlayManager() const;
 
     // Text renderer mode configuration
     void setTextRendererMode(render::TextRendererMode mode);
@@ -89,5 +110,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Internal bridge from opaque C handle dong_engine_t* to its owning EngineView*.
+EngineView* getEngineView(dong_engine_t* engine);
 
 } // namespace dong

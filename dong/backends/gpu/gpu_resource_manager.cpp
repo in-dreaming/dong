@@ -267,6 +267,19 @@ void GpuResourceManager::destroySampler(DongGPUSampler sampler) {
     samplers_.erase(it);
 }
 
+static uint32_t formatBytesPerPixel(DongGPUTextureFormat format) {
+    switch (format) {
+    case DONG_GPU_TEXTURE_FORMAT_R8_UNORM:
+        return 1u;
+    case DONG_GPU_TEXTURE_FORMAT_RGBA32_FLOAT:
+        return 16u;
+    case DONG_GPU_TEXTURE_FORMAT_RGBA8_UNORM:
+    case DONG_GPU_TEXTURE_FORMAT_BGRA8_UNORM:
+    default:
+        return 4u;
+    }
+}
+
 int GpuResourceManager::uploadTextureSubrectInternal(TextureRecord* rec, const void* data,
                                                       uint32_t dest_x, uint32_t dest_y,
                                                       uint32_t width, uint32_t height,
@@ -275,8 +288,7 @@ int GpuResourceManager::uploadTextureSubrectInternal(TextureRecord* rec, const v
         return -1;
     }
 
-    const uint32_t bytes_per_pixel =
-        (rec->desc.format == DONG_GPU_TEXTURE_FORMAT_RGBA32_FLOAT) ? 16u : 4u;
+    const uint32_t bytes_per_pixel = formatBytesPerPixel(rec->desc.format);
     const uint32_t row_bytes = width * bytes_per_pixel;
     if (src_stride_bytes == 0) {
         src_stride_bytes = row_bytes;
@@ -370,9 +382,8 @@ int GpuResourceManager::uploadTexture(DongGPUTexture texture, const void* data, 
                                       uint32_t x, uint32_t y) {
     auto it = textures_.find(texture);
     uint32_t bytes_per_pixel = 4;
-    if (it != textures_.end() && it->second &&
-        it->second->desc.format == DONG_GPU_TEXTURE_FORMAT_RGBA32_FLOAT) {
-        bytes_per_pixel = 16;
+    if (it != textures_.end() && it->second) {
+        bytes_per_pixel = formatBytesPerPixel(it->second->desc.format);
     }
     return uploadTextureSubrect(texture, data, x, y, width, height, width * bytes_per_pixel, nullptr);
 }
@@ -479,10 +490,12 @@ int GpuResourceManager::readbackTextureRGBA(DongGPUTexture texture, uint32_t wid
 
     GpuCommandEncoder enc = gpuBeginCommandEncoder(device_, queue_);
     if (!enc) {
+        gpuDestroyBuffer(device_, readback);
         return -1;
     }
     if (gpuCmdCopyTextureToBuffer(enc, tex, 0, 0, readback, 0) != GPU_SUCCESS) {
         gpuFinishCommandEncoder(enc);
+        gpuDestroyBuffer(device_, readback);
         return -1;
     }
     GpuCommandBuffer cmd = gpuFinishCommandEncoder(enc);
@@ -493,6 +506,7 @@ int GpuResourceManager::readbackTextureRGBA(DongGPUTexture texture, uint32_t wid
 
     void* mapped = nullptr;
     if (gpuMapReadbackBuffer(device_, readback, &mapped) != GPU_SUCCESS || !mapped) {
+        gpuDestroyBuffer(device_, readback);
         return -1;
     }
 
@@ -501,6 +515,7 @@ int GpuResourceManager::readbackTextureRGBA(DongGPUTexture texture, uint32_t wid
         std::memcpy(out_rgba + y * width * 4, src + y * row_pitch, width * 4);
     }
     gpuUnmapReadbackBuffer(device_, readback);
+    gpuDestroyBuffer(device_, readback);
     return 0;
 }
 
