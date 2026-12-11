@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <algorithm>
+#include <atomic>
 
 // MSDF 生成库
 #include <msdfgen/msdfgen.h>
@@ -24,6 +25,7 @@ GlyphAtlas::GlyphAtlas(DongGPUDriver* driver)
     : driver_(driver) {}
 
 GlyphAtlas::~GlyphAtlas() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!driver_) {
         return;
     }
@@ -44,6 +46,7 @@ GlyphAtlas::~GlyphAtlas() {
 
 
 GPUTextureHandle GlyphAtlas::getAtlasTexture() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (pages_.empty()) {
         return nullptr;
     }
@@ -51,6 +54,7 @@ GPUTextureHandle GlyphAtlas::getAtlasTexture() const {
 }
 
 GPUTextureHandle GlyphAtlas::getAtlasTextureForPage(uint32_t page_index) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (page_index >= pages_.size()) {
         return nullptr;
     }
@@ -58,6 +62,7 @@ GPUTextureHandle GlyphAtlas::getAtlasTextureForPage(uint32_t page_index) const {
 }
 
 void* GlyphAtlas::getNativeTextureHandleForPage(uint32_t page_index) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (page_index >= pages_.size() || !driver_) {
         return nullptr;
     }
@@ -144,15 +149,23 @@ bool GlyphAtlas::createPage() {
     return true;
 }
 
-GlyphAtlas::AtlasPage* GlyphAtlas::evictAndRecyclePage() {
+GlyphAtlas::AtlasPage* GlyphAtlas::evictAndRecyclePage(
+    const std::unordered_set<uint32_t>* pinned_pages) {
     if (pages_.empty() || !driver_) {
         return nullptr;
     }
 
-    // 选择最久未使用且承载了 glyph 的页
+    auto isPinned = [&](uint32_t page_idx) -> bool {
+        return pinned_pages != nullptr && pinned_pages->count(page_idx) > 0;
+    };
+
+    // 选择最久未使用且承载了 glyph 的非固定页
     uint64_t oldest_use = UINT64_MAX;
     AtlasPage* victim = nullptr;
     for (auto& page : pages_) {
+        if (isPinned(page.page_index)) {
+            continue;
+        }
         if (page.glyph_count == 0) {
             continue;
         }
@@ -163,9 +176,22 @@ GlyphAtlas::AtlasPage* GlyphAtlas::evictAndRecyclePage() {
     }
 
     if (!victim) {
-        // 所有页都没有 glyph，直接复用第 0 页
-        victim = &pages_.front();
+        // 回退：选择任意一个未被当前 batch 固定的页
+        for (auto& page : pages_) {
+            if (!isPinned(page.page_index)) {
+                victim = &page;
+                break;
+            }
+        }
     }
+
+    if (!victim) {
+        // 所有页均被当前 batch 固定，调用方需先刷出本批次待上传字形后再重试
+        return nullptr;
+    }
+
+    // 在销毁旧纹理前确保该页上没有未完成的异步上传
+    drainPendingUploadsForPage(victim->page_index);
 
     // Release old texture via driver
     if (victim->texture) {
@@ -243,7 +269,9 @@ GlyphAtlas::AtlasPage* GlyphAtlas::evictAndRecyclePage() {
     return victim;
 }
 
-GlyphAtlas::AtlasPage* GlyphAtlas::selectPageForGlyph(uint32_t glyph_width, uint32_t glyph_height) {
+GlyphAtlas::AtlasPage* GlyphAtlas::selectPageForGlyph(
+    uint32_t glyph_width, uint32_t glyph_height,
+    const std::unordered_set<uint32_t>* pinned_pages) {
     if (glyph_width == 0 || glyph_height == 0) {
         return nullptr;
     }
@@ -282,17 +310,26 @@ GlyphAtlas::AtlasPage* GlyphAtlas::selectPageForGlyph(uint32_t glyph_width, uint
         return &pages_.back();
     }
 
-    // 超过最大页数：进行页级 LRU 淘汰并复用
-    return evictAndRecyclePage();
+    // 超过最大页数：进行页级 LRU 淘汰并复用（跳过当前 batch 固定的页）
+    return evictAndRecyclePage(pinned_pages);
 }
 
 bool GlyphAtlas::initialize(uint32_t width,
                              uint32_t height,
                              uint32_t glyph_bitmap_size,
                              float glyph_distance_range) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!driver_) {
         DONG_LOG_ERROR("GlyphAtlas::initialize: GPU driver not set");
         return false;
+    }
+
+    waitAllPendingUploads();
+    for (auto& page : pages_) {
+        if (page.texture) {
+            dong_gpu_destroy_texture(driver_, page.texture);
+            page.texture = nullptr;
+        }
     }
 
     atlas_width_ = width;
@@ -315,6 +352,7 @@ bool GlyphAtlas::initialize(uint32_t width,
 }
 
 const AtlasEntry* GlyphAtlas::getGlyph(uint32_t glyph_id, const std::string& font_path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (font_path.empty()) {
         return nullptr;
     }
@@ -342,6 +380,7 @@ const AtlasEntry* GlyphAtlas::getGlyph(uint32_t glyph_id, const std::string& fon
 }
 
 const AtlasEntry* GlyphAtlas::addGlyph(uint32_t glyph_id, const std::string& font_path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (font_path.empty()) {
         DONG_LOG_WARN("GlyphAtlas::addGlyph: font path is empty for glyph %u", glyph_id);
         return nullptr;
@@ -480,6 +519,7 @@ const AtlasEntry* GlyphAtlas::addGlyph(uint32_t glyph_id, const std::string& fon
 
 void GlyphAtlas::addGlyphsBatched(const std::vector<GlyphRequest>& requests) {
     DONG_PROFILE_SCOPE_CAT("addGlyphsBatched", "glyph_atlas");
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
 
     if (requests.empty() || !driver_) {
         return;
@@ -503,93 +543,19 @@ void GlyphAtlas::addGlyphsBatched(const std::vector<GlyphRequest>& requests) {
 
     std::vector<PendingGlyph> pending;
     pending.reserve(requests.size());
+    std::unordered_set<uint32_t> pinned_pages;
+    std::unordered_set<std::string> staged_keys;
+    size_t total_uploaded = 0;
 
-
-    {
-        DONG_PROFILE_SCOPE_CAT("addGlyphsBatched:generateMSDF", "glyph_atlas");
-        for (const auto& req : requests) {
-            if (req.font_path.empty()) {
-                DONG_LOG_DEBUG("[addGlyphsBatched] SKIP: font_path empty for glyph %u", req.glyph_id);
-                continue;
-            }
-
-            std::string key = makeGlyphKey(req.glyph_id, req.font_path);
-            if (cache_.find(key) != cache_.end()) {
-                // 已缓存，跳过
-                DONG_LOG_DEBUG("[addGlyphsBatched] SKIP: glyph %u already cached", req.glyph_id);
-                continue;
-            }
-            if (pending_keys_.find(key) != pending_keys_.end()) {
-                // 已在异步上传中，跳过
-                continue;
-            }
-
-            PendingGlyph pg;
-            pg.key = std::move(key);
-            pg.glyph_id = req.glyph_id;
-            pg.font_path = req.font_path;
-
-            // 生成 MSDF（CPU-bound）
-            if (!generateMSDF(req.glyph_id, req.font_path, pg.bitmap, pg.width, pg.height, pg.metrics)) {
-                DONG_LOG_DEBUG("addGlyphsBatched: failed to generate MSDF for glyph %u", req.glyph_id);
-                continue;
-            }
-
-            // 空字形（如空格）直接缓存
-            if (pg.width == 0 || pg.height == 0 || pg.bitmap.empty()) {
-                AtlasEntry entry{};
-                entry.metrics = pg.metrics;
-                entry.atlas_page = 0;
-                cache_[pg.key] = entry;
-                continue;
-            }
-
-            // 分配 atlas 位置
-            constexpr uint32_t kAtlasPadding = 2;
-            AtlasPage* page = selectPageForGlyph(pg.width, pg.height);
-            if (!page || !page->texture) {
-                DONG_LOG_DEBUG("addGlyphsBatched: no available atlas page for glyph %u", req.glyph_id);
-                continue;
-            }
-
-            // IMPORTANT: 不要在 batch 中保存 AtlasPage* 指针。
-            // selectPageForGlyph() 可能会 push_back 新页导致 vector 重新分配，之前保存的指针会变成悬空指针。
-            pg.page_index = page->page_index;
-
-            if (page->cursor_x + pg.width + kAtlasPadding > page->width) {
-                page->cursor_x = 0;
-                page->cursor_y += page->row_height + kAtlasPadding;
-                page->row_height = 0;
-            }
-
-            if (page->cursor_y + pg.height > page->height) {
-                DONG_LOG_DEBUG("addGlyphsBatched: selected page overflows for glyph %u", req.glyph_id);
-                continue;
-            }
-
-            pg.dst_x = page->cursor_x;
-            pg.dst_y = page->cursor_y;
-            page->cursor_x += pg.width + kAtlasPadding;
-            page->row_height = std::max(page->row_height, pg.height);
-
-            pending.push_back(std::move(pg));
+    auto flushPendingBatch = [&]() {
+        if (pending.empty()) {
+            pinned_pages.clear();
+            staged_keys.clear();
+            return;
         }
-    }
 
-    DONG_LOG_DEBUG("addGlyphsBatched: after MSDF generation, pending.size()=%zu (from %zu requests)",
-                  pending.size(), requests.size());
-
-    if (pending.empty()) {
-        DONG_LOG_DEBUG("addGlyphsBatched: pending is empty, all glyphs were cached or failed");
-        return;
-    }
-
-    DONG_LOG_DEBUG("addGlyphsBatched: processing %zu glyphs in single batch", pending.size());
-
-    // 阶段2：批量上传到 GPU（单次命令缓冲区）。
-    // 关键优化：不再在 CPU 侧等待 fence；依赖 command buffer 的提交顺序保证 upload 先于后续 draw。
-    {
         DONG_PROFILE_SCOPE_CAT("addGlyphsBatched:upload", "gpu");
+        DONG_LOG_DEBUG("addGlyphsBatched: flushing %zu staged glyphs", pending.size());
 
         for (auto& pg : pending) {
             if (pg.page_index == UINT32_MAX || pg.page_index >= pages_.size()) {
@@ -625,11 +591,9 @@ void GlyphAtlas::addGlyphsBatched(const std::vector<GlyphRequest>& requests) {
                 continue;
             }
 
-            // DEBUG: Verify first glyph upload by checking fence
-            static bool first_glyph_logged = false;
-            if (!first_glyph_logged && fence) {
+            static std::atomic<bool> first_glyph_logged{false};
+            if (fence && !first_glyph_logged.exchange(true, std::memory_order_relaxed)) {
                 DONG_LOG_DEBUG("[BATCH UPLOAD] First glyph fence=%p, will be tracked", fence);
-                first_glyph_logged = true;
             }
 
             AtlasEntry entry{};
@@ -648,6 +612,7 @@ void GlyphAtlas::addGlyphsBatched(const std::vector<GlyphRequest>& requests) {
                 pu.page_index = page.page_index;
                 pending_uploads_.push_back(std::move(pu));
                 pending_keys_.insert(pg.key);
+                ++total_uploaded;
                 continue;
             }
 
@@ -659,13 +624,107 @@ void GlyphAtlas::addGlyphsBatched(const std::vector<GlyphRequest>& requests) {
             page_to_keys_[page.page_index].push_back(pg.key);
             page.glyph_count += 1;
             page.last_used = ++usage_counter_;
+            ++total_uploaded;
         }
 
-        // 不在这里 wait_for_gpu：在渲染 pass 内调用可能死锁。
-        // 异步上传（有 fence）的条目会在 reapPendingUploads() 时写入 cache。
+        pending.clear();
+        pinned_pages.clear();
+        staged_keys.clear();
+    };
+
+    {
+        DONG_PROFILE_SCOPE_CAT("addGlyphsBatched:generateMSDF", "glyph_atlas");
+        for (const auto& req : requests) {
+            if (req.font_path.empty()) {
+                DONG_LOG_DEBUG("[addGlyphsBatched] SKIP: font_path empty for glyph %u", req.glyph_id);
+                continue;
+            }
+
+            std::string key = makeGlyphKey(req.glyph_id, req.font_path);
+            if (cache_.find(key) != cache_.end()) {
+                // 已缓存，跳过
+                DONG_LOG_DEBUG("[addGlyphsBatched] SKIP: glyph %u already cached", req.glyph_id);
+                continue;
+            }
+            if (pending_keys_.find(key) != pending_keys_.end() ||
+                staged_keys.find(key) != staged_keys.end()) {
+                // 已在异步上传或本批次待上传队列中，跳过
+                continue;
+            }
+
+            PendingGlyph pg;
+            pg.key = std::move(key);
+            pg.glyph_id = req.glyph_id;
+            pg.font_path = req.font_path;
+
+            // 生成 MSDF（CPU-bound）
+            if (!generateMSDF(req.glyph_id, req.font_path, pg.bitmap, pg.width, pg.height, pg.metrics)) {
+                DONG_LOG_DEBUG("addGlyphsBatched: failed to generate MSDF for glyph %u", req.glyph_id);
+                continue;
+            }
+
+            // 空字形（如空格）直接缓存
+            if (pg.width == 0 || pg.height == 0 || pg.bitmap.empty()) {
+                AtlasEntry entry{};
+                entry.metrics = pg.metrics;
+                entry.atlas_page = 0;
+                cache_[pg.key] = entry;
+                continue;
+            }
+
+            if (pg.width > atlas_width_ || pg.height > atlas_height_) {
+                DONG_LOG_WARN("addGlyphsBatched: glyph %u too large for atlas page (%u x %u)",
+                              req.glyph_id, pg.width, pg.height);
+                continue;
+            }
+
+            // 分配 atlas 位置（禁止淘汰当前 batch 已占用的 pinned_pages）
+            constexpr uint32_t kAtlasPadding = 2;
+            AtlasPage* page = selectPageForGlyph(pg.width, pg.height, &pinned_pages);
+            if (!page && !pending.empty()) {
+                // 所有页均被本批次固定且已满：先刷出当前已分配的待上传字形，再回收旧页
+                flushPendingBatch();
+                page = selectPageForGlyph(pg.width, pg.height, &pinned_pages);
+            }
+            if (!page || !page->texture) {
+                DONG_LOG_DEBUG("addGlyphsBatched: no available atlas page for glyph %u", req.glyph_id);
+                continue;
+            }
+
+            // IMPORTANT: 不要在 batch 中保存 AtlasPage* 指针。
+            // selectPageForGlyph() 可能会 push_back 新页导致 vector 重新分配，之前保存的指针会变成悬空指针。
+            pg.page_index = page->page_index;
+
+            if (page->cursor_x + pg.width + kAtlasPadding > page->width) {
+                page->cursor_x = 0;
+                page->cursor_y += page->row_height + kAtlasPadding;
+                page->row_height = 0;
+            }
+
+            if (page->cursor_y + pg.height > page->height) {
+                DONG_LOG_DEBUG("addGlyphsBatched: selected page overflows for glyph %u", req.glyph_id);
+                continue;
+            }
+
+            pg.dst_x = page->cursor_x;
+            pg.dst_y = page->cursor_y;
+            page->cursor_x += pg.width + kAtlasPadding;
+            page->row_height = std::max(page->row_height, pg.height);
+            page->last_used = ++usage_counter_;
+            pinned_pages.insert(page->page_index);
+            staged_keys.insert(pg.key);
+
+            pending.push_back(std::move(pg));
+        }
     }
 
-    DONG_LOG_DEBUG("addGlyphsBatched: completed batch of %zu glyphs", pending.size());
+    DONG_LOG_DEBUG("addGlyphsBatched: after MSDF generation, remaining pending.size()=%zu (from %zu requests)",
+                  pending.size(), requests.size());
+
+    // 阶段2：刷出剩余待上传字形
+    flushPendingBatch();
+
+    DONG_LOG_DEBUG("addGlyphsBatched: completed batch, uploaded %zu glyphs", total_uploaded);
 }
 
 void GlyphAtlas::reapPendingUploads() {
@@ -722,6 +781,43 @@ void GlyphAtlas::waitAllPendingUploads() {
     pending_uploads_.clear();
 }
 
+void GlyphAtlas::drainPendingUploadsForPage(uint32_t page_index) {
+    if (!driver_ || pending_uploads_.empty()) return;
+
+    bool has_page_pending = false;
+    for (const auto& p : pending_uploads_) {
+        if (p.page_index == page_index) {
+            has_page_pending = true;
+            break;
+        }
+    }
+    if (!has_page_pending) {
+        return;
+    }
+
+    dong_gpu_wait_for_gpu(driver_);
+
+    for (auto& p : pending_uploads_) {
+        if (p.fence) {
+            dong_gpu_release_fence(driver_, p.fence);
+            p.fence = nullptr;
+        }
+        if (!p.key.empty()) {
+            pending_keys_.erase(p.key);
+            if (p.page_index != page_index) {
+                cache_[p.key] = p.entry;
+                page_to_keys_[p.page_index].push_back(p.key);
+                if (p.page_index < pages_.size()) {
+                    pages_[p.page_index].glyph_count += 1;
+                    pages_[p.page_index].last_used = ++usage_counter_;
+                }
+            }
+        }
+    }
+
+    pending_uploads_.clear();
+}
+
 
 
 bool GlyphAtlas::generateMSDF(uint32_t glyph_id, const std::string& font_path,
@@ -732,101 +828,88 @@ bool GlyphAtlas::generateMSDF(uint32_t glyph_id, const std::string& font_path,
         return false;
     }
 
-    // 使用 design units face（无像素缩放）
-    FT_Face face = getOrCreateDesignUnitsFace(font_path);
+    // 使用受引用计数保护的 design units face（防止 LRU 淘汰导致 UAF）
+    ScopedFTFace scoped_face = acquireDesignUnitsFace(font_path);
+    FT_Face face = scoped_face.get();
     if (!face) {
         DONG_LOG_ERROR("GlyphAtlas::generateMSDF: failed to get design units face for '%s'", font_path.c_str());
         return false;
     }
-    
 
-
-    out_metrics.units_per_em = face->units_per_EM;
-    if (out_metrics.units_per_em == 0) {
-        DONG_LOG_ERROR("GlyphAtlas::generateMSDF: invalid units_per_em for '%s'", font_path.c_str());
-        return false;
-    }
-
-    // 加载字形：FT_LOAD_NO_SCALE 获取原始 design units 轮廓
-    // 添加 FT_LOAD_TARGET_LIGHT 启用轻量级 hinting，改善小字体清晰度
-    FT_Int32 load_flags = FT_LOAD_NO_SCALE | FT_LOAD_TARGET_LIGHT;
-    if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
-        DONG_LOG_WARN("GlyphAtlas::generateMSDF: failed to load glyph index %u", glyph_id);
-        return false;
-    }
-
-    // 获取度量信息（design units）
-    // FreeType 的 advance/metrics 是 26.6 fixed point，即使 FT_LOAD_NO_SCALE 也一样。
-    constexpr float kFtFixedToUnits = 1.0f / 64.0f;
-    out_metrics.advance_x_units = static_cast<float>(face->glyph->advance.x) * kFtFixedToUnits;
-    out_metrics.bearing_x_units = static_cast<float>(face->glyph->metrics.horiBearingX) * kFtFixedToUnits;
-    out_metrics.bearing_y_units = static_cast<float>(face->glyph->metrics.horiBearingY) * kFtFixedToUnits;
-    out_metrics.width_units = static_cast<float>(face->glyph->metrics.width) * kFtFixedToUnits;
-    out_metrics.height_units = static_cast<float>(face->glyph->metrics.height) * kFtFixedToUnits;
-
-
-    DONG_LOG_DEBUG("[MSDF] glyph=%u font='%s' units_per_em=%u metrics: adv=%.1f bx=%.1f by=%.1f w=%.1f h=%.1f",
-            glyph_id,
-            font_path.c_str(),
-            out_metrics.units_per_em,
-            out_metrics.advance_x_units,
-            out_metrics.bearing_x_units,
-            out_metrics.bearing_y_units,
-            out_metrics.width_units,
-            out_metrics.height_units);
-
-    // 计算逻辑 bbox（基线坐标系）
-    // 这是用于排版和渲染的统一坐标系：
-    // - baseline 在 y=0
-    // - logical_top = bearing_y（字形顶部到基线的距离，正值）
-    // - logical_bottom = bearing_y - height（字形底部到基线的距离，descender 为负值）
-    // - logical_left = bearing_x（字形左边缘相对于 pen position）
-    // - logical_right = bearing_x + width
-    //
-    // 注意：FreeType 的 metrics.horiBearingY 是字形顶部到基线的距离（正值）
-    // metrics.height 是字形的总高度
-    // 所以 logical_bottom = horiBearingY - height
-    // 对于有 descender 的字符（如 y, p, q），logical_bottom 会是负值
-    out_metrics.logical_left = out_metrics.bearing_x_units;
-    out_metrics.logical_right = out_metrics.bearing_x_units + out_metrics.width_units;
-    out_metrics.logical_top = out_metrics.bearing_y_units;
-    out_metrics.logical_bottom = out_metrics.bearing_y_units - out_metrics.height_units;
-
-    DONG_LOG_DEBUG("[MSDF] glyph=%u logical: l=%.1f b=%.1f r=%.1f t=%.1f",
-            glyph_id,
-            out_metrics.logical_left,
-            out_metrics.logical_bottom,
-            out_metrics.logical_right,
-            out_metrics.logical_top);
-
-    // 如果是空字形（如空格），直接返回
-    if (face->glyph->outline.n_points == 0) {
-        out_width = 0;
-        out_height = 0;
-        // 空字形没有边界，初始化为 0
-        out_metrics.bounds_left = 0.0f;
-        out_metrics.bounds_bottom = 0.0f;
-        out_metrics.bounds_right = 0.0f;
-        out_metrics.bounds_top = 0.0f;
-        return true;
-    }
-
-    // 将 FreeType outline 转换为 msdfgen::Shape
-    // 注意：在 FT_LOAD_NO_SCALE 模式下，outline 点坐标已经是 font units（不是 26.6 fixed point），不需要再做 1/64 缩放。
     msdfgen::Shape shape;
-    FT_Error error = msdfgen::readFreetypeOutline(shape, &face->glyph->outline, 1.0);
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
 
+        out_metrics.units_per_em = face->units_per_EM;
+        if (out_metrics.units_per_em == 0) {
+            DONG_LOG_ERROR("GlyphAtlas::generateMSDF: invalid units_per_em for '%s'", font_path.c_str());
+            return false;
+        }
 
+        // 加载字形：FT_LOAD_NO_SCALE 获取原始 design units 轮廓
+        // 添加 FT_LOAD_TARGET_LIGHT 启用轻量级 hinting，改善小字体清晰度
+        FT_Int32 load_flags = FT_LOAD_NO_SCALE | FT_LOAD_TARGET_LIGHT;
+        if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
+            DONG_LOG_WARN("GlyphAtlas::generateMSDF: failed to load glyph index %u", glyph_id);
+            return false;
+        }
 
-    if (error != 0) {
-        DONG_LOG_ERROR("GlyphAtlas::generateMSDF: failed to convert outline: %d", error);
-        out_width = 0;
-        out_height = 0;
-        out_metrics.bounds_left = 0.0f;
-        out_metrics.bounds_bottom = 0.0f;
-        out_metrics.bounds_right = 0.0f;
-        out_metrics.bounds_top = 0.0f;
-        return false;
+        // 获取度量信息（design units）
+        // FreeType 的 advance/metrics 是 26.6 fixed point，即使 FT_LOAD_NO_SCALE 也一样。
+        constexpr float kFtFixedToUnits = 1.0f / 64.0f;
+        out_metrics.advance_x_units = static_cast<float>(face->glyph->advance.x) * kFtFixedToUnits;
+        out_metrics.bearing_x_units = static_cast<float>(face->glyph->metrics.horiBearingX) * kFtFixedToUnits;
+        out_metrics.bearing_y_units = static_cast<float>(face->glyph->metrics.horiBearingY) * kFtFixedToUnits;
+        out_metrics.width_units = static_cast<float>(face->glyph->metrics.width) * kFtFixedToUnits;
+        out_metrics.height_units = static_cast<float>(face->glyph->metrics.height) * kFtFixedToUnits;
+
+        DONG_LOG_DEBUG("[MSDF] glyph=%u font='%s' units_per_em=%u metrics: adv=%.1f bx=%.1f by=%.1f w=%.1f h=%.1f",
+                glyph_id,
+                font_path.c_str(),
+                out_metrics.units_per_em,
+                out_metrics.advance_x_units,
+                out_metrics.bearing_x_units,
+                out_metrics.bearing_y_units,
+                out_metrics.width_units,
+                out_metrics.height_units);
+
+        // 计算逻辑 bbox（基线坐标系）
+        out_metrics.logical_left = out_metrics.bearing_x_units;
+        out_metrics.logical_right = out_metrics.bearing_x_units + out_metrics.width_units;
+        out_metrics.logical_top = out_metrics.bearing_y_units;
+        out_metrics.logical_bottom = out_metrics.bearing_y_units - out_metrics.height_units;
+
+        DONG_LOG_DEBUG("[MSDF] glyph=%u logical: l=%.1f b=%.1f r=%.1f t=%.1f",
+                glyph_id,
+                out_metrics.logical_left,
+                out_metrics.logical_bottom,
+                out_metrics.logical_right,
+                out_metrics.logical_top);
+
+        // 如果是空字形（如空格），直接返回
+        if (face->glyph->outline.n_points == 0) {
+            out_width = 0;
+            out_height = 0;
+            out_metrics.bounds_left = 0.0f;
+            out_metrics.bounds_bottom = 0.0f;
+            out_metrics.bounds_right = 0.0f;
+            out_metrics.bounds_top = 0.0f;
+            return true;
+        }
+
+        // 将 FreeType outline 转换为 msdfgen::Shape
+        // 注意：在 FT_LOAD_NO_SCALE 模式下，outline 点坐标已经是 font units（不是 26.6 fixed point），不需要再做 1/64 缩放。
+        FT_Error error = msdfgen::readFreetypeOutline(shape, &face->glyph->outline, 1.0);
+        if (error != 0) {
+            DONG_LOG_ERROR("GlyphAtlas::generateMSDF: failed to convert outline: %d", error);
+            out_width = 0;
+            out_height = 0;
+            out_metrics.bounds_left = 0.0f;
+            out_metrics.bounds_bottom = 0.0f;
+            out_metrics.bounds_right = 0.0f;
+            out_metrics.bounds_top = 0.0f;
+            return false;
+        }
     }
 
     if (shape.contours.empty()) {
@@ -1051,6 +1134,7 @@ bool GlyphAtlas::generateMSDF(uint32_t glyph_id, const std::string& font_path,
 
 const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string& font_path,
                                              uint32_t render_size) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (font_path.empty()) {
         return nullptr;
     }
@@ -1079,74 +1163,104 @@ const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string
         return nullptr;
     }
 
-    // Get face for color rendering
-    FT_Face face = getOrCreateDesignUnitsFace(font_path);
+    if (render_size == 0) {
+        render_size = 64;
+    }
+
+    // Use a dedicated ref-counted pixel-sized FT_Face so we never mutate the shared HarfBuzz
+    // design-units FT_Face via FT_Set_Pixel_Sizes and remain safe against concurrent LRU eviction.
+    ScopedFTFace scoped_face = getOrCreateFontFace(font_path, render_size);
+    FT_Face face = scoped_face.get();
     if (!face) {
         non_color_fonts_.insert(font_path);
         return nullptr;
     }
 
-    // Check if font has color capability
-    if (!FT_HAS_COLOR(face)) {
-        non_color_fonts_.insert(font_path);
-        return nullptr;
+    uint32_t bmp_w = 0;
+    uint32_t bmp_h = 0;
+    std::vector<uint8_t> rgba_bitmap;
+    uint32_t units_per_em = 0;
+    float effective_px_size = static_cast<float>(render_size);
+    float slot_advance_px = 0.0f;
+    float slot_bitmap_left = 0.0f;
+    float slot_bitmap_top = 0.0f;
+    bool is_empty_glyph = false;
+
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+
+        // Check if font has color capability
+        if (!FT_HAS_COLOR(face)) {
+            non_color_fonts_.insert(font_path);
+            return nullptr;
+        }
+
+        // Load with FT_LOAD_COLOR to get pre-blended BGRA bitmap
+        FT_Int32 load_flags = FT_LOAD_COLOR | FT_LOAD_RENDER;
+        if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
+            DONG_LOG_DEBUG("GlyphAtlas::addColorGlyph: FT_Load_Glyph failed for glyph %u", glyph_id);
+            return nullptr;
+        }
+
+        if (face->size && face->size->metrics.y_ppem > 0) {
+            effective_px_size = static_cast<float>(face->size->metrics.y_ppem);
+        }
+        units_per_em = face->units_per_EM > 0 ? face->units_per_EM : static_cast<uint32_t>(effective_px_size);
+
+        FT_GlyphSlot slot = face->glyph;
+        if (!slot) {
+            return nullptr;
+        }
+        slot_advance_px = static_cast<float>(slot->advance.x) / 64.0f;
+        slot_bitmap_left = static_cast<float>(slot->bitmap_left);
+        slot_bitmap_top = static_cast<float>(slot->bitmap_top);
+
+        if (slot->bitmap.width == 0 || slot->bitmap.rows == 0) {
+            is_empty_glyph = true;
+        } else {
+            bmp_w = slot->bitmap.width;
+            bmp_h = slot->bitmap.rows;
+            rgba_bitmap.resize(bmp_w * bmp_h * 4);
+
+            if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
+                for (uint32_t y = 0; y < bmp_h; y++) {
+                    const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
+                    uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
+                    for (uint32_t x = 0; x < bmp_w; x++) {
+                        dst_row[x * 4 + 0] = src_row[x * 4 + 2]; // R
+                        dst_row[x * 4 + 1] = src_row[x * 4 + 1]; // G
+                        dst_row[x * 4 + 2] = src_row[x * 4 + 0]; // B
+                        dst_row[x * 4 + 3] = src_row[x * 4 + 3]; // A
+                    }
+                }
+            } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                for (uint32_t y = 0; y < bmp_h; y++) {
+                    const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
+                    uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
+                    for (uint32_t x = 0; x < bmp_w; x++) {
+                        dst_row[x * 4 + 0] = 255;
+                        dst_row[x * 4 + 1] = 255;
+                        dst_row[x * 4 + 2] = 255;
+                        dst_row[x * 4 + 3] = src_row[x];
+                    }
+                }
+            } else {
+                DONG_LOG_WARN("GlyphAtlas::addColorGlyph: unsupported pixel mode %d", slot->bitmap.pixel_mode);
+                return nullptr;
+            }
+        }
     }
 
-    // Set pixel size for rasterization
-    FT_Set_Pixel_Sizes(face, render_size, render_size);
+    const float px_to_units = static_cast<float>(units_per_em) / effective_px_size;
 
-    // Load with FT_LOAD_COLOR to get pre-blended BGRA bitmap
-    FT_Int32 load_flags = FT_LOAD_COLOR | FT_LOAD_RENDER;
-    if (FT_Load_Glyph(face, glyph_id, load_flags) != 0) {
-        DONG_LOG_DEBUG("GlyphAtlas::addColorGlyph: FT_Load_Glyph failed for glyph %u", glyph_id);
-        return nullptr;
-    }
-
-    FT_GlyphSlot slot = face->glyph;
-    if (!slot || slot->bitmap.width == 0 || slot->bitmap.rows == 0) {
-        // Empty glyph - cache with zero size
+    if (is_empty_glyph) {
         AtlasEntry entry{};
         entry.is_color_bitmap = true;
-        entry.metrics.advance_x_units = static_cast<float>(slot->advance.x) / 64.0f / static_cast<float>(render_size) * static_cast<float>(face->units_per_EM);
-        entry.metrics.units_per_em = face->units_per_EM;
+        entry.metrics.advance_x_units = slot_advance_px * px_to_units;
+        entry.metrics.units_per_em = units_per_em;
         entry.atlas_page = 0;
         cache_[key] = entry;
         return &cache_[key];
-    }
-
-    const uint32_t bmp_w = slot->bitmap.width;
-    const uint32_t bmp_h = slot->bitmap.rows;
-
-    // Convert to RGBA (FreeType gives BGRA for FT_PIXEL_MODE_BGRA)
-    std::vector<uint8_t> rgba_bitmap(bmp_w * bmp_h * 4);
-
-    if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
-        // BGRA -> RGBA swizzle
-        for (uint32_t y = 0; y < bmp_h; y++) {
-            const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
-            uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
-            for (uint32_t x = 0; x < bmp_w; x++) {
-                dst_row[x * 4 + 0] = src_row[x * 4 + 2]; // R
-                dst_row[x * 4 + 1] = src_row[x * 4 + 1]; // G
-                dst_row[x * 4 + 2] = src_row[x * 4 + 0]; // B
-                dst_row[x * 4 + 3] = src_row[x * 4 + 3]; // A
-            }
-        }
-    } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
-        // Grayscale alpha - render as white with alpha
-        for (uint32_t y = 0; y < bmp_h; y++) {
-            const uint8_t* src_row = slot->bitmap.buffer + y * slot->bitmap.pitch;
-            uint8_t* dst_row = rgba_bitmap.data() + y * bmp_w * 4;
-            for (uint32_t x = 0; x < bmp_w; x++) {
-                dst_row[x * 4 + 0] = 255;
-                dst_row[x * 4 + 1] = 255;
-                dst_row[x * 4 + 2] = 255;
-                dst_row[x * 4 + 3] = src_row[x];
-            }
-        }
-    } else {
-        DONG_LOG_WARN("GlyphAtlas::addColorGlyph: unsupported pixel mode %d", slot->bitmap.pixel_mode);
-        return nullptr;
     }
 
     // Find atlas page
@@ -1196,9 +1310,6 @@ const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string
     }
 
     // Build metrics in design units
-    // Convert bitmap metrics back to design units for consistent positioning
-    const float px_to_units = static_cast<float>(face->units_per_EM) / static_cast<float>(render_size);
-
     AtlasEntry entry{};
     entry.atlas_page = page->page_index;
     entry.u0 = static_cast<float>(dst_x) / static_cast<float>(page->width);
@@ -1207,10 +1318,10 @@ const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string
     entry.v1 = static_cast<float>(dst_y + bmp_h) / static_cast<float>(page->height);
     entry.is_color_bitmap = true;
 
-    entry.metrics.units_per_em = face->units_per_EM;
-    entry.metrics.advance_x_units = static_cast<float>(slot->advance.x) / 64.0f * px_to_units;
-    entry.metrics.bearing_x_units = static_cast<float>(slot->bitmap_left) * px_to_units;
-    entry.metrics.bearing_y_units = static_cast<float>(slot->bitmap_top) * px_to_units;
+    entry.metrics.units_per_em = units_per_em;
+    entry.metrics.advance_x_units = slot_advance_px * px_to_units;
+    entry.metrics.bearing_x_units = slot_bitmap_left * px_to_units;
+    entry.metrics.bearing_y_units = slot_bitmap_top * px_to_units;
     entry.metrics.width_units = static_cast<float>(bmp_w) * px_to_units;
     entry.metrics.height_units = static_cast<float>(bmp_h) * px_to_units;
 

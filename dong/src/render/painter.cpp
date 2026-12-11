@@ -378,187 +378,18 @@ static void paintBorderSide(DisplayListBuilder& builder,
     builder.addRect(side_rect, c);
 }
 
-// CSS 颜色解析器（正式版）：支�?#rgb/#rgba/#rrggbb/#rrggbbaa �?rgb()/rgba() 子集
-static void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) {
-    auto clampToByte = [](int v) -> uint8_t {
-        if (v < 0) return 0;
-        if (v > 255) return 255;
-        return static_cast<uint8_t>(v);
-    };
-
-    auto parseHexNibble = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return 0;
-    };
-
-    auto parseHex2 = [&](char c1, char c2) -> uint8_t {
-        int hi = parseHexNibble(c1);
-        int lo = parseHexNibble(c2);
-        return clampToByte((hi << 4) | lo);
-    };
-
-    auto parseComponent = [&](const std::string& s, bool is_alpha, int& out_int, float& out_alpha) {
-        std::string v = s;
-        // 去首尾空�?
-        v.erase(v.begin(), std::find_if(v.begin(), v.end(), [](unsigned char ch) { return !std::isspace(ch); }));
-        while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) {
-            v.pop_back();
-        }
-
-        bool is_percent = false;
-        if (!v.empty() && v.back() == '%') {
-            is_percent = true;
-            v.pop_back();
-        }
-
-        float f = 0.0f;
-        try {
-            f = std::stof(v);
-        } catch (...) {
-            f = 0.0f;
-        }
-
-        if (!is_alpha) {
-            if (is_percent) {
-                f = f * 255.0f / 100.0f;
-            }
-            out_int = static_cast<int>(std::round(f));
-            out_alpha = 1.0f;
-        } else {
-            if (is_percent) {
-                f = f / 100.0f;
-            }
-            if (f < 0.0f) f = 0.0f;
-            if (f > 1.0f) f = 1.0f;
-            out_int = static_cast<int>(std::round(f * 255.0f));
-            out_alpha = f;
-        }
-    };
-
-    // 预处理：去空白并转小�?
-    std::string s = css;
-    s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char ch) { return std::isspace(ch); }), s.end());
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-
-    // 默认值：不合法时给一个可见的浅灰色，方便调试
-    r = g = b = 240;
-    a = 255;
-
-    if (s.empty() || s == "transparent") {
-        r = g = b = 0;
-        a = 0;
-        return;
-    }
-
-    // 十六进制形式
-    if (!s.empty() && s[0] == '#') {
-        if (s.size() == 4) {          // #rgb
-            int r4 = parseHexNibble(s[1]);
-            int g4 = parseHexNibble(s[2]);
-            int b4 = parseHexNibble(s[3]);
-            r = clampToByte((r4 << 4) | r4);
-            g = clampToByte((g4 << 4) | g4);
-            b = clampToByte((b4 << 4) | b4);
-            a = 255;
-            return;
-        } else if (s.size() == 5) {  // #rgba
-            int r4 = parseHexNibble(s[1]);
-            int g4 = parseHexNibble(s[2]);
-            int b4 = parseHexNibble(s[3]);
-            int a4 = parseHexNibble(s[4]);
-            r = clampToByte((r4 << 4) | r4);
-            g = clampToByte((g4 << 4) | g4);
-            b = clampToByte((b4 << 4) | b4);
-            a = clampToByte((a4 << 4) | a4);
-            return;
-        } else if (s.size() == 7) {  // #rrggbb
-            r = parseHex2(s[1], s[2]);
-            g = parseHex2(s[3], s[4]);
-            b = parseHex2(s[5], s[6]);
-            a = 255;
-            return;
-        } else if (s.size() == 9) {  // #rrggbbaa
-            r = parseHex2(s[1], s[2]);
-            g = parseHex2(s[3], s[4]);
-            b = parseHex2(s[5], s[6]);
-            a = parseHex2(s[7], s[8]);
-            return;
-        }
-    }
-
-    // rgb()/rgba()
-    auto startsWith = [](const std::string& str, const char* prefix) {
-        const size_t len = std::strlen(prefix);
-        return str.size() >= len && std::equal(prefix, prefix + len, str.begin());
-    };
-
-    if (startsWith(s, "rgb(") || startsWith(s, "rgba(")) {
-        bool has_alpha = startsWith(s, "rgba(");
-        size_t lparen = s.find('(');
-        size_t rparen = s.rfind(')');
-        if (lparen != std::string::npos && rparen != std::string::npos && rparen > lparen + 1) {
-            std::string args = s.substr(lparen + 1, rparen - lparen - 1);
-            std::vector<std::string> parts;
-            std::string current;
-            for (char c : args) {
-                if (c == ',') {
-                    if (!current.empty()) {
-                        parts.push_back(current);
-                        current.clear();
-                    }
-                } else {
-                    current.push_back(c);
-                }
-            }
-            if (!current.empty()) {
-                parts.push_back(current);
-            }
-
-            int r_int = 0, g_int = 0, b_int = 0, a_int = 255;
-            float a_float = 1.0f;
-            if ((has_alpha && parts.size() == 4) || (!has_alpha && parts.size() == 3)) {
-                int dummy_int = 0;
-                float dummy_alpha = 1.0f;
-                parseComponent(parts[0], false, r_int, dummy_alpha);
-                parseComponent(parts[1], false, g_int, dummy_alpha);
-                parseComponent(parts[2], false, b_int, dummy_alpha);
-                if (has_alpha) {
-                    parseComponent(parts[3], true, a_int, a_float);
-                }
-                r = clampToByte(r_int);
-                g = clampToByte(g_int);
-                b = clampToByte(b_int);
-                a = clampToByte(a_int);
-                return;
-            }
-        }
-    }
-
-    // 命名颜色（子集），其他未覆盖的颜色名可以按需要继续扩�?
-    if (s == "white")      { r = g = b = 255; a = 255; return; }
-    if (s == "black")      { r = g = b = 0;   a = 255; return; }
-    if (s == "red")        { r = 255; g = 0;   b = 0;   a = 255; return; }
-    if (s == "green")      { r = 0;   g = 128; b = 0;   a = 255; return; }
-    if (s == "blue")       { r = 0;   g = 0;   b = 255; a = 255; return; }
-    if (s == "gray" || s == "grey") { r = g = b = 128; a = 255; return; }
-    if (s == "lightgray" || s == "lightgrey") { r = g = b = 211; a = 255; return; }
-
-    // 其它情况保留默认浅灰，方便后续调试定位未实现的颜色格�?
-}
-
-
 // 辅助函数：根据 ComputedStyle 填充 DrawGlyphRunData 的 text-shadow 属性
 static void fillTextShadow(DrawGlyphRunData& glyph_run, const dong::dom::ComputedStyle& style) {
-    if (style.text_shadow_offset_x != 0.0f || style.text_shadow_offset_y != 0.0f ||
-        style.text_shadow_blur != 0.0f || !style.text_shadow_color.empty()) {
+    if (!style.hasRare()) return;
+    const auto& r = style.rare();
+    if (r.text_shadow_offset_x != 0.0f || r.text_shadow_offset_y != 0.0f ||
+        r.text_shadow_blur != 0.0f || !r.text_shadow_color.empty()) {
         glyph_run.has_text_shadow = true;
-        glyph_run.text_shadow_offset_x = style.text_shadow_offset_x;
-        glyph_run.text_shadow_offset_y = style.text_shadow_offset_y;
-        glyph_run.text_shadow_blur = style.text_shadow_blur;
-        if (!style.text_shadow_color.empty()) {
-            glyph_run.text_shadow_color = makeColorFromCss(style.text_shadow_color);
+        glyph_run.text_shadow_offset_x = r.text_shadow_offset_x;
+        glyph_run.text_shadow_offset_y = r.text_shadow_offset_y;
+        glyph_run.text_shadow_blur = r.text_shadow_blur;
+        if (!r.text_shadow_color.empty()) {
+            glyph_run.text_shadow_color = makeColorFromCss(r.text_shadow_color);
         } else {
             // 默认阴影颜色为黑色
             glyph_run.text_shadow_color = Color{0.0f, 0.0f, 0.0f, 1.0f};
@@ -621,7 +452,9 @@ static bool applyMaskConicFastPath(
     const Color& bg_color,
     DisplayListBuilder& builder)
 {
-    const std::string& mask = style.mask_image;
+    if (!style.hasRare()) return false;
+    const auto& r = style.rare();
+    const std::string& mask = r.mask_image;
     if (mask.empty() || mask == "none") return false;
 
     // Only handle conic-gradient mask for now (fast path)
@@ -652,7 +485,7 @@ static bool applyMaskConicFastPath(
         // For alpha mask mode (default): use the mask stop's alpha to modulate bg.
         // For luminance mask mode: use luminance (0.2126R + 0.7152G + 0.0722B) * alpha.
         float mask_alpha;
-        if (style.mask_mode == dong::dom::ComputedStyle::MaskMode::Luminance) {
+        if (r.mask_mode == dong::dom::ComputedStyle::MaskMode::Luminance) {
             float lum = 0.2126f * mask_color.r + 0.7152f * mask_color.g + 0.0722f * mask_color.b;
             mask_alpha = lum * mask_color.a;
         } else {
@@ -694,10 +527,12 @@ static bool paintBorderImage(
     const Rect& border_box,  // element's border box
     DisplayListBuilder& builder)
 {
-    if (style.border_image_source.empty()) return false;
+    if (!style.hasRare()) return false;
+    const auto& r = style.rare();
+    if (r.border_image_source.empty()) return false;
 
     // Parse the source URL
-    std::string src = style.border_image_source;
+    std::string src = r.border_image_source;
     if (src.find("url(") == 0) {
         size_t start = 4;
         size_t end = src.rfind(")");
@@ -710,10 +545,10 @@ static bool paintBorderImage(
     if (src.empty()) return false;
 
     // Slice insets (how much of the source image belongs to each edge)
-    float st = style.border_image_slice_top;
-    float sr = style.border_image_slice_right;
-    float sb = style.border_image_slice_bottom;
-    float sl = style.border_image_slice_left;
+    float st = r.border_image_slice_top;
+    float sr = r.border_image_slice_right;
+    float sb = r.border_image_slice_bottom;
+    float sl = r.border_image_slice_left;
 
     // If all slices are 0, just draw the whole image stretched
     if (st <= 0 && sr <= 0 && sb <= 0 && sl <= 0) {
@@ -722,10 +557,10 @@ static bool paintBorderImage(
     }
 
     // Width: how much of the dest box the border occupies
-    float wt = style.border_image_width_top > 0 ? style.border_image_width_top : st;
-    float wr = style.border_image_width_right > 0 ? style.border_image_width_right : sr;
-    float wb = style.border_image_width_bottom > 0 ? style.border_image_width_bottom : sb;
-    float wl = style.border_image_width_left > 0 ? style.border_image_width_left : sl;
+    float wt = r.border_image_width_top > 0 ? r.border_image_width_top : st;
+    float wr = r.border_image_width_right > 0 ? r.border_image_width_right : sr;
+    float wb = r.border_image_width_bottom > 0 ? r.border_image_width_bottom : sb;
+    float wl = r.border_image_width_left > 0 ? r.border_image_width_left : sl;
 
     // Clamp widths to not exceed box
     if (wl + wr > border_box.width) {
@@ -788,6 +623,19 @@ const DisplayList& Painter::buildDisplayList(const dom::DOMNodePtr& root, layout
     layer_stack_.clear();
     top_layer_modals_.clear();
     open_select_overlays_.clear();
+    frame_ctx_.clear();
+
+    // Ensure focused editable/input nodes and their ancestors bypass stale partial-repaint
+    // caches so caret blinks and selection updates always paint inside their active clip/scroll scopes.
+    auto markEditingAncestors = [&](const dom::DOMNodePtr& target) {
+        auto cur = target;
+        while (cur) {
+            frame_ctx_.editing_bypass_nodes.insert(cur.get());
+            cur = cur->getParent();
+        }
+    };
+    if (focused_input_) markEditingAncestors(focused_input_);
+    if (focused_editable_) markEditingAncestors(focused_editable_);
 
     // Propagate text renderer mode preference to the display list builder
     display_list_builder_.setDefaultTextRendererMode(text_renderer_mode_);
@@ -814,24 +662,6 @@ const DisplayList& Painter::buildDisplayList(const dom::DOMNodePtr& root, layout
             }
 
             paintSelectDropdownOverlays(display_list_builder_);
-        }
-
-        // Paint contenteditable selection highlight and caret on top of all content
-        if (focused_editable_ && editing_selection_ && editing_selection_->getRangeCount() > 0) {
-            if (!editing_selection_->isCollapsed()) {
-                paintSelectionHighlight(focused_editable_, *editing_selection_, layout_engine_, text_shaper_, display_list_builder_);
-            }
-            if (caret_visible_ && editing_selection_->isCollapsed()) {
-                paintContentEditableCaret(focused_editable_, *editing_selection_, layout_engine_, text_shaper_, display_list_builder_, true);
-            }
-        }
-
-        // Paint input/textarea selection highlight and caret on top of all content
-        if (focused_input_ && layout_engine_) {
-            paintInputSelectionHighlight(focused_input_, layout_engine_, text_shaper_, display_list_builder_);
-            if (input_caret_visible_) {
-                paintInputCaret(focused_input_, layout_engine_, text_shaper_, display_list_builder_);
-            }
         }
     }
 
@@ -881,8 +711,9 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
         const void* node_ptr = node.get();
         bool is_dirty = dirty_nodes_->count(node_ptr) > 0;
         bool has_dirty_descendant = dirty_ancestors_ && dirty_ancestors_->count(node_ptr) > 0;
+        bool editing_bypass = frame_ctx_.editing_bypass_nodes.count(node_ptr) > 0;
 
-        if (!is_dirty && !has_dirty_descendant) {
+        if (!is_dirty && !has_dirty_descendant && !editing_bypass) {
             // Check if we have cached items for this node
             auto it = prev_node_ranges_.find(node_ptr);
             if (it != prev_node_ranges_.end()) {
@@ -919,7 +750,7 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
             // sibling loop via pushCounterResetsOnly(). Here we only apply
             // counter-increment so that the increment is visible to the
             // element's own generated content and children.
-            if (enabled && painter && !s.counter_increments.empty()) {
+            if (enabled && painter && !s.rare().counter_increments.empty()) {
                 painter->applyCounterIncrementsOnly(s);
             }
         }
@@ -949,7 +780,7 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
         }
     }
 
-    const bool has_counter_ops = !style.counter_resets.empty() || !style.counter_increments.empty();
+    const bool has_counter_ops = !style.rare().counter_resets.empty() || !style.rare().counter_increments.empty();
 
     // display: contents - no box rendering, but still render children
     if (layout::shouldSkipLayoutNode(style)) {
@@ -1096,10 +927,11 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
          style.transform_rotate != 0.0f || style.transform_skew_x != 0.0f || style.transform_skew_y != 0.0f);
 
     const bool force_isolation = (node->getAttribute("__dong_isolate") == "1" || node->getAttribute("__dong_isolate") == "true");
+    const bool will_change_promote = style.hasRare() && shouldPromoteLayerForWillChange(style.rare().will_change);
 
-    bool has_isolation = (style.isolation_isolate || is_scroll_container || has_transform || force_isolation) &&
+    bool has_isolation = (style.isolation_isolate || is_scroll_container || has_transform || force_isolation || will_change_promote) &&
                          (layer_bounds.width > 0.0f && layer_bounds.height > 0.0f);
-    bool needs_layer = has_isolation || clamped_opacity < 0.999f;
+    bool needs_layer = has_isolation || clamped_opacity < 0.999f || will_change_promote;
 
     
     // 强制为有transform的元素创建layer，确保transform能被应用
@@ -1229,16 +1061,17 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
     // The fast-path (solid bg only) is handled separately in applyMaskConicFastPath.
     bool needs_mask_layer = false;
     dong::dom::CSSGradient mask_gradient;
-    if (!style.mask_image.empty() && style.mask_image != "none") {
-        if (style.mask_image.find("conic-gradient") != std::string::npos) {
-            mask_gradient = dong::dom::CSSParser::parseGradient(style.mask_image);
+    if (style.hasRare() && !style.rare().mask_image.empty() && style.rare().mask_image != "none") {
+        const auto& r = style.rare();
+        if (r.mask_image.find("conic-gradient") != std::string::npos) {
+            mask_gradient = dong::dom::CSSParser::parseGradient(r.mask_image);
             if ((mask_gradient.type == dom::CSSGradient::Type::CONIC ||
                  mask_gradient.type == dom::CSSGradient::Type::REPEATING_CONIC) &&
                 mask_gradient.stops.size() >= 2) {
                 // Determine if there's complex content beyond a solid background-color.
                 // Complex content: background gradients, background-image, or child elements.
-                const bool has_bg_gradients = !style.background_gradients.empty();
-                const bool has_bg_image = !style.background_image.empty();
+                const bool has_bg_gradients = !r.background_gradients.empty();
+                const bool has_bg_image = !r.background_image.empty();
                 const bool has_children = !node->getChildren().empty();
                 if (has_bg_gradients || has_bg_image || has_children) {
                     needs_mask_layer = true;
@@ -1398,9 +1231,10 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
             return bg_border_box;
         };
 
-        const auto bg_clip_kw = style.background_clip;
-        const auto bg_origin_kw = style.background_origin;
-        const auto bg_attach_kw = style.background_attachment;
+        const auto& rare = style.rare();
+        const auto bg_clip_kw = rare.background_clip;
+        const auto bg_origin_kw = rare.background_origin;
+        const auto bg_attach_kw = rare.background_attachment;
 
         Rect bg_clip_rect = pickBox(bg_clip_kw);
         Rect bg_origin_rect = pickBox(bg_origin_kw);
@@ -1411,8 +1245,8 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
         // 1.2 box-shadow（先画在背景之下�?
 
 
-        if (!style.box_shadows.empty() && rect.width > 0.0f && rect.height > 0.0f) {
-            for (const auto& shadow : style.box_shadows) {
+        if (!rare.box_shadows.empty() && rect.width > 0.0f && rect.height > 0.0f) {
+            for (const auto& shadow : rare.box_shadows) {
                 if (shadow.color.empty()) continue;
                 Color sc = makeColorFromCss(shadow.color);
 
@@ -1543,7 +1377,7 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
                 }
 
                 // CSS gradients paint on top of background-color
-                for (const auto& grad : style.background_gradients) {
+                for (const auto& grad : rare.background_gradients) {
                     if (grad.type == dong::dom::CSSGradient::Type::LINEAR && grad.stops.size() >= 2) {
                         Rect inner_rect = bg_clip_rect;
                         float inset_for_radius = 0.0f;
@@ -1657,7 +1491,7 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
                 }
 
                 // CSS gradients paint on top of background-color (non-rounded path)
-                for (const auto& grad : style.background_gradients) {
+                for (const auto& grad : rare.background_gradients) {
                     if (grad.type == dong::dom::CSSGradient::Type::LINEAR && grad.stops.size() >= 2) {
                         auto gdata = buildLinearGradientData(grad, bg_clip_rect, 0.0f);
                         builder.addLinearGradient(gdata);
@@ -1761,10 +1595,10 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
 
         // 1.2.5 背景图片
 
-        if (!style.background_image.empty() && rect.width > 0.0f && rect.height > 0.0f) {
+        if (!rare.background_image.empty() && rect.width > 0.0f && rect.height > 0.0f) {
 
             // 解析 url(...) 格式
-            std::string image_url = style.background_image;
+            std::string image_url = rare.background_image;
             if (image_url.find("url(") == 0) {
                 size_t start = 4;
                 size_t end = image_url.rfind(")");
@@ -1781,9 +1615,9 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
             }
             
             if (!image_url.empty()) {
-                const std::string bg_size = toLowerCollapsed(style.background_size);
-                const auto bg_repeat = style.background_repeat;
-                const std::string bg_pos = toLowerCollapsed(style.background_position);
+                const std::string bg_size = toLowerCollapsed(rare.background_size);
+                const auto bg_repeat = rare.background_repeat;
+                const std::string bg_pos = toLowerCollapsed(rare.background_position);
 
                 const ImageSampling img_sampling = (style.image_rendering == dom::CSSImageRendering::Pixelated || style.image_rendering == dom::CSSImageRendering::CrispEdges)
                     ? ImageSampling::Nearest
@@ -1959,7 +1793,19 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
 
     paintMediaElements(node, layout_node, tag, style, is_hidden, builder);
 
+    // Paint ::marker before li text so list-style-position: inside records its width in PaintFrameContext
+    // on the same frame before paintTextAndInput reads it.
+    if (!is_hidden && tag == "li" && node->getPseudoMarker()) {
+        renderMarkerForListItem(node, node_rect, builder);
+    }
+
     paintTextAndInput(node, layout_node, tag, style, is_hidden, builder);
+
+    // Paint focused input/textarea selection highlight and caret inside this element's own
+    // clip/scroll/layer scope so they never bleed outside overflow:hidden containers or over modals.
+    if (!is_hidden && focused_input_ && node.get() == focused_input_.get()) {
+        paintFocusedInputCaretAndSelection(node, node_rect, style, should_apply_clip, builder);
+    }
 
     paintChildrenAndOverlays(node, layout_node, node_rect, has_layout_rect, is_scroll_container, builder);
 
@@ -1972,7 +1818,7 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
         for (int i = 0; i < mask_data.stop_count; ++i) {
             Color mask_color = makeColorFromCss(mask_gradient.stops[i].color);
             float mask_alpha;
-            if (style.mask_mode == dong::dom::ComputedStyle::MaskMode::Luminance) {
+            if (style.rare().mask_mode == dong::dom::ComputedStyle::MaskMode::Luminance) {
                 float lum = 0.2126f * mask_color.r + 0.7152f * mask_color.g + 0.0722f * mask_color.b;
                 mask_alpha = lum * mask_color.a;
             } else {
@@ -2044,11 +1890,12 @@ void Painter::pushCounterScope(const dom::ComputedStyle& style) {
     };
 
     // Apply resets first (last one wins per name), keeping stable order.
+    const auto& rare = style.rare();
     {
         std::unordered_set<std::string> seen;
         std::vector<dom::ComputedStyle::CounterDirective> dedup;
-        dedup.reserve(style.counter_resets.size());
-        for (auto it = style.counter_resets.rbegin(); it != style.counter_resets.rend(); ++it) {
+        dedup.reserve(rare.counter_resets.size());
+        for (auto it = rare.counter_resets.rbegin(); it != rare.counter_resets.rend(); ++it) {
             if (it->name.empty()) continue;
             if (seen.insert(it->name).second) {
                 dedup.push_back(*it);
@@ -2062,7 +1909,7 @@ void Painter::pushCounterScope(const dom::ComputedStyle& style) {
     }
 
     // Then increments (persist across siblings).
-    for (const auto& inc : style.counter_increments) {
+    for (const auto& inc : rare.counter_increments) {
         if (inc.name.empty()) continue;
         ensureBaseCounter(inc.name);
         auto it = gen_.counters.find(inc.name);
@@ -2097,9 +1944,10 @@ void Painter::pushCounterResetsOnly(const dom::ComputedStyle& style) {
     std::vector<std::string> pushed_resets;
 
     std::unordered_set<std::string> seen;
+    const auto& resets = style.rare().counter_resets;
     std::vector<dom::ComputedStyle::CounterDirective> dedup;
-    dedup.reserve(style.counter_resets.size());
-    for (auto it = style.counter_resets.rbegin(); it != style.counter_resets.rend(); ++it) {
+    dedup.reserve(resets.size());
+    for (auto it = resets.rbegin(); it != resets.rend(); ++it) {
         if (it->name.empty()) continue;
         if (seen.insert(it->name).second) {
             dedup.push_back(*it);
@@ -2117,7 +1965,7 @@ void Painter::pushCounterResetsOnly(const dom::ComputedStyle& style) {
 
 void Painter::applyCounterIncrementsOnly(const dom::ComputedStyle& style) {
     // Apply only the counter-increment directives (no push/pop of scopes).
-    for (const auto& inc : style.counter_increments) {
+    for (const auto& inc : style.rare().counter_increments) {
         if (inc.name.empty()) continue;
         auto& st = gen_.counters[inc.name];
         if (st.empty()) {
@@ -2190,9 +2038,9 @@ std::string Painter::evaluateCountersText(const std::string& name, const std::st
 std::string Painter::evaluateQuoteToken(const dom::ComputedStyle& style,
                                        const dom::ComputedStyle::ContentToken& tok,
                                        const dom::DOMNodePtr& node) {
-    // Determine quotes: use style.quotes, or resolve quotes: auto from lang attribute
-    std::vector<std::string> q = style.quotes;
-    if (style.quotes_auto && q.empty() && node) {
+    // Determine quotes: use style.effectiveQuotes(), or resolve quotes: auto from lang attribute
+    std::vector<std::string> q = style.effectiveQuotes();
+    if (style.rare().quotes_auto && q.empty() && node) {
         // Resolve quotes: auto based on element's lang attribute
         std::string lang = node->getEffectiveLang();
         q = getQuotesForLanguage(lang);
@@ -2244,9 +2092,10 @@ std::string Painter::evaluateQuoteToken(const dom::ComputedStyle& style,
 }
 
 std::string Painter::evaluateContentText(const dom::ComputedStyle& style, const dom::DOMNodePtr& node) {
-    if (!style.content_tokens.empty()) {
+    const auto& r = style.rare();
+    if (!r.content_tokens.empty()) {
         std::string out;
-        for (const auto& tok : style.content_tokens) {
+        for (const auto& tok : r.content_tokens) {
             switch (tok.type) {
             case dom::ComputedStyle::ContentToken::Type::String:
                 out += tok.text;
@@ -2268,7 +2117,7 @@ std::string Painter::evaluateContentText(const dom::ComputedStyle& style, const 
         return out;
     }
 
-    return style.content;
+    return r.content;
 }
 
 void Painter::renderPseudoElement(const dom::DOMNodePtr& pseudo,
@@ -2411,265 +2260,54 @@ void Painter::renderPseudoElement(const dom::DOMNodePtr& pseudo,
     }
 }
 
-// ============ buildDisplayListNode 重构辅助方法实现 ============
+// ============ Scoped Caret & Selection Painting ============
 
-// 注意：这些方法使用 painter_detail 命名空间中的工具函数
-// 它们定义在 painter_style_utils.hpp 中
+void Painter::paintFocusedInputCaretAndSelection(const dom::DOMNodePtr& node,
+                                                 const Rect& node_rect,
+                                                 const dom::ComputedStyle& style,
+                                                 bool already_clipped,
+                                                 DisplayListBuilder& builder) {
+    if (!node || !layout_engine_) return;
 
-bool Painter::shouldSkipNode(const dom::DOMNodePtr& node, const dom::ComputedStyle& style) const {
-    if (!node) return true;
-    if (style.display == dom::CSSDisplay::None) return true;
-    if (node->getType() == dom::DOMNode::NodeType::TEXT) return true;
-    return false;
-}
-
-Painter::LayerDecision Painter::decideLayerNeeds(const dom::DOMNodePtr& node,
-                                                  const layout::LayoutNode* layout_node,
-                                                  const dom::ComputedStyle& style,
-                                                  const Rect& node_rect,
-                                                  bool has_layout_rect,
-                                                  DisplayListBuilder& builder) {
-    LayerDecision decision;
-    decision.clamped_opacity = std::clamp(style.opacity, 0.0f, 1.0f);
-
-    bool should_apply_clip = has_layout_rect &&
-        (shouldClipOverflow(style.overflow) || shouldClipOverflow(style.overflow_x) ||
-         shouldClipOverflow(style.overflow_y));
-
-    decision.is_scroll_container = should_apply_clip &&
-        (isScrollOverflow(style.overflow) || isScrollOverflow(style.overflow_x) ||
-         isScrollOverflow(style.overflow_y));
-
-    bool has_transform = (style.transform_translate_x != 0.0f || style.transform_translate_y != 0.0f ||
-                          style.transform_scale_x != 1.0f || style.transform_scale_y != 1.0f ||
-                          style.transform_rotate != 0.0f || style.transform_skew_x != 0.0f ||
-                          style.transform_skew_y != 0.0f);
-
-    bool force_isolation = (node->getAttribute("__dong_isolate") == "1" ||
-                            node->getAttribute("__dong_isolate") == "true");
-    const bool will_change_promote = shouldPromoteLayerForWillChange(style.will_change);
-
-    float builder_tx = builder.getTranslateX();
-    float builder_ty = builder.getTranslateY();
-
-    Rect layer_bounds = computeLayerBounds(node_rect, has_layout_rect, builder_tx, builder_ty);
-
-    decision.has_isolation = (style.isolation_isolate || decision.is_scroll_container ||
-                             has_transform || force_isolation || will_change_promote) &&
-                             layer_bounds.width > 0.0f && layer_bounds.height > 0.0f;
-
-    decision.needs_layer = decision.has_isolation || decision.clamped_opacity < 0.999f || has_transform || will_change_promote;
-
-    if (decision.needs_layer) {
-        decision.content_dirty = node->isLayoutDirty() || decision.is_scroll_container;
-        if (!decision.content_dirty && (builder_tx != 0.0f || builder_ty != 0.0f)) {
-            decision.content_dirty = true;
-        }
-        if (!decision.content_dirty && use_dirty_rect_ && !current_dirty_rect_.isEmpty()) {
-            decision.content_dirty = isRectInDirtyRect(layer_bounds);
+    DisplayListBuilder::ScopedClip input_clip;
+    if (!already_clipped && node_rect.width > 0.0f && node_rect.height > 0.0f) {
+        auto effectiveBW = [&](float side_width, dom::CSSBorderStyle side_style) -> float {
+            const auto st = (side_style != dom::CSSBorderStyleUnset) ? side_style : style.border_style;
+            if (st == dom::CSSBorderStyle::None || st == dom::CSSBorderStyle::Hidden) return 0.0f;
+            if (side_width >= 0.0f) return side_width;
+            return std::max(0.0f, style.border_width);
+        };
+        const float bt = effectiveBW(style.border_top_width, style.border_top_style);
+        const float br = effectiveBW(style.border_right_width, style.border_right_style);
+        const float bb = effectiveBW(style.border_bottom_width, style.border_bottom_style);
+        const float bl = effectiveBW(style.border_left_width, style.border_left_style);
+        Rect padding_clip{
+            node_rect.x + bl,
+            node_rect.y + bt,
+            std::max(0.0f, node_rect.width - bl - br),
+            std::max(0.0f, node_rect.height - bt - bb)
+        };
+        if (padding_clip.width > 0.0f && padding_clip.height > 0.0f) {
+            input_clip = builder.pushClipRect(padding_clip);
         }
     }
 
-    return decision;
-}
-
-Rect Painter::computeLayerBounds(const Rect& node_rect, bool has_layout_rect,
-                                 float builder_tx, float builder_ty) const {
-    Rect bounds = node_rect;
-    if (!has_layout_rect && surface_) {
-        bounds.x = 0.0f;
-        bounds.y = 0.0f;
-        bounds.width = static_cast<float>(surface_->getWidth());
-        bounds.height = static_cast<float>(surface_->getHeight());
-    }
-    bounds.x += builder_tx;
-    bounds.y += builder_ty;
-    return bounds;
-}
-
-LayerTransform Painter::computeLayerTransform(const dom::ComputedStyle& style,
-                                              const Rect& layer_bounds) const {
-    LayerTransform transform = LayerTransform::identity();
-
-    float sx = style.transform_scale_x;
-    float sy = style.transform_scale_y;
-    float tx = style.transform_translate_x_is_percent
-                   ? layer_bounds.width * style.transform_translate_x / 100.0f
-                   : style.transform_translate_x;
-    float ty = style.transform_translate_y_is_percent
-                   ? layer_bounds.height * style.transform_translate_y / 100.0f
-                   : style.transform_translate_y;
-    float angle_rad = style.transform_rotate * 3.14159265358979f / 180.0f;
-    float skew_x_rad = style.transform_skew_x * 3.14159265358979f / 180.0f;
-    float skew_y_rad = style.transform_skew_y * 3.14159265358979f / 180.0f;
-
-    float origin_x = layer_bounds.x + layer_bounds.width * style.transform_origin_x / 100.0f;
-    float origin_y = layer_bounds.y + layer_bounds.height * style.transform_origin_y / 100.0f;
-
-    float cos_r = cosf(angle_rad);
-    float sin_r = sinf(angle_rad);
-    float tan_kx = tanf(skew_x_rad);
-    float tan_ky = tanf(skew_y_rad);
-
-    float a00 = sx * (cos_r - sin_r * tan_ky);
-    float a01 = sy * (cos_r * tan_kx - sin_r);
-    float a10 = sx * (sin_r + cos_r * tan_ky);
-    float a11 = sy * (sin_r * tan_kx + cos_r);
-
-    transform.m[0] = a00;
-    transform.m[1] = a01;
-    transform.m[2] = origin_x + tx - (a00 * origin_x + a01 * origin_y);
-    transform.m[3] = a10;
-    transform.m[4] = a11;
-    transform.m[5] = origin_y + ty - (a10 * origin_x + a11 * origin_y);
-
-    return transform;
-}
-
-bool Painter::shouldSkipCachedLayer(const LayerDecision& decision) const {
-    static const bool kLayerCacheEnabled = ([]() {
-        const char* v = std::getenv("DONG_LAYER_CACHE");
-        return v && v[0] == '1';
-    })();
-    static const bool kSkipBuildForCachedLayers = ([]() {
-        const char* v = std::getenv("DONG_LAYER_CACHE_SKIP_BUILD");
-        return v && v[0] == '1';
-    })();
-    return kLayerCacheEnabled && kSkipBuildForCachedLayers &&
-           decision.has_isolation && !decision.content_dirty;
-}
-
-Painter::BorderWidths Painter::computeBorderWidths(const dom::ComputedStyle& style) const {
-    BorderWidths bw;
-
-    auto effectiveBorderWidth = [&](float side_width, dom::CSSBorderStyle side_style) -> float {
-        float w = (side_width >= 0.0f) ? side_width : style.border_width;
-        if (w < 0.0f) w = 0.0f;
-        const auto st = (side_style != dom::CSSBorderStyleUnset) ? side_style : style.border_style;
-        return (st == dom::CSSBorderStyle::None || st == dom::CSSBorderStyle::Hidden) ? 0.0f : w;
-    };
-
-    bw.top = effectiveBorderWidth(style.border_top_width, style.border_top_style);
-    bw.right = effectiveBorderWidth(style.border_right_width, style.border_right_style);
-    bw.bottom = effectiveBorderWidth(style.border_bottom_width, style.border_bottom_style);
-    bw.left = effectiveBorderWidth(style.border_left_width, style.border_left_style);
-    bw.max = std::max(std::max(bw.top, bw.bottom), std::max(bw.left, bw.right));
-
-    return bw;
-}
-
-void Painter::paintBoxShadow(const Rect& rect, const dom::ComputedStyle& style,
-                             DisplayListBuilder& builder) const {
-    if (style.box_shadows.empty() || rect.width <= 0.0f || rect.height <= 0.0f) return;
-
-    for (const auto& shadow : style.box_shadows) {
-        if (shadow.color.empty()) continue;
-
-        Color sc = makeColorFromCss(shadow.color);
-        Rect shadow_rect = rect;
-        shadow_rect.x += shadow.offset_x;
-        shadow_rect.y += shadow.offset_y;
-        shadow_rect.x -= shadow.spread_radius;
-        shadow_rect.y -= shadow.spread_radius;
-        shadow_rect.width += shadow.spread_radius * 2.0f;
-        shadow_rect.height += shadow.spread_radius * 2.0f;
-
-        if (shadow_rect.width <= 0.0f || shadow_rect.height <= 0.0f) continue;
-
-        float radius = std::max(0.0f, style.border_radius);
-        if (shadow.blur_radius > 0.0f) {
-            builder.addShadow(shadow_rect, sc, radius, shadow.blur_radius);
-        } else {
-            builder.addRoundedRect(shadow_rect, sc, radius);
-        }
+    paintInputSelectionHighlight(node, layout_engine_, text_shaper_, builder);
+    if (input_caret_visible_) {
+        paintInputCaret(node, layout_engine_, text_shaper_, builder);
     }
 }
 
-void Painter::paintBackgroundAndBorder(const Rect& rect,
-                                       const BorderWidths& bw,
-                                       const dom::ComputedStyle& style,
-                                       DisplayListBuilder& builder) {
-    bool has_background = !style.background_color.empty() && style.background_color != "transparent";
-    bool has_border = (bw.top > 0.0f || bw.right > 0.0f || bw.bottom > 0.0f || bw.left > 0.0f);
-
-    float radius = resolveBorderRadiusPx(rect, style);
-
-    if (rect.width <= 0.0f || rect.height <= 0.0f) return;
-
-    // 计算背景盒
-    Rect padding_box = rect;
-    padding_box.x += bw.left;
-    padding_box.y += bw.top;
-    padding_box.width = std::max(0.0f, padding_box.width - (bw.left + bw.right));
-    padding_box.height = std::max(0.0f, padding_box.height - (bw.top + bw.bottom));
-
-    if (radius > 0.0f) {
-        // 圆角路径
-        if (has_background) {
-            Color bg_color = makeColorFromCss(style.background_color);
-            float inset = 0.0f;
-            if (style.background_clip == dom::CSSBackgroundBox::PaddingBox) inset = bw.max;
-            float inner_radius = std::max(0.0f, radius - inset);
-            if (padding_box.width > 0.0f && padding_box.height > 0.0f) {
-                builder.addRoundedRect(padding_box, bg_color, inner_radius);
-            }
-        }
-        // Border-image replaces normal border when present (paintBackgroundAndBorder rounded)
-        bool border_image_painted_bab1 = paintBorderImage(style, rect, builder);
-        if (has_border && !border_image_painted_bab1) {
-            // 简化的圆角边框实现：使用填充方式
-            Color border_color = makeColorFromCss(style.border_color);
-            // 绘制外圆角矩形
-            builder.addRoundedRect(rect, border_color, radius);
-            // 如果边框较窄，可以绘制内圆角矩形减去中间部分
-            // 这里简化处理，实际应该使用专门的边框绘制方法
-        }
-    } else {
-        // 矩形路径
-        if (has_background) {
-            builder.addRect(padding_box, makeColorFromCss(style.background_color));
-        }
-        // Border-image replaces normal border when present (paintBackgroundAndBorder non-rounded)
-        bool border_image_painted_bab2 = paintBorderImage(style, rect, builder);
-        if (has_border && !border_image_painted_bab2) {
-            auto effectiveColor = [&](const std::string& side_color) -> Color {
-                return makeColorFromCss(!side_color.empty() ? side_color : style.border_color);
-            };
-            auto effectiveStyle = [&](dom::CSSBorderStyle side_style) -> dom::CSSBorderStyle {
-                return (side_style != dom::CSSBorderStyleUnset) ? side_style : style.border_style;
-            };
-
-            if (bw.top > 0.0f) {
-                paintBorderSide(builder,
-                                BorderSide::Top,
-                                Rect{rect.x, rect.y, rect.width, bw.top},
-                                effectiveColor(style.border_top_color),
-                                effectiveStyle(style.border_top_style));
-            }
-            if (bw.right > 0.0f) {
-                paintBorderSide(builder,
-                                BorderSide::Right,
-                                Rect{rect.x + rect.width - bw.right, rect.y + bw.top,
-                                     bw.right, rect.height - bw.top - bw.bottom},
-                                effectiveColor(style.border_right_color),
-                                effectiveStyle(style.border_right_style));
-            }
-            if (bw.bottom > 0.0f) {
-                paintBorderSide(builder,
-                                BorderSide::Bottom,
-                                Rect{rect.x, rect.y + rect.height - bw.bottom, rect.width, bw.bottom},
-                                effectiveColor(style.border_bottom_color),
-                                effectiveStyle(style.border_bottom_style));
-            }
-            if (bw.left > 0.0f) {
-                paintBorderSide(builder,
-                                BorderSide::Left,
-                                Rect{rect.x, rect.y + bw.top, bw.left,
-                                     rect.height - bw.top - bw.bottom},
-                                effectiveColor(style.border_left_color),
-                                effectiveStyle(style.border_left_style));
-            }
-        }
+void Painter::paintFocusedEditableCaretAndSelection(const dom::DOMNodePtr& node,
+                                                    DisplayListBuilder& builder) {
+    if (!node || !layout_engine_ || !editing_selection_ || editing_selection_->getRangeCount() == 0) {
+        return;
+    }
+    if (!editing_selection_->isCollapsed()) {
+        paintSelectionHighlight(node, *editing_selection_, layout_engine_, text_shaper_, builder);
+    }
+    if (caret_visible_ && editing_selection_->isCollapsed()) {
+        paintContentEditableCaret(node, *editing_selection_, layout_engine_, text_shaper_, builder, true);
     }
 }
 

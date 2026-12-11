@@ -1,0 +1,10 @@
+{
+  "name": "game_hud",
+  "version": "1.0.0",
+  "entries": [
+    "src/main.ts"
+  ],
+  "entryFile": "src/main.ts",
+  "entryFunction": "main",
+  "reflection": "full"
+}

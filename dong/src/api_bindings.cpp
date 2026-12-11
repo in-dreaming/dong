@@ -2,14 +2,17 @@
 #include "dong.h"
 #include "dong_drawlist.h"
 
+#include "core/dong_context.hpp"
 #include "core/engine_view.hpp"
 #include "core/profiler.h"
 #include "render/text_renderer_mode.hpp"
 #include "render/drawlist_emitter.hpp"
 #include "render/gpu_ir.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 
 namespace {
@@ -29,6 +32,10 @@ static inline void pluginLog(const dong_plugin_vtable_t* plugin, void* plugin_us
 } // namespace
 
 extern "C" {
+
+struct dong_context_t {
+    std::shared_ptr<dong::DongContext> impl;
+};
 
 struct dong_engine_t {
     const dong_plugin_vtable_t* plugin = nullptr;
@@ -77,7 +84,10 @@ dong_result_t dong_engine_create(const dong_engine_desc_t* desc, dong_engine_t**
         engine->width = w;
         engine->height = h;
 
-        engine->view = std::make_unique<dong::EngineView>(w, h);
+        auto shared_ctx = desc->context
+            ? dong::unwrapDongContext(desc->context)
+            : dong::DongContext::defaultContext();
+        engine->view = std::make_unique<dong::EngineView>(w, h, std::move(shared_ctx));
         if (!engine->view || !engine->view->isInitialized()) {
             delete engine;
             return DONG_ERR_INTERNAL;
@@ -263,13 +273,118 @@ dong_result_t dong_engine_send_text_editing(dong_engine_t* engine, const char* t
     return DONG_OK;
 }
 
-dong_result_t dong_engine_eval_script(dong_engine_t* engine, const char* code) {
+dong_result_t dong_engine_load_tsfg_module(dong_engine_t* engine, const char* module_path) {
     auto* e = asEngine(engine);
-    if (!e || !e->view || !code) {
+    if (!e || !e->view || !module_path || !module_path[0]) {
         return DONG_ERR_INVALID_ARG;
     }
 
-    return e->view->evalScript(code) ? DONG_OK : DONG_ERR_INTERNAL;
+    return e->view->loadTsfgModule(module_path) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_load_tsfg_bytecode(dong_engine_t* engine,
+                                             const char* module_name,
+                                             const uint8_t* bytecode_ptr,
+                                             size_t bytecode_len) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view || !bytecode_ptr || bytecode_len == 0) {
+        return DONG_ERR_INVALID_ARG;
+    }
+
+    const char* name = (module_name && module_name[0]) ? module_name : "memory.tbc";
+    return e->view->loadTsfgBytecode(name, bytecode_ptr, bytecode_len) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_call_tsfg(dong_engine_t* engine,
+                                    const char* export_name,
+                                    const dong_script_arg_t* args,
+                                    uint32_t argc,
+                                    int64_t* out_i64_result) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view || !export_name || !export_name[0] || (argc > 0 && !args)) {
+        return DONG_ERR_INVALID_ARG;
+    }
+
+    return e->view->callTsfg(export_name, args, argc, out_i64_result) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+uint64_t dong_engine_get_gc_alloc_count(dong_engine_t* engine) {
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return 0;
+    }
+    return e->view->getGcAllocCount();
+}
+
+int32_t dong_engine_get_last_tsfg_trap(dong_engine_t* engine) {
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return 0;
+    }
+    return e->view->getLastTsfgTrap();
+}
+
+int dong_engine_get_last_tsfg_trap_info(dong_engine_t* engine,
+                                        dong_tsfg_trap_info_t* out_info) {
+    if (!out_info) {
+        return 0;
+    }
+    *out_info = {};
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return 0;
+    }
+    return e->view->getLastTsfgTrapInfo(*out_info) ? 1 : 0;
+}
+
+dong_result_t dong_engine_get_last_tsfg_error(dong_engine_t* engine,
+                                              char* out_buf,
+                                              size_t out_cap,
+                                              size_t* out_len) {
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    if ((!out_buf || out_cap == 0) && !out_len) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    const std::string err = e->view->getLastTsfgError();
+    if (out_len) {
+        *out_len = err.size();
+    }
+    if (out_buf && out_cap > 0) {
+        const size_t copy_len = std::min(err.size(), out_cap - 1u);
+        if (copy_len > 0) {
+            std::memcpy(out_buf, err.data(), copy_len);
+        }
+        out_buf[copy_len] = '\0';
+    }
+    return DONG_OK;
+}
+
+dong_result_t dong_engine_export_tsfg_profile_json(dong_engine_t* engine,
+                                                   char* out_buf,
+                                                   size_t out_cap,
+                                                   size_t* out_len) {
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    if ((!out_buf || out_cap == 0) && !out_len) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    const std::string json = e->view->exportTsfgProfileJson();
+    if (out_len) {
+        *out_len = json.size();
+    }
+    if (out_buf && out_cap > 0) {
+        const size_t copy_len = std::min(json.size(), out_cap - 1u);
+        if (copy_len > 0) {
+            std::memcpy(out_buf, json.data(), copy_len);
+        }
+        out_buf[copy_len] = '\0';
+    }
+    return DONG_OK;
 }
 
 const void* dong_engine_get_command_list(dong_engine_t* engine) {
@@ -337,7 +452,7 @@ dong_result_t dong_engine_send_gamepad_button(dong_engine_t* engine,
     return DONG_OK;
 }
 
-dong_result_t dong_engine_create_shared_js(
+dong_result_t dong_engine_create_shared_script(
     const dong_engine_desc_t* desc,
     dong_engine_t* script_source,
     const char* view_name,
@@ -350,6 +465,15 @@ dong_result_t dong_engine_create_shared_js(
 
     if (desc->api_version != DONG_API_VERSION) {
         return DONG_ERR_VERSION_MISMATCH;
+    }
+
+    if (desc->plugin) {
+        if (desc->plugin_api_version != DONG_PLUGIN_API_VERSION) {
+            return DONG_ERR_VERSION_MISMATCH;
+        }
+        if (desc->plugin->info.plugin_api_version != DONG_PLUGIN_API_VERSION) {
+            return DONG_ERR_VERSION_MISMATCH;
+        }
     }
 
     if (!script_source->view) {
@@ -371,7 +495,13 @@ dong_result_t dong_engine_create_shared_js(
         engine->width = w;
         engine->height = h;
 
-        engine->view = std::make_unique<dong::EngineView>(w, h, shared_se);
+        auto shared_ctx = desc->context
+            ? dong::unwrapDongContext(desc->context)
+            : script_source->view->getContext();
+        if (!shared_ctx) {
+            shared_ctx = dong::DongContext::defaultContext();
+        }
+        engine->view = std::make_unique<dong::EngineView>(w, h, shared_se, std::move(shared_ctx));
         if (!engine->view || !engine->view->isInitialized()) {
             delete engine;
             return DONG_ERR_INTERNAL;
@@ -390,7 +520,7 @@ dong_result_t dong_engine_create_shared_js(
         if (pluginCanLog(engine->plugin)) {
             char msg[256];
             std::snprintf(msg, sizeof(msg),
-                          "Engine created (shared-js, %ux%u, view='%s')",
+                          "Engine created (shared-script, %ux%u, view='%s')",
                           engine->width, engine->height, view_name);
             pluginLog(engine->plugin, engine->plugin_user, DONG_LOG_INFO, msg);
         }
@@ -404,6 +534,51 @@ dong_result_t dong_engine_create_shared_js(
 }
 
 // ============================================================================
+// Shared Context API
+// ============================================================================
+
+dong_result_t dong_context_create(const dong_context_desc_t* desc, dong_context_t** out_ctx) {
+    if (!out_ctx) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    *out_ctx = nullptr;
+
+    if (desc && desc->api_version != 0 && desc->api_version != DONG_API_VERSION) {
+        return DONG_ERR_VERSION_MISMATCH;
+    }
+
+    try {
+        auto ctx = std::make_shared<dong::DongContext>();
+        if (desc && desc->gpu_driver) {
+            if (!ctx->initializeGlyphAtlas(desc->gpu_driver)) {
+                return DONG_ERR_INTERNAL;
+            }
+        }
+        *out_ctx = new dong_context_t{std::move(ctx)};
+        return DONG_OK;
+    } catch (...) {
+        *out_ctx = nullptr;
+        return DONG_ERR_INTERNAL;
+    }
+}
+
+void dong_context_destroy(dong_context_t* ctx) {
+    delete ctx;
+}
+
+dong_result_t dong_context_get_stats(const dong_context_t* ctx, dong_context_stats_t* out_stats) {
+    if (!out_stats) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    auto shared = ctx ? ctx->impl : dong::DongContext::defaultContext();
+    if (!shared) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    shared->getStats(out_stats);
+    return DONG_OK;
+}
+
+// ============================================================================
 // Draw List API
 // ============================================================================
 
@@ -414,15 +589,7 @@ const dong_draw_cmd_t* dong_drawlist_get_commands(dong_engine_t* engine,
         return nullptr;
     }
 
-    const void* raw = engine->view->getCommandList();
-    if (!raw) {
-        *out_count = 0;
-        return nullptr;
-    }
-
-    const auto* cmd_list = static_cast<const dong::render::GPUCommandList*>(raw);
-    dong::render::emitDrawList(*cmd_list);
-    return dong::render::getEmittedCommands(out_count);
+    return engine->view->getDrawListCommands(out_count);
 }
 
 uint32_t dong_drawlist_get_abi_version(void) {
@@ -434,4 +601,55 @@ dong_draw_cmd_type_t dong_draw_cmd_get_type(const dong_draw_cmd_t* cmd) {
     return cmd->type;
 }
 
+int dong_engine_get_drawlist_texture_info(dong_engine_t* engine,
+                                          uint32_t image_id,
+                                          dong_drawlist_texture_info_t* out_info) {
+    if (!engine || !engine->view || !out_info || image_id == 0) {
+        return 0;
+    }
+    return engine->view->getDrawListTextureInfo(image_id, out_info) ? 1 : 0;
+}
+
+const dong_draw_glyph_t* dong_draw_cmd_get_glyphs(const dong_draw_cmd_t* cmd,
+                                                  uint32_t* out_count) {
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!cmd || cmd->type != DONG_DRAW_CMD_TEXT || cmd->glyph_count == 0 || !cmd->glyph_data) {
+        return nullptr;
+    }
+    if (out_count) {
+        *out_count = cmd->glyph_count;
+    }
+    return static_cast<const dong_draw_glyph_t*>(cmd->glyph_data);
+}
+
+const dong_draw_gradient_stop_t* dong_draw_cmd_get_gradient_stops(const dong_draw_cmd_t* cmd,
+                                                                  uint32_t* out_count) {
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!cmd ||
+        (cmd->type != DONG_DRAW_CMD_GRADIENT && cmd->type != DONG_DRAW_CMD_CONIC_GRADIENT) ||
+        cmd->stop_count == 0 || !cmd->stop_data) {
+        return nullptr;
+    }
+    if (out_count) {
+        *out_count = cmd->stop_count;
+    }
+    return static_cast<const dong_draw_gradient_stop_t*>(cmd->stop_data);
+}
+
 } // extern "C"
+
+namespace dong {
+
+EngineView* getEngineView(dong_engine_t* engine) {
+    return (engine && engine->view) ? engine->view.get() : nullptr;
+}
+
+std::shared_ptr<DongContext> unwrapDongContext(const dong_context_t* ctx) {
+    return ctx ? ctx->impl : nullptr;
+}
+
+} // namespace dong

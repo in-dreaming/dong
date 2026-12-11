@@ -8,10 +8,24 @@
 extern "C" {
 #endif
 
-DongGPUTextureFormat dong_image_format_to_gpu_texture_format(DongImageFormat format);
-DongImageFormat dong_gpu_texture_format_to_image_format(DongGPUTextureFormat format);
+#ifndef DONG_API
+#if defined(_WIN32) || defined(_WIN64)
+    #ifdef DONG_BUILDING_DLL
+        #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
+    #else
+        #define DONG_API __declspec(dllimport)
+    #endif
+#else
+    #define DONG_API __attribute__((visibility("default")))
+#endif
+#endif
 
-int dong_image_format_is_gpu_compressed(DongImageFormat format);
+DONG_API DongGPUTextureFormat dong_image_format_to_gpu_texture_format(DongImageFormat format);
+DONG_API DongImageFormat dong_gpu_texture_format_to_image_format(DongGPUTextureFormat format);
+
+DONG_API int dong_image_format_is_gpu_compressed(DongImageFormat format);
 
 #ifdef __cplusplus
 }

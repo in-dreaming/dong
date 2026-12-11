@@ -181,51 +181,7 @@ body {
 <!-- 帮助提示 -->
 <div id="help-hint">Press F1 or H for help</div>
 
-<script>
-// HUD 状态
-var hudState = {
-    fps: 0,
-    showHelp: false
-};
-
-// 更新 FPS 显示
-function updateFPS(fps) {
-    var elem = document.getElementById('fps-value');
-    if (elem) {
-        elem.textContent = Math.round(fps);
-    }
-}
-
-// 切换帮助面板
-function toggleHelp() {
-    hudState.showHelp = !hudState.showHelp;
-    var panel = document.getElementById('help-panel');
-    var hint = document.getElementById('help-hint');
-    
-    if (hudState.showHelp) {
-        panel.classList.add('visible');
-        hint.style.display = 'none';
-    } else {
-        panel.classList.remove('visible');
-        hint.style.display = 'block';
-    }
-}
-
-// 设置帮助面板显示状态
-function setHelpVisible(visible) {
-    hudState.showHelp = visible;
-    var panel = document.getElementById('help-panel');
-    var hint = document.getElementById('help-hint');
-    
-    if (visible) {
-        panel.classList.add('visible');
-        hint.style.display = 'none';
-    } else {
-        panel.classList.remove('visible');
-        hint.style.display = 'block';
-    }
-}
-</script>
+<script type="application/tsfg" src="hud.tbc" data-aot="hud.dll"></script>
 
 </body>
 </html>

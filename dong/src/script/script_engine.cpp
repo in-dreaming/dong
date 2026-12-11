@@ -1,394 +1,749 @@
 ﻿#include "script_engine.hpp"
 
+#include "script_host_bridge.hpp"
+
 #include "../core/log.h"
 
-#include <chrono>
-#include <cstdio>
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
-#include <string>
+#include <filesystem>
+#include <fstream>
+#include <vector>
 
 namespace dong::script {
 
 namespace {
 
-using SteadyClock = std::chrono::steady_clock;
-
-uint64_t steadyNowNs() {
-    const auto now = SteadyClock::now().time_since_epoch();
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-}
-
-uint64_t getScriptTimeoutNs() {
-    // Default: 2000ms to avoid hard hangs during page/script load.
-    const char* s = std::getenv("DONG_SCRIPT_TIMEOUT_MS");
-    if (!s || !*s) {
-        return 2000ULL * 1000ULL * 1000ULL;
-    }
+uint64_t readEnvU64(const char* name, uint64_t fallback, uint64_t min_val = 1) {
+    const char* s = std::getenv(name);
+    if (!s || !s[0]) return fallback;
     char* end = nullptr;
-    long ms = std::strtol(s, &end, 10);
-    if (!end || end == s) {
-        return 2000ULL * 1000ULL * 1000ULL;
-    }
-    if (ms <= 0) {
-        return 0;
-    }
-    return static_cast<uint64_t>(ms) * 1000ULL * 1000ULL;
+    unsigned long long v = std::strtoull(s, &end, 10);
+    if (!end || end == s || v < min_val) return fallback;
+    return static_cast<uint64_t>(v);
 }
 
-void printJsValueToStderr(JSContext* ctx, JSValueConst v) {
-    const char* s = JS_ToCString(ctx, v);
-    if (s) {
-        std::fprintf(stderr, "%s", s);
-        JS_FreeCString(ctx, s);
+bool readEnvBool(const char* name, bool fallback = false) {
+    const char* s = std::getenv(name);
+    if (!s || !s[0]) return fallback;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0) {
+        return false;
     }
+    return true;
 }
 
-void dumpJsException(JSContext* ctx, const char* where) {
-    JSValue exception = JS_GetException(ctx);
-
-    std::fprintf(stderr, "[ScriptEngine] JS exception (%s): ", where ? where : "unknown");
-    printJsValueToStderr(ctx, exception);
-    std::fprintf(stderr, "\n");
-
-    // Try to print stack if present.
-    JSValue stack = JS_GetPropertyStr(ctx, exception, "stack");
-    if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
-        std::fprintf(stderr, "[ScriptEngine] stack: ");
-        printJsValueToStderr(ctx, stack);
-        std::fprintf(stderr, "\n");
-    }
-    JS_FreeValue(ctx, stack);
-    JS_FreeValue(ctx, exception);
-}
-
-std::string jsValueToStdString(JSContext* ctx, JSValueConst v) {
-    if (JS_IsString(v)) {
-        const char* s = JS_ToCString(ctx, v);
-        if (!s) {
-            return {};
+bool endsWithCI(const std::string& str, const std::string& suffix) {
+    if (str.size() < suffix.size()) return false;
+    const size_t off = str.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(str[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
         }
-        std::string out = s;
-        JS_FreeCString(ctx, s);
-        return out;
     }
-
-    if (JS_IsNumber(v)) {
-        double num = 0;
-        JS_ToFloat64(ctx, &num, v);
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.17g", num);
-        return buf;
-    }
-
-    if (JS_IsBool(v)) {
-        return JS_ToBool(ctx, v) ? "true" : "false";
-    }
-
-    if (JS_IsNull(v)) {
-        return "null";
-    }
-
-    if (JS_IsUndefined(v)) {
-        return "undefined";
-    }
-
-    if (JS_IsObject(v)) {
-        // Best-effort: JSON.stringify(value)
-        JSValue global = JS_GetGlobalObject(ctx);
-        JSValue json = JS_GetPropertyStr(ctx, global, "JSON");
-        JSValue stringify = JS_UNDEFINED;
-        std::string out;
-
-        if (!JS_IsUndefined(json) && !JS_IsNull(json)) {
-            stringify = JS_GetPropertyStr(ctx, json, "stringify");
-            if (JS_IsFunction(ctx, stringify)) {
-                JSValue str_val = JS_Call(ctx, stringify, json, 1, &v);
-                if (!JS_IsException(str_val)) {
-                    out = jsValueToStdString(ctx, str_val);
-                }
-                JS_FreeValue(ctx, str_val);
-            }
-        }
-
-        JS_FreeValue(ctx, stringify);
-        JS_FreeValue(ctx, json);
-        JS_FreeValue(ctx, global);
-        return out;
-    }
-
-    // Fallback: stringify via JS_ToCString.
-    const char* s = JS_ToCString(ctx, v);
-    if (!s) {
-        return {};
-    }
-    std::string out = s;
-    JS_FreeCString(ctx, s);
-    return out;
+    return true;
 }
+
+bool isNativeLibraryPath(const std::string& path) {
+    return endsWithCI(path, ".dll") || endsWithCI(path, ".so") || endsWithCI(path, ".dylib");
+}
+
+constexpr const char* kHostNativeLibExt =
+#if defined(_WIN32)
+    ".dll";
+#elif defined(__APPLE__)
+    ".dylib";
+#else
+    ".so";
+#endif
+
+inline TsfgVal allocUtf8StringVal(TsfgEngineHandle eng, const char* data, size_t len) {
+    void* obj = tsfg_rt_alloc_string_utf8(
+        eng,
+        reinterpret_cast<const uint8_t*>(data),
+        static_cast<uint32_t>(len));
+    return tsfg_val_string(obj);
+}
+
+struct ScopedActiveModule {
+    uint32_t& slot_ref;
+    uint32_t prev_id;
+    ScopedActiveModule(uint32_t& ref, uint32_t id) : slot_ref(ref), prev_id(ref) { slot_ref = id; }
+    ~ScopedActiveModule() { slot_ref = prev_id; }
+};
 
 } // namespace
 
-int ScriptEngine::interruptHandler(JSRuntime* rt, void* opaque) {
-    (void)rt;
-    auto* self = static_cast<ScriptEngine*>(opaque);
-    if (!self) {
-        return 0;
-    }
-
-    const uint64_t deadline = self->interrupt_deadline_ns_;
-    if (deadline == 0) {
-        return 0;
-    }
-
-    return steadyNowNs() > deadline ? 1 : 0;
-}
-
-ScriptEngine::ScriptEngine() : runtime_(nullptr), context_(nullptr), module_loader_(nullptr) {
-    runtime_ = JS_NewRuntime();
-    if (!runtime_) {
+ScriptEngine::ScriptEngine() {
+    const uint32_t abi_ver = tsfg_runtime_abi_version();
+    if (abi_ver != TSFG_RUNTIME_ABI_VERSION) {
+        DONG_LOG_ERROR("[tsfg] Runtime ABI mismatch: runtime=%u header=%u",
+                       abi_ver, TSFG_RUNTIME_ABI_VERSION);
         return;
     }
 
-    JS_SetInterruptHandler(runtime_, &ScriptEngine::interruptHandler, this);
+    const uint64_t heap_mb = readEnvU64("DONG_TSFG_HEAP_MB", 16u, 1u);
+    const uint64_t arena_kb = readEnvU64("DONG_TSFG_ARENA_KB", 1024u, 16u);
+    call_fuel_budget_ = readEnvU64("DONG_TSFG_FUEL", 500000u, 1u);
+    call_max_depth_ = static_cast<uint32_t>(readEnvU64("DONG_TSFG_MAX_DEPTH", 64u, 4u));
+    prefer_aot_ = readEnvBool("DONG_TSFG_PREFER_AOT", false);
+    profiling_enabled_ = readEnvBool("DONG_PROFILER", false);
 
-    context_ = JS_NewContext(runtime_);
-    if (!context_) {
-        JS_FreeRuntime(runtime_);
-        runtime_ = nullptr;
+    const size_t heap_bytes = static_cast<size_t>(heap_mb) * 1024u * 1024u;
+    const size_t arena_bytes = static_cast<size_t>(arena_kb) * 1024u;
+
+    engine_ = tsfg_engine_create(heap_bytes, arena_bytes, 1u);
+    if (!engine_) {
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_create(%zu, %zu, 1) failed", heap_bytes, arena_bytes);
         return;
     }
 
-    // Initialize module loader for ES module support
-    module_loader_ = std::make_unique<ModuleLoader>(context_, runtime_);
+    tsfg_engine_set_call_budget(engine_, call_fuel_budget_, call_max_depth_);
+    tsfg_engine_set_user_data(engine_, this);
 
-    initializeBuiltins();
+    if (profiling_enabled_) {
+        tsfg_engine_enable_profiling(engine_, 1u);
+    }
+
+    if (!registerDongHostCallbacks(engine_)) {
+        DONG_LOG_WARN("[tsfg] Failed to register named dong_host_* FFI callbacks");
+    }
+
+    DONG_LOG_INFO("[tsfg] ScriptEngine initialized (abi=%u, heap=%lluMiB, arena=%lluKiB, fuel=%llu, depth=%u, preferAot=%d)",
+                  abi_ver,
+                  static_cast<unsigned long long>(heap_mb),
+                  static_cast<unsigned long long>(arena_kb),
+                  static_cast<unsigned long long>(call_fuel_budget_),
+                  call_max_depth_,
+                  prefer_aot_ ? 1 : 0);
 }
 
 ScriptEngine::~ScriptEngine() {
-    // QuickJS teardown is intentionally guarded:
-    // - In some configurations we still leak JSValues (C-side refs), and JS_FreeRuntime asserts.
-    // - Default behavior keeps the process stable; opt-in teardown for leak hunting.
-
-    const bool teardown = (std::getenv("DONG_QUICKJS_TEARDOWN") != nullptr);
-    if (!teardown) {
-        return;
-    }
-
-    processPendingTasks();
-
-    if (context_) {
-        JS_FreeContext(context_);
-        context_ = nullptr;
-    }
-
-    if (runtime_) {
-        JS_RunGC(runtime_);
-        JS_FreeRuntime(runtime_);
-        runtime_ = nullptr;
-    }
-}
-
-bool ScriptEngine::eval(const std::string& code) {
-    if (!context_) {
-        return false;
-    }
-
-    const bool dbg = (std::getenv("DONG_DEBUG_SCRIPT_EVAL") != nullptr);
-    if (dbg) {
-        DONG_LOG_INFO("[ScriptEngine] eval begin (len=%zu)", code.length());
-    }
-
-    if (const char* dump_path = std::getenv("DONG_DEBUG_DUMP_SCRIPT_PATH")) {
-        if (dump_path[0] != '\0') {
-            if (FILE* f = std::fopen(dump_path, "wb")) {
-                (void)std::fwrite(code.data(), 1, code.size(), f);
-                std::fclose(f);
-                if (dbg) {
-                    DONG_LOG_INFO("[ScriptEngine] dumped script to %s", dump_path);
+    if (engine_ && profiling_enabled_) {
+        const char* prof_out = std::getenv("DONG_TSFG_PROFILE_OUTPUT");
+        if (prof_out && prof_out[0]) {
+            const std::string json = exportProfileJson();
+            if (!json.empty()) {
+                std::ofstream out(prof_out, std::ios::binary | std::ios::trunc);
+                if (out.is_open()) {
+                    out.write(json.data(), static_cast<std::streamsize>(json.size()));
+                    DONG_LOG_INFO("[tsfg] Exported tsfg Chrome Trace profile (%zu bytes) to '%s'",
+                                  json.size(), prof_out);
+                } else {
+                    DONG_LOG_WARN("[tsfg] Failed to write tsfg profile JSON to '%s'", prof_out);
                 }
-            } else if (dbg) {
-                DONG_LOG_WARN("[ScriptEngine] failed to open dump path: %s", dump_path);
             }
         }
     }
 
-    if (dbg) {
-        DONG_LOG_INFO("[ScriptEngine] eval compile begin");
+    if (lifetime_token_) {
+        *lifetime_token_ = false;
+        lifetime_token_.reset();
+    }
+    modules_.clear();
+    views_.clear();
+    view_name_to_id_.clear();
+    if (engine_) {
+        tsfg_engine_set_user_data(engine_, nullptr);
+        tsfg_engine_destroy(engine_);
+        engine_ = nullptr;
+    }
+}
+
+uint32_t ScriptEngine::registerView(ScriptHostBridge* bridge, const std::string& view_name) {
+    if (!bridge) return 0;
+    for (const auto& kv : views_) {
+        if (kv.second.bridge == bridge) {
+            if (!view_name.empty()) {
+                setViewName(kv.first, view_name);
+            }
+            return kv.first;
+        }
     }
 
-    JSValue compiled = JS_Eval(context_, code.c_str(), code.length(), "<eval>",
-                               JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
-
-    if (dbg) {
-        DONG_LOG_INFO("[ScriptEngine] eval compile done (is_exception=%d)", JS_IsException(compiled));
+    uint32_t id = next_view_id_++;
+    ViewRecord rec;
+    rec.view_id = id;
+    rec.bridge = bridge;
+    rec.name = view_name;
+    views_[id] = rec;
+    if (!view_name.empty()) {
+        view_name_to_id_[view_name] = id;
     }
+    if (default_view_id_ == 0) {
+        default_view_id_ = id;
+    }
+    return id;
+}
 
-    if (JS_IsException(compiled)) {
-        dumpJsException(context_, "eval/compile");
-        JS_FreeValue(context_, compiled);
+void ScriptEngine::unregisterView(uint32_t view_id) {
+    auto it = views_.find(view_id);
+    if (it == views_.end()) return;
+    if (!it->second.name.empty()) {
+        auto nit = view_name_to_id_.find(it->second.name);
+        if (nit != view_name_to_id_.end() && nit->second == view_id) {
+            view_name_to_id_.erase(nit);
+        }
+    }
+    views_.erase(it);
+    unloadModulesForView(view_id);
+    if (default_view_id_ == view_id) {
+        default_view_id_ = views_.empty() ? 0u : views_.begin()->first;
+    }
+}
+
+void ScriptEngine::setViewName(uint32_t view_id, const std::string& view_name) {
+    auto it = views_.find(view_id);
+    if (it == views_.end()) return;
+    if (!it->second.name.empty()) {
+        auto nit = view_name_to_id_.find(it->second.name);
+        if (nit != view_name_to_id_.end() && nit->second == view_id) {
+            view_name_to_id_.erase(nit);
+        }
+    }
+    it->second.name = view_name;
+    if (!view_name.empty()) {
+        view_name_to_id_[view_name] = view_id;
+    }
+}
+
+ScriptHostBridge* ScriptEngine::getViewBridge(uint32_t view_id) const {
+    if (view_id == 0) view_id = default_view_id_;
+    auto it = views_.find(view_id);
+    return (it != views_.end()) ? it->second.bridge : nullptr;
+}
+
+uint32_t ScriptEngine::findViewByName(const std::string& view_name) const {
+    auto it = view_name_to_id_.find(view_name);
+    return (it != view_name_to_id_.end()) ? it->second : 0u;
+}
+
+bool ScriptEngine::getLastTrapInfo(dong_tsfg_trap_info_t& out_info) const {
+    if (!has_last_trap_info_ || last_trap_code_ == TSFG_TRAP_NONE) {
+        out_info = {};
         return false;
     }
+    out_info = last_trap_info_;
+    return true;
+}
 
-    const uint64_t timeout_ns = getScriptTimeoutNs();
-    if (timeout_ns != 0) {
-        interrupt_deadline_ns_ = steadyNowNs() + timeout_ns;
+void ScriptEngine::recordSlotStatus(const TsfgModuleSlot& slot) {
+    last_trap_code_ = slot.lastTrapCode();
+    last_had_exception_ = slot.lastHadException();
+    has_last_trap_info_ = slot.hasLastTrapInfo();
+    last_trap_info_ = slot.lastTrapInfo();
+    last_error_ = slot.lastError();
+}
+
+void ScriptEngine::recordEngineTrap(const char* fallback_fn) {
+    const int32_t trap = engine_ ? tsfg_rt_get_trap(engine_) : TSFG_TRAP_NONE;
+    last_trap_code_ = trap;
+    last_had_exception_ = false;
+    if (trap != TSFG_TRAP_NONE) {
+        has_last_trap_info_ = true;
+        captureTsfgTrapInfo(engine_, trap, fallback_fn, last_trap_info_);
+        last_error_ = last_trap_info_.message;
     } else {
-        interrupt_deadline_ns_ = 0;
+        has_last_trap_info_ = false;
+        last_trap_info_ = {};
+        last_error_.clear();
+    }
+}
+
+void ScriptEngine::flushCommandsIfExported(TsfgModuleSlot& slot) {
+    if (!engine_) return;
+    if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE || tsfg_rt_has_exc(engine_)) return;
+    if (!slot.hasExport("__dong_flush_cmds")) return;
+
+    TsfgVal dummy = tsfg_val_undef();
+    if (!slot.callExport("__dong_flush_cmds", nullptr, 0, &dummy, false)) {
+        recordSlotStatus(slot);
+        clearPendingCommandsAfterFailure(slot);
+    }
+}
+
+void ScriptEngine::clearPendingCommandsAfterFailure(TsfgModuleSlot& slot) {
+    if (!engine_ || !slot.hasExport("__dong_clear_cmds")) return;
+    // RC3 `tsfg_module_call` automatically preserves an outer active trap when nested,
+    // and resets cleanly at top-level without touching our cached `last_trap_info_`.
+    TsfgVal dummy = tsfg_val_undef();
+    (void)slot.callExport("__dong_clear_cmds", nullptr, 0, &dummy, false);
+}
+
+bool ScriptEngine::initializeLoadedSlot(TsfgModuleSlot& slot, uint32_t module_id, uint32_t view_id) {
+    ScopedActiveModule active_guard(active_module_id_, module_id);
+    const uint32_t eff_view = view_id ? view_id : default_view_id_;
+
+    if (slot.hasExport("__dong_init")) {
+        TsfgVal init_arg = tsfg_val_u32(eff_view);
+        TsfgVal ret = tsfg_val_undef();
+        if (!slot.callExport("__dong_init", &init_arg, 1, &ret, false)) {
+            recordSlotStatus(slot);
+            return false;
+        }
     }
 
-    if (dbg) {
-        DONG_LOG_INFO("[ScriptEngine] eval exec begin");
-    }
-
-    JSValue result = JS_EvalFunction(context_, compiled);
-
-    // Always clear the deadline after a single eval.
-    interrupt_deadline_ns_ = 0;
-
-    if (dbg) {
-        DONG_LOG_INFO("[ScriptEngine] eval exec done (is_exception=%d)", JS_IsException(result));
-    }
-
-    if (JS_IsException(result)) {
-        dumpJsException(context_, "eval/exec");
-        JS_FreeValue(context_, result);
-        return false;
-    }
-
-    JS_FreeValue(context_, result);
-    processPendingTasks();
-
-    if (dbg) {
-        DONG_LOG_INFO("[ScriptEngine] eval done");
+    if (slot.hasExport("main")) {
+        TsfgVal ret = tsfg_val_undef();
+        if (!slot.callExport("main", nullptr, 0, &ret, false)) {
+            recordSlotStatus(slot);
+            clearPendingCommandsAfterFailure(slot);
+            return false;
+        }
+        flushCommandsIfExported(slot);
     }
 
     return true;
 }
 
-std::string ScriptEngine::evalWithReturn(const std::string& code) {
-    if (!context_) {
-        return "";
+bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
+                                      const std::string& module_path,
+                                      const std::string& aot_path) {
+    if (!engine_) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    // Decide between AOT shared-host library and `.tbc` VM bytecode.
+    // On Linux/macOS, HTML tags may specify `data-aot="foo.dll"`; automatically probe
+    // replacing the extension with the host platform shared-library extension (.dll/.dylib/.so).
+    std::string chosen_aot;
+    auto probeHostAotPath = [&](const std::string& base_path) -> std::string {
+        if (base_path.empty()) return {};
+        if (fs::exists(base_path, ec)) return base_path;
+        ec.clear();
+        fs::path probe(base_path);
+        probe.replace_extension(kHostNativeLibExt);
+        if (fs::exists(probe, ec)) return probe.string();
+        ec.clear();
+        return {};
+    };
+
+    if (isNativeLibraryPath(module_path)) {
+        std::string probed = probeHostAotPath(module_path);
+        chosen_aot = !probed.empty() ? std::move(probed) : module_path;
+    } else if (prefer_aot_) {
+        if (!aot_path.empty()) {
+            chosen_aot = probeHostAotPath(aot_path);
+        }
+        if (chosen_aot.empty() && !module_path.empty()) {
+            fs::path probe(module_path);
+            probe.replace_extension(kHostNativeLibExt);
+            if (fs::exists(probe, ec)) {
+                chosen_aot = probe.string();
+            }
+            ec.clear();
+        }
     }
 
-    JSValue compiled = JS_Eval(context_, code.c_str(), code.length(), "<eval>",
-                               JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
-    if (JS_IsException(compiled)) {
-        dumpJsException(context_, "evalWithReturn/compile");
-        JS_FreeValue(context_, compiled);
-        return "";
+    if (!chosen_aot.empty()) {
+        const uint32_t mod_id = next_module_id_++;
+        ScopedActiveModule active_guard(active_module_id_, mod_id);
+        auto slot = std::make_unique<TsfgModuleSlot>();
+        if (!slot->loadAotLibrary(engine_, chosen_aot, chosen_aot)) {
+            recordSlotStatus(*slot);
+            return false;
+        }
+        TsfgModuleSlot* raw_slot = slot.get();
+        modules_.push_back(LoadedModule{mod_id, view_id, std::move(slot)});
+        return initializeLoadedSlot(*raw_slot, mod_id, view_id);
     }
 
-    const uint64_t timeout_ns = getScriptTimeoutNs();
-    if (timeout_ns != 0) {
-        interrupt_deadline_ns_ = steadyNowNs() + timeout_ns;
-    } else {
-        interrupt_deadline_ns_ = 0;
-    }
-
-    JSValue result = JS_EvalFunction(context_, compiled);
-    interrupt_deadline_ns_ = 0;
-
-    if (JS_IsException(result)) {
-        dumpJsException(context_, "evalWithReturn/exec");
-        JS_FreeValue(context_, result);
-        return "";
-    }
-
-    std::string out = jsValueToStdString(context_, result);
-    JS_FreeValue(context_, result);
-    processPendingTasks();
-    return out;
-}
-
-JSValue* ScriptEngine::callFunction(const std::string& function_name, int argc, JSValue* argv) {
-    if (!context_) {
-        return nullptr;
-    }
-
-    JSValue global = JS_GetGlobalObject(context_);
-    JSValue func = JS_GetPropertyStr(context_, global, function_name.c_str());
-
-    if (!JS_IsFunction(context_, func)) {
-        JS_FreeValue(context_, func);
-        JS_FreeValue(context_, global);
-        return nullptr;
-    }
-
-    JSValue result = JS_Call(context_, func, global, argc, argv);
-
-    JS_FreeValue(context_, func);
-    JS_FreeValue(context_, global);
-
-    if (JS_IsException(result)) {
-        dumpJsException(context_, "callFunction");
-        JS_FreeValue(context_, result);
-        return nullptr;
-    }
-
-    return new JSValue(result);
-}
-
-void ScriptEngine::bindGlobalObject(const std::string& name, void* object) {
-    if (!context_) {
-        return;
-    }
-
-    JSValue global = JS_GetGlobalObject(context_);
-    JSValue obj = JS_NewObject(context_);
-
-    // Store as opaque pointer. Callers must know how to retrieve it.
-    JS_SetOpaque(obj, object);
-
-    JS_SetPropertyStr(context_, global, name.c_str(), obj);
-    JS_FreeValue(context_, global);
-}
-
-void ScriptEngine::bindGlobalFunction(const std::string& name, JSCFunction* func, int argc) {
-    if (!context_) {
-        return;
-    }
-
-    JSValue global = JS_GetGlobalObject(context_);
-    JSValue js_func = JS_NewCFunction(context_, func, name.c_str(), argc);
-    JS_SetPropertyStr(context_, global, name.c_str(), js_func);
-    JS_FreeValue(context_, global);
-}
-
-bool ScriptEngine::evalModule(const std::string& module_path, const std::string& code) {
-    if (!module_loader_) {
-        DONG_LOG_ERROR("[ScriptEngine] Module loader not initialized");
+    if (module_path.empty()) {
+        DONG_LOG_ERROR("[tsfg] loadModuleFromFile: empty module path");
         return false;
     }
-    return module_loader_->loadModule(module_path, code);
+
+    std::vector<uint8_t> bytes;
+    if (!readBinaryFile(module_path, bytes)) {
+        DONG_LOG_ERROR("[tsfg] Failed to read tsfg bytecode file: %s", module_path.c_str());
+        return false;
+    }
+    return loadModuleFromBytecode(view_id, module_path, bytes.data(), bytes.size());
 }
 
-void ScriptEngine::processPendingTasks() {
-    if (!context_ || !runtime_) {
+bool ScriptEngine::loadModuleFromBytecode(uint32_t view_id,
+                                          const std::string& module_name,
+                                          const uint8_t* bytecode_ptr,
+                                          size_t bytecode_len) {
+    if (!engine_ || !bytecode_ptr || bytecode_len == 0) return false;
+
+    const uint32_t mod_id = next_module_id_++;
+    ScopedActiveModule active_guard(active_module_id_, mod_id);
+    auto slot = std::make_unique<TsfgModuleSlot>();
+    if (!slot->loadBytecode(engine_, module_name, bytecode_ptr, bytecode_len)) {
+        recordSlotStatus(*slot);
+        return false;
+    }
+
+    TsfgModuleSlot* raw_slot = slot.get();
+    modules_.push_back(LoadedModule{mod_id, view_id, std::move(slot)});
+    return initializeLoadedSlot(*raw_slot, mod_id, view_id);
+}
+
+void ScriptEngine::unloadModulesForView(uint32_t view_id) {
+    modules_.erase(
+        std::remove_if(modules_.begin(), modules_.end(),
+                       [view_id](const LoadedModule& m) { return m.owner_view_id == view_id; }),
+        modules_.end());
+}
+
+const ScriptEngine::LoadedModule* ScriptEngine::findModuleWithExport(
+    uint32_t view_id,
+    uint32_t preferred_module_id,
+    const std::string& export_name) const {
+    if (preferred_module_id != 0u) {
+        for (const auto& m : modules_) {
+            if (m.module_id == preferred_module_id) {
+                return (m.slot && m.slot->hasExport(export_name)) ? &m : nullptr;
+            }
+        }
+        // The originating module was unloaded; do not misroute its callback IDs to another module.
+        return nullptr;
+    }
+
+    // Prefer the most recently loaded module belonging to `view_id`, then fall back to any module.
+    for (auto it = modules_.rbegin(); it != modules_.rend(); ++it) {
+        if (it->owner_view_id == view_id && it->slot && it->slot->hasExport(export_name)) {
+            return &(*it);
+        }
+    }
+    for (auto it = modules_.rbegin(); it != modules_.rend(); ++it) {
+        if (it->slot && it->slot->hasExport(export_name)) {
+            return &(*it);
+        }
+    }
+    return nullptr;
+}
+
+TsfgModuleSlot* ScriptEngine::findSlotWithExport(uint32_t view_id, const std::string& export_name) const {
+    const LoadedModule* mod = findModuleWithExport(view_id, 0u, export_name);
+    return mod ? mod->slot.get() : nullptr;
+}
+
+bool ScriptEngine::callExport(uint32_t view_id,
+                              const std::string& export_name,
+                              const dong_script_arg_t* args,
+                              uint32_t argc,
+                              int64_t* out_i64_result) {
+    if (!engine_ || export_name.empty()) return false;
+    const LoadedModule* mod = findModuleWithExport(view_id, 0u, export_name);
+    TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
+    if (!slot) {
+        last_trap_code_ = TSFG_TRAP_NONE;
+        last_had_exception_ = false;
+        has_last_trap_info_ = false;
+        last_trap_info_ = {};
+        last_error_ = "export-not-found";
+        DONG_LOG_WARN("[tsfg] Export '%s' not found in any loaded module", export_name.c_str());
+        return false;
+    }
+
+    const bool is_top_level = (active_module_id_ == 0u);
+    ScopedActiveModule active_guard(active_module_id_, mod->module_id);
+
+    constexpr uint32_t kMaxArgs = 32u;
+    const uint32_t n = args ? std::min(argc, kMaxArgs) : 0u;
+    bool has_utf8_arg = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (args[i].kind == DONG_SCRIPT_ARG_UTF8) {
+            has_utf8_arg = true;
+            break;
+        }
+    }
+
+    bool reset_armed = false;
+    if (has_utf8_arg) {
+        if (is_top_level) {
+            if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+                tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+                reset_armed = true;
+            }
+        } else if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+            return false;
+        }
+    }
+
+    alignas(8) TsfgVal tsfg_args[kMaxArgs] = {};
+    tsfg::ScopedShadowFrame sf(engine_, tsfg_args, n);
+
+    for (uint32_t i = 0; i < n; ++i) {
+        const dong_script_arg_t& a = args[i];
+        switch (a.kind) {
+            case DONG_SCRIPT_ARG_I32:
+                tsfg_args[i] = tsfg_val_i32(a.i32_val);
+                break;
+            case DONG_SCRIPT_ARG_I64:
+                tsfg_args[i] = tsfg_val_i64(a.i64_val);
+                break;
+            case DONG_SCRIPT_ARG_F64:
+                tsfg_args[i] = tsfg_val_f64(a.f64_val);
+                break;
+            case DONG_SCRIPT_ARG_BOOL:
+                tsfg_args[i] = tsfg_val_bool(a.bool_val != 0);
+                break;
+            case DONG_SCRIPT_ARG_UTF8: {
+                const char* s = a.utf8_str ? a.utf8_str : "";
+                tsfg_args[i] = allocUtf8StringVal(engine_, s, std::strlen(s));
+                break;
+            }
+            default:
+                tsfg_args[i] = tsfg_val_undef();
+                break;
+        }
+    }
+
+    if (has_utf8_arg && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+        recordEngineTrap(export_name.c_str());
+        if (reset_armed) {
+            // Clear the trap while keeping the armed budget fresh so the next top-level
+            // `tsfg_module_call` cannot inherit a stale trap from aborted arg allocation.
+            tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+        }
+        return false;
+    }
+
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport(export_name, n > 0 ? tsfg_args : nullptr, n, &ret);
+    recordSlotStatus(*slot);
+    if (ok) {
+        flushCommandsIfExported(*slot);
+        if (out_i64_result) {
+            *out_i64_result = tsfg_val_as_i64(ret);
+        }
+    } else {
+        clearPendingCommandsAfterFailure(*slot);
+    }
+    return ok;
+}
+
+void ScriptEngine::dispatchEvent(uint32_t view_id, uint32_t listener_id,
+                                 DongUiEventInfo& event_info, uint32_t module_id) {
+    if (!engine_) return;
+    const LoadedModule* mod = findModuleWithExport(view_id, module_id, "__dong_on_event");
+    TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
+    if (!slot) return;
+
+    const bool is_top_level = (active_module_id_ == 0u);
+    ScopedActiveModule active_guard(active_module_id_, mod->module_id);
+
+    const uint32_t eff_view = view_id ? view_id : default_view_id_;
+    if (!is_top_level && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
         return;
     }
 
-    JSContext* ctx = nullptr;
-    int executed = 0;
-    constexpr int kMaxJobs = 1000;
+    if (slot->hasExport("__dong_set_event_info")) {
+        bool reset_armed = false;
+        if (is_top_level && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+            tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+            reset_armed = true;
+        }
+        alignas(8) TsfgVal ev_args[17] = {};
+        tsfg::ScopedShadowFrame sf(engine_, ev_args, 17);
 
-    while (executed < kMaxJobs) {
-        const int rc = JS_ExecutePendingJob(runtime_, &ctx);
-        if (rc < 0) {
-            if (ctx) {
-                dumpJsException(ctx, "microtask");
+        auto mkStr = [&](const std::string& s) -> TsfgVal {
+            return allocUtf8StringVal(engine_, s.data(), s.size());
+        };
+
+        ev_args[0]  = tsfg_val_u64(event_info.target_node_id);
+        ev_args[1]  = tsfg_val_u64(event_info.current_target_node_id);
+        ev_args[2]  = tsfg_val_u64(event_info.related_node_id);
+        ev_args[3]  = mkStr(event_info.type);
+        ev_args[4]  = tsfg_val_i32(event_info.x);
+        ev_args[5]  = tsfg_val_i32(event_info.y);
+        ev_args[6]  = tsfg_val_i32(event_info.offset_x);
+        ev_args[7]  = tsfg_val_i32(event_info.offset_y);
+        ev_args[8]  = tsfg_val_i32(event_info.button);
+        ev_args[9]  = tsfg_val_f32(event_info.delta_x);
+        ev_args[10] = tsfg_val_f32(event_info.delta_y);
+        ev_args[11] = tsfg_val_u32(event_info.key_code);
+        ev_args[12] = mkStr(event_info.key);
+        ev_args[13] = mkStr(event_info.code);
+        ev_args[14] = tsfg_val_u32(event_info.modifiers);
+        ev_args[15] = mkStr(event_info.input_type);
+        ev_args[16] = mkStr(event_info.data);
+
+        if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+            recordEngineTrap("__dong_set_event_info");
+            if (reset_armed) {
+                tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
             }
-            break;
+            return;
         }
-        if (rc == 0) {
-            break;
-        }
-        ++executed;
+        TsfgVal dummy = tsfg_val_undef();
+        (void)slot->callExport("__dong_set_event_info", ev_args, 17, &dummy, false);
+    }
+
+    TsfgVal args[2] = {
+        tsfg_val_i32(static_cast<int32_t>(eff_view)),
+        tsfg_val_i32(static_cast<int32_t>(listener_id)),
+    };
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport("__dong_on_event", args, 2, &ret, false);
+    recordSlotStatus(*slot);
+    if (ok) {
+        const uint32_t flags = static_cast<uint32_t>(tsfg_val_as_i64(ret));
+        if (flags & 1u) event_info.default_prevented = true;
+        if (flags & 2u) event_info.propagation_stopped = true;
+        if (flags & 4u) event_info.immediate_propagation_stopped = true;
+        flushCommandsIfExported(*slot);
+    } else {
+        clearPendingCommandsAfterFailure(*slot);
     }
 }
 
-void ScriptEngine::initializeBuiltins() {
-    // Builtins like console are registered by the DOM bindings layer.
+void ScriptEngine::dispatchTimer(uint32_t view_id, uint32_t timer_id, uint32_t module_id) {
+    if (!engine_) return;
+    const LoadedModule* mod = findModuleWithExport(view_id, module_id, "__dong_on_timer");
+    TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
+    if (!slot) return;
+
+    ScopedActiveModule active_guard(active_module_id_, mod->module_id);
+    const uint32_t eff_view = view_id ? view_id : default_view_id_;
+    TsfgVal args[2] = {
+        tsfg_val_i32(static_cast<int32_t>(eff_view)),
+        tsfg_val_i32(static_cast<int32_t>(timer_id)),
+    };
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport("__dong_on_timer", args, 2, &ret, false);
+    recordSlotStatus(*slot);
+    if (ok) {
+        flushCommandsIfExported(*slot);
+    } else {
+        clearPendingCommandsAfterFailure(*slot);
+    }
+}
+
+void ScriptEngine::dispatchAnimationFrame(uint32_t view_id, uint32_t raf_id, double timestamp_ms,
+                                          uint32_t module_id) {
+    if (!engine_) return;
+    const LoadedModule* mod = findModuleWithExport(view_id, module_id, "__dong_on_raf");
+    TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
+    if (!slot) return;
+
+    ScopedActiveModule active_guard(active_module_id_, mod->module_id);
+    TsfgVal args[2] = {
+        tsfg_val_i32(static_cast<int32_t>(raf_id)),
+        tsfg_val_f64(timestamp_ms),
+    };
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport("__dong_on_raf", args, 2, &ret, false);
+    recordSlotStatus(*slot);
+    if (ok) {
+        flushCommandsIfExported(*slot);
+    } else {
+        clearPendingCommandsAfterFailure(*slot);
+    }
+}
+
+void ScriptEngine::dispatchFrame(uint32_t view_id, double dt_ms) {
+    if (!engine_) return;
+
+    // Collect matching modules by ID first so mutations to modules_ during callbacks are safe.
+    std::vector<uint32_t> target_mod_ids;
+    for (const auto& m : modules_) {
+        if (m.owner_view_id == view_id && m.slot && m.slot->hasExport("__dong_on_frame")) {
+            target_mod_ids.push_back(m.module_id);
+        }
+    }
+    if (target_mod_ids.empty()) {
+        for (const auto& m : modules_) {
+            if (m.slot && m.slot->hasExport("__dong_on_frame")) {
+                target_mod_ids.push_back(m.module_id);
+            }
+        }
+    }
+    if (target_mod_ids.empty()) return;
+
+    const uint32_t eff_view = view_id ? view_id : default_view_id_;
+    for (uint32_t mod_id : target_mod_ids) {
+        const LoadedModule* mod = findModuleWithExport(view_id, mod_id, "__dong_on_frame");
+        TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
+        if (!slot) continue;
+
+        ScopedActiveModule active_guard(active_module_id_, mod_id);
+        TsfgVal args[2] = {
+            tsfg_val_i32(static_cast<int32_t>(eff_view)),
+            tsfg_val_f32(static_cast<float>(dt_ms)),
+        };
+        TsfgVal ret = tsfg_val_undef();
+        const bool ok = slot->callExport("__dong_on_frame", args, 2, &ret, false);
+        recordSlotStatus(*slot);
+        if (ok) {
+            flushCommandsIfExported(*slot);
+        } else {
+            clearPendingCommandsAfterFailure(*slot);
+        }
+    }
+}
+
+void ScriptEngine::dispatchFetchComplete(uint32_t view_id,
+                                         uint32_t req_id,
+                                         int32_t status,
+                                         bool ok,
+                                         const std::string& body,
+                                         const std::string& error_msg,
+                                         uint32_t module_id) {
+    if (!engine_) return;
+    const LoadedModule* mod = findModuleWithExport(view_id, module_id, "__dong_on_fetch");
+    TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
+    if (!slot) return;
+
+    const bool is_top_level = (active_module_id_ == 0u);
+    ScopedActiveModule active_guard(active_module_id_, mod->module_id);
+
+    bool reset_armed = false;
+    if (is_top_level) {
+        if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+            tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+            reset_armed = true;
+        }
+    } else if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+        return;
+    }
+
+    alignas(8) TsfgVal args[5] = {};
+    tsfg::ScopedShadowFrame sf(engine_, args, 5);
+    args[0] = tsfg_val_u32(req_id);
+    args[1] = tsfg_val_i32(status);
+    args[2] = tsfg_val_bool(ok);
+    // Root `args[3]` in the shadow frame BEFORE allocating `args[4]` (moving GenGc!).
+    args[3] = allocUtf8StringVal(engine_, body.data(), body.size());
+    args[4] = allocUtf8StringVal(engine_, error_msg.data(), error_msg.size());
+
+    if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+        recordEngineTrap("__dong_on_fetch");
+        if (reset_armed) {
+            tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+        }
+        return;
+    }
+
+    TsfgVal ret = tsfg_val_undef();
+    const bool call_ok = slot->callExport("__dong_on_fetch", args, 5, &ret, false);
+    recordSlotStatus(*slot);
+    if (call_ok) {
+        flushCommandsIfExported(*slot);
+    } else {
+        clearPendingCommandsAfterFailure(*slot);
+    }
+}
+
+uint64_t ScriptEngine::gcAllocCount() const {
+    return engine_ ? tsfg_rt_gc_alloc_count(engine_) : 0u;
+}
+
+std::string ScriptEngine::exportProfileJson() const {
+    if (!engine_) return {};
+    char* json_ptr = nullptr;
+    size_t json_len = 0;
+    if (tsfg_engine_export_profile_json(engine_, &json_ptr, &json_len) != 0 || !json_ptr) {
+        return {};
+    }
+    std::string out(json_ptr, json_len);
+    tsfg_engine_free_buffer(engine_, json_ptr, json_len);
+    return out;
 }
 
 } // namespace dong::script

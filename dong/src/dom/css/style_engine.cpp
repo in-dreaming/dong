@@ -8,6 +8,7 @@
 #include "../../core/profiler.h"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <unordered_set>
 #include <string_view>
 
@@ -31,23 +32,23 @@ void applyPresentationalAttributesIfAny(DOMNodePtr node) {
     auto& cs = node->getComputedStyle();
 
     if (tag == "img" || tag == "video" || tag == "canvas") {
-        if (!cs.isExplicitlySet("width") && node->hasAttribute("width")) {
+        if (!cs.isExplicitlySet(CSSPropertyId::Width) && node->hasAttribute("width")) {
             const std::string& w = node->getAttribute("width");
             if (!w.empty()) {
                 try {
                     float px = std::stof(w);
                     cs.width = CSSValue(px, CSSValue::Unit::PIXEL);
-                    cs.markExplicitlySet("width");
+                    cs.markExplicitlySet(CSSPropertyId::Width);
                 } catch (...) {}
             }
         }
-        if (!cs.isExplicitlySet("height") && node->hasAttribute("height")) {
+        if (!cs.isExplicitlySet(CSSPropertyId::Height) && node->hasAttribute("height")) {
             const std::string& h = node->getAttribute("height");
             if (!h.empty()) {
                 try {
                     float px = std::stof(h);
                     cs.height = CSSValue(px, CSSValue::Unit::PIXEL);
-                    cs.markExplicitlySet("height");
+                    cs.markExplicitlySet(CSSPropertyId::Height);
                 } catch (...) {}
             }
         }
@@ -184,10 +185,15 @@ void applyDefaultStyleForElement(const DOMNodePtr& node) {
 } // anonymous namespace
 
 
-
-void Stylesheet::addRule(const std::string& selector, const ComputedStyle& style, 
+void Stylesheet::addRule(const std::string& selector, std::vector<CSSPropertyDecl> declarations,
                          int specificity, int order) {
-    rules_.push_back({selector, style, specificity, order});
+    CSSRule rule;
+    rule.selector = selector;
+    rule.compiled_selector = SelectorMatcher::compileSelectorShared(selector);
+    rule.declarations = std::move(declarations);
+    rule.specificity = specificity;
+    rule.source_order = order;
+    rules_.push_back(std::move(rule));
 }
 
 bool Stylesheet::insertRuleAt(size_t index, const CSSRule& rule) {
@@ -202,7 +208,6 @@ bool Stylesheet::deleteRuleAt(size_t index) {
     return true;
 }
 
-
 void Stylesheet::addKeyframes(const KeyframesRule& keyframes) {
     keyframes_[keyframes.name] = keyframes;
 }
@@ -214,6 +219,10 @@ const KeyframesRule* Stylesheet::getKeyframes(const std::string& name) const {
 
 void Stylesheet::addFontFace(const FontFaceRule& font_face) {
     font_faces_.push_back(font_face);
+}
+
+void Stylesheet::addMediaRule(const MediaRule& media) {
+    media_rules_.push_back(media);
 }
 
 StyleEngine::StyleEngine() {
@@ -333,8 +342,6 @@ input[type="radio"] {
   border-radius: 50%;
 }
 
-
-
 /* Table defaults (match common browser UA behavior). */
 caption {
   display: table-caption;
@@ -346,7 +353,6 @@ caption {
   display: none !important;
 }
 
-
 /* Disabled elements - visual feedback and pointer-events */
 button[disabled], input[disabled], select[disabled], textarea[disabled] {
   opacity: 0.5;
@@ -354,7 +360,6 @@ button[disabled], input[disabled], select[disabled], textarea[disabled] {
   pointer-events: none;
 }
 )CSS";
-
 
     addStylesheet(std::string(kUserAgentCSS));
 }
@@ -382,16 +387,15 @@ void StyleEngine::applyDefaultStylesRecursive(DOMNodePtr node) {
 }
 
 void StyleEngine::addStylesheet(const std::string& css) {
-
     Stylesheet sheet;
-    
-    // Parse unlayered rules (parse() skips @layer blocks)
+
+    // Parse unlayered rules (parse() skips @layer / @media blocks)
     auto rules = parseCSS(css);
     for (const auto& rule : rules) {
         // Rules from parse() have empty layer_name = unlayered (highest priority)
         sheet.getRulesMutable().push_back(rule);
     }
-    
+
     // Parse @layer rules and integrate them with proper layer names
     auto layer_rules = parser_.parseLayerRules(css);
     if (!layer_rules.empty()) {
@@ -401,7 +405,7 @@ void StyleEngine::addStylesheet(const std::string& css) {
                 layer.name = "__anon_" + std::to_string(anon_layer_counter_++);
             }
         }
-        
+
         // Build predeclared order map from this CSS's predeclarations.
         // @layer base, theme; means base=0 (lower priority), theme=1 (higher priority).
         std::unordered_map<std::string, int> predeclared_order;
@@ -428,7 +432,7 @@ void StyleEngine::addStylesheet(const std::string& css) {
                 }
             }
         }
-        
+
         // Add rules from each layer with layer_name set
         for (const auto& layer : layer_rules) {
             if (!layer.is_predeclared) {
@@ -439,26 +443,32 @@ void StyleEngine::addStylesheet(const std::string& css) {
             }
         }
     }
-    
+
     // Parse and add keyframes
     auto keyframes = parser_.parseKeyframes(css);
     for (const auto& kf : keyframes) {
         sheet.addKeyframes(kf);
     }
-    
+
     // Parse and add font-faces
     auto font_faces = parser_.parseFontFaceRules(css);
     for (const auto& ff : font_faces) {
         sheet.addFontFace(ff);
     }
-    
-    stylesheets_.push_back(sheet);
-    index_dirty_ = true;  // 标记索引需要重�?
+
+    // Parse and add @media rules (evaluated dynamically against viewport in rebuildRuleIndex)
+    auto media_rules = parser_.parseMediaRules(css);
+    for (const auto& mr : media_rules) {
+        sheet.addMediaRule(mr);
+    }
+
+    stylesheets_.push_back(std::move(sheet));
+    index_dirty_ = true;
 }
 
 void StyleEngine::addStylesheet(const Stylesheet& sheet) {
     stylesheets_.push_back(sheet);
-    index_dirty_ = true;  // 标记索引需要重�?
+    index_dirty_ = true;
 }
 
 Stylesheet* StyleEngine::stylesheetAt(size_t index) {
@@ -470,7 +480,6 @@ const Stylesheet* StyleEngine::stylesheetAt(size_t index) const {
     if (index >= stylesheets_.size()) return nullptr;
     return &stylesheets_[index];
 }
-
 
 std::vector<CSSRule> StyleEngine::parseCSS(const std::string& css) {
     return parser_.parse(css);
@@ -487,185 +496,7 @@ void StyleEngine::computeStyles(DOMNodePtr node) {
 
     if (!node) return;
 
-    applyDefaultStyleForNode(node);
-
-    // Collect matching rules once
-    std::vector<CSSRule> matching_rules;
-    for (const auto& sheet : stylesheets_) {
-        for (const auto& rule : sheet.getRules()) {
-            // Skip pseudo-element rules (::before, ::after, etc.) �?they are applied
-            // exclusively via processPseudoElements(), not to the originating element.
-            if (rule.selector.find("::before") != std::string::npos ||
-                rule.selector.find(":before") != std::string::npos ||
-                rule.selector.find("::after") != std::string::npos ||
-                rule.selector.find(":after") != std::string::npos ||
-                rule.selector.find("::marker") != std::string::npos ||
-                rule.selector.find(":marker") != std::string::npos ||
-                rule.selector.find("::placeholder") != std::string::npos ||
-                rule.selector.find(":placeholder") != std::string::npos ||
-                rule.selector.find("::selection") != std::string::npos ||
-                rule.selector.find("::backdrop") != std::string::npos) {
-                continue;
-            }
-            if (matcher_.matches(rule.selector, node)) {
-                matching_rules.push_back(rule);
-            }
-        }
-    }
-
-    // Sort by layer priority, then specificity, then source order
-    sortRulesWithLayerPriority(matching_rules);
-
-
-
-    // Apply all properties from matching rules
-    auto& computed = node->getComputedStyle();
-    for (const auto& rule : matching_rules) {
-        style_engine_internal::applyRuleProperties(rule.style, computed);
-    }
-
-    // Inherit from parent
-    inheritFromParent(node);
-
-    // Presentational HTML attributes (e.g. img width/height) - lower priority than inline styles.
-    style_engine_internal::applyPresentationalAttributesIfAny(node);
-
-    // Inline style overrides author rules
-    style_engine_internal::applyInlineStyleAttributeIfAny(node);
-
-    // Re-apply !important properties from rules - these override inline styles
-    for (const auto& rule : matching_rules) {
-        style_engine_internal::applyImportantPropertiesOnly(rule.style, computed);
-    }
-
-    // Resolve logical properties (margin/padding/border-inline/block) after cascade.
-    style_engine_internal::applyLogicalProperties(computed);
-
-    // Hide certain elements
-
-
-    static const std::unordered_set<std::string> kAlwaysHiddenTags = {
-        "head", "style", "script", "meta", "title", "link"
-    };
-    if (kAlwaysHiddenTags.count(node->getTagName()) > 0) {
-        node->getComputedStyle().setDisplay(CSSDisplay::None);
-    }
-
-    // [hidden] attribute support
-    if (node->hasAttribute("hidden")) {
-        node->getComputedStyle().setDisplay(CSSDisplay::None);
-    }
-
-    // <details> hiding: non-<summary> children of a closed <details> are hidden.
-    if (auto parent = node->getParent()) {
-        if (parent->getTagName() == "details" &&
-            !parent->hasAttribute("open") &&
-            node->getTagName() != "summary") {
-            node->getComputedStyle().setDisplay(CSSDisplay::None);
-        }
-    }
-
-    // <dialog> element: hidden unless open attribute is present
-    if (node->getTagName() == "dialog") {
-        if (!node->hasAttribute("open")) {
-            node->getComputedStyle().setDisplay(CSSDisplay::None);
-        } else {
-            // Default dialog styles (only when not explicitly styled)
-            auto& cs = node->getComputedStyle();
-
-            // Check if this is a modal dialog
-            auto* state = dong::dom::getDialogState(node);
-            bool is_modal = state && state->isModal();
-
-            if (is_modal) {
-                // Modal dialogs are positioned fixed, centered
-                if (!cs.isExplicitlySet("position")) {
-                    cs.position = CSSPosition::Fixed;
-                }
-                if (!cs.isExplicitlySet("top")) {
-                    cs.top = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                }
-                // Note: do NOT set left/right to 0 — Yoga doesn't support width:fit-content,
-                // so setting all four edges causes the dialog to stretch to full viewport.
-                // Instead, rely on margin:auto for horizontal centering.
-                if (!cs.isExplicitlySet("bottom")) {
-                    cs.bottom = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                }
-                if (!cs.isExplicitlySet("margin")) {
-                    cs.margin_top = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_bottom = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                }
-                if (!cs.isExplicitlySet("max-width")) {
-                    // calc(100% - 2em) equivalent: leave some margin
-                    cs.max_width = CSSValue(90.0f, CSSValue::Unit::PERCENT);
-                }
-                if (!cs.isExplicitlySet("max-height")) {
-                    cs.max_height = CSSValue(90.0f, CSSValue::Unit::PERCENT);
-                }
-            } else {
-                // Non-modal: block display, centered horizontally
-                if (!cs.isExplicitlySet("display")) {
-                    cs.setDisplay(CSSDisplay::Block);
-                }
-                if (!cs.isExplicitlySet("margin")) {
-                    cs.margin_top = CSSValue(1.0f, CSSValue::Unit::EM);
-                    cs.margin_bottom = CSSValue(1.0f, CSSValue::Unit::EM);
-                    cs.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                }
-            }
-
-            if (!cs.isExplicitlySet("border-style")) {
-                cs.border_style = CSSBorderStyle::Solid;
-                cs.border_top_style = CSSBorderStyle::Solid;
-                cs.border_right_style = CSSBorderStyle::Solid;
-                cs.border_bottom_style = CSSBorderStyle::Solid;
-                cs.border_left_style = CSSBorderStyle::Solid;
-            }
-            if (!cs.isExplicitlySet("border-width")) {
-                cs.border_width = 1.0f;
-                cs.border_top_width = 1.0f;
-                cs.border_right_width = 1.0f;
-                cs.border_bottom_width = 1.0f;
-                cs.border_left_width = 1.0f;
-            }
-            if (!cs.isExplicitlySet("border-color")) {
-                cs.border_top_color = "#000000"; cs.border_right_color = "#000000";
-                cs.border_bottom_color = "#000000"; cs.border_left_color = "#000000";
-            }
-            if (!cs.isExplicitlySet("padding")) {
-                cs.padding_top = CSSValue(16.0f, CSSValue::Unit::PIXEL); cs.padding_right = CSSValue(16.0f, CSSValue::Unit::PIXEL);
-                cs.padding_bottom = CSSValue(16.0f, CSSValue::Unit::PIXEL); cs.padding_left = CSSValue(16.0f, CSSValue::Unit::PIXEL);
-            }
-            if (!cs.isExplicitlySet("background-color") && cs.background_color == "transparent") {
-                cs.background_color = "#FFFFFF";
-            }
-        }
-    }
-
-    // [dir] attribute mapping to CSS direction property
-    // Only apply if direction is not explicitly set by CSS
-    if (node->hasAttribute("dir") && !computed.isExplicitlySet("direction")) {
-        auto& comp_style = node->getComputedStyle();
-        comp_style.direction = directionFromString(node->getEffectiveDirection());
-        comp_style.markExplicitlySet("direction");
-    }
-
-    // Resolve logical text-align (start/end) based on final direction.
-    style_engine_internal::resolveTextAlignForDirection(node->getComputedStyle());
-
-    node->getComputedStyle().layout_mode = deriveLayoutModeFromDisplay(node->getComputedStyle().display);
-
-    // Update BFC flag based on computed style properties
-    node->getComputedStyle().updateBFCFlag();
-
-    // Resolve light-dark() functions based on color-scheme
-    resolveLightDarkFunctions(node);
-
-    // Process pseudo-elements (::before/::after)
-    processPseudoElements(node);
+    recomputeNodeStyleFull(node);
 
     // Recursively compute styles for children
     for (const auto& child : node->getChildren()) {
@@ -675,137 +506,11 @@ void StyleEngine::computeStyles(DOMNodePtr node) {
 
 void StyleEngine::recomputeNodeStyle(DOMNodePtr node) {
     if (!node) return;
-    applyDefaultStyleForNode(node);
-    applyMatchingRules(node);
-    inheritFromParent(node);
-    style_engine_internal::applyInlineStyleAttributeIfAny(node);
-
-    style_engine_internal::applyLogicalProperties(node->getComputedStyle());
-
-    // Hidden elements
-    static const std::unordered_set<std::string> kAlwaysHiddenTags = {
-        "head", "style", "script", "meta", "title", "link"
-    };
-    if (kAlwaysHiddenTags.count(node->getTagName()) > 0) {
-        node->getComputedStyle().setDisplay(CSSDisplay::None);
-    }
-    if (node->hasAttribute("hidden")) {
-        node->getComputedStyle().setDisplay(CSSDisplay::None);
-    }
-
-    // <details> hiding
-    if (auto parent = node->getParent()) {
-        if (parent->getTagName() == "details" &&
-            !parent->hasAttribute("open") &&
-            node->getTagName() != "summary") {
-            node->getComputedStyle().setDisplay(CSSDisplay::None);
-        }
-    }
-
-    // <dialog> element: hidden unless open attribute is present
-    if (node->getTagName() == "dialog") {
-        if (!node->hasAttribute("open")) {
-            node->getComputedStyle().setDisplay(CSSDisplay::None);
-        } else {
-            auto& cs = node->getComputedStyle();
-            auto* state = dong::dom::getDialogState(node);
-            bool is_modal = state && state->isModal();
-
-            if (is_modal) {
-                if (!cs.isExplicitlySet("position")) cs.position = CSSPosition::Fixed;
-                if (!cs.isExplicitlySet("top")) cs.top = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                if (!cs.isExplicitlySet("left")) cs.left = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                if (!cs.isExplicitlySet("right")) cs.right = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                if (!cs.isExplicitlySet("bottom")) cs.bottom = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                if (!cs.isExplicitlySet("margin")) {
-                    cs.margin_top = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_bottom = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                }
-                if (!cs.isExplicitlySet("max-width")) cs.max_width = CSSValue(90.0f, CSSValue::Unit::PERCENT);
-                if (!cs.isExplicitlySet("max-height")) cs.max_height = CSSValue(90.0f, CSSValue::Unit::PERCENT);
-            } else {
-                if (!cs.isExplicitlySet("display")) cs.setDisplay(CSSDisplay::Block);
-                if (!cs.isExplicitlySet("margin")) {
-                    cs.margin_top = CSSValue(1.0f, CSSValue::Unit::EM);
-                    cs.margin_bottom = CSSValue(1.0f, CSSValue::Unit::EM);
-                    cs.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                }
-            }
-            if (!cs.isExplicitlySet("border-style")) {
-                cs.border_style = CSSBorderStyle::Solid;
-                cs.border_top_style = CSSBorderStyle::Solid; cs.border_right_style = CSSBorderStyle::Solid;
-                cs.border_bottom_style = CSSBorderStyle::Solid; cs.border_left_style = CSSBorderStyle::Solid;
-            }
-            if (!cs.isExplicitlySet("border-width")) {
-                cs.border_width = 1.0f;
-                cs.border_top_width = 1.0f; cs.border_right_width = 1.0f;
-                cs.border_bottom_width = 1.0f; cs.border_left_width = 1.0f;
-            }
-            if (!cs.isExplicitlySet("border-color")) {
-                cs.border_top_color = "#000000"; cs.border_right_color = "#000000";
-                cs.border_bottom_color = "#000000"; cs.border_left_color = "#000000";
-            }
-            if (!cs.isExplicitlySet("padding")) {
-                cs.padding_top = CSSValue(16.0f, CSSValue::Unit::PIXEL); cs.padding_right = CSSValue(16.0f, CSSValue::Unit::PIXEL);
-                cs.padding_bottom = CSSValue(16.0f, CSSValue::Unit::PIXEL); cs.padding_left = CSSValue(16.0f, CSSValue::Unit::PIXEL);
-            }
-            if (!cs.isExplicitlySet("background-color") && cs.background_color == "transparent") {
-                cs.background_color = "#FFFFFF";
-            }
-        }
-    }
-
-    // [dir] attribute mapping to CSS direction property
-    // Only apply if direction is not explicitly set by CSS
-    auto& computed = node->getComputedStyle();
-    if (node->hasAttribute("dir") && !computed.isExplicitlySet("direction")) {
-        computed.direction = directionFromString(node->getEffectiveDirection());
-        computed.markExplicitlySet("direction");
-    }
-
-    node->getComputedStyle().layout_mode = deriveLayoutModeFromDisplay(node->getComputedStyle().display);
-
-    node->getComputedStyle().updateBFCFlag();
-
-    // Resolve light-dark() functions based on color-scheme
-    resolveLightDarkFunctions(node);
+    recomputeNodeStyleFull(node);
 }
 
-
-
 void StyleEngine::applyMatchingRules(DOMNodePtr node) {
-    std::vector<CSSRule> matching_rules;
-
-    for (const auto& sheet : stylesheets_) {
-        for (const auto& rule : sheet.getRules()) {
-            // Skip pseudo-element rules �?applied via processPseudoElements().
-            if (rule.selector.find("::before") != std::string::npos ||
-                rule.selector.find(":before") != std::string::npos ||
-                rule.selector.find("::after") != std::string::npos ||
-                rule.selector.find(":after") != std::string::npos ||
-                rule.selector.find("::marker") != std::string::npos ||
-                rule.selector.find(":marker") != std::string::npos ||
-                rule.selector.find("::placeholder") != std::string::npos ||
-                rule.selector.find(":placeholder") != std::string::npos ||
-                rule.selector.find("::selection") != std::string::npos) {
-                continue;
-            }
-            if (matcher_.matches(rule.selector, node)) {
-                matching_rules.push_back(rule);
-            }
-        }
-    }
-
-    // Sort with layer priority, then specificity, then source order
-    sortRulesWithLayerPriority(matching_rules);
-
-    auto& computed = node->getComputedStyle();
-    for (const auto& rule : matching_rules) {
-        style_engine_internal::applyRuleProperties(rule.style, computed);
-    }
+    applyMatchingRulesIndexed(node);
 }
 
 bool StyleEngine::matches(const std::string& selector, DOMNodePtr node) {
@@ -822,47 +527,221 @@ const KeyframesRule* StyleEngine::getKeyframes(const std::string& name) const {
 }
 
 void StyleEngine::setViewportSize(float width, float height) {
-    viewport_width_ = width;
-    viewport_height_ = height;
+    if (viewport_width_ != width || viewport_height_ != height) {
+        viewport_width_ = width;
+        viewport_height_ = height;
+        index_dirty_ = true;
+    }
 }
 
 bool StyleEngine::evaluateMediaQuery(const std::string& query) const {
-    // Simplified media query evaluation
+    auto trimStr = [](const std::string& s) -> std::string {
+        size_t first = s.find_first_not_of(" \t\n\r");
+        if (first == std::string::npos) return {};
+        size_t last = s.find_last_not_of(" \t\n\r");
+        return s.substr(first, last - first + 1);
+    };
+
+    auto parseLengthPx = [&](const std::string& raw) -> float {
+        std::string s = trimStr(raw);
+        if (s.empty()) return 0.0f;
+        float val = CSSParser::parseFloat(s);
+        if (s.find("rem") != std::string::npos || s.find("em") != std::string::npos) {
+            return val * 16.0f;
+        }
+        return val;
+    };
+
+    auto parseRatio = [&](const std::string& raw) -> float {
+        size_t slash = raw.find('/');
+        if (slash != std::string::npos) {
+            float num = CSSParser::parseFloat(raw.substr(0, slash));
+            float den = CSSParser::parseFloat(raw.substr(slash + 1));
+            return (den > 0.0f) ? (num / den) : 0.0f;
+        }
+        return CSSParser::parseFloat(raw);
+    };
+
+    auto evalFeature = [&](const std::string& expr_raw) -> bool {
+        std::string expr = trimStr(expr_raw);
+        if (expr.empty()) return true;
+
+        // Colon syntax: (min-width: 600px), (orientation: landscape), etc.
+        size_t colon = expr.find(':');
+        if (colon != std::string::npos) {
+            std::string feat = trimStr(expr.substr(0, colon));
+            std::string val = trimStr(expr.substr(colon + 1));
+
+            if (feat == "min-width") return viewport_width_ >= parseLengthPx(val);
+            if (feat == "max-width") return viewport_width_ <= parseLengthPx(val);
+            if (feat == "width") return std::abs(viewport_width_ - parseLengthPx(val)) < 0.5f;
+            if (feat == "min-height") return viewport_height_ >= parseLengthPx(val);
+            if (feat == "max-height") return viewport_height_ <= parseLengthPx(val);
+            if (feat == "height") return std::abs(viewport_height_ - parseLengthPx(val)) < 0.5f;
+            if (feat == "orientation") {
+                if (val == "portrait") return viewport_height_ >= viewport_width_;
+                if (val == "landscape") return viewport_width_ > viewport_height_;
+                return false;
+            }
+            if (feat == "min-aspect-ratio") {
+                float cur = (viewport_height_ > 0.0f) ? (viewport_width_ / viewport_height_) : 0.0f;
+                return cur >= parseRatio(val);
+            }
+            if (feat == "max-aspect-ratio") {
+                float cur = (viewport_height_ > 0.0f) ? (viewport_width_ / viewport_height_) : 0.0f;
+                return cur <= parseRatio(val);
+            }
+            if (feat == "aspect-ratio") {
+                float cur = (viewport_height_ > 0.0f) ? (viewport_width_ / viewport_height_) : 0.0f;
+                return std::abs(cur - parseRatio(val)) < 0.01f;
+            }
+            if (feat == "prefers-color-scheme") {
+                return val == "light";
+            }
+            if (feat == "prefers-reduced-motion") {
+                return val == "no-preference";
+            }
+            return false;
+        }
+
+        // Media Queries Level 4 range syntax: e.g. (width >= 600px) or (600px <= width <= 1000px)
+        auto evalComparison = [](float lhs, const std::string& op, float rhs) -> bool {
+            if (op == "<=") return lhs <= rhs;
+            if (op == ">=") return lhs >= rhs;
+            if (op == "<")  return lhs < rhs;
+            if (op == ">")  return lhs > rhs;
+            if (op == "=")  return std::abs(lhs - rhs) < 0.5f;
+            return false;
+        };
+
+        auto resolveOperand = [&](const std::string& tok, bool& ok) -> float {
+            std::string t = trimStr(tok);
+            ok = true;
+            if (t == "width") return viewport_width_;
+            if (t == "height") return viewport_height_;
+            if (!t.empty() && (std::isdigit(static_cast<unsigned char>(t[0])) || t[0] == '.' || t[0] == '-')) {
+                return parseLengthPx(t);
+            }
+            ok = false;
+            return 0.0f;
+        };
+
+        std::vector<std::string> toks;
+        std::vector<std::string> ops;
+        size_t i = 0;
+        size_t seg_start = 0;
+        while (i < expr.size()) {
+            if (expr[i] == '<' || expr[i] == '>' || expr[i] == '=') {
+                toks.push_back(trimStr(expr.substr(seg_start, i - seg_start)));
+                if (i + 1 < expr.size() && expr[i + 1] == '=' && (expr[i] == '<' || expr[i] == '>')) {
+                    ops.push_back(expr.substr(i, 2));
+                    i += 2;
+                } else {
+                    ops.push_back(expr.substr(i, 1));
+                    i += 1;
+                }
+                seg_start = i;
+            } else {
+                ++i;
+            }
+        }
+        toks.push_back(trimStr(expr.substr(seg_start)));
+
+        if (!ops.empty() && toks.size() == ops.size() + 1) {
+            for (size_t k = 0; k < ops.size(); ++k) {
+                bool ok_l = false, ok_r = false;
+                float lv = resolveOperand(toks[k], ok_l);
+                float rv = resolveOperand(toks[k + 1], ok_r);
+                if (!ok_l || !ok_r || !evalComparison(lv, ops[k], rv)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Boolean media feature (e.g. (color), (hover))
+        if (expr == "color" || expr == "hover") return true;
+        return false;
+    };
+
+    auto evalSingleQuery = [&](std::string single) -> bool {
+        single = trimStr(single);
+        if (single.empty()) return true;
+
+        bool negated = false;
+        if (single.rfind("not ", 0) == 0 || single.rfind("not(", 0) == 0) {
+            negated = true;
+            single = trimStr(single.substr(3));
+        } else if (single.rfind("only ", 0) == 0) {
+            single = trimStr(single.substr(4));
+        }
+
+        // Evaluate media type and all "and" features (never short-circuit on "screen"/"all")
+        bool matched = true;
+        size_t pos = 0;
+        while (pos < single.size() && matched) {
+            while (pos < single.size() && std::isspace(static_cast<unsigned char>(single[pos]))) ++pos;
+            if (pos >= single.size()) break;
+
+            if (single[pos] == '(') {
+                int depth = 1;
+                size_t start = pos + 1;
+                ++pos;
+                while (pos < single.size() && depth > 0) {
+                    if (single[pos] == '(') ++depth;
+                    else if (single[pos] == ')') --depth;
+                    ++pos;
+                }
+                size_t end = (depth == 0 && pos > start) ? (pos - 1) : pos;
+                std::string inner = single.substr(start, end - start);
+                if (!evalFeature(inner)) {
+                    matched = false;
+                }
+            } else {
+                size_t tok_start = pos;
+                while (pos < single.size() &&
+                       !std::isspace(static_cast<unsigned char>(single[pos])) &&
+                       single[pos] != '(') {
+                    ++pos;
+                }
+                std::string tok = single.substr(tok_start, pos - tok_start);
+                if (tok == "and") {
+                    continue;
+                } else if (tok == "screen" || tok == "all") {
+                    continue;
+                } else if (tok == "print" || tok == "speech") {
+                    matched = false;
+                } else {
+                    matched = false;
+                }
+            }
+        }
+
+        return negated ? !matched : matched;
+    };
+
     std::string q = query;
     std::transform(q.begin(), q.end(), q.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
-    
-    if (q.find("screen") != std::string::npos) return true;
-    if (q.find("all") != std::string::npos) return true;
-    
-    // Check min-width
-    size_t min_width_pos = q.find("min-width");
-    if (min_width_pos != std::string::npos) {
-        size_t colon = q.find(':', min_width_pos);
-        if (colon != std::string::npos) {
-            float min_width = 0.0f;
-            try {
-                min_width = std::stof(q.substr(colon + 1));
-            } catch (...) {}
-            if (viewport_width_ < min_width) return false;
+    q = trimStr(q);
+    if (q.empty()) return true;
+
+    // Comma-separated media query list: OR semantics (true if any query matches).
+    size_t pos = 0;
+    int paren_depth = 0;
+    size_t seg_start = 0;
+    for (; pos < q.size(); ++pos) {
+        if (q[pos] == '(') ++paren_depth;
+        else if (q[pos] == ')' && paren_depth > 0) --paren_depth;
+        else if (q[pos] == ',' && paren_depth == 0) {
+            if (evalSingleQuery(q.substr(seg_start, pos - seg_start))) {
+                return true;
+            }
+            seg_start = pos + 1;
         }
     }
-    
-    // Check max-width
-    size_t max_width_pos = q.find("max-width");
-    if (max_width_pos != std::string::npos) {
-        size_t colon = q.find(':', max_width_pos);
-        if (colon != std::string::npos) {
-            float max_width = 0.0f;
-            try {
-                max_width = std::stof(q.substr(colon + 1));
-            } catch (...) {}
-            if (viewport_width_ > max_width) return false;
-        }
-    }
-    
-    return true;
+    return evalSingleQuery(q.substr(seg_start));
 }
 
 LayoutMode StyleEngine::deriveLayoutMode(const ComputedStyle& style) {

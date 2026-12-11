@@ -59,18 +59,36 @@ bool ensureLibraryInitialized() {
 
 } // namespace
 
+std::mutex& getSharedFreeTypeMutex() {
+    static std::mutex s_ft_mutex;
+    return s_ft_mutex;
+}
+
+void ScopedFTFace::reset() noexcept {
+    if (face_) {
+        std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
+        FT_Done_Face(face_);
+        face_ = nullptr;
+    }
+}
+
 bool initializeFontLibrary() {
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
     return ensureLibraryInitialized();
 }
 
 FT_Library getSharedFreeTypeLibrary() {
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
     if (!ensureLibraryInitialized()) {
         return nullptr;
     }
     return g_ft_library;
 }
 
-FT_Face getOrCreateDesignUnitsFace(const std::string& font_path) {
+namespace {
+
+// Caller MUST hold getSharedFreeTypeMutex().
+FT_Face getOrCreateDesignUnitsFaceLocked(const std::string& font_path) {
     if (font_path.empty()) {
         return nullptr;
     }
@@ -108,13 +126,16 @@ FT_Face getOrCreateDesignUnitsFace(const std::string& font_path) {
     // However, some integrations (notably hb-ft) assume an active FT_Size exists and may
     // return zero advances if the face has never had a size set.
     // Setting a deterministic size here keeps the face usable for both paths.
-    (void)FT_Set_Pixel_Sizes(face, 0, face->units_per_EM > 0 ? face->units_per_EM : 16);
+    if (FT_Set_Pixel_Sizes(face, 0, face->units_per_EM > 0 ? face->units_per_EM : 16) != 0 &&
+        face->num_fixed_sizes > 0) {
+        (void)FT_Select_Size(face, 0);
+    }
 
     g_design_face_cache.emplace(font_path, face);
     g_design_face_last_used[font_path] = g_face_usage_counter;
 
     if (g_design_face_cache.size() > kMaxDesignFaces) {
-        // 绠€鍗曟窐姹帮細绉婚櫎鏈€涔呮湭浣跨敤鐨勪竴涓?face
+        // Simple LRU eviction: remove the least-recently-used face.
         std::string oldest_key;
         uint64_t oldest_use = UINT64_MAX;
         for (const auto& kv : g_design_face_last_used) {
@@ -123,7 +144,7 @@ FT_Face getOrCreateDesignUnitsFace(const std::string& font_path) {
                 oldest_key = kv.first;
             }
         }
-        if (!oldest_key.empty()) {
+        if (!oldest_key.empty() && oldest_key != font_path) {
             auto it_face = g_design_face_cache.find(oldest_key);
             if (it_face != g_design_face_cache.end()) {
                 if (it_face->second) {
@@ -137,6 +158,32 @@ FT_Face getOrCreateDesignUnitsFace(const std::string& font_path) {
     }
 
     return face;
+}
+
+} // namespace
+
+ScopedFTFace acquireDesignUnitsFace(const std::string& font_path) {
+    if (font_path.empty()) {
+        return ScopedFTFace{};
+    }
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
+    FT_Face face = getOrCreateDesignUnitsFaceLocked(font_path);
+    if (!face) {
+        return ScopedFTFace{};
+    }
+    if (FT_Reference_Face(face) != 0) {
+        DONG_LOG_ERROR("FontMetrics: FT_Reference_Face failed for design face '%s'", font_path.c_str());
+        return ScopedFTFace{};
+    }
+    return ScopedFTFace(face);
+}
+
+FT_Face getOrCreateDesignUnitsFace(const std::string& font_path) {
+    if (font_path.empty()) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
+    return getOrCreateDesignUnitsFaceLocked(font_path);
 }
 
 bool getFontMetrics(FT_Face face, UnifiedFontMetrics& out_metrics) {
@@ -189,12 +236,16 @@ bool getGlyphMetrics(FT_Face face, uint32_t glyph_id, UnifiedGlyphMetrics& out_m
     return true;
 }
 
-FT_Face getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size) {
+ScopedFTFace getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size) {
     if (font_path.empty()) {
-        return nullptr;
+        return ScopedFTFace{};
     }
+    if (pixel_size == 0) {
+        pixel_size = 64;
+    }
+    std::lock_guard<std::mutex> lock(getSharedFreeTypeMutex());
     if (!ensureLibraryInitialized()) {
-        return nullptr;
+        return ScopedFTFace{};
     }
 
     ++g_face_usage_counter;
@@ -203,16 +254,31 @@ FT_Face getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size) {
     auto it = g_pixel_face_cache.find(key);
     if (it != g_pixel_face_cache.end()) {
         g_pixel_face_last_used[key] = g_face_usage_counter;
-        return it->second;
+        FT_Face cached = it->second;
+        if (!cached || FT_Reference_Face(cached) != 0) {
+            return ScopedFTFace{};
+        }
+        return ScopedFTFace(cached);
     }
 
     FT_Face face = nullptr;
-    if (FT_New_Face(g_ft_library, font_path.c_str(), 0, &face) != 0) {
+    if (FT_New_Face(g_ft_library, font_path.c_str(), 0, &face) != 0 || !face) {
         DONG_LOG_INFO("FontMetrics: failed to load font face '%s'", font_path.c_str());
-        return nullptr;
+        return ScopedFTFace{};
     }
 
-    FT_Set_Pixel_Sizes(face, 0, pixel_size);
+    if (FT_Set_Pixel_Sizes(face, 0, pixel_size) != 0 && face->num_fixed_sizes > 0) {
+        int best_idx = 0;
+        int best_diff = std::abs(static_cast<int>(face->available_sizes[0].height) - static_cast<int>(pixel_size));
+        for (int i = 1; i < face->num_fixed_sizes; ++i) {
+            int diff = std::abs(static_cast<int>(face->available_sizes[i].height) - static_cast<int>(pixel_size));
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_idx = i;
+            }
+        }
+        (void)FT_Select_Size(face, best_idx);
+    }
 
     g_pixel_face_cache.emplace(key, face);
     g_pixel_face_last_used[key] = g_face_usage_counter;
@@ -226,7 +292,7 @@ FT_Face getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size) {
                 oldest_key = kv.first;
             }
         }
-        if (!oldest_key.empty()) {
+        if (!oldest_key.empty() && oldest_key != key) {
             auto it_face = g_pixel_face_cache.find(oldest_key);
             if (it_face != g_pixel_face_cache.end()) {
                 if (it_face->second) {
@@ -239,7 +305,11 @@ FT_Face getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size) {
         }
     }
 
-    return face;
+    if (FT_Reference_Face(face) != 0) {
+        DONG_LOG_ERROR("FontMetrics: FT_Reference_Face failed for pixel face '%s'", font_path.c_str());
+        return ScopedFTFace{};
+    }
+    return ScopedFTFace(face);
 }
 
 } // namespace dong::render

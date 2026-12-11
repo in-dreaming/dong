@@ -6,73 +6,62 @@ const Io = std.Io;
 const IoDir = std.Io.Dir;
 
 // =============================================================================
-// DXC Configuration
+// tsfg Binary SDK Configuration
 // =============================================================================
-const DXC_VERSION = "v1.8.2407";
-const DXC_DATE = "2024_07_31"; // Release date for download URL
-const DXC_DIR = "third_party/dxc";
+const TSFG_SDK_DEFAULT_DIR = "third_party/tsfg_sdk";
+const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.3";
 
 // =============================================================================
 // Build Configuration (loaded from build.env)
 // =============================================================================
 const BuildConfig = struct {
     vulkan_sdk_path: ?[]const u8 = null,
-    dxc_lib_path: ?[]const u8 = null,
-    dxc_include_path: []const u8 = DXC_DIR ++ "/inc",
+    tsfg_sdk_path: ?[]const u8 = null,
+    tsfg_sdk_version: []const u8 = TSFG_SDK_DEFAULT_VERSION,
+    python_exe: ?[]const u8 = null,
     android_ndk_path: ?[]const u8 = null,
     ios_sdk_path: ?[]const u8 = null,
-    enable_ffmpeg: bool = true, // auto-detected if not set in build.env
 };
 
 fn loadBuildConfig(allocator: std.mem.Allocator, io: Io) BuildConfig {
     var config = BuildConfig{};
 
-    const contents = IoDir.cwd().readFileAlloc(io, "build.env", allocator, .unlimited) catch {
-        std.debug.print("Note: build.env not found, using defaults. Copy build.env.example to build.env and configure paths.\n", .{});
-        return config;
-    };
-    defer allocator.free(contents);
+    if (IoDir.cwd().readFileAlloc(io, "build.env", allocator, .unlimited)) |contents| {
+        defer allocator.free(contents);
 
-    var line_iter = std.mem.splitScalar(u8, contents, '\n');
-    while (line_iter.next()) |raw_line| {
-        const trimmed_line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
-            raw_line[0 .. raw_line.len - 1]
-        else
-            raw_line;
+        var line_iter = std.mem.splitScalar(u8, contents, '\n');
+        while (line_iter.next()) |raw_line| {
+            const trimmed_line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+                raw_line[0 .. raw_line.len - 1]
+            else
+                raw_line;
 
-        const stripped = std.mem.trim(u8, trimmed_line, " \t");
-        if (stripped.len == 0 or stripped[0] == '#') continue;
+            const stripped = std.mem.trim(u8, trimmed_line, " \t");
+            if (stripped.len == 0 or stripped[0] == '#') continue;
 
-        if (std.mem.indexOf(u8, stripped, "=")) |eq_pos| {
-            const key = std.mem.trim(u8, stripped[0..eq_pos], " \t");
-            const value = std.mem.trim(u8, stripped[eq_pos + 1 ..], " \t");
+            if (std.mem.indexOf(u8, stripped, "=")) |eq_pos| {
+                const key = std.mem.trim(u8, stripped[0..eq_pos], " \t");
+                const value = std.mem.trim(u8, stripped[eq_pos + 1 ..], " \t");
 
-            if (value.len == 0) continue;
+                if (value.len == 0) continue;
 
-            if (std.mem.eql(u8, key, "VULKAN_SDK_PATH")) {
-                config.vulkan_sdk_path = allocator.dupe(u8, value) catch null;
-            } else if (std.mem.eql(u8, key, "DXC_LIB_PATH")) {
-                config.dxc_lib_path = allocator.dupe(u8, value) catch null;
-            } else if (std.mem.eql(u8, key, "DXC_INCLUDE_PATH")) {
-                config.dxc_include_path = allocator.dupe(u8, value) catch "third_party/DXC-1.8.2505.1/include";
-            } else if (std.mem.eql(u8, key, "ANDROID_NDK_PATH")) {
-                config.android_ndk_path = allocator.dupe(u8, value) catch null;
-            } else if (std.mem.eql(u8, key, "IOS_SDK_PATH")) {
-                config.ios_sdk_path = allocator.dupe(u8, value) catch null;
-            } else if (std.mem.eql(u8, key, "ENABLE_FFMPEG")) {
-                config.enable_ffmpeg = std.mem.eql(u8, value, "1") or
-                    std.ascii.eqlIgnoreCase(value, "ON") or
-                    std.ascii.eqlIgnoreCase(value, "TRUE") or
-                    std.ascii.eqlIgnoreCase(value, "YES");
+                if (std.mem.eql(u8, key, "VULKAN_SDK_PATH")) {
+                    config.vulkan_sdk_path = allocator.dupe(u8, value) catch null;
+                } else if (std.mem.eql(u8, key, "TSFG_SDK_PATH")) {
+                    config.tsfg_sdk_path = allocator.dupe(u8, value) catch null;
+                } else if (std.mem.eql(u8, key, "TSFG_SDK_VERSION")) {
+                    config.tsfg_sdk_version = allocator.dupe(u8, value) catch TSFG_SDK_DEFAULT_VERSION;
+                } else if (std.mem.eql(u8, key, "PYTHON_EXE")) {
+                    config.python_exe = allocator.dupe(u8, value) catch null;
+                } else if (std.mem.eql(u8, key, "ANDROID_NDK_PATH")) {
+                    config.android_ndk_path = allocator.dupe(u8, value) catch null;
+                } else if (std.mem.eql(u8, key, "IOS_SDK_PATH")) {
+                    config.ios_sdk_path = allocator.dupe(u8, value) catch null;
+                }
             }
         }
-    }
-
-    // Auto-detect: disable FFmpeg if the source tree is absent
-    if (config.enable_ffmpeg) {
-        IoDir.cwd().access(io, "third_party/ffmpeg/configure", .{}) catch {
-            config.enable_ffmpeg = false;
-        };
+    } else |_| {
+        std.debug.print("Note: build.env not found, using defaults. Copy build.env.example to build.env if needed.\n", .{});
     }
 
     return config;
@@ -87,10 +76,10 @@ const PlatformInfo = struct {
     is_linux: bool,
     is_ios: bool,
     is_android: bool,
-    is_ohos: bool, // HarmonyOS
+    is_ohos: bool,
     is_mobile: bool,
     is_desktop: bool,
-    is_native: bool, // Building for host platform
+    is_native: bool,
     lib_prefix: []const u8,
     static_lib_ext: []const u8,
     shared_lib_ext: []const u8,
@@ -109,12 +98,10 @@ fn getPlatformInfo(b: *std.Build, target: std.Build.ResolvedTarget) PlatformInfo
     const is_android = is_linux and (abi == .android or abi == .androideabi);
     const is_ohos = is_linux and (abi == .ohos or abi == .ohoseabi);
 
-    // Check if building for native platform
     const host_os = builtin.os.tag;
     const host_cpu = builtin.cpu.arch;
     const is_native = (os_tag == host_os) and (cpu_arch == host_cpu);
 
-    // Build target triple string
     const arch_str = @tagName(cpu_arch);
     const os_str = @tagName(os_tag);
     const abi_str = @tagName(abi);
@@ -140,7 +127,6 @@ fn getPlatformInfo(b: *std.Build, target: std.Build.ResolvedTarget) PlatformInfo
 // =============================================================================
 // Build Options
 // =============================================================================
-
 fn createRootModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -152,8 +138,6 @@ fn createRootModule(
     });
 }
 
-// Zig 0.16 moved most attribute setters from Step.Compile to Build.Module.
-// These tiny helpers preserve the previous call sites with minimal noise.
 fn linkLibC(c: *std.Build.Step.Compile) void {
     c.root_module.link_libc = true;
 }
@@ -166,58 +150,55 @@ fn linkSystemLib(c: *std.Build.Step.Compile, name: []const u8) void {
     c.root_module.linkSystemLibrary(name, .{});
 }
 
-const Backend = enum { sdl, gpu, none };
+const Backend = enum { gpu, none };
 
 fn backendToCMake(backend: Backend) []const u8 {
     return switch (backend) {
-        .sdl => "sdl",
         .gpu => "gpu",
         .none => "none",
     };
 }
 
 const BuildOptions = struct {
-    enable_ffmpeg: bool,
     backend: Backend,
     android_api_level: u32,
     ios_deployment_target: []const u8,
-    libs_only: bool, // Only build static libraries (for mobile)
-    optimize_size: bool, // Optimize for binary size (LTO, /O1, no RTTI, etc.)
-    package_only: bool, // Skip examples/apps (Zig package dependency mode)
+    libs_only: bool,
+    optimize_size: bool,
+    package_only: bool,
+    tsfg_aot: bool,
+    python_exe: ?[]const u8,
 };
 
-fn resolveBackend(b: *std.Build, platform: PlatformInfo) Backend {
-    if (b.option(Backend, "backend", "Graphics backend: sdl (default on desktop), gpu, or none")) |backend| {
+fn resolveBackend(b: *std.Build, platform: PlatformInfo, libs_only: bool) Backend {
+    if (b.option(Backend, "backend", "Graphics backend: gpu (default on desktop, in-dreaming/gpu + Slang) or none")) |backend| {
         return backend;
     }
-    if (b.option(bool, "sdl", "Deprecated: use -Dbackend=none instead of -Dsdl=false")) |enable_sdl| {
-        if (!enable_sdl) {
-            std.debug.print("Note: -Dsdl=false is deprecated; use -Dbackend=none\n", .{});
-            return .none;
-        }
-        std.debug.print("Note: -Dsdl=true is deprecated; use -Dbackend=sdl\n", .{});
-        return .sdl;
+    if (libs_only or !platform.is_desktop) {
+        return .none;
     }
-    return if (platform.is_desktop) .sdl else .none;
+    return .gpu;
 }
 
 fn getBuildOptions(b: *std.Build, platform: PlatformInfo) BuildOptions {
-    const enable_ffmpeg = b.option(bool, "ffmpeg", "Enable FFmpeg support (default: true on desktop)") orelse platform.is_desktop;
-    const backend = resolveBackend(b, platform);
     const android_api_level = b.option(u32, "android-api", "Android API level (default: 21)") orelse 21;
     const ios_target = b.option([]const u8, "ios-target", "iOS deployment target (default: 12.0)") orelse "12.0";
     const libs_only = b.option(bool, "libs-only", "Only build static libraries") orelse platform.is_mobile;
+    const backend = resolveBackend(b, platform, libs_only);
     const optimize_size = b.option(bool, "optimize-size", "Optimize for binary size (LTO, /O1, no RTTI, etc.)") orelse false;
     const package_only = b.option(bool, "package-only", "Skip examples/apps (for Zig package consumers)") orelse false;
+    const tsfg_aot = b.option(bool, "tsfg-aot", "Also compile tsfg UI modules to native AOT hot-dll/hot-so") orelse false;
+    const python_exe = b.option([]const u8, "python", "Path to Python 3 executable (overrides PYTHON_EXE)");
 
     return .{
-        .enable_ffmpeg = enable_ffmpeg,
         .backend = backend,
         .android_api_level = android_api_level,
         .ios_deployment_target = ios_target,
         .libs_only = libs_only,
         .optimize_size = optimize_size,
         .package_only = package_only,
+        .tsfg_aot = tsfg_aot,
+        .python_exe = python_exe,
     };
 }
 
@@ -231,7 +212,7 @@ pub fn build(b: *std.Build) void {
     const host_is_windows = builtin.os.tag == .windows;
 
     // On Windows we build the CMake parts with clang-cl (MSVC ABI). Ensure Zig-built
-    // static libs (QuickJS/FreeType/etc.) use the same ABI to avoid link/runtime mismatches.
+    // static libs (Lexbor/Yoga/FreeType/etc.) use the same ABI to avoid link/runtime mismatches.
     if (target.result.os.tag == .windows and target.result.abi == .gnu) {
         target = b.resolveTargetQuery(.{
             .cpu_arch = target.result.cpu.arch,
@@ -243,11 +224,9 @@ pub fn build(b: *std.Build) void {
     const platform = getPlatformInfo(b, target);
     const options = getBuildOptions(b, platform);
 
-    // Load build configuration
     const io = b.graph.io;
     var config = loadBuildConfig(b.allocator, io);
 
-    // Print build info
     std.debug.print("Building for: {s} (native: {})\n", .{ platform.target_triple, platform.is_native });
     std.debug.print("  Backend: {s}\n", .{backendToCMake(options.backend)});
     if (platform.is_android) {
@@ -258,20 +237,39 @@ pub fn build(b: *std.Build) void {
     }
 
     // ==========================================================================
-    // DXC Auto-download (Windows/Linux desktop)
+    // tsfg Binary SDK Auto-download
     // ==========================================================================
-    const dxc_step = if (options.backend == .sdl) ensureDxc(b, platform, &config) else null;
+    const tsfg_sdk_dir = config.tsfg_sdk_path orelse TSFG_SDK_DEFAULT_DIR;
+    const tsfg_sdk_step = ensureTsfgSdk(b, host_is_windows, platform, &config, options.python_exe, tsfg_sdk_dir);
 
-    // Build type for CMake (SDL3 fallback)
+    const tsfg_sdk_explicit_cmd = makeTsfgSdkDownloadCmd(
+        b,
+        host_is_windows,
+        options.python_exe,
+        config.python_exe,
+        config.tsfg_sdk_version,
+        tsfg_sdk_dir,
+    );
+    const tsfg_sdk_named_step = b.step("tsfg-sdk", "Ensure tsfg Binary SDK is downloaded and verified");
+    tsfg_sdk_named_step.dependOn(&tsfg_sdk_explicit_cmd.step);
+
+    const tsfg_bindgen_cmd = makeTsfgBindgenCmd(b, host_is_windows, tsfg_sdk_dir, tsfg_sdk_step);
+    const tsfg_bindgen_step = b.step("tsfg-bindgen", "Regenerate src/script/tsfg_host_bindings_gen.hpp from packages/dong-ui/src/host.ts");
+    tsfg_bindgen_step.dependOn(&tsfg_bindgen_cmd.step);
+    const tsfg_bindgen_auto_step: ?*std.Build.Step = if (isGeneratedFileStale(
+        io,
+        "packages/dong-ui/src/host.ts",
+        "src/script/tsfg_host_bindings_gen.hpp",
+    ))
+        &tsfg_bindgen_cmd.step
+    else
+        null;
+
     const cmake_build_type = if (platform.is_windows) "Release" else switch (optimize) {
         .Debug => "Debug",
         .ReleaseSafe, .ReleaseFast, .ReleaseSmall => "Release",
     };
 
-    // Zig-built third-party static libraries must match the ABI used by the CMake build.
-    // Also, on Windows, default Debug builds enable UBSan in C compilation, which then
-    // requires extra runtime linkage. We build these deps in ReleaseFast to keep linking
-    // simple and consistent with the CMake Release build.
     const deps_optimize: std.builtin.OptimizeMode = if (options.optimize_size)
         .ReleaseSmall
     else if (platform.is_windows)
@@ -280,95 +278,83 @@ pub fn build(b: *std.Build) void {
         optimize;
 
     // ==========================================================================
-    // QuickJS (Pure Zig Build)
-    // ==========================================================================
-    const quickjs = buildQuickJS(b, target, deps_optimize, platform);
-
-    // ==========================================================================
-    // Lexbor (Pure Zig Build)
+    // Third-party Dependencies (Pure Zig / Native CMake where needed)
     // ==========================================================================
     const lexbor = buildLexbor(b, target, deps_optimize, platform);
-
-    // ==========================================================================
-    // Yoga (Pure Zig Build)
-    // ==========================================================================
     const yoga = buildYoga(b, target, deps_optimize);
-
-    // ==========================================================================
-    // FreeType (Pure Zig Build)
-    // ==========================================================================
     const freetype = buildFreeType(b, target, deps_optimize, platform);
-
-    // ==========================================================================
-    // HarfBuzz (Pure Zig Build)
-    // ==========================================================================
     const harfbuzz = buildHarfBuzz(b, target, deps_optimize, platform, freetype);
-
-    // ==========================================================================
-    // msdfgen (Pure Zig Build)
-    // ==========================================================================
     const msdfgen = buildMsdfgen(b, target, deps_optimize, platform, freetype);
-
-    // ==========================================================================
-    // SDL3 via CMake (shared) - only when backend=sdl
-    // ==========================================================================
-    const sdl3_build_dir = "third_party/sdl/build-zig";
-    const sdl3_prefix = "zig-out/sdl3";
-
-    const sdl3_cmake_install = if (options.backend == .sdl) blk: {
-        var sdl3_cmake_args = std.array_list.Managed([]const u8).init(b.allocator);
-        sdl3_cmake_args.appendSlice(&.{
-            "cmake",                                              "-S",             "third_party/sdl",  "-B",              sdl3_build_dir,
-            b.fmt("-DCMAKE_BUILD_TYPE={s}", .{cmake_build_type}), "-DSDL_TEST=OFF", "-DSDL_STATIC=OFF", "-DSDL_SHARED=ON", "-DSDL_TESTS=OFF",
-            "-DSDL_EXAMPLES=OFF",
-        }) catch unreachable;
-
-        if (platform.is_windows) {
-            sdl3_cmake_args.appendSlice(&.{
-                "-G",                                            "Ninja",
-                "-DCMAKE_C_COMPILER=clang-cl",                   "-DCMAKE_CXX_COMPILER=clang-cl",
-                "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
-            }) catch unreachable;
-        } else if (platform.is_linux) {
-            sdl3_cmake_args.appendSlice(&.{
-                "-G",                          "Ninja",
-                "-DSDL_UNIX_CONSOLE_BUILD=ON",
-                "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
-            }) catch unreachable;
-        }
-
-        const sdl3_cmake_config = b.addSystemCommand(sdl3_cmake_args.items);
-        const sdl3_cmake_build = b.addSystemCommand(&.{ "cmake", "--build", sdl3_build_dir, "--config", cmake_build_type });
-        sdl3_cmake_build.step.dependOn(&sdl3_cmake_config.step);
-        const install = b.addSystemCommand(&.{ "cmake", "--install", sdl3_build_dir, "--prefix", sdl3_prefix });
-        install.step.dependOn(&sdl3_cmake_build.step);
-        break :blk install;
-    } else null;
 
     const core_only = options.libs_only or options.backend == .none or options.package_only;
 
     // ==========================================================================
-    // Mobile/Cross-compile / core-only: libs-only mode
+    // Mobile / Cross-compile / Core-only: libs-only mode
     // ==========================================================================
     if (core_only) {
-        // Build Dong Core for mobile
-        const dong_core = buildDongCore(b, target, optimize, platform, quickjs, lexbor, yoga, freetype, harfbuzz, msdfgen);
+        const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, tsfg_bindgen_auto_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
 
-        // For mobile/cross-compile, just install the static libraries
-        const libs_only_step = b.step("libs", "Build only static libraries (for mobile integration)");
-        libs_only_step.dependOn(&quickjs.step);
+        const libs_only_step = b.step("libs", "Build only static libraries (for mobile/engine integration)");
+        if (tsfg_sdk_step) |step| {
+            libs_only_step.dependOn(step);
+        }
+
+        const tsfg_lib_name = if (platform.is_windows) "tsfg_runtime.lib" else "libtsfg_runtime.a";
+        const install_tsfg_runtime = b.addSystemCommand(if (host_is_windows) &.{
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            b.fmt(
+                "& {{ " ++
+                    "$ErrorActionPreference = 'Stop'; " ++
+                    "$sdk = {s}; " ++
+                    "$prefix = {s}; " ++
+                    "$libSrc = Join-Path (Join-Path $sdk 'lib') {s}; " ++
+                    "$hdrSrc = Join-Path (Join-Path $sdk 'include') 'tsfg_runtime.h'; " ++
+                    "$hlpSrc = Join-Path (Join-Path $sdk 'include') 'tsfg_val_helpers.h'; " ++
+                    "$libDst = Join-Path $prefix 'lib'; " ++
+                    "$incDst = Join-Path $prefix 'include'; " ++
+                    "if (Test-Path -LiteralPath $libSrc) {{ New-Item -ItemType Directory -Force -Path $libDst | Out-Null; Copy-Item -Force -LiteralPath $libSrc (Join-Path $libDst {s}) }}; " ++
+                    "if (Test-Path -LiteralPath $hdrSrc) {{ New-Item -ItemType Directory -Force -Path $incDst | Out-Null; Copy-Item -Force -LiteralPath $hdrSrc (Join-Path $incDst 'tsfg_runtime.h') }}; " ++
+                    "if (Test-Path -LiteralPath $hlpSrc) {{ New-Item -ItemType Directory -Force -Path $incDst | Out-Null; Copy-Item -Force -LiteralPath $hlpSrc (Join-Path $incDst 'tsfg_val_helpers.h') }} " ++
+                "}}",
+                .{
+                    psSingleQuote(b.allocator, tsfg_sdk_dir),
+                    psSingleQuote(b.allocator, install_prefix),
+                    psSingleQuote(b.allocator, tsfg_lib_name),
+                    psSingleQuote(b.allocator, tsfg_lib_name),
+                },
+            ),
+        } else &.{
+            "sh",
+            "-c",
+            b.fmt(
+                "set -eu; " ++
+                    "sdk={s}; prefix={s}; libname={s}; " ++
+                    "if [ -f \"$sdk/lib/$libname\" ]; then mkdir -p \"$prefix/lib\"; cp -f \"$sdk/lib/$libname\" \"$prefix/lib/$libname\"; fi; " ++
+                    "if [ -f \"$sdk/include/tsfg_runtime.h\" ]; then mkdir -p \"$prefix/include\"; cp -f \"$sdk/include/tsfg_runtime.h\" \"$prefix/include/tsfg_runtime.h\"; fi; " ++
+                    "if [ -f \"$sdk/include/tsfg_val_helpers.h\" ]; then mkdir -p \"$prefix/include\"; cp -f \"$sdk/include/tsfg_val_helpers.h\" \"$prefix/include/tsfg_val_helpers.h\"; fi",
+                .{
+                    shSingleQuote(b.allocator, tsfg_sdk_dir),
+                    shSingleQuote(b.allocator, install_prefix),
+                    shSingleQuote(b.allocator, tsfg_lib_name),
+                },
+            ),
+        });
+        if (tsfg_sdk_step) |step| {
+            install_tsfg_runtime.step.dependOn(step);
+        }
+
+        libs_only_step.dependOn(&install_tsfg_runtime.step);
         libs_only_step.dependOn(&lexbor.step);
         libs_only_step.dependOn(&yoga.step);
         libs_only_step.dependOn(&freetype.step);
         libs_only_step.dependOn(harfbuzz);
         libs_only_step.dependOn(msdfgen);
-
         libs_only_step.dependOn(&dong_core.step);
         b.getInstallStep().dependOn(libs_only_step);
-
-        // Still provide individual build steps for libs-only mode
-        const quickjs_step = b.step("quickjs", "Build QuickJS only");
-        quickjs_step.dependOn(&quickjs.step);
 
         const lexbor_step = b.step("lexbor", "Build Lexbor only");
         lexbor_step.dependOn(&lexbor.step);
@@ -391,20 +377,11 @@ pub fn build(b: *std.Build) void {
         const deps_step = b.step("deps", "Build all third-party dependencies");
         deps_step.dependOn(libs_only_step);
 
-        // Print info about cross-compilation
-        std.debug.print("\n=== Cross-compilation mode ===\n", .{});
+        std.debug.print("\n=== Core-only / Cross-compilation mode ===\n", .{});
         std.debug.print("Target: {s}\n", .{platform.target_triple});
         std.debug.print("Building static libraries only.\n", .{});
-        std.debug.print("Output: zig-out/lib/\n\n", .{});
+        std.debug.print("Output: {s}/lib/\n\n", .{install_prefix});
 
-        // ==========================================================================
-        // libs-only Packaging (Cross-compile / Mobile integration)
-        // ==========================================================================
-        // In libs-only mode we package only:
-        // - include/ (headers)
-        // - lib/     (static/import libs)
-        //
-        // Note: this respects -p/--prefix because we copy from b.install_prefix.
         const libs_dist_dir = b.fmt("{s}/dist", .{install_prefix});
         const libs_package_name = b.fmt("dong_sdk_{s}", .{platform.target_triple});
         const libs_package_dir = b.fmt("{s}/{s}", .{ libs_dist_dir, libs_package_name });
@@ -480,53 +457,42 @@ pub fn build(b: *std.Build) void {
         package_zip_step.dependOn(&package_zip_cmd.step);
 
         exportDongPackage(b, target, optimize, options.backend, dong_core);
-
-        return; // Skip CMake build for core-only targets
+        return;
     }
 
     // ==========================================================================
-    // Dong core + examples via CMake (for now - will migrate later)
+    // Dong Core + in-dreaming/gpu Backend + AppCore + Examples via CMake
     // ==========================================================================
     const cmake_build_dir = b.fmt("build-cmake-{s}", .{backendToCMake(options.backend)});
 
-    const vulkan_sdk_cmake_arg = if (config.vulkan_sdk_path) |vk_path|
-        b.fmt("-DVULKAN_SDK_PATH={s}", .{vk_path})
-    else
-        "-DVULKAN_SDK_PATH=";
-
-    const dxc_lib_cmake_arg = if (config.dxc_lib_path) |dxc_path|
-        b.fmt("-DDXC_LIB_PATH={s}", .{dxc_path})
-    else if (platform.is_windows)
-        b.fmt("-DDXC_LIB_PATH={s}/lib/x64", .{DXC_DIR})
-    else if (platform.is_macos)
-        "-DDXC_LIB_PATH=/usr/local/lib"
-    else
-        "-DDXC_LIB_PATH=";
-
     var dong_cmake_args = std.array_list.Managed([]const u8).init(b.allocator);
     dong_cmake_args.appendSlice(&.{
-        "cmake",                                              "-S",                 ".",               "-B", cmake_build_dir,
-        b.fmt("-DCMAKE_BUILD_TYPE={s}", .{cmake_build_type}), vulkan_sdk_cmake_arg, dxc_lib_cmake_arg,
+        "cmake",
+        "-S",
+        ".",
+        "-B",
+        cmake_build_dir,
+        b.fmt("-DCMAKE_BUILD_TYPE={s}", .{cmake_build_type}),
     }) catch unreachable;
+    if (config.vulkan_sdk_path) |vk_path| {
+        dong_cmake_args.append(b.fmt("-DVULKAN_SDK_PATH={s}", .{vk_path})) catch unreachable;
+    }
 
     if (platform.is_windows) {
         dong_cmake_args.appendSlice(&.{
-            "-G",                                            "Ninja",
-            "-DCMAKE_C_COMPILER=clang-cl",                   "-DCMAKE_CXX_COMPILER=clang-cl",
+            "-G",
+            "Ninja",
+            "-DCMAKE_C_COMPILER=clang-cl",
+            "-DCMAKE_CXX_COMPILER=clang-cl",
             "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
         }) catch unreachable;
     } else if (platform.is_linux) {
         dong_cmake_args.appendSlice(&.{
-            "-G", "Ninja",
+            "-G",
+            "Ninja",
         }) catch unreachable;
     }
 
-    // Always pass FFmpeg flag explicitly to override any stale CMake cache value
-    dong_cmake_args.append(
-        if (config.enable_ffmpeg) "-DDONG_PLUGIN_SDL_ENABLE_FFMPEG=ON" else "-DDONG_PLUGIN_SDL_ENABLE_FFMPEG=OFF",
-    ) catch unreachable;
-
-    // Pass binary size optimization flag
     dong_cmake_args.append(
         if (options.optimize_size) "-DDONG_OPTIMIZE_SIZE=ON" else "-DDONG_OPTIMIZE_SIZE=OFF",
     ) catch unreachable;
@@ -535,269 +501,65 @@ pub fn build(b: *std.Build) void {
         b.fmt("-DDONG_BACKEND={s}", .{backendToCMake(options.backend)}),
     ) catch unreachable;
 
+    dong_cmake_args.append(
+        b.fmt("-DTSFG_SDK_PATH={s}", .{tsfg_sdk_dir}),
+    ) catch unreachable;
+
+    if (options.python_exe orelse config.python_exe) |py_exe| {
+        dong_cmake_args.append(b.fmt("-DPython3_EXECUTABLE={s}", .{py_exe})) catch unreachable;
+    }
+
     const cmake_config = b.addSystemCommand(dong_cmake_args.items);
-    // Depend on Zig-built libraries being installed first
-    cmake_config.step.dependOn(&quickjs.step);
+    if (tsfg_sdk_step) |step| {
+        cmake_config.step.dependOn(step);
+    }
+    if (tsfg_bindgen_auto_step) |step| {
+        cmake_config.step.dependOn(step);
+    }
     cmake_config.step.dependOn(&lexbor.step);
     cmake_config.step.dependOn(&yoga.step);
     cmake_config.step.dependOn(&freetype.step);
     cmake_config.step.dependOn(harfbuzz);
     cmake_config.step.dependOn(msdfgen);
 
-    if (sdl3_cmake_install) |sdl_install| {
-        cmake_config.step.dependOn(&sdl_install.step);
-    }
-    // Depend on DXC being downloaded
-    if (dxc_step) |step| {
-        cmake_config.step.dependOn(step);
-    }
-
     const cmake_build = b.addSystemCommand(&.{ "cmake", "--build", cmake_build_dir, "--config", cmake_build_type });
     cmake_build.step.dependOn(&cmake_config.step);
 
-    // Install step
-    const cmake_install = if (platform.is_windows)
-        b.addSystemCommand(&.{
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            b.fmt(
-                "& {{ $out = & cmake --install {s} --prefix zig-out 2>&1; $ec = $LASTEXITCODE; if ($ec -eq 0) {{ $out }} else {{ if ($out -match 'file INSTALL cannot copy file' -and ($out -match 'Permission' -and $out -match 'denied')) {{ Write-Host 'NOTE: cmake install skipped because a target file is locked (close running exe and re-run to refresh zig-out/bin).'; exit 0 }} else {{ $out; exit $ec }} }} }}",
-                .{cmake_build_dir},
-            ),
-        })
-    else
-        b.addSystemCommand(&.{ "cmake", "--install", cmake_build_dir, "--prefix", "zig-out" });
+    // Direct cmake --install (never swallow non-zero exit codes!)
+    const cmake_install = b.addSystemCommand(&.{ "cmake", "--install", cmake_build_dir, "--prefix", install_prefix });
     cmake_install.step.dependOn(&cmake_build.step);
     b.getInstallStep().dependOn(&cmake_install.step);
 
-    if (platform.is_windows and options.backend == .sdl) {
-        const copy_runtime = b.addSystemCommand(&.{
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            b.fmt(
-                "& {{ $build = '{s}'; $bin = 'zig-out/bin'; $ff = Join-Path $build 'plugins/sdl/ffmpeg_install/bin'; if (Test-Path $ff) {{ cmake -E copy_directory $ff $bin | Out-Null }}; $plugin = Join-Path $build 'plugins/sdl/dong_plugin_sdl.dll'; if (Test-Path $plugin) {{ cmake -E copy_if_different $plugin $bin | Out-Null }} }}",
-                .{cmake_build_dir},
-            ),
-        });
-        copy_runtime.step.dependOn(&cmake_build.step);
-        b.getInstallStep().dependOn(&copy_runtime.step);
-    }
-
     // ==========================================================================
-    // React Examples: copy pre-built bundles to zig-out/bin/data/
+    // tsfg UI Standard Package (@dong/ui) + Examples + Regression Tests
     // ==========================================================================
-    const react_copy = b.addSystemCommand(if (host_is_windows) &.{
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        b.fmt(
-            "& {{ $ErrorActionPreference = 'Stop'; " ++
-                "$examples = @('counter', 'game-ui', 'todo-classic'); " ++
-                "foreach ($ex in $examples) {{ " ++
-                "  $src_b = 'react/dist/' + $ex + '/bundle.js'; " ++
-                "  $src_h = 'react/examples/' + $ex + '/index.html'; " ++
-                "  if ((Test-Path $src_b) -and (Test-Path $src_h)) {{ " ++
-                "    $dst = '{s}/bin/data/react-' + $ex; " ++
-                "    New-Item -ItemType Directory -Force -Path $dst | Out-Null; " ++
-                "    Copy-Item -Force $src_b (Join-Path $dst 'bundle.js'); " ++
-                "    Copy-Item -Force $src_h (Join-Path $dst 'index.html'); " ++
-                "    Write-Host ('  Installed react-' + $ex); " ++
-                "  }} " ++
-                "}} }}",
-            .{install_prefix},
-        ),
-    } else &.{
-        "sh",
-        "-c",
-        b.fmt(
-            "for ex in counter game-ui todo-classic; do " ++
-                "  src_b=\"react/dist/$ex/bundle.js\"; " ++
-                "  src_h=\"react/examples/$ex/index.html\"; " ++
-                "  if [ -f \"$src_b\" ] && [ -f \"$src_h\" ]; then " ++
-                "    dst='{s}/bin/data/react-$ex'; " ++
-                "    mkdir -p \"$dst\"; " ++
-                "    cp \"$src_b\" \"$dst/bundle.js\"; " ++
-                "    cp \"$src_h\" \"$dst/index.html\"; " ++
-                "    echo \"  Installed react-$ex\"; " ++
-                "  fi; " ++
-                "done",
-            .{install_prefix},
-        ),
-    });
-    react_copy.step.dependOn(&cmake_install.step);
-    b.getInstallStep().dependOn(&react_copy.step);
+    const tsfg_ui_cmd = buildTsfgUi(
+        b,
+        host_is_windows,
+        options.python_exe,
+        config.python_exe,
+        tsfg_sdk_dir,
+        tsfg_sdk_step,
+        install_prefix,
+        options.tsfg_aot,
+    );
+    const tsfg_ui_step = b.step("tsfg-ui", "Compile @dong/ui (dong_ui.tpkg), tsfg examples, and tsfg tests");
+    tsfg_ui_step.dependOn(&tsfg_ui_cmd.step);
 
-    // "zig build react" — build React bundles from source, then copy to output
-    const react_build_and_install = b.addSystemCommand(if (host_is_windows) &.{
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        b.fmt(
-            "& {{ $ErrorActionPreference = 'Stop'; " ++
-                "Push-Location react; " ++
-                "if (-not (Test-Path node_modules)) {{ npm install }}; " ++
-                "node build.mjs counter; " ++
-                "node build.mjs game-ui; " ++
-                "node build.mjs todo-classic; " ++
-                "Pop-Location; " ++
-                "$examples = @('counter', 'game-ui', 'todo-classic'); " ++
-                "foreach ($ex in $examples) {{ " ++
-                "  $dst = '{s}/bin/data/react-' + $ex; " ++
-                "  New-Item -ItemType Directory -Force -Path $dst | Out-Null; " ++
-                "  Copy-Item -Force ('react/dist/' + $ex + '/bundle.js') (Join-Path $dst 'bundle.js'); " ++
-                "  Copy-Item -Force ('react/examples/' + $ex + '/index.html') (Join-Path $dst 'index.html'); " ++
-                "  Write-Host ('  Built & installed react-' + $ex); " ++
-                "}} }}",
-            .{install_prefix},
-        ),
-    } else &.{
-        "sh",
-        "-c",
-        b.fmt(
-            "cd react && " ++
-                "[ -d node_modules ] || npm install && " ++
-                "node build.mjs counter && " ++
-                "node build.mjs game-ui && " ++
-                "node build.mjs todo-classic && " ++
-                "cd .. && " ++
-                "for ex in counter game-ui todo-classic; do " ++
-                "  dst='{s}/bin/data/react-$ex'; " ++
-                "  mkdir -p \"$dst\"; " ++
-                "  cp \"react/dist/$ex/bundle.js\" \"$dst/bundle.js\"; " ++
-                "  cp \"react/examples/$ex/index.html\" \"$dst/index.html\"; " ++
-                "  echo \"  Built & installed react-$ex\"; " ++
-                "done",
-            .{install_prefix},
-        ),
-    });
-    const react_step = b.step("react", "Build & install React examples (requires Node.js)");
-    react_step.dependOn(&react_build_and_install.step);
-
-    // ==========================================================================
-    // Preact Examples: copy pre-built bundles to zig-out/bin/data/
-    // ==========================================================================
-    const preact_copy = b.addSystemCommand(if (host_is_windows) &.{
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        b.fmt(
-            "& {{ $ErrorActionPreference = 'Stop'; " ++
-                "$examples = @('counter', 'game-ui', 'todo-classic', 'ui-components', 'discovery-buttons', 'discovery-cards', 'discovery-inbox', 'diagnostic-inline-js', 'diagnostic-minimal-module'); " ++
-                "foreach ($ex in $examples) {{ " ++
-                "  $src_b = 'preact/dist/' + $ex + '/bundle.js'; " ++
-                "  $src_h = 'preact/examples/' + $ex + '/index.html'; " ++
-                "  if ((Test-Path $src_b) -and (Test-Path $src_h)) {{ " ++
-                "    $dst = '{s}/bin/data/preact-' + $ex; " ++
-                "    New-Item -ItemType Directory -Force -Path $dst | Out-Null; " ++
-                "    Copy-Item -Force $src_b (Join-Path $dst 'bundle.js'); " ++
-                "    Copy-Item -Force $src_h (Join-Path $dst 'index.html'); " ++
-                "    Write-Host ('  Installed preact-' + $ex); " ++
-                "  }} " ++
-                "}} }}",
-            .{install_prefix},
-        ),
-    } else &.{
-        "sh",
-        "-c",
-        b.fmt(
-            "for ex in counter game-ui todo-classic ui-components discovery-buttons discovery-cards discovery-inbox diagnostic-inline-js diagnostic-minimal-module; do " ++
-                "  src_b=\"preact/dist/$ex/bundle.js\"; " ++
-                "  src_h=\"preact/examples/$ex/index.html\"; " ++
-                "  if [ -f \"$src_b\" ] && [ -f \"$src_h\" ]; then " ++
-                "    dst='{s}/bin/data/preact-$ex'; " ++
-                "    mkdir -p \"$dst\"; " ++
-                "    cp \"$src_b\" \"$dst/bundle.js\"; " ++
-                "    cp \"$src_h\" \"$dst/index.html\"; " ++
-                "    echo \"  Installed preact-$ex\"; " ++
-                "  fi; " ++
-                "done",
-            .{install_prefix},
-        ),
-    });
-    preact_copy.step.dependOn(&cmake_install.step);
-    b.getInstallStep().dependOn(&preact_copy.step);
-
-    // "zig build preact" — build Preact bundles from source, then copy to output
-    const preact_build_and_install = b.addSystemCommand(if (host_is_windows) &.{
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        b.fmt(
-            "& {{ $ErrorActionPreference = 'Stop'; " ++
-                "Push-Location preact; " ++
-                "if (-not (Test-Path node_modules)) {{ npm install }}; " ++
-                "node build.mjs counter; " ++
-                "node build.mjs game-ui; " ++
-                "node build.mjs todo-classic; " ++
-                "node build.mjs ui-components; " ++
-                "node build.mjs discovery-buttons; " ++
-                "node build.mjs discovery-cards; " ++
-                "node build.mjs discovery-inbox; " ++
-                "node build.mjs diagnostic-inline-js; " ++
-                "node build.mjs diagnostic-minimal-module; " ++
-                "Pop-Location; " ++
-                "$examples = @('counter', 'game-ui', 'todo-classic', 'ui-components', 'discovery-buttons', 'discovery-cards', 'discovery-inbox', 'diagnostic-inline-js', 'diagnostic-minimal-module'); " ++
-                "foreach ($ex in $examples) {{ " ++
-                "  $dst = '{s}/bin/data/preact-' + $ex; " ++
-                "  New-Item -ItemType Directory -Force -Path $dst | Out-Null; " ++
-                "  Copy-Item -Force ('preact/dist/' + $ex + '/bundle.js') (Join-Path $dst 'bundle.js'); " ++
-                "  Copy-Item -Force ('preact/examples/' + $ex + '/index.html') (Join-Path $dst 'index.html'); " ++
-                "  Write-Host ('  Built & installed preact-' + $ex); " ++
-                "}} }}",
-            .{install_prefix},
-        ),
-    } else &.{
-        "sh",
-        "-c",
-        b.fmt(
-            "cd preact && " ++
-                "[ -d node_modules ] || npm install && " ++
-                "node build.mjs counter && " ++
-                "node build.mjs game-ui && " ++
-                "node build.mjs todo-classic && " ++
-                "node build.mjs ui-components && " ++
-                "node build.mjs discovery-buttons && " ++
-                "node build.mjs discovery-cards && " ++
-                "node build.mjs discovery-inbox && " ++
-                "cd .. && " ++
-                "for ex in counter game-ui todo-classic ui-components discovery-buttons discovery-cards discovery-inbox diagnostic-inline-js diagnostic-minimal-module; do " ++
-                "  dst='{s}/bin/data/preact-$ex'; " ++
-                "  mkdir -p \"$dst\"; " ++
-                "  cp \"preact/dist/$ex/bundle.js\" \"$dst/bundle.js\"; " ++
-                "  cp \"preact/examples/$ex/index.html\" \"$dst/index.html\"; " ++
-                "  echo \"  Built & installed preact-$ex\"; " ++
-                "done",
-            .{install_prefix},
-        ),
-    });
-    const preact_step = b.step("preact", "Build & install Preact examples (requires Node.js)");
-    preact_step.dependOn(&preact_build_and_install.step);
+    // Serialize cmake install after tsfg-ui to avoid concurrent writes into zig-out/bin/data/
+    cmake_install.step.dependOn(tsfg_ui_step);
+    b.getInstallStep().dependOn(tsfg_ui_step);
 
     // ==========================================================================
     // Build Steps
     // ==========================================================================
     const examples_step = b.step("examples", "Build all examples and install to zig-out/bin");
     examples_step.dependOn(&cmake_install.step);
+    examples_step.dependOn(tsfg_ui_step);
 
     // ==========================================================================
     // SDK + Examples Packaging
     // ==========================================================================
-    // Produces a redistributable folder under zig-out/dist/ that contains:
-    // - include/ (C headers)
-    // - lib/     (import/static libs)
-    // - bin/     (examples + runtime DLLs + data/)
-    //
-    // Note: keep this intentionally simple and PowerShell-based on Windows.
     const dist_dir = b.fmt("{s}/dist", .{install_prefix});
     const package_name = b.fmt("dong_sdk_examples_{s}", .{platform.target_triple});
     const package_dir = b.fmt("{s}/{s}", .{ dist_dir, package_name });
@@ -833,7 +595,7 @@ pub fn build(b: *std.Build) void {
                 "cp -R '{s}/lib' \"$pkg/lib\"; " ++
                 "if [ -d '{s}/bin' ]; then cp -R '{s}/bin' \"$pkg/bin\"; fi; " ++
                 "echo \"Packaged to: $pkg\"",
-            .{ dist_dir, package_dir, install_prefix, install_prefix, install_prefix, install_prefix, install_prefix },
+            .{ dist_dir, package_dir, install_prefix, install_prefix, install_prefix, install_prefix },
         ),
     });
     package_sdk.step.dependOn(examples_step);
@@ -878,19 +640,14 @@ pub fn build(b: *std.Build) void {
 
     // Individual dependency build steps
     const deps_step = b.step("deps", "Build all third-party dependencies only");
-    deps_step.dependOn(&quickjs.step);
+    if (tsfg_sdk_step) |step| {
+        deps_step.dependOn(step);
+    }
     deps_step.dependOn(&lexbor.step);
     deps_step.dependOn(&yoga.step);
     deps_step.dependOn(&freetype.step);
     deps_step.dependOn(harfbuzz);
     deps_step.dependOn(msdfgen);
-
-    if (sdl3_cmake_install) |sdl_install| {
-        deps_step.dependOn(&sdl_install.step);
-    }
-
-    const quickjs_step = b.step("quickjs", "Build QuickJS only");
-    quickjs_step.dependOn(&quickjs.step);
 
     const lexbor_step = b.step("lexbor", "Build Lexbor only");
     lexbor_step.dependOn(&lexbor.step);
@@ -907,99 +664,163 @@ pub fn build(b: *std.Build) void {
     const msdfgen_step = b.step("msdfgen", "Build msdfgen only");
     msdfgen_step.dependOn(msdfgen);
 
-    const sdl3_step = b.step("sdl3", "Build SDL3 only");
-    if (sdl3_cmake_install) |sdl_install| {
-        sdl3_step.dependOn(&sdl_install.step);
-    }
-
     // ==========================================================================
     // Dong Core (Pure Zig Build)
     // ==========================================================================
-    const dong_core = buildDongCore(b, target, optimize, platform, quickjs, lexbor, yoga, freetype, harfbuzz, msdfgen);
+    const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, tsfg_bindgen_auto_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
     const dong_core_step = b.step("dong-core", "Build Dong Core (pure Zig)");
     dong_core_step.dependOn(&dong_core.step);
 
     exportDongPackage(b, target, optimize, options.backend, dong_core);
 
     // ==========================================================================
-    // SDL Backend (Pure Zig Build)
-    // ==========================================================================
-    if (options.backend == .sdl) {
-        const sdl_backend = buildSDLBackend(b, target, optimize, platform, config, dong_core);
-        const sdl_backend_step = b.step("sdl-backend", "Build SDL Backend (pure Zig)");
-        sdl_backend_step.dependOn(&sdl_backend.step);
-    }
-
-    // ==========================================================================
     // GPU Backend (CMake builds third_party/gpu + dong_gpu_backend)
     // ==========================================================================
-    if (options.backend == .gpu) {
-        const gpu_backend_step = b.step("gpu-backend", "Build GPU backend (via CMake)");
-        gpu_backend_step.dependOn(&cmake_build.step);
-    }
+    const gpu_backend_step = b.step("gpu-backend", "Build GPU backend (in-dreaming/gpu via CMake)");
+    gpu_backend_step.dependOn(&cmake_build.step);
+
+    // Offline Slang shader precompiler convenience target (backends/gpu/shaders/*.slang)
+    const precompile_shaders_cmd = addPythonScriptCommand(
+        b,
+        host_is_windows,
+        options.python_exe,
+        config.python_exe,
+        &.{
+            "scripts/precompile_slang_shaders.py",
+            "--shader-dir",
+            "backends/gpu/shaders",
+            "--out-dir",
+            b.fmt("{s}/dong_shaders_precompiled", .{cmake_build_dir}),
+            "--allow-missing-slangc",
+        },
+    );
+    const precompile_shaders_step = b.step("precompile-shaders", "Precompile Dong .slang shaders to backend bytecode");
+    precompile_shaders_step.dependOn(&precompile_shaders_cmd.step);
 
     // ==========================================================================
-    // Run shortcuts (SDL backend + examples only)
+    // Run shortcuts (in-dreaming/gpu backend + examples)
     // ==========================================================================
-    if (options.backend == .sdl) {
+    const bin_dir = b.fmt("{s}/bin", .{install_prefix});
+    const exe_ext = if (platform.is_windows) ".exe" else "";
+
     const run_demo = b.addSystemCommand(&.{
-        if (platform.is_windows) "zig-out\\bin\\interactive_demo_new.exe" else "zig-out/bin/interactive_demo_new",
+        b.fmt("{s}/interactive_demo_new{s}", .{ bin_dir, exe_ext }),
     });
     run_demo.step.dependOn(&cmake_install.step);
+    run_demo.step.dependOn(tsfg_ui_step);
     const run_step = b.step("run", "Run interactive demo");
     run_step.dependOn(&run_demo.step);
 
-    const run_simple = b.addSystemCommand(&.{
-        if (platform.is_windows) "zig-out\\bin\\simple_demo.exe" else "zig-out/bin/simple_demo",
+    const run_minimal = b.addSystemCommand(&.{
+        b.fmt("{s}/minimal_dong_demo{s}", .{ bin_dir, exe_ext }),
     });
-    run_simple.step.dependOn(&cmake_install.step);
-    const run_simple_step = b.step("run-simple", "Run simple demo");
-    run_simple_step.dependOn(&run_simple.step);
+    run_minimal.step.dependOn(&cmake_install.step);
+    run_minimal.step.dependOn(tsfg_ui_step);
+    const run_minimal_step = b.step("run-minimal", "Run minimal demo");
+    run_minimal_step.dependOn(&run_minimal.step);
 
-    const run_complete = b.addSystemCommand(&.{
-        if (platform.is_windows) "zig-out\\bin\\complete_demo.exe" else "zig-out/bin/complete_demo",
+    const run_3d_simple = b.addSystemCommand(&.{
+        b.fmt("{s}/3d_screens_simple{s}", .{ bin_dir, exe_ext }),
     });
-    run_complete.step.dependOn(&cmake_install.step);
-    const run_complete_step = b.step("run-complete", "Run complete demo");
-    run_complete_step.dependOn(&run_complete.step);
+    run_3d_simple.step.dependOn(&cmake_install.step);
+    run_3d_simple.step.dependOn(tsfg_ui_step);
+    const run_3d_simple_step = b.step("run-3d-simple", "Run 3D screens simple demo");
+    run_3d_simple_step.dependOn(&run_3d_simple.step);
 
-    // Feature tests
     const run_feature_tests = b.addSystemCommand(&.{
-        if (platform.is_windows) "zig-out\\bin\\run_feature_tests.exe" else "zig-out/bin/run_feature_tests",
+        b.fmt("{s}/run_feature_tests{s}", .{ bin_dir, exe_ext }),
     });
     run_feature_tests.step.dependOn(&cmake_install.step);
+    run_feature_tests.step.dependOn(tsfg_ui_step);
+    if (b.args) |args| {
+        run_feature_tests.addArgs(args);
+    }
     const run_feature_tests_step = b.step("run-feature-tests", "Run feature tests");
     run_feature_tests_step.dependOn(&run_feature_tests.step);
 
-    // HTML render test
     const run_html_test = b.addSystemCommand(&.{
-        if (platform.is_windows) "zig-out\\bin\\html_render_test.exe" else "zig-out/bin/html_render_test",
+        b.fmt("{s}/html_render_test{s}", .{ bin_dir, exe_ext }),
     });
     run_html_test.step.dependOn(&cmake_install.step);
+    run_html_test.step.dependOn(tsfg_ui_step);
     if (b.args) |args| {
         run_html_test.addArgs(args);
     }
     const run_html_test_step = b.step("run-html-test", "Run HTML render test (pass args with --)");
     run_html_test_step.dependOn(&run_html_test.step);
 
-    // Batch render all test HTML files
-    const render_all_tests = b.addSystemCommand(if (platform.is_windows) &.{
-        "cmd", "/c", "for %f in (zig-out\\bin\\data\\tests\\*.html) do zig-out\\bin\\html_render_test.exe %f zig-out\\tmp\\tests\\%~nf.bmp 800 600",
+    const render_all_tests = b.addSystemCommand(if (host_is_windows) &.{
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        b.fmt(
+            "& {{ $ErrorActionPreference = 'Stop'; $bin = '{s}'; $out = '{s}/tmp/tests'; New-Item -ItemType Directory -Force -Path $out | Out-Null; Get-ChildItem (Join-Path $bin 'data/tests/*.html') | ForEach-Object {{ & (Join-Path $bin 'html_render_test.exe') $_.FullName (Join-Path $out ($_.BaseName + '.bmp')) 800 600; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }} }}",
+            .{ bin_dir, install_prefix },
+        ),
     } else &.{
-        "sh", "-c", "for f in zig-out/bin/data/tests/*.html; do ./zig-out/bin/html_render_test \"$f\" \"zig-out/tmp/tests/$(basename \"$f\" .html).bmp\" 800 600; done",
+        "sh",
+        "-c",
+        b.fmt(
+            "set -eu; mkdir -p '{s}/tmp/tests'; for f in '{s}/data/tests/'*.html; do '{s}/html_render_test' \"$f\" '{s}/tmp/tests/'\"$(basename \"$f\" .html).bmp\" 800 600; done",
+            .{ install_prefix, bin_dir, bin_dir, install_prefix },
+        ),
     });
     render_all_tests.step.dependOn(&cmake_install.step);
+    render_all_tests.step.dependOn(tsfg_ui_step);
     const render_all_step = b.step("render-all-tests", "Render all test HTML files to BMP");
     render_all_step.dependOn(&render_all_tests.step);
 
-    // 3D screens simple demo
-    const run_3d_simple = b.addSystemCommand(&.{
-        if (platform.is_windows) "zig-out\\bin\\3d_screens_simple.exe" else "zig-out/bin/3d_screens_simple",
+    // Standalone tsfg C++ unit tests (links dong directly, no GPU required)
+    const run_tsfg_unit_tests = b.addSystemCommand(&.{
+        b.fmt("{s}/tsfg_unit_tests{s}", .{ bin_dir, exe_ext }),
     });
-    run_3d_simple.step.dependOn(&cmake_install.step);
-    const run_3d_simple_step = b.step("run-3d-simple", "Run 3D screens simple demo");
-    run_3d_simple_step.dependOn(&run_3d_simple.step);
+    run_tsfg_unit_tests.step.dependOn(&cmake_install.step);
+    run_tsfg_unit_tests.step.dependOn(tsfg_ui_step);
+    if (b.args) |args| {
+        run_tsfg_unit_tests.addArgs(args);
     }
+    const run_tsfg_unit_tests_step = b.step("run-tsfg-unit-tests", "Run standalone tsfg C++ unit tests");
+    run_tsfg_unit_tests_step.dependOn(&run_tsfg_unit_tests.step);
+
+    // Standalone core C++ unit tests (CSS/Animation, Layout/Render, Core/HitTester)
+    const run_css_anim_tests = b.addSystemCommand(&.{
+        b.fmt("{s}/css_anim_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    run_css_anim_tests.step.dependOn(&cmake_install.step);
+    const run_css_anim_tests_step = b.step("run-css-anim-unit-tests", "Run CSS & Animation C++ unit tests");
+    run_css_anim_tests_step.dependOn(&run_css_anim_tests.step);
+
+    const run_layout_render_tests = b.addSystemCommand(&.{
+        b.fmt("{s}/layout_render_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    run_layout_render_tests.step.dependOn(&cmake_install.step);
+    const run_layout_render_tests_step = b.step("run-layout-render-unit-tests", "Run Layout & Render IR C++ unit tests");
+    run_layout_render_tests_step.dependOn(&run_layout_render_tests.step);
+
+    const run_core_hit_tests = b.addSystemCommand(&.{
+        b.fmt("{s}/core_hit_test_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    run_core_hit_tests.step.dependOn(&cmake_install.step);
+    const run_core_hit_tests_step = b.step("run-core-hit-test-unit-tests", "Run Core & HitTester C++ unit tests");
+    run_core_hit_tests_step.dependOn(&run_core_hit_tests.step);
+
+    // Chained aggregated step so output stays clean and non-interleaved
+    const core_unit_1 = b.addSystemCommand(&.{
+        b.fmt("{s}/css_anim_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    core_unit_1.step.dependOn(&cmake_install.step);
+    const core_unit_2 = b.addSystemCommand(&.{
+        b.fmt("{s}/layout_render_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    core_unit_2.step.dependOn(&core_unit_1.step);
+    const core_unit_3 = b.addSystemCommand(&.{
+        b.fmt("{s}/core_hit_test_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    core_unit_3.step.dependOn(&core_unit_2.step);
+    const run_core_unit_tests_step = b.step("run-core-unit-tests", "Run all core C++ unit test suites (CSS/Anim, Layout/Render, Core/HitTester)");
+    run_core_unit_tests_step.dependOn(&core_unit_3.step);
 }
 
 // =============================================================================
@@ -1025,74 +846,6 @@ fn exportDongPackage(
 }
 
 // =============================================================================
-// QuickJS Build
-// =============================================================================
-fn buildQuickJS(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    platform: PlatformInfo,
-) *std.Build.Step.InstallArtifact {
-    const quickjs = b.addLibrary(.{
-        .name = "quickjs",
-        .linkage = .static,
-        .root_module = createRootModule(b, target, optimize),
-    });
-
-    const quickjs_src = "third_party/quickjs";
-    const quickjs_compat = "third_party/quickjs_make/compat";
-
-    var c_flags = std.array_list.Managed([]const u8).init(b.allocator);
-    c_flags.appendSlice(&.{
-        "-std=gnu11", // Use GNU C extensions for inline assembly support
-        "-D_GNU_SOURCE",
-    }) catch unreachable;
-
-    if (platform.is_windows) {
-        // Zig's MSVC-targeted clang invocation may pass flags that clang considers
-        // unused during compilation; don't fail the build because of that.
-        c_flags.appendSlice(&.{
-            "-Wno-unused-command-line-argument",
-            "-fms-extensions",
-            // Ensure alloca() is available on Windows.
-            "-include",
-            quickjs_compat ++ "/alloca.h",
-        }) catch unreachable;
-    }
-
-    const c_flags_slice = c_flags.toOwnedSlice() catch unreachable;
-
-    quickjs.root_module.addCSourceFiles(.{
-        .files = &.{
-            quickjs_src ++ "/quickjs.c",
-            quickjs_src ++ "/libregexp.c",
-            quickjs_src ++ "/libunicode.c",
-            quickjs_src ++ "/cutils.c",
-            quickjs_src ++ "/dtoa.c",
-        },
-        .flags = c_flags_slice,
-    });
-
-    quickjs.root_module.addIncludePath(b.path(quickjs_src));
-    linkLibC(quickjs);
-
-    if (platform.is_windows) {
-        // Windows-specific settings
-        quickjs.root_module.addIncludePath(b.path(quickjs_compat));
-        quickjs.root_module.addCMacro("_CRT_SECURE_NO_WARNINGS", "");
-        quickjs.root_module.addCMacro("_CRT_NONSTDC_NO_DEPRECATE", "");
-        // Use EMSCRIPTEN=1 to disable CONFIG_ATOMICS (avoids pthread_cond dependency)
-        quickjs.root_module.addCMacro("EMSCRIPTEN", "1");
-        quickjs.root_module.addCMacro("CONFIG_STACK_CHECK", "");
-    }
-
-    quickjs.installHeader(b.path(quickjs_src ++ "/quickjs.h"), "quickjs.h");
-    quickjs.installHeader(b.path(quickjs_src ++ "/quickjs-libc.h"), "quickjs-libc.h");
-
-    return b.addInstallArtifact(quickjs, .{});
-}
-
-// =============================================================================
 // Lexbor Build
 // =============================================================================
 fn buildLexbor(
@@ -1108,11 +861,8 @@ fn buildLexbor(
     });
 
     const lexbor_src = "third_party/lexbor/source";
-
-    // Collect all lexbor source files
     var sources = std.array_list.Managed([]const u8).init(b.allocator);
 
-    // Core modules to include
     const modules = [_][]const u8{
         "lexbor/core",
         "lexbor/css",
@@ -1152,7 +902,6 @@ fn buildLexbor(
         }
     }
 
-    // Add platform-specific port files
     if (platform.is_windows) {
         const win_port = b.fmt("{s}/lexbor/ports/windows_nt/lexbor/core", .{lexbor_src});
         var dir = IoDir.cwd().openDir(io, win_port, .{ .iterate = true }) catch |err| blk: {
@@ -1187,7 +936,6 @@ fn buildLexbor(
         }
     }
 
-    // Convert to slice for addCSourceFiles
     const source_slice = sources.toOwnedSlice() catch unreachable;
     lexbor.root_module.addCSourceFiles(.{
         .files = source_slice,
@@ -1269,11 +1017,8 @@ fn buildFreeType(
 
     const ft_src = "third_party/freetype/src";
     const ft_include = "third_party/freetype/include";
-
-    // FreeType uses a single-file-per-module compilation approach
     var sources = std.array_list.Managed([]const u8).init(b.allocator);
 
-    // Base module files
     sources.appendSlice(&.{
         ft_src ++ "/base/ftbase.c",
         ft_src ++ "/base/ftbbox.c",
@@ -1295,7 +1040,6 @@ fn buildFreeType(
         ft_src ++ "/base/ftwinfnt.c",
     }) catch unreachable;
 
-    // Platform-specific system/debug files
     if (platform.is_windows) {
         sources.appendSlice(&.{
             "third_party/freetype/builds/windows/ftsystem.c",
@@ -1308,7 +1052,6 @@ fn buildFreeType(
         }) catch unreachable;
     }
 
-    // Font format modules
     sources.appendSlice(&.{
         ft_src ++ "/truetype/truetype.c",
         ft_src ++ "/type1/type1.c",
@@ -1322,7 +1065,6 @@ fn buildFreeType(
         ft_src ++ "/sfnt/sfnt.c",
     }) catch unreachable;
 
-    // Rasterizer modules
     sources.appendSlice(&.{
         ft_src ++ "/smooth/smooth.c",
         ft_src ++ "/raster/raster.c",
@@ -1330,7 +1072,6 @@ fn buildFreeType(
         ft_src ++ "/svg/svg.c",
     }) catch unreachable;
 
-    // Helper modules
     sources.appendSlice(&.{
         ft_src ++ "/autofit/autofit.c",
         ft_src ++ "/pshinter/pshinter.c",
@@ -1351,10 +1092,6 @@ fn buildFreeType(
     freetype.root_module.addIncludePath(b.path(ft_include));
     linkLibC(freetype);
 
-    // Install FreeType headers for CMake to find.
-    // CMake expects: <prefix>/freetype/include/freetype2/ft2build.h
-    // We copy them as part of the dependency step (not only "zig build install"),
-    // because the CMake configure/build steps depend on these headers.
     const ft_dst = b.fmt("{s}/freetype/include/freetype2", .{b.install_prefix});
     const copy_headers = b.addSystemCommand(if (builtin.os.tag == .windows) &.{
         "powershell",
@@ -1389,10 +1126,15 @@ fn buildFreeType(
 // =============================================================================
 // HarfBuzz Build
 // =============================================================================
-
 fn fileExists(io: Io, rel_path: []const u8) bool {
     IoDir.cwd().access(io, rel_path, .{}) catch return false;
     return true;
+}
+
+fn isGeneratedFileStale(io: Io, input_path: []const u8, output_path: []const u8) bool {
+    const out_stat = IoDir.cwd().statFile(io, output_path, .{}) catch return true;
+    const in_stat = IoDir.cwd().statFile(io, input_path, .{}) catch return false;
+    return in_stat.mtime.nanoseconds > out_stat.mtime.nanoseconds;
 }
 
 fn buildHarfBuzz(
@@ -1405,13 +1147,8 @@ fn buildHarfBuzz(
     const hb_src = "third_party/harfbuzz/src";
     const hb_amalgamation = hb_src ++ "/harfbuzz.cc";
 
-    // Some workspaces ship only prebuilt libs under zig-out/.
-    // If sources are missing, fall back to the prebuilt archive and ensure it is
-    // installed to zig-out/lib (CMake links from there).
     const io = b.graph.io;
-    std.debug.print("Checking file: {s}\n", .{hb_amalgamation});
     const file_exists = fileExists(io, hb_amalgamation);
-    std.debug.print("File exists: {}\n", .{file_exists});
     if (!file_exists) {
         const prebuilt = b.step("harfbuzz_prebuilt", "Use prebuilt harfbuzz from zig-out/");
         prebuilt.dependOn(&freetype_artifact.step);
@@ -1444,10 +1181,8 @@ fn buildHarfBuzz(
         @panic("harfbuzz sources missing (third_party/harfbuzz) and no prebuilt libharfbuzz.a found under zig-out");
     }
 
-    // On Windows native builds, build HarfBuzz via its CMake to avoid libc++ linkage surprises.
     if (platform.is_windows and platform.is_native and fileExists(io, "third_party/harfbuzz/CMakeLists.txt")) {
         const build_dir = "third_party/harfbuzz/build-zig";
-        // Must be absolute for CMake to resolve from its own build dir
         const freetype_inc = b.fmt("{s}/zig-out/freetype/include/freetype2", .{b.build_root.path orelse "."});
         const freetype_lib = b.fmt("{s}/zig-out/lib/freetype.lib", .{b.build_root.path orelse "."});
 
@@ -1487,7 +1222,11 @@ fn buildHarfBuzz(
             "Bypass",
             "-Command",
             "& { $ErrorActionPreference = 'Stop'; " ++
-                "cmake -E copy_if_different 'third_party/harfbuzz/build-zig/harfbuzz.lib' 'zig-out/lib/harfbuzz.lib' | Out-Null }",
+                "New-Item -ItemType Directory -Force -Path 'zig-out/lib' | Out-Null; " ++
+                "cmake -E copy_if_different 'third_party/harfbuzz/build-zig/harfbuzz.lib' 'zig-out/lib/harfbuzz.lib' | Out-Null; " ++
+                "New-Item -ItemType Directory -Force -Path 'zig-out/harfbuzz/include/harfbuzz' | Out-Null; " ++
+                "Copy-Item -Force 'third_party/harfbuzz/src/*.h' 'zig-out/harfbuzz/include/harfbuzz/'; " ++
+                "if (Test-Path 'third_party/harfbuzz/build-zig/src') { Copy-Item -Force 'third_party/harfbuzz/build-zig/src/*.h' 'zig-out/harfbuzz/include/harfbuzz/' -ErrorAction SilentlyContinue } }",
         });
         copy_lib.step.dependOn(&cmake_build.step);
 
@@ -1503,7 +1242,6 @@ fn buildHarfBuzz(
         .root_module = createRootModule(b, target, optimize),
     });
 
-    // HarfBuzz provides an amalgamation file for easier building
     harfbuzz.root_module.addCSourceFiles(.{
         .files = &.{
             hb_amalgamation,
@@ -1511,7 +1249,7 @@ fn buildHarfBuzz(
         .flags = &.{
             "-std=c++17",
             "-DHAVE_FREETYPE",
-            "-DHB_NO_MT", // Disable multi-threading for simpler build
+            "-DHB_NO_MT",
         },
     });
 
@@ -1519,12 +1257,8 @@ fn buildHarfBuzz(
     harfbuzz.root_module.addIncludePath(b.path("third_party/freetype/include"));
     harfbuzz.root_module.addSystemIncludePath(b.path("third_party/freetype/include"));
     linkLibCpp(harfbuzz);
-
-    // Depend on FreeType being built
     harfbuzz.step.dependOn(&freetype_artifact.step);
 
-    // Install HarfBuzz headers for CMake to find
-    // CMake expects: <prefix>/harfbuzz/include/harfbuzz/hb-ft.h etc.
     const hb_dst = b.fmt("{s}/harfbuzz/include/harfbuzz", .{b.install_prefix});
     const copy_headers = b.addSystemCommand(if (builtin.os.tag == .windows) &.{
         "powershell",
@@ -1567,11 +1301,9 @@ fn buildMsdfgen(
     freetype_artifact: *std.Build.Step.InstallArtifact,
 ) *std.Build.Step {
     const msdf_root = "third_party/msdfgen";
-
     const msdf_probe = msdf_root ++ "/core/Contour.cpp";
     const io = b.graph.io;
 
-    // Some workspaces ship only prebuilt libs under zig-out/.
     if (!fileExists(io, msdf_probe)) {
         const prebuilt = b.step("msdfgen_prebuilt", "Use prebuilt msdfgen from zig-out/");
         prebuilt.dependOn(&freetype_artifact.step);
@@ -1591,7 +1323,6 @@ fn buildMsdfgen(
         }
 
         if (fileExists(io, "zig-out/lib/libmsdfgen.a")) {
-            // Non-windows toolchains typically link libmsdfgen.a.
             return prebuilt;
         }
 
@@ -1607,12 +1338,9 @@ fn buildMsdfgen(
         "-DMSDFGEN_EXT_PUBLIC=",
     };
 
-    // CMake expects split libs on Windows: msdfgen-core.lib + msdfgen-ext.lib.
-    // Build with msdfgen's CMake on Windows to avoid libc++ linkage surprises.
     if (platform.is_windows and platform.is_native) {
         const build_dir = "third_party/msdfgen/build-zig";
         const prefix = "zig-out/msdfgen";
-        // Must be absolute for CMake to resolve from its own build dir
         const freetype_inc = b.fmt("{s}/zig-out/freetype/include/freetype2", .{b.build_root.path orelse "."});
         const freetype_lib = b.fmt("{s}/zig-out/lib/freetype.lib", .{b.build_root.path orelse "."});
 
@@ -1665,7 +1393,6 @@ fn buildMsdfgen(
         return step;
     }
 
-    // Non-windows toolchains typically link a single archive libmsdfgen.a.
     const msdfgen = b.addLibrary(.{
         .name = "msdfgen",
         .linkage = .static,
@@ -1706,14 +1433,17 @@ fn buildMsdfgen(
 }
 
 // =============================================================================
-// Dong Core Build (Pure Zig)
+// Dong Core Build (Pure Zig — matches CMakeLists.txt dong target 1:1)
 // =============================================================================
 fn buildDongCore(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     platform: PlatformInfo,
-    quickjs_artifact: *std.Build.Step.InstallArtifact,
+    backend: Backend,
+    tsfg_sdk_dir: []const u8,
+    tsfg_sdk_step: ?*std.Build.Step,
+    tsfg_bindgen_auto_step: ?*std.Build.Step,
     lexbor_artifact: *std.Build.Step.InstallArtifact,
     yoga_artifact: *std.Build.Step.InstallArtifact,
     freetype_artifact: *std.Build.Step.InstallArtifact,
@@ -1726,20 +1456,38 @@ fn buildDongCore(
         .root_module = createRootModule(b, target, optimize),
     });
 
-    // Core C++ sources
     dong_core.root_module.addCSourceFiles(.{
         .files = &.{
-            // Core
+            // Public API & DevTools
             "src/api_bindings.cpp",
+            "src/devtools/devtools_overlay.cpp",
+            // World / Resource / Vector
+            "src/world/world_text.cpp",
+            "src/world/world_text_api.cpp",
+            "src/world/decal.cpp",
+            "src/world/decal_api.cpp",
+            "src/world/world_overlay.cpp",
+            "src/world/world_overlay_api.cpp",
+            "src/resource/resource_pack.cpp",
+            "src/resource/resource_pack_api.cpp",
+            "src/vector/vector_animation.cpp",
+            "src/vector/vector_api.cpp",
+            // Core & GlobalShared
             "src/core/context.cpp",
+            "src/core/dong_context.cpp",
             "src/core/engine_view.cpp",
+            "src/core/hit_tester.cpp",
+            "src/core/input_controller.cpp",
+            "src/core/media_controller.cpp",
+            "src/core/live_reloader.cpp",
             "src/core/profiler.cpp",
             "src/core/global_shared.cpp",
             "src/core/global_shared_c_api.cpp",
             "src/core/glyph_atlas_c_api.cpp",
+            "src/core/resource_loader.cpp",
             // Input
             "src/input/spatial_nav.cpp",
-            // DOM
+            // DOM & CSS
             "src/dom/dom_manager.cpp",
             "src/dom/event_system.cpp",
             "src/dom/focus_manager.cpp",
@@ -1753,6 +1501,7 @@ fn buildDongCore(
             "src/dom/text_hit_testing.cpp",
             "src/dom/contenteditable.cpp",
             "src/dom/editing_commands.cpp",
+            "src/dom/scene_compiler.cpp",
             "src/dom/css/css_value.cpp",
             "src/dom/css/css_parser.cpp",
             "src/dom/css/css_property_handlers.cpp",
@@ -1767,30 +1516,32 @@ fn buildDongCore(
             "src/dom/css/style_engine_cascade.cpp",
             "src/dom/css/style_engine_inheritance.cpp",
             "src/dom/css/style_engine_pseudo.cpp",
+            "src/dom/css/css_environment.cpp",
             "src/dom/dom/dom_node.cpp",
-            "src/dom/dom/observer.cpp",
             "src/dom/html/html_parser.cpp",
             // Animation
             "src/animation/animation_controller.cpp",
             // Layout
             "src/layout/layout_engine.cpp",
+            "src/layout/layout_text_measure.cpp",
+            "src/layout/layout_yoga_sync.cpp",
+            "src/layout/layout_style_map.cpp",
+            "src/layout/layout_bfc_ifc.cpp",
+            "src/layout/layout_positioned.cpp",
             "src/layout/aspect_ratio_resolver.cpp",
             "src/layout/display_contents.cpp",
             "src/layout/sticky_positioning.cpp",
             "src/layout/table_layout.cpp",
             "src/layout/grid_layout.cpp",
-            // Script
+            // Script (tsfg v1.0.0-rc.3)
             "src/script/script_engine.cpp",
-            "src/script/js_bindings.cpp",
-            "src/script/js_node_bindings.cpp",
-            "src/script/js_observer_bindings.cpp",
-            "src/script/js_clipboard_bindings.cpp",
-            "src/script/js_selection_bindings.cpp",
-            "src/script/js_fetch_bindings.cpp",
-            "src/script/js_text_layout_bindings.cpp",
-            "src/script/js_scene_bindings.cpp",
-            "src/dom/scene_compiler.cpp",
-            // Render (platform-agnostic)
+            "src/script/script_host_bridge.cpp",
+            "src/script/script_host_scene.cpp",
+            "src/script/script_host_overlay.cpp",
+            "src/script/tsfg_module_slot.cpp",
+            "src/script/tsfg_host_callbacks.cpp",
+            "src/script/tsfg_cmd_decoder.cpp",
+            // Render (platform-agnostic IR, Painter, GlyphAtlas, UI Graph, GTC, Slug)
             "src/render/scene_graph.cpp",
             "src/render/painter.cpp",
             "src/render/painter_select_overlays.cpp",
@@ -1799,8 +1550,6 @@ fn buildDongCore(
             "src/render/painter/painter_children.cpp",
             "src/render/painter/painter_backdrop.cpp",
             "src/render/painter/painter_caret.cpp",
-
-            "src/core/resource_loader.cpp",
             "src/render/render_surface.cpp",
             "src/render/resource_manager.cpp",
             "src/render/font_resolver.cpp",
@@ -1808,39 +1557,55 @@ fn buildDongCore(
             "src/render/text_shaper.cpp",
             "src/render/font_metrics.cpp",
             "src/render/glyph_atlas.cpp",
+            "src/render/dong_ui_graph.cpp",
+            "src/render/ui_pass_compiler.cpp",
             "src/render/list_marker.cpp",
-            // Text renderer selection
             "src/render/text_layout_core.cpp",
             "src/render/text_renderer_selector.cpp",
-            // Slug runtime
+            "src/render/drawlist_emitter.cpp",
+            "src/render/gtc/dong_gtc.cpp",
+            "src/render/gtc/dong_format_policy.cpp",
+            "src/render/gtc/dong_image_format_convert.cpp",
+            "src/render/gtc/dong_texture_bake.cpp",
             "src/render/slug/slug_outline_loader.cpp",
             "src/render/slug/slug_curve_encoder.cpp",
             "src/render/slug/slug_band_builder.cpp",
             "src/render/slug/slug_font_cache.cpp",
-            "src/render/drawlist_emitter.cpp",
         },
         .flags = &.{
             "-std=c++20",
-            "-DDONG_BUILDING_DLL",
+            "-DDONG_STATIC",
         },
     });
 
-    // Core C sources
     dong_core.root_module.addCSourceFiles(.{
         .files = &.{
             "src/core/platform.c",
         },
-        .flags = &.{"-std=c11"},
+        .flags = &.{
+            "-std=c11",
+            "-DDONG_STATIC",
+        },
     });
 
-    // Include directories
     const io = b.graph.io;
     dong_core.root_module.addIncludePath(b.path("include"));
     dong_core.root_module.addIncludePath(b.path("src"));
-    dong_core.root_module.addIncludePath(b.path("third_party/quickjs"));
+    const tsfg_inc_path = b.fmt("{s}/include", .{tsfg_sdk_dir});
+    const tsfg_lib_path = b.fmt("{s}/lib", .{tsfg_sdk_dir});
+    if (std.fs.path.isAbsolute(tsfg_sdk_dir)) {
+        dong_core.root_module.addIncludePath(.{ .cwd_relative = tsfg_inc_path });
+        dong_core.root_module.addLibraryPath(.{ .cwd_relative = tsfg_lib_path });
+    } else {
+        dong_core.root_module.addIncludePath(b.path(tsfg_inc_path));
+        dong_core.root_module.addLibraryPath(b.path(tsfg_lib_path));
+    }
     dong_core.root_module.addIncludePath(b.path("third_party/lexbor/source"));
     dong_core.root_module.addIncludePath(b.path("third_party/yoga"));
     dong_core.root_module.addIncludePath(b.path("third_party/freetype/include"));
+    dong_core.root_module.addIncludePath(b.path("third_party/gpu_texture_compress/include"));
+    dong_core.root_module.addIncludePath(b.path("third_party/gpu_texture_compress/sdk/include"));
+    dong_core.root_module.addIncludePath(b.path("third_party/gpu_texture_compress/external/stb"));
     if (fileExists(io, "third_party/harfbuzz/src/harfbuzz.cc")) {
         dong_core.root_module.addIncludePath(b.path("third_party/harfbuzz/src"));
     } else {
@@ -1848,29 +1613,52 @@ fn buildDongCore(
         dong_core.root_module.addIncludePath(b.path("zig-out/harfbuzz/include"));
     }
 
+    dong_core.root_module.addIncludePath(b.path("zig-out/msdfgen/include"));
     if (fileExists(io, "third_party/msdfgen/core/Contour.cpp")) {
-        dong_core.root_module.addIncludePath(b.path("third_party")); // For msdfgen/msdfgen.h
-    } else {
-        dong_core.root_module.addIncludePath(b.path("zig-out/msdfgen/include"));
+        dong_core.root_module.addIncludePath(b.path("third_party"));
     }
+    dong_core.root_module.addCMacro("MSDFGEN_PUBLIC", "");
+    dong_core.root_module.addCMacro("MSDFGEN_EXT_PUBLIC", "");
+    if (backend == .none) {
+        dong_core.root_module.addCMacro("DONG_BACKEND_NONE", "1");
+    } else {
+        dong_core.root_module.addCMacro("DONG_BACKEND_GPU", "1");
+    }
+    const gtc_shader_dir_raw = b.pathFromRoot("third_party/gpu_texture_compress/sdk/shaders");
+    const gtc_shader_dir = std.mem.replaceOwned(u8, b.allocator, gtc_shader_dir_raw, "\\", "/") catch unreachable;
+    dong_core.root_module.addCMacro("DONG_GTC_SHADER_DIR", b.fmt("\"{s}\"", .{gtc_shader_dir}));
 
     linkLibCpp(dong_core);
     linkLibC(dong_core);
+    linkSystemLib(dong_core, "tsfg_runtime");
 
-    // Platform-specific settings
     if (platform.is_windows) {
         dong_core.root_module.addCMacro("_CRT_SECURE_NO_WARNINGS", "");
         dong_core.root_module.addCMacro("NOMINMAX", "");
+        linkSystemLib(dong_core, "kernel32");
+        linkSystemLib(dong_core, "ntdll");
+        linkSystemLib(dong_core, "bcrypt");
         linkSystemLib(dong_core, "user32");
         linkSystemLib(dong_core, "gdi32");
         linkSystemLib(dong_core, "ole32");
         linkSystemLib(dong_core, "shell32");
         linkSystemLib(dong_core, "advapi32");
         linkSystemLib(dong_core, "winhttp");
+    } else if (target.result.os.tag.isDarwin()) {
+        dong_core.root_module.linkFramework("CoreFoundation", .{});
+        dong_core.root_module.linkFramework("CoreText", .{});
+    } else if (platform.is_linux) {
+        linkSystemLib(dong_core, "pthread");
+        linkSystemLib(dong_core, "m");
+        linkSystemLib(dong_core, "dl");
     }
 
-    // Dependencies
-    dong_core.step.dependOn(&quickjs_artifact.step);
+    if (tsfg_sdk_step) |step| {
+        dong_core.step.dependOn(step);
+    }
+    if (tsfg_bindgen_auto_step) |step| {
+        dong_core.step.dependOn(step);
+    }
     dong_core.step.dependOn(&lexbor_artifact.step);
     dong_core.step.dependOn(&yoga_artifact.step);
     dong_core.step.dependOn(&freetype_artifact.step);
@@ -1881,219 +1669,294 @@ fn buildDongCore(
 }
 
 // =============================================================================
-// SDL Backend Build (Pure Zig)
+// Shared Python 3 Discovery Helper
 // =============================================================================
-fn buildSDLBackend(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    platform: PlatformInfo,
-    config: BuildConfig,
-    dong_core_artifact: *std.Build.Step.InstallArtifact,
-) *std.Build.Step.InstallArtifact {
-    const sdl_backend = b.addLibrary(.{
-        .name = "dong_sdl_backend",
-        .linkage = .static,
-        .root_module = createRootModule(b, target, optimize),
-    });
-
-    // SDL backend sources
-    sdl_backend.root_module.addCSourceFiles(.{
-        .files = &.{
-            "backends/sdl/sdl_gpu_driver.cpp",
-            "backends/sdl/sdl_gpu_driver_init.cpp",
-            "backends/sdl/sdl_gpu_driver_execute.cpp",
-            "backends/sdl/sdl_gpu_driver_resources.cpp",
-            "backends/sdl/sdl_gpu_driver_fonts.cpp",
-            "backends/sdl/sdl_gpu_device.cpp",
-            "backends/sdl/sdl_gpu_surface.cpp",
-            "backends/sdl/sdl_gpu_painter.cpp",
-            "backends/sdl/sdl_shader_manager.cpp",
-            "backends/sdl/sdl_window.cpp",
-            "backends/sdl/sdl_input_adapter.cpp",
-            "backends/sdl/dong_sdl_plugin.cpp",
-            "backends/sdl/dong_sdl_gpu_bridge.cpp",
-        },
-        .flags = &.{
-            "-std=c++20",
-            "-DDONG_SDL_BUILDING_DLL",
-        },
-    });
-
-    // SDL_shadercross
-    sdl_backend.root_module.addCSourceFiles(.{
-        .files = &.{
-            "third_party/SDL_shadercross/src/SDL_shadercross.c",
-        },
-        .flags = &.{
-            "-DSDL_SHADERCROSS_DXC",
-            "-DSDL_SHADERCROSS_SPIRVCROSS",
-        },
-    });
-
-    // Include directories
-    sdl_backend.root_module.addIncludePath(b.path("include"));
-    sdl_backend.root_module.addIncludePath(b.path("src"));
-    sdl_backend.root_module.addIncludePath(b.path("backends/sdl"));
-    sdl_backend.root_module.addIncludePath(b.path("third_party/sdl/include"));
-    sdl_backend.root_module.addIncludePath(b.path("third_party/SDL_shadercross/include"));
-    sdl_backend.root_module.addIncludePath(b.path("third_party/quickjs"));
-    sdl_backend.root_module.addIncludePath(b.path("third_party/lexbor/source"));
-    sdl_backend.root_module.addIncludePath(b.path("third_party/yoga"));
-    sdl_backend.root_module.addIncludePath(b.path("third_party/freetype/include"));
-    const io = b.graph.io;
-    if (fileExists(io, "third_party/harfbuzz/src/harfbuzz.cc")) {
-        sdl_backend.root_module.addIncludePath(b.path("third_party/harfbuzz/src"));
-    } else {
-        sdl_backend.root_module.addIncludePath(b.path("zig-out/harfbuzz/include"));
-    }
-
-    if (fileExists(io, "third_party/msdfgen/core/Contour.cpp")) {
-        sdl_backend.root_module.addIncludePath(b.path("third_party")); // For msdfgen/msdfgen.h
-    } else {
-        sdl_backend.root_module.addIncludePath(b.path("zig-out/msdfgen/include"));
-    }
-
-    // DXC include path (can be absolute or relative)
-    if (std.fs.path.isAbsolute(config.dxc_include_path)) {
-        sdl_backend.root_module.addIncludePath(.{ .cwd_relative = config.dxc_include_path });
-    } else {
-        sdl_backend.root_module.addIncludePath(b.path(config.dxc_include_path));
-    }
-
-    // Vulkan SDK include for spirv_cross_c.h
-    if (config.vulkan_sdk_path) |vk_path| {
-        if (platform.is_windows) {
-            const vk_include = b.fmt("{s}/Include/spirv_cross", .{vk_path});
-            sdl_backend.root_module.addIncludePath(.{ .cwd_relative = vk_include });
+fn psSingleQuote(allocator: std.mem.Allocator, value: []const u8) []const u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    out.append('\'') catch unreachable;
+    for (value) |ch| {
+        if (ch == '\'') {
+            out.appendSlice("''") catch unreachable;
         } else {
-            const vk_include = b.fmt("{s}/include/spirv_cross", .{vk_path});
-            sdl_backend.root_module.addIncludePath(.{ .cwd_relative = vk_include });
+            out.append(ch) catch unreachable;
         }
     }
-
-    linkLibCpp(sdl_backend);
-    linkLibC(sdl_backend);
-
-    // Platform-specific settings
-    if (platform.is_windows) {
-        sdl_backend.root_module.addCMacro("_CRT_SECURE_NO_WARNINGS", "");
-        sdl_backend.root_module.addCMacro("NOMINMAX", "");
-        linkSystemLib(sdl_backend, "user32");
-        linkSystemLib(sdl_backend, "gdi32");
-    }
-
-    // Shader directory define
-    sdl_backend.root_module.addCMacro("DONG_SDL_SHADER_DIR", "\"backends/sdl/shaders\"");
-
-    // Dependencies
-    sdl_backend.step.dependOn(&dong_core_artifact.step);
-
-    return b.addInstallArtifact(sdl_backend, .{});
+    out.append('\'') catch unreachable;
+    return out.toOwnedSlice() catch unreachable;
 }
 
-// =============================================================================
-// DXC Auto-download
-// =============================================================================
-fn ensureDxc(b: *std.Build, platform: PlatformInfo, config: *BuildConfig) ?*std.Build.Step {
-    // DXC is needed for Windows/Linux desktop builds with SDL backend
-    // macOS uses Metal shaders directly, doesn't need DXC
-    const needs_dxc = (platform.is_windows or platform.is_linux) and platform.is_native;
-    if (!needs_dxc) {
-        return null;
+fn shSingleQuote(allocator: std.mem.Allocator, value: []const u8) []const u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    out.append('\'') catch unreachable;
+    for (value) |ch| {
+        if (ch == '\'') {
+            out.appendSlice("'\\''") catch unreachable;
+        } else {
+            out.append(ch) catch unreachable;
+        }
     }
+    out.append('\'') catch unreachable;
+    return out.toOwnedSlice() catch unreachable;
+}
 
-    // Platform-specific paths
-    const dxc_lib_path = if (platform.is_windows)
-        config.dxc_lib_path orelse (DXC_DIR ++ "/lib/x64")
-    else
-        config.dxc_lib_path orelse (DXC_DIR ++ "/lib");
-    
-    const dxc_check_path = if (platform.is_windows)
-        DXC_DIR ++ "/bin/x64/dxcompiler.dll"
-    else
-        DXC_DIR ++ "/lib/libdxcompiler.so";
-
-    // Check if DXC is already downloaded
-    const io = b.graph.io;
-    if (IoDir.cwd().access(io, dxc_check_path, .{})) |_| {
-        std.debug.print("DXC found at: {s}\n", .{DXC_DIR});
-        config.dxc_lib_path = dxc_lib_path;
-        return null;
-    } else |_| {
-        std.debug.print("DXC not found, will download...\n", .{});
-    }
-
-    // Create platform-specific download step
-    const download_step = if (platform.is_windows) blk: {
-        // Windows: Use PowerShell
-        break :blk b.addSystemCommand(&.{
+fn addPythonScriptCommand(
+    b: *std.Build,
+    host_is_windows: bool,
+    python_override: ?[]const u8,
+    config_python_exe: ?[]const u8,
+    script_args: []const []const u8,
+) *std.Build.Step.Run {
+    if (host_is_windows) {
+        var ps_args = std.array_list.Managed(u8).init(b.allocator);
+        for (script_args, 0..) |arg, i| {
+            if (i > 0) ps_args.appendSlice(", ") catch unreachable;
+            ps_args.appendSlice(psSingleQuote(b.allocator, arg)) catch unreachable;
+        }
+        const cli_py = psSingleQuote(b.allocator, python_override orelse "");
+        const cfg_py = psSingleQuote(b.allocator, config_python_exe orelse "");
+        return b.addSystemCommand(&.{
             "powershell",
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
             b.fmt(
-                \\$ErrorActionPreference = 'Stop'
-                \\$version = '{s}'
-                \\$date = '{s}'
-                \\$outDir = '{s}'
-                \\$zipFile = "$env:TEMP\dxc.zip"
-                \\$url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$version/dxc_$date.zip"
-                \\
-                \\Write-Host "Downloading DXC $version..."
-                \\Write-Host "URL: $url"
-                \\
-                \\# Download
-                \\[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                \\Invoke-WebRequest -Uri $url -OutFile $zipFile -UseBasicParsing
-                \\
-                \\# Extract
-                \\Write-Host "Extracting to $outDir..."
-                \\if (Test-Path $outDir) {{ Remove-Item -Recurse -Force $outDir }}
-                \\Expand-Archive -Path $zipFile -DestinationPath $outDir -Force
-                \\
-                \\# Cleanup
-                \\Remove-Item $zipFile -Force
-                \\
-                \\Write-Host "DXC $version installed to $outDir"
-            , .{ DXC_VERSION, DXC_DATE, DXC_DIR }),
+                "& {{ " ++
+                    "$ErrorActionPreference = 'Stop'; " ++
+                    "$pyExe = ''; " ++
+                    "$pyPrefix = @(); " ++
+                    "$cliPy = {s}; " ++
+                    "$cfgPy = {s}; " ++
+                    "if ($cliPy) {{ $pyExe = $cliPy }} " ++
+                    "elseif ($env:PYTHON_EXE) {{ $pyExe = $env:PYTHON_EXE }} " ++
+                    "elseif ($cfgPy) {{ $pyExe = $cfgPy }} " ++
+                    "else {{ " ++
+                    "  $cand = Get-Command python3, python -ErrorAction SilentlyContinue | Where-Object {{ $_.Source -notlike '*WindowsApps*' }} | Select-Object -First 1; " ++
+                    "  if ($cand) {{ $pyExe = $cand.Source }} " ++
+                    "  else {{ " ++
+                    "    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue | Select-Object -First 1; " ++
+                    "    if ($pyLauncher) {{ $pyExe = $pyLauncher.Source; $pyPrefix = @('-3') }} " ++
+                    "  }} " ++
+                    "}}; " ++
+                    "if (-not $pyExe) {{ throw 'Python 3 not found. Install Python 3, set PYTHON_EXE (env or build.env), or pass -Dpython=<path>.' }}; " ++
+                    "$scriptArgs = @({s}); " ++
+                    "& $pyExe @pyPrefix @scriptArgs; " ++
+                    "exit $LASTEXITCODE " ++
+                "}}",
+                .{ cli_py, cfg_py, ps_args.items },
+            ),
         });
-    } else blk: {
-        // Linux: Use bash/curl/tar
-        break :blk b.addSystemCommand(&.{
-            "/bin/bash",
-            "-c",
-            b.fmt(
-                \\set -e
-                \\VERSION='{s}'
-                \\DATE='{s}'
-                \\OUT_DIR='{s}'
-                \\TEMP_FILE="/tmp/dxc_linux.tar.gz"
-                \\URL="https://github.com/microsoft/DirectXShaderCompiler/releases/download/$VERSION/linux_dxc_$DATE.x86_64.tar.gz"
-                \\
-                \\echo "Downloading DXC $VERSION for Linux..."
-                \\echo "URL: $URL"
-                \\
-                \\# Download
-                \\curl -L -o "$TEMP_FILE" "$URL"
-                \\
-                \\# Extract
-                \\echo "Extracting to $OUT_DIR..."
-                \\rm -rf "$OUT_DIR"
-                \\mkdir -p "$OUT_DIR"
-                \\tar -xzf "$TEMP_FILE" -C "$OUT_DIR"
-                \\
-                \\# Cleanup
-                \\rm -f "$TEMP_FILE"
-                \\
-                \\echo "DXC $VERSION installed to $OUT_DIR"
-                \\echo "Note: You may need to add $OUT_DIR/lib to LD_LIBRARY_PATH"
-            , .{ DXC_VERSION, DXC_DATE, DXC_DIR }),
-        });
-    };
+    }
 
-    config.dxc_lib_path = dxc_lib_path;
+    var sh_args = std.array_list.Managed(u8).init(b.allocator);
+    for (script_args) |arg| {
+        sh_args.append(' ') catch unreachable;
+        sh_args.appendSlice(shSingleQuote(b.allocator, arg)) catch unreachable;
+    }
+    const cli_py = shSingleQuote(b.allocator, python_override orelse "");
+    const cfg_py = shSingleQuote(b.allocator, config_python_exe orelse "");
+    return b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        b.fmt(
+            "set -eu; " ++
+                "py_cli={s}; py_cfg={s}; " ++
+                "if [ -n \"$py_cli\" ]; then py=\"$py_cli\"; " ++
+                "elif [ -n \"${{PYTHON_EXE:-}}\" ]; then py=\"$PYTHON_EXE\"; " ++
+                "elif [ -n \"$py_cfg\" ]; then py=\"$py_cfg\"; " ++
+                "elif command -v python3 >/dev/null 2>&1; then py=\"python3\"; " ++
+                "elif command -v python >/dev/null 2>&1; then py=\"python\"; " ++
+                "else echo 'Python 3 not found. Install Python 3, set PYTHON_EXE (env or build.env), or pass -Dpython=<path>.' >&2; exit 1; fi; " ++
+                "exec \"$py\"{s}",
+            .{ cli_py, cfg_py, sh_args.items },
+        ),
+    });
+}
 
-    return &download_step.step;
+// =============================================================================
+// tsfg Binary SDK Auto-download
+// =============================================================================
+const TsfgSdkStamp = struct {
+    version: []const u8,
+    platform: ?[]const u8 = null,
+};
+
+fn tsfgStampMatches(
+    allocator: std.mem.Allocator,
+    io: Io,
+    stamp_path: []const u8,
+    expected_version: []const u8,
+    expected_platform: ?[]const u8,
+) bool {
+    const contents = IoDir.cwd().readFileAlloc(io, stamp_path, allocator, .unlimited) catch return false;
+    defer allocator.free(contents);
+
+    const parsed = std.json.parseFromSlice(TsfgSdkStamp, allocator, contents, .{
+        .ignore_unknown_fields = true,
+    }) catch return false;
+    defer parsed.deinit();
+
+    if (!std.mem.eql(u8, parsed.value.version, expected_version)) {
+        return false;
+    }
+    if (expected_platform) |exp_plat| {
+        if (parsed.value.platform) |actual_plat| {
+            if (!std.mem.eql(u8, actual_plat, exp_plat)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn makeTsfgSdkDownloadCmd(
+    b: *std.Build,
+    host_is_windows: bool,
+    python_override: ?[]const u8,
+    config_python_exe: ?[]const u8,
+    version: []const u8,
+    sdk_dir: []const u8,
+) *std.Build.Step.Run {
+    return addPythonScriptCommand(b, host_is_windows, python_override, config_python_exe, &.{
+        "scripts/download_tsfg_sdk.py",
+        "--version",
+        version,
+        "--output",
+        sdk_dir,
+    });
+}
+
+fn ensureTsfgSdk(
+    b: *std.Build,
+    host_is_windows: bool,
+    platform: PlatformInfo,
+    config: *BuildConfig,
+    python_override: ?[]const u8,
+    sdk_dir: []const u8,
+) ?*std.Build.Step {
+    const io = b.graph.io;
+    const header_path = b.fmt("{s}/include/tsfg_runtime.h", .{sdk_dir});
+    const lib_path = if (platform.is_windows)
+        b.fmt("{s}/lib/tsfg_runtime.lib", .{sdk_dir})
+    else
+        b.fmt("{s}/lib/libtsfg_runtime.a", .{sdk_dir});
+
+    if (config.tsfg_sdk_path != null) {
+        if (fileExists(io, header_path) and fileExists(io, lib_path)) {
+            std.debug.print("tsfg SDK (external) found at: {s}\n", .{sdk_dir});
+        } else {
+            std.debug.print("Warning: TSFG_SDK_PATH='{s}' missing include/tsfg_runtime.h or runtime static lib\n", .{sdk_dir});
+        }
+        return null;
+    }
+
+    const expected_plat: ?[]const u8 = if (platform.is_windows and platform.is_native)
+        "windows-x64"
+    else if (platform.is_linux and platform.is_native)
+        "linux-x64"
+    else
+        null;
+
+    const stamp_path = b.fmt("{s}/.installed.stamp", .{sdk_dir});
+    if (fileExists(io, header_path) and fileExists(io, lib_path) and
+        tsfgStampMatches(b.allocator, io, stamp_path, config.tsfg_sdk_version, expected_plat))
+    {
+        std.debug.print("tsfg SDK {s} found at: {s}\n", .{ config.tsfg_sdk_version, sdk_dir });
+        return null;
+    }
+
+    if (!(platform.is_windows or platform.is_linux) or !platform.is_native) {
+        std.debug.print("Note: cross/non-WinLinux target; ensure tsfg SDK is unpacked at {s}\n", .{sdk_dir});
+        return null;
+    }
+
+    std.debug.print("tsfg SDK missing or version mismatch at {s}, will download {s}...\n", .{ sdk_dir, config.tsfg_sdk_version });
+    const download_cmd = makeTsfgSdkDownloadCmd(
+        b,
+        host_is_windows,
+        python_override,
+        config.python_exe,
+        config.tsfg_sdk_version,
+        sdk_dir,
+    );
+    return &download_cmd.step;
+}
+
+// =============================================================================
+// tsfg C++ Host Bindings Generator (`zig build tsfg-bindgen`)
+// =============================================================================
+fn makeTsfgBindgenCmd(
+    b: *std.Build,
+    host_is_windows: bool,
+    tsfg_sdk_dir: []const u8,
+    tsfg_sdk_step: ?*std.Build.Step,
+) *std.Build.Step.Run {
+    const tsfgc_rel = if (host_is_windows)
+        b.fmt("{s}/bin/tsfgc.exe", .{tsfg_sdk_dir})
+    else
+        b.fmt("{s}/bin/tsfgc", .{tsfg_sdk_dir});
+    const tsfgc_path = if (std.fs.path.isAbsolute(tsfg_sdk_dir))
+        tsfgc_rel
+    else
+        b.pathFromRoot(tsfgc_rel);
+
+    const cmd = b.addSystemCommand(&.{
+        tsfgc_path,
+        "bindgen",
+        "--lang",
+        "cpp",
+        "--input",
+        "packages/dong-ui/src/host.ts",
+        "--output",
+        "src/script/tsfg_host_bindings_gen.hpp",
+        "--namespace",
+        "dong::script::gen",
+        "--class",
+        "DongHostBindings",
+    });
+    if (tsfg_sdk_step) |step| {
+        cmd.step.dependOn(step);
+    }
+    return cmd;
+}
+
+// =============================================================================
+// tsfg UI Package & Example Compilation (`zig build tsfg-ui`)
+// =============================================================================
+fn buildTsfgUi(
+    b: *std.Build,
+    host_is_windows: bool,
+    python_override: ?[]const u8,
+    config_python_exe: ?[]const u8,
+    tsfg_sdk_dir: []const u8,
+    tsfg_sdk_step: ?*std.Build.Step,
+    install_prefix: []const u8,
+    tsfg_aot: bool,
+) *std.Build.Step.Run {
+    const tsfgc_path = if (host_is_windows)
+        b.fmt("{s}/bin/tsfgc.exe", .{tsfg_sdk_dir})
+    else
+        b.fmt("{s}/bin/tsfgc", .{tsfg_sdk_dir});
+
+    var args = std.array_list.Managed([]const u8).init(b.allocator);
+    args.appendSlice(&.{
+        "packages/dong-ui/tools/compile_tsfg_apps.py",
+        "--tsfgc",
+        tsfgc_path,
+        "--out-prefix",
+        install_prefix,
+    }) catch unreachable;
+    if (tsfg_aot) {
+        args.appendSlice(&.{
+            "--aot",
+            "--mode",
+            if (host_is_windows) "hot-dll" else "hot-so",
+        }) catch unreachable;
+    }
+
+    const cmd = addPythonScriptCommand(b, host_is_windows, python_override, config_python_exe, args.items);
+    if (tsfg_sdk_step) |step| {
+        cmd.step.dependOn(step);
+    }
+    return cmd;
 }

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>tsfg Test: Closure Events</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { padding: 24px; background: #0f172a; color: #f8fafc; font-family: Arial, sans-serif; }
+    h1 { font-size: 22px; color: #a78bfa; margin-bottom: 16px; }
+    .row { display: flex; gap: 12px; margin-bottom: 16px; }
+    button { padding: 12px 24px; background: #6366f1; color: #fff; border: none; border-radius: 8px; font-size: 16px; cursor: pointer; }
+    #result { padding: 16px; background: #1e293b; border-radius: 8px; font-size: 18px; color: #34d399; }
+    #log { margin-top: 10px; font-size: 13px; color: #94a3b8; }
+  </style>
+  <script type="application/tsfg" src="test_closure_events.tbc" data-aot="test_closure_events.dll"></script>
+</head>
+<body>
+  <h1>tsfg Lexical Closure Events</h1>
+  <div class="row">
+    <button id="btn-a">Add +5</button>
+    <button id="btn-b">Add +10</button>
+    <button id="btn-reset">Reset</button>
+  </div>
+  <div id="result">Total: 0</div>
+  <div id="log">Clicks: 0</div>
+</body>
+</html>

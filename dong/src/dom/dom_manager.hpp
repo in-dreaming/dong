@@ -2,12 +2,10 @@
 
 #include "dom/dom_node.hpp"
 #include "parser.hpp"
+#include "css/style_engine.hpp"
 #include <memory>
 
 namespace dong::dom {
-
-// Forward declaration
-class StyleEngine;
 
 // Manages DOM tree and provides query/modification APIs
 class Manager {
@@ -21,6 +19,13 @@ public:
 
     void setResourceRoot(const std::string& root) { resource_root_ = root; }
     const std::string& getResourceRoot() const { return resource_root_; }
+
+    // Per-view DocumentContext (replaces process-wide DOMNode statics)
+    DocumentContext* getDocumentContext() const { return document_context_.get(); }
+    std::shared_ptr<DocumentContext> getDocumentContextShared() const { return document_context_; }
+
+    // Persistent restyle observer (re-attached automatically across loadHTML reloads)
+    void setRestyleObserver(StyleEngine::RestyleObserver observer);
 
     // DOM queries
     DOMNodePtr getRoot() const { return root; }
@@ -44,8 +49,10 @@ public:
 
 private:
     DOMNodePtr root;
+    std::shared_ptr<DocumentContext> document_context_;
     std::unique_ptr<Parser> parser;
     std::unique_ptr<StyleEngine> style_engine;
+    StyleEngine::RestyleObserver restyle_observer_;
     std::string resource_root_;
 
     // Helper function to handle autofocus attribute after HTML loading

@@ -163,14 +163,24 @@ void CSSParser::parseFlexShorthand(const std::string& value, ComputedStyle& styl
 
 void CSSParser::parseBackgroundShorthand(const std::string& value, ComputedStyle& style) {
     if (value.find("gradient") != std::string::npos) {
-        style.background_gradients.push_back(parseGradient(value));
+        auto& r = style.mutRare();
+        r.background_gradients.clear();
+        r.background_image.clear();
+        r.background_gradients.push_back(parseGradient(value));
     } else if (value.find("url(") != std::string::npos) {
         size_t url_start = value.find("url(");
         size_t url_end = value.find(")", url_start);
         if (url_end != std::string::npos) {
-            style.background_image = value.substr(url_start, url_end - url_start + 1);
+            auto& r = style.mutRare();
+            r.background_gradients.clear();
+            r.background_image = value.substr(url_start, url_end - url_start + 1);
         }
     } else {
+        if (style.hasRare()) {
+            auto& r = style.mutRare();
+            r.background_gradients.clear();
+            r.background_image.clear();
+        }
         style.background_color = parseColor(value);
     }
 }

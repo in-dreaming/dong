@@ -23,8 +23,11 @@ typedef struct DongGpuAppPlatform {
     void* image_decoder;
     int quit;
     int platform_ready;
+    int vsync;
     int text_input_enabled;
     int right_mouse_down;
+    char text_buf[64];
+    char edit_buf[64];
 } DongGpuAppPlatform;
 
 typedef struct DongGpuAppPlatformConfig {
@@ -45,6 +48,8 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
 void dong_gpu_app_platform_present_clear(DongGpuAppPlatform* ctx);
 
 void dong_gpu_app_platform_set_text_input(DongGpuAppPlatform* ctx, int enable);
+void dong_gpu_app_platform_set_cursor(DongGpuAppPlatform* ctx, const char* css_cursor);
+void dong_gpu_app_platform_set_window_title(DongGpuAppPlatform* ctx, const char* title);
 
 #ifdef __cplusplus
 }

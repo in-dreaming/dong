@@ -18,14 +18,13 @@ using GPUTextureHandle = void*;
 
 // 支持多后端选择的枚举
 enum class GPUBackendType : uint8_t {
-    SDL_GPU = 0,
     VULKAN = 1,
     METAL = 2,
     D3D12 = 3,
 };
 
-// 抽象 GPUDriver，后端（基于 SDL_gpu / OpenGL / Metal 等）实现该接口
-// Note: Core 层通过此抽象接口访问 GPU 能力，不直接依赖 SDL
+// 抽象 GPUDriver，后端（in-dreaming/gpu: Vulkan / Metal / D3D12）实现该接口
+// Note: Core 层通过此抽象接口访问 GPU 能力，保持平台与图形 API 无关
 class GPUDriver {
 public:
     virtual ~GPUDriver() = default;
@@ -97,12 +96,12 @@ public:
 };
 
 // GPUDriver 工厂：根据后端类型创建具体实现
-// Note: This factory is implemented in the backend (e.g., backends/sdl/)
+// Note: This factory is implemented in the backend (backends/gpu/)
 // to avoid core -> backend dependency
 using GPUDriverFactory = std::unique_ptr<GPUDriver>(*)(
     GPUBackendType backend,
-    void* native_device,    // e.g., SDL_GPUDevice* for SDL backend
-    void* native_window,    // e.g., SDL_Window* for SDL backend
+    void* native_device,    // backend-specific GPU device handle (e.g., GpuDevice)
+    void* native_window,    // backend-specific native window/surface handle
     void* shader_manager    // backend-specific shader manager
 );
 

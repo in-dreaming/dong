@@ -2,61 +2,78 @@
 
 ## 设计原则
 
-**Core 层无 SDL 依赖**：`dong.dll` 平台无关，平台能力通过 Plugin 注入 Backend。
+**Core 层完全平台无关**：`dong.dll` 单次编译包含全部核心模块，平台图形与窗口能力通过 Plugin 接口注入。
 
 ```
-Applications (dong_app / 游戏引擎)
+Applications (dong_app / dong_appcore / 游戏引擎)
          │
-    dong.dll (Core: DOM/CSS/Layout/Script)
+    dong.dll (Core: DOM/CSS/Animation/Layout/Script/Render IR/GlobalShared)
          │ Platform Singleton (接口注入点)
          │  - DongGPUDriver*
          │  - DongImageDecoder*
          │  - DongFileSystem*
          │
-    backends/sdl/ (SDL GPU 实现)
+    backends/gpu/ (in-dreaming/gpu + Slang 唯一官方 GPU 后端)
 ```
 
 ## 库职责
 
 | 库 | 职责 |
 |----|------|
-| **dong.dll** | 平台无关 Core：DOM、CSS、Layout、Script、绘制命令生成 |
-| **dong_sdl_backend.dll** | SDL GPU 驱动、着色器、窗口 |
-| **dong_appcore.dll** | 高层 C API：`dong_app`、`dong_scene3d` |
-| **dong_plugin_sdl.dll** | 平台插件（视频/FFmpeg 等） |
+| **dong.dll** | 平台无关 Core：DOM、CSS、Animation、Layout、tsfg 脚本引擎、Render IR、UI Graph、GlobalShared、GTC |
+| **dong_gpu_backend.dll** | 唯一官方 GPU 后端：`in-dreaming/gpu`（`slang-rhi`）驱动、Slang 着色器、窗口与输入平台 |
+| **dong_appcore.dll** | 高层 C API：`dong_app`、`dong_scene3d`、`dong_overlay`、`dong_dock` |
 
 ## 渲染管线
 
-1. **HTML 解析** — Lexbor → DOM 树
-2. **CSS 处理** — 选择器匹配、样式计算
-3. **布局** — Yoga Flexbox / Grid 扩展
-4. **Display List** — Painter 遍历生成 GPU 命令
-5. **GPU 执行** — SDL_GPU + HLSL 着色器
+1. **HTML 解析** — Lexbor → DOM 树（每文档独立 `DocumentContext`）
+2. **CSS 处理** — 112B 紧凑 `CSSRule` 声明列表与预编译从右到左 Selector AST、`var(--*)` / `@media` 解析、零分配 CoW `ComputedStyle`（1,400B + 惰性 `StyleRareData`）与非破坏性过渡/关键帧动画覆盖
+3. **布局** — 持久化增量 Yoga Flexbox / Grid 引擎（`YGMeasureFunc` 期间缓存段落整形结果供 Painter 复用）
+4. **紧凑 GPU IR / DrawList** — Painter 只读遍历生成 24B `GPUCommand` 头 + `FrameArena` 负载 + 驻留 `FontId`/`ImageId` 表（同时支持公开 C `DongDrawList` 输出）
+5. **GPU 执行** — `in-dreaming/gpu`（`slang-rhi`）+ Slang 着色器（构建期通过 `scripts/precompile_slang_shaders.py` 预编译为 SPIR-V / DXIL / MSL，缺失时自动回退运行时 `.slang` 编译）
 
 ## Core 模块
 
 | 目录 | 职责 |
 |------|------|
-| `src/core/` | EngineView、GlobalShared、热重载 |
-| `src/dom/` | DOM 树、HTML/CSS 解析 |
-| `src/layout/` | Yoga 封装、Grid、sticky、aspect-ratio |
-| `src/script/` | QuickJS 绑定 |
-| `src/render/` | Painter、DisplayList、OverlayDraw |
-| `backends/sdl/` | GPU 驱动、着色器、输入适配 |
-| `include/` | 公开 C API |
+| `src/core/` | 模块化核心：`engine_view`（生命周期/帧驱动）、`dong_context`（`dong_context_t`）、`hit_tester`、`input_controller`、`media_controller`、`live_reloader`、`global_shared` |
+| `src/dom/` | DOM 树、HTML/CSS 紧凑规则与预编译选择器、CoW `ComputedStyle`、事件与焦点系统 |
+| `src/animation/` | 每 View 独立 `AnimationController`（transition / `@keyframes`，非破坏性覆盖） |
+| `src/layout/` | 模块化持久化 Yoga 引擎：`layout_engine`、`layout_text_measure`（共享整形缓存）、`layout_yoga_sync`、`layout_style_map`、`layout_bfc_ifc`、`layout_positioned`、Grid、Table、sticky、aspect-ratio |
+| `src/script/` | `tsfg v1.0.0-rc.3` 静态 TypeScript 引擎（`ScriptEngine`、`ScriptHostBridge`、`TsfgModuleSlot`、`TsfgCmdDecoder`） |
+| `packages/dong-ui/` | `@dong/ui` 官方 TypeScript UI 标准包（`Signal`、DOM、SceneGraph、零 GC DirectDraw） |
+| `src/render/` | `FrameArena`、24B `GPUCommand` IR、Painter、`DrawListEmitter`、GlyphAtlas、Slug、UI Graph、GTC、OverlayDraw |
+| `backends/gpu/` | `in-dreaming/gpu` GPU 驱动、Slang 着色器（`shaders/*.slang`）与离线预编译管线、输入/窗口平台 |
+| `include/` | 公开 C API（`dong.h`、`dong_drawlist.h`、`dong_global_shared.h`、`dong_ui_graph.h`、`dong_gtc.h`） |
+| `tests/` | 无头 C++ 核心单元测试（`css_anim_unit_tests`、`layout_render_unit_tests`、`core_hit_test_unit_tests`） |
 
 ## 公开 C API
 
-**引擎生命周期**（`dong.h`）：
+**显式上下文与引擎生命周期**（`dong.h`）：
 
 ```c
-dong_engine_create(desc, &engine);
+dong_context_create(&ctx_desc, &ctx);     // 可选；desc.context = NULL 时使用进程默认上下文
+dong_context_get_stats(ctx, &stats);
+
+desc.context = ctx;
+dong_engine_create(&desc, &engine);
 dong_engine_load_html(engine, html);
+dong_engine_load_tsfg_module(engine, "app.tbc");
 dong_engine_tick(engine);
 dong_engine_resize(engine, w, h);
 dong_engine_send_mouse_move(engine, x, y);
-dong_engine_eval_script(engine, code);
+dong_engine_call_tsfg(engine, "onAction", args, argc, &result);
 dong_engine_destroy(engine);
+dong_context_destroy(ctx);
+```
+
+**DrawList C ABI**（`dong_drawlist.h`，适用于自定义渲染器 / 游戏引擎）：
+
+```c
+dong_engine_get_drawlist(engine, &drawlist);
+dong_engine_get_drawlist_texture_info(engine, image_id, &tex_info);
+const dong_draw_glyph_t* glyphs = dong_draw_cmd_get_glyphs(cmd, &glyph_count);
+const dong_draw_gradient_stop_t* stops = dong_draw_cmd_get_gradient_stops(cmd, &stop_count);
 ```
 
 **AppCore**（`dong_app.h`）：
@@ -77,22 +94,21 @@ dong_scene3d_update(scene, dt);
 dong_scene3d_render(scene);
 ```
 
-## GlobalShared
+## 多 View 上下文与 GlobalShared
 
-同进程多 View 共享 GlyphAtlas，避免每 View 独立字图集。C API：`dong_global_shared.h`。
+同进程多 View 通过显式 **`dong_context_t`**（`dong_context_create/destroy/get_stats`）共享 MSDF `GlyphAtlas` 与 `SlugFontCache`，避免每 View 独立创建图集；`dong_app`、`dong_scene3d`、`dong_overlay`、`dong_dock` 已内置上下文共享。`GlobalShared` 单例继续作为进程默认共享层由 `dong.dll` 唯一拥有并导出 `DONG_API`（`dong_global_shared.h`）。
 
 ## 使用场景
 
 | 场景 | 推荐方案 |
 |------|----------|
-| 独立应用 | `dong_app` + `dong.dll` + SDL backend |
-| 游戏引擎集成 | `dong.dll` + 自定义 plugin |
-| 3D 内嵌 UI | 离屏渲染 / DrawList C ABI |
-| 快速原型 | `dong_legacy.lib`（SDL 耦合路径） |
+| 独立应用 | `dong_app` + `dong_appcore.dll` + `dong.dll` + `dong_gpu_backend.dll` |
+| 游戏引擎集成 | `dong.dll`（`-Dbackend=none`）+ 自定义 `DongGPUDriver` 插件或 Tier-2 UI Graph |
+| 3D 内嵌 UI | `dong_scene3d` / 离屏纹理 / DrawList C ABI |
 
 ## 输入约定
 
-滚轮语义：`delta_y` 正值 = 向下滚动（内容向上移动）。调用方需转换平台原始值。
+滚轮语义：`delta_y` 正值 = 向下滚动（内容向上移动）。键盘事件使用平台中立的 `dong_key_code_t`（定义于 `include/dong.h`）。调用方需转换平台原始值。
 
 ## 相关文档
 
@@ -100,4 +116,4 @@ dong_scene3d_render(scene);
 - [渲染模式](../guide/render-modes.md)
 - [Dong 扩展](../reference/extensions.md)
 
-更详细的架构图与 legacy 库说明见 [developer/arch/libraries-and-legacy.md](../developer/arch/libraries-and-legacy.md)。
+更详细的库职责与分层图见 [developer/arch/libraries-and-legacy.md](../developer/arch/libraries-and-legacy.md)。

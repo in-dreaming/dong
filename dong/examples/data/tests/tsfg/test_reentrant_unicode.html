@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>tsfg Test: Reentrant Click, UTF-8 Round-Trip, Propagation &amp; Subtree Teardown</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { padding: 20px; background: #0f172a; color: #f8fafc; font-family: Arial, sans-serif; }
+    button { padding: 8px 14px; margin: 4px; background: #2563eb; color: #fff; border-radius: 6px; }
+    #unicode-label { margin: 10px 0; font-size: 16px; color: #38bdf8; }
+    #status { margin-top: 12px; font-size: 16px; font-weight: bold; color: #4ade80; }
+  </style>
+  <script type="application/tsfg" src="test_reentrant_unicode.tbc" data-aot="test_reentrant_unicode.dll"></script>
+</head>
+<body>
+  <button id="btn-a">Button A</button>
+  <button id="btn-b">Button B</button>
+  <div id="parent-box">
+    <button id="btn-stop">Stop Propagation</button>
+  </div>
+  <div id="unicode-label">Initial</div>
+  <input id="unicode-input" type="text" value="" />
+  <div id="subtree-host">
+    <div id="sub-parent">
+      <span id="sub-child">Subtree Child</span>
+    </div>
+  </div>
+  <div id="status">Ready</div>
+</body>
+</html>

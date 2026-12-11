@@ -2,6 +2,7 @@
 
 #include "css_parser.hpp"
 #include "selector_matcher.hpp"
+#include <functional>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,7 +16,7 @@ using DOMNodePtr = std::shared_ptr<DOMNode>;
 // CSS stylesheet
 class Stylesheet {
 public:
-    void addRule(const std::string& selector, const ComputedStyle& style, 
+    void addRule(const std::string& selector, std::vector<CSSPropertyDecl> declarations,
                  int specificity, int order);
     const std::vector<CSSRule>& getRules() const { return rules_; }
     std::vector<CSSRule>& getRulesMutable() { return rules_; }
@@ -30,10 +31,14 @@ public:
     void addFontFace(const FontFaceRule& font_face);
     const std::vector<FontFaceRule>& getFontFaces() const { return font_faces_; }
 
+    void addMediaRule(const MediaRule& media);
+    const std::vector<MediaRule>& getMediaRules() const { return media_rules_; }
+
 private:
     std::vector<CSSRule> rules_;
     std::unordered_map<std::string, KeyframesRule> keyframes_;
     std::vector<FontFaceRule> font_faces_;
+    std::vector<MediaRule> media_rules_;
 };
 
 
@@ -105,10 +110,21 @@ public:
     
     // Media query support
     void setViewportSize(float width, float height);
+    float getViewportWidth() const { return viewport_width_; }
+    float getViewportHeight() const { return viewport_height_; }
     bool evaluateMediaQuery(const std::string& query) const;
     
     // 优化策略3：重建规则索引（在添加样式表后调用）
     void rebuildRuleIndex();
+
+    // Optional observer invoked after each node's base cascaded style is computed
+    // (before non-destructive animated style overrides are applied).
+    using RestyleObserver = std::function<void(const DOMNodePtr& node,
+                                               const ComputedStyle& prev_style,
+                                               const ComputedStyle& new_style,
+                                               bool had_prior_style)>;
+    void setRestyleObserver(RestyleObserver observer) { restyle_observer_ = std::move(observer); }
+    const RestyleObserver& getRestyleObserver() const { return restyle_observer_; }
 
 private:
     std::vector<Stylesheet> stylesheets_;
@@ -127,10 +143,16 @@ private:
 
     // Environment variables for env() function
     CSSEnvironment env_variables_;
+
+    // Optional animation / transition restyle observer
+    RestyleObserver restyle_observer_;
     
     // Apply matching rules to node
     void applyMatchingRules(DOMNodePtr node);
     
+    // Collect matching rules using rule index (pointers into all_rules_, sorted in cascade order)
+    void collectMatchingRulesIndexed(DOMNodePtr node, std::vector<const CSSRule*>& out_rules);
+
     // 优化策略3：使用索引快速查找匹配规则
     void applyMatchingRulesIndexed(DOMNodePtr node);
     
@@ -146,7 +168,7 @@ private:
     void processGlobalKeywords(DOMNodePtr node, DOMNodePtr parent);
 
     // Copy a single property value from parent to child
-    void copyPropertyFromParent(const std::string& prop,
+    void copyPropertyFromParent(CSSPropertyId prop,
                                 ComputedStyle& child_style,
                                 const ComputedStyle& parent_style);
 
@@ -173,7 +195,7 @@ private:
 
     // Layer cascade methods
     void processLayerRules(const std::vector<LayerRule>& layer_rules);
-    void sortRulesWithLayerPriority(std::vector<CSSRule>& rules);
+    void sortRulesWithLayerPriority(std::vector<const CSSRule*>& rules, bool important_pass = false);
     int getLayerPriority(const std::string& layer_name) const;
     
     // Specificity calculation
@@ -185,8 +207,7 @@ private:
     // CSS parsing helpers
     std::string trimWhitespace(const std::string& str);
     std::vector<std::string> splitDeclarations(const std::string& css);
-    std::pair<std::string, ComputedStyle> parseRule(const std::string& rule_str);
-    void applyStyleProperty(const std::string& property, const std::string& value, 
+    void applyStyleProperty(const std::string& property, const std::string& value,
                             ComputedStyle& style);
     
     // Selector parsing

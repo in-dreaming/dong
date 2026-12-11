@@ -83,32 +83,6 @@ std::vector<std::string> StyleEngine::splitDeclarations(const std::string& css) 
     return result;
 }
 
-std::pair<std::string, ComputedStyle> StyleEngine::parseRule(const std::string& rule_str) {
-    ComputedStyle style;
-    std::string selector;
-
-    size_t brace = rule_str.find('{');
-    if (brace != std::string::npos) {
-        selector = trimWhitespace(rule_str.substr(0, brace));
-
-        size_t end_brace = rule_str.find('}', brace);
-        std::string declarations = rule_str.substr(brace + 1,
-            end_brace != std::string::npos ? end_brace - brace - 1 : std::string::npos);
-
-        auto decls = splitDeclarations(declarations);
-        for (const auto& decl : decls) {
-            size_t colon = decl.find(':');
-            if (colon != std::string::npos) {
-                std::string prop = trimWhitespace(decl.substr(0, colon));
-                std::string value = trimWhitespace(decl.substr(colon + 1));
-                applyStyleProperty(prop, value, style);
-            }
-        }
-    }
-
-    return {selector, style};
-}
-
 void StyleEngine::applyStyleProperty(const std::string& property, const std::string& value,
                                       ComputedStyle& style) {
     CSSParser::applyProperty(property, value, style);
@@ -206,39 +180,43 @@ void StyleEngine::rebuildRuleIndex() {
 
     int normalized_source_order = 0;
 
+    auto indexRule = [&](const CSSRule& rule) {
+        CSSRule normalized = rule;
+        normalized.source_order = normalized_source_order++;
+        if (!normalized.compiled_selector && !normalized.selector.empty()) {
+            normalized.compiled_selector = SelectorMatcher::compileSelectorShared(normalized.selector);
+        }
+
+        size_t idx = all_rules_.size();
+        all_rules_.push_back(std::move(normalized));
+
+        const auto& compiled = all_rules_[idx].compiled_selector;
+        if (compiled && compiled->valid && !compiled->isSelectorList() && !compiled->compounds.empty()) {
+            const auto& subject = compiled->compounds[0];
+            if (!subject.id.empty()) {
+                rule_index_.by_id[subject.id].push_back(idx);
+            } else if (!subject.classes.empty()) {
+                rule_index_.by_class[subject.classes.front()].push_back(idx);
+            } else if (!subject.tag.empty() && subject.tag != "*") {
+                rule_index_.by_tag[subject.tag].push_back(idx);
+            } else {
+                rule_index_.universal.push_back(idx);
+            }
+            return;
+        }
+
+        rule_index_.universal.push_back(idx);
+    };
+
     for (const auto& sheet : stylesheets_) {
         for (const auto& rule : sheet.getRules()) {
-            CSSRule normalized = rule;
-            normalized.source_order = normalized_source_order++;
-
-            size_t idx = all_rules_.size();
-            all_rules_.push_back(normalized);
-
-            std::string tag;
-            std::vector<std::string> classes;
-            std::string id;
-            extractIndexKeys(normalized.selector, tag, classes, id);
-
-
-            bool indexed = false;
-
-            if (!id.empty()) {
-                rule_index_.by_id[id].push_back(idx);
-                indexed = true;
-            }
-
-            for (const auto& cls : classes) {
-                rule_index_.by_class[cls].push_back(idx);
-                indexed = true;
-            }
-
-            if (!tag.empty() && tag != "*") {
-                rule_index_.by_tag[tag].push_back(idx);
-                indexed = true;
-            }
-
-            if (!indexed || tag == "*") {
-                rule_index_.universal.push_back(idx);
+            indexRule(rule);
+        }
+        for (const auto& media : sheet.getMediaRules()) {
+            if (evaluateMediaQuery(media.query)) {
+                for (const auto& rule : media.rules) {
+                    indexRule(rule);
+                }
             }
         }
     }
@@ -254,66 +232,141 @@ void StyleEngine::extractIndexKeys(const std::string& selector,
     out_classes.clear();
     out_id.clear();
 
-    size_t last_combinator = selector.find_last_of(" >+~");
+    // Find the last top-level combinator while ignoring anything inside (...), [...], or quotes.
+    size_t last_combinator = std::string::npos;
+    {
+        int paren_depth = 0;
+        int bracket_depth = 0;
+        char quote = '\0';
+        for (size_t i = 0; i < selector.size(); ++i) {
+            char c = selector[i];
+            if (quote != '\0') {
+                if (c == '\\' && i + 1 < selector.size()) { ++i; continue; }
+                if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = c;
+            } else if (c == '(') {
+                ++paren_depth;
+            } else if (c == ')') {
+                if (paren_depth > 0) --paren_depth;
+            } else if (c == '[') {
+                ++bracket_depth;
+            } else if (c == ']') {
+                if (bracket_depth > 0) --bracket_depth;
+            } else if (paren_depth == 0 && bracket_depth == 0 && c == ',') {
+                // Unsplit selector list (e.g. CSSOM insertRule): index as universal to avoid false negatives
+                return;
+            } else if (paren_depth == 0 && bracket_depth == 0 &&
+                       (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                        c == '>' || c == '+' || c == '~')) {
+                last_combinator = i;
+            }
+        }
+    }
+
     std::string simple_selector = (last_combinator != std::string::npos)
         ? selector.substr(last_combinator + 1)
         : selector;
 
-    size_t start = simple_selector.find_first_not_of(" \t");
+    size_t start = simple_selector.find_first_not_of(" \t\n\r");
     if (start != std::string::npos) {
         simple_selector = simple_selector.substr(start);
+    } else {
+        return;
     }
 
     size_t pos = 0;
-    while (pos < simple_selector.length()) {
+    const size_t n = simple_selector.length();
+    while (pos < n) {
         char c = simple_selector[pos];
 
         if (c == '#') {
             ++pos;
             size_t id_start = pos;
-            while (pos < simple_selector.length() &&
-                   (std::isalnum(simple_selector[pos]) || simple_selector[pos] == '-' || simple_selector[pos] == '_')) {
+            while (pos < n &&
+                   (std::isalnum(static_cast<unsigned char>(simple_selector[pos])) ||
+                    simple_selector[pos] == '-' || simple_selector[pos] == '_')) {
                 ++pos;
             }
-            out_id = simple_selector.substr(id_start, pos - id_start);
+            if (pos > id_start) {
+                out_id = simple_selector.substr(id_start, pos - id_start);
+            }
         } else if (c == '.') {
             ++pos;
             size_t class_start = pos;
-            while (pos < simple_selector.length() &&
-                   (std::isalnum(simple_selector[pos]) || simple_selector[pos] == '-' || simple_selector[pos] == '_')) {
+            while (pos < n &&
+                   (std::isalnum(static_cast<unsigned char>(simple_selector[pos])) ||
+                    simple_selector[pos] == '-' || simple_selector[pos] == '_')) {
                 ++pos;
             }
-            out_classes.push_back(simple_selector.substr(class_start, pos - class_start));
-        } else if (c == '[' || c == ':') {
-            if (c == '[') {
-                size_t end = simple_selector.find(']', pos);
-                pos = (end != std::string::npos) ? end + 1 : simple_selector.length();
-            } else {
-                ++pos;
-                while (pos < simple_selector.length() &&
-                       (std::isalpha(simple_selector[pos]) || simple_selector[pos] == '-')) {
+            if (pos > class_start) {
+                out_classes.push_back(simple_selector.substr(class_start, pos - class_start));
+            }
+        } else if (c == '[') {
+            // Skip attribute selector respecting single/double quotes and escapes
+            ++pos;
+            char quote = '\0';
+            while (pos < n) {
+                char c2 = simple_selector[pos];
+                if (quote != '\0') {
+                    if (c2 == '\\' && pos + 1 < n) { pos += 2; continue; }
+                    if (c2 == quote) quote = '\0';
                     ++pos;
-                }
-                if (pos < simple_selector.length() && simple_selector[pos] == '(') {
-                    int paren_depth = 1;
-                    ++pos;
-                    while (pos < simple_selector.length() && paren_depth > 0) {
-                        if (simple_selector[pos] == '(') ++paren_depth;
-                        else if (simple_selector[pos] == ')') --paren_depth;
+                } else {
+                    if (c2 == '\'' || c2 == '"') {
+                        quote = c2;
+                        ++pos;
+                    } else if (c2 == ']') {
+                        ++pos;
+                        break;
+                    } else {
                         ++pos;
                     }
                 }
             }
-        } else if (std::isalpha(c) || c == '*') {
+        } else if (c == ':') {
+            // Skip pseudo-class / pseudo-element (including balanced (...) with nested quotes/brackets)
+            ++pos;
+            if (pos < n && simple_selector[pos] == ':') ++pos;
+            while (pos < n &&
+                   (std::isalnum(static_cast<unsigned char>(simple_selector[pos])) ||
+                    simple_selector[pos] == '-')) {
+                ++pos;
+            }
+            if (pos < n && simple_selector[pos] == '(') {
+                int paren_depth = 1;
+                char quote = '\0';
+                ++pos;
+                while (pos < n && paren_depth > 0) {
+                    char c2 = simple_selector[pos];
+                    if (quote != '\0') {
+                        if (c2 == '\\' && pos + 1 < n) { pos += 2; continue; }
+                        if (c2 == quote) quote = '\0';
+                    } else {
+                        if (c2 == '\'' || c2 == '"') quote = c2;
+                        else if (c2 == '(') ++paren_depth;
+                        else if (c2 == ')') --paren_depth;
+                    }
+                    ++pos;
+                }
+            }
+        } else if (std::isalpha(static_cast<unsigned char>(c)) || c == '*') {
             size_t tag_start = pos;
             if (c == '*') {
                 ++pos;
-            }
-            while (pos < simple_selector.length() &&
-                   (std::isalnum(simple_selector[pos]) || simple_selector[pos] == '-')) {
-                ++pos;
+            } else {
+                while (pos < n &&
+                       (std::isalnum(static_cast<unsigned char>(simple_selector[pos])) ||
+                        simple_selector[pos] == '-' || simple_selector[pos] == '_')) {
+                    ++pos;
+                }
             }
             out_tag = simple_selector.substr(tag_start, pos - tag_start);
+            std::transform(out_tag.begin(), out_tag.end(), out_tag.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
         } else {
             ++pos;
         }
@@ -322,75 +375,99 @@ void StyleEngine::extractIndexKeys(const std::string& selector,
 
 // ── Indexed matching and incremental compute ──
 
-void StyleEngine::applyMatchingRulesIndexed(DOMNodePtr node) {
+void StyleEngine::collectMatchingRulesIndexed(DOMNodePtr node, std::vector<const CSSRule*>& out_rules) {
+    out_rules.clear();
+    if (!node) return;
+
     if (index_dirty_) {
         rebuildRuleIndex();
     }
 
-    std::unordered_set<size_t> candidate_indices;
+    std::vector<size_t> candidate_indices;
+    candidate_indices.reserve(rule_index_.universal.size() + 16);
 
-    for (size_t idx : rule_index_.universal) {
-        candidate_indices.insert(idx);
-    }
+    candidate_indices.insert(candidate_indices.end(),
+                             rule_index_.universal.begin(),
+                             rule_index_.universal.end());
 
     const std::string& tag = node->getTagName();
-    auto tag_it = rule_index_.by_tag.find(tag);
-    if (tag_it != rule_index_.by_tag.end()) {
-        for (size_t idx : tag_it->second) {
-            candidate_indices.insert(idx);
-        }
+    if (auto tag_it = rule_index_.by_tag.find(tag); tag_it != rule_index_.by_tag.end()) {
+        candidate_indices.insert(candidate_indices.end(),
+                                 tag_it->second.begin(),
+                                 tag_it->second.end());
     }
 
+    bool may_have_duplicates = false;
     if (node->hasAttribute("class")) {
         const std::string& class_attr = node->getAttribute("class");
-        std::istringstream iss(class_attr);
+        size_t pos = 0;
+        const size_t n = class_attr.size();
+        int class_hits = 0;
         std::string cls;
-        while (iss >> cls) {
-            auto class_it = rule_index_.by_class.find(cls);
-            if (class_it != rule_index_.by_class.end()) {
-                for (size_t idx : class_it->second) {
-                    candidate_indices.insert(idx);
+        while (pos < n) {
+            while (pos < n && std::isspace(static_cast<unsigned char>(class_attr[pos]))) ++pos;
+            size_t start = pos;
+            while (pos < n && !std::isspace(static_cast<unsigned char>(class_attr[pos]))) ++pos;
+            if (pos > start) {
+                cls.assign(class_attr, start, pos - start);
+                if (auto class_it = rule_index_.by_class.find(cls); class_it != rule_index_.by_class.end()) {
+                    candidate_indices.insert(candidate_indices.end(),
+                                             class_it->second.begin(),
+                                             class_it->second.end());
+                    ++class_hits;
                 }
             }
         }
+        may_have_duplicates = (class_hits > 1);
     }
 
     if (node->hasAttribute("id")) {
         const std::string& id = node->getAttribute("id");
-        auto id_it = rule_index_.by_id.find(id);
-        if (id_it != rule_index_.by_id.end()) {
-            for (size_t idx : id_it->second) {
-                candidate_indices.insert(idx);
-            }
+        if (auto id_it = rule_index_.by_id.find(id); id_it != rule_index_.by_id.end()) {
+            candidate_indices.insert(candidate_indices.end(),
+                                     id_it->second.begin(),
+                                     id_it->second.end());
         }
     }
 
-    std::vector<CSSRule> matching_rules;
-    matching_rules.reserve(candidate_indices.size());
+    if (may_have_duplicates && candidate_indices.size() > 1) {
+        std::sort(candidate_indices.begin(), candidate_indices.end());
+        candidate_indices.erase(std::unique(candidate_indices.begin(), candidate_indices.end()),
+                                candidate_indices.end());
+    }
+
+    out_rules.reserve(candidate_indices.size());
 
     for (size_t idx : candidate_indices) {
         const CSSRule& rule = all_rules_[idx];
-        // Skip pseudo-element rules — applied via processPseudoElements().
-        if (rule.selector.find("::before") != std::string::npos ||
-            rule.selector.find(":before") != std::string::npos ||
-            rule.selector.find("::after") != std::string::npos ||
-            rule.selector.find(":after") != std::string::npos ||
-            rule.selector.find("::marker") != std::string::npos ||
-            rule.selector.find("::placeholder") != std::string::npos ||
-            rule.selector.find("::selection") != std::string::npos ||
-            rule.selector.find("::backdrop") != std::string::npos) {
-            continue;
-        }
-        if (matcher_.matches(rule.selector, node)) {
-            matching_rules.push_back(rule);
+        // Skip pseudo-element rules in O(1) via precompiled AST — applied via processPseudoElements().
+        if (rule.compiled_selector) {
+            if (rule.compiled_selector->hasPseudoElement()) {
+                continue;
+            }
+            if (matcher_.matches(*rule.compiled_selector, node)) {
+                out_rules.push_back(&rule);
+            }
+        } else if (matcher_.matches(rule.selector, node)) {
+            out_rules.push_back(&rule);
         }
     }
 
-    sortRulesWithLayerPriority(matching_rules);
+    sortRulesWithLayerPriority(out_rules, /*important_pass=*/false);
+}
+
+void StyleEngine::applyMatchingRulesIndexed(DOMNodePtr node) {
+    std::vector<const CSSRule*> matching_rules;
+    collectMatchingRulesIndexed(node, matching_rules);
 
     auto& computed = node->getComputedStyle();
-    for (const auto& rule : matching_rules) {
-        style_engine_internal::applyRuleProperties(rule.style, computed);
+    for (const CSSRule* rule : matching_rules) {
+        style_engine_internal::applyRuleDeclarations(rule->declarations, computed, false);
+    }
+    std::vector<const CSSRule*> imp_rules = matching_rules;
+    sortRulesWithLayerPriority(imp_rules, /*important_pass=*/true);
+    for (const CSSRule* rule : imp_rules) {
+        style_engine_internal::applyRuleDeclarations(rule->declarations, computed, true);
     }
 }
 
@@ -420,109 +497,209 @@ void StyleEngine::computeStylesIncrementalImpl(DOMNodePtr node, bool ancestor_di
 }
 
 void StyleEngine::recomputeNodeStyleFull(DOMNodePtr node) {
+    if (!node) return;
+
+    const bool had_prior_style = node->hasComputedStyle();
+    ComputedStyle prev_style;
+    if (restyle_observer_ && had_prior_style) {
+        prev_style = node->getComputedStyle();
+    }
 
     applyDefaultStyleForNode(node);
-    applyMatchingRulesIndexed(node);
-    inheritFromParent(node);
-    style_engine_internal::applyInlineStyleAttributeIfAny(node);
 
-    style_engine_internal::applyLogicalProperties(node->getComputedStyle());
+    // 1. Collect matching rules via rule index (pointers into all_rules_, sorted for normal pass)
+    std::vector<const CSSRule*> matching_rules;
+    collectMatchingRulesIndexed(node, matching_rules);
+
+    auto& computed = node->getComputedStyle();
+
+    // Parse inline style attribute once using the compact declaration list parser
+    std::vector<CSSPropertyDecl> inline_decls;
+    if (node->hasAttribute("style")) {
+        const std::string& style_attr = node->getAttribute("style");
+        if (!style_attr.empty()) {
+            inline_decls = CSSParser::parseDeclarationList(style_attr);
+        }
+    }
+
+    bool has_custom_in_rules = false;
+    bool has_important_in_rules = false;
+    for (const CSSRule* rule : matching_rules) {
+        for (const auto& d : rule->declarations) {
+            if (d.isCustom()) has_custom_in_rules = true;
+            if (d.isImportant()) has_important_in_rules = true;
+        }
+    }
+
+    // Prepare reverse-layer-sorted pointer list only if at least one matching rule uses !important
+    std::vector<const CSSRule*> important_rules;
+    if (has_important_in_rules) {
+        important_rules = matching_rules;
+        sortRulesWithLayerPriority(important_rules, /*important_pass=*/true);
+    }
+
+    // 2. Cascade CSS custom properties (--*):
+    //    parent inherit (CoW shared_ptr when untouched) -> normal rules -> normal inline -> !important rules -> !important inline
+    if (auto parent = node->getParent()) {
+        const auto& parent_style = parent->getComputedStyle();
+        if (const CSSVariables* pvars = parent_style.getVariablesIfAny(); pvars && !pvars->empty()) {
+            computed.mutRare().css_variables = parent_style.rare().css_variables;
+        }
+    }
+    if (has_custom_in_rules) {
+        for (const CSSRule* rule : matching_rules) {
+            style_engine_internal::applyCustomPropertyDecls(rule->declarations, computed, /*important_only=*/false);
+        }
+    }
+    if (!inline_decls.empty()) {
+        style_engine_internal::applyCustomPropertyDecls(inline_decls, computed, /*important_only=*/false);
+    }
+    if (has_custom_in_rules && has_important_in_rules) {
+        for (const CSSRule* rule : important_rules) {
+            style_engine_internal::applyCustomPropertyDecls(rule->declarations, computed, /*important_only=*/true);
+        }
+    }
+    if (!inline_decls.empty()) {
+        style_engine_internal::applyCustomPropertyDecls(inline_decls, computed, /*important_only=*/true);
+    }
+
+    // 3. Pass 1: Normal author/UA stylesheet declarations (layer asc, specificity asc, order asc)
+    for (const CSSRule* rule : matching_rules) {
+        style_engine_internal::applyRuleDeclarations(rule->declarations, computed, /*important_only=*/false);
+    }
+
+    // 4. Pass 2: Normal inline declarations
+    if (!inline_decls.empty()) {
+        style_engine_internal::applyRuleDeclarations(inline_decls, computed, /*important_only=*/false);
+    }
+
+    // 5. Pass 3: !important stylesheet declarations (reverse layer priority, specificity asc, order asc)
+    if (has_important_in_rules) {
+        for (const CSSRule* rule : important_rules) {
+            style_engine_internal::applyRuleDeclarations(rule->declarations, computed, /*important_only=*/true);
+        }
+    }
+
+    // 6. Pass 4: !important inline declarations (highest cascade priority)
+    if (!inline_decls.empty()) {
+        style_engine_internal::applyRuleDeclarations(inline_decls, computed, /*important_only=*/true);
+    }
+
+    // 7. Inherit inheritable properties & resolve global keywords (inherit/initial/unset) and relative font-weight
+    inheritFromParent(node);
+
+    // 8. Presentational HTML attributes (e.g. <img width/height>) when not explicitly set by CSS
+    style_engine_internal::applyPresentationalAttributesIfAny(node);
+
+    // 9. [dir] attribute mapping to CSS direction (only if not explicitly set by CSS) before logical resolution
+    if (node->hasAttribute("dir") && !computed.isExplicitlySet(CSSPropertyId::Direction)) {
+        computed.direction = directionFromString(node->getEffectiveDirection());
+        computed.markExplicitlySet(CSSPropertyId::Direction);
+    }
+
+    // 10. Resolve logical properties (margin/padding/border-inline/block) after final direction is known
+    style_engine_internal::applyLogicalProperties(computed);
 
     static const std::unordered_set<std::string> kAlwaysHiddenTags = {
-
         "head", "style", "script", "meta", "title", "link"
     };
     if (kAlwaysHiddenTags.count(node->getTagName()) > 0) {
-        node->getComputedStyle().setDisplay(CSSDisplay::None);
+        computed.setDisplay(CSSDisplay::None);
     }
 
     // [hidden] attribute support
     if (node->hasAttribute("hidden")) {
-        node->getComputedStyle().setDisplay(CSSDisplay::None);
+        computed.setDisplay(CSSDisplay::None);
     }
 
     // <details> hiding: non-<summary> children of a closed <details> are hidden from layout.
     if (auto parent = node->getParent()) {
-        if (parent && parent->getTagName() == "details" &&
+        if (parent->getTagName() == "details" &&
             !parent->hasAttribute("open") &&
             node->getTagName() != "summary") {
-            node->getComputedStyle().setDisplay(CSSDisplay::None);
+            computed.setDisplay(CSSDisplay::None);
         }
     }
 
     // <dialog> element: hidden unless open attribute is present
     if (node->getTagName() == "dialog") {
         if (!node->hasAttribute("open")) {
-            node->getComputedStyle().setDisplay(CSSDisplay::None);
+            computed.setDisplay(CSSDisplay::None);
         } else {
-            auto& cs = node->getComputedStyle();
             auto* state = dong::dom::getDialogState(node);
             bool is_modal = state && state->isModal();
 
             if (is_modal) {
-                if (!cs.isExplicitlySet("position")) cs.position = CSSPosition::Fixed;
-                if (!cs.isExplicitlySet("top")) cs.top = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                if (!cs.isExplicitlySet("bottom")) cs.bottom = CSSValue(0.0f, CSSValue::Unit::PIXEL);
-                // Note: do NOT set left/right to 0 — Yoga doesn't support width:fit-content,
-                // so setting all four edges causes the dialog to stretch to full viewport.
-                // Instead, rely on margin:auto for horizontal centering.
-                if (!cs.isExplicitlySet("margin")) {
-                    cs.margin_top = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_bottom = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
+                if (!computed.isExplicitlySet(CSSPropertyId::Position)) computed.position = CSSPosition::Fixed;
+                if (!computed.isExplicitlySet(CSSPropertyId::Top)) computed.top = CSSValue(0.0f, CSSValue::Unit::PIXEL);
+                if (!computed.isExplicitlySet(CSSPropertyId::Bottom)) computed.bottom = CSSValue(0.0f, CSSValue::Unit::PIXEL);
+                if (!computed.isExplicitlySet(CSSPropertyId::Margin)) {
+                    computed.margin_top = CSSValue(0.0f, CSSValue::Unit::AUTO);
+                    computed.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
+                    computed.margin_bottom = CSSValue(0.0f, CSSValue::Unit::AUTO);
+                    computed.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
                 }
-                if (!cs.isExplicitlySet("max-width")) cs.max_width = CSSValue(90.0f, CSSValue::Unit::PERCENT);
-                if (!cs.isExplicitlySet("max-height")) cs.max_height = CSSValue(90.0f, CSSValue::Unit::PERCENT);
+                if (!computed.isExplicitlySet(CSSPropertyId::MaxWidth)) computed.max_width = CSSValue(90.0f, CSSValue::Unit::PERCENT);
+                if (!computed.isExplicitlySet(CSSPropertyId::MaxHeight)) computed.max_height = CSSValue(90.0f, CSSValue::Unit::PERCENT);
             } else {
-                if (!cs.isExplicitlySet("display")) cs.setDisplay(CSSDisplay::Block);
-                if (!cs.isExplicitlySet("margin")) {
-                    cs.margin_top = CSSValue(1.0f, CSSValue::Unit::EM);
-                    cs.margin_bottom = CSSValue(1.0f, CSSValue::Unit::EM);
-                    cs.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
-                    cs.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
+                if (!computed.isExplicitlySet(CSSPropertyId::Display)) computed.setDisplay(CSSDisplay::Block);
+                if (!computed.isExplicitlySet(CSSPropertyId::Margin)) {
+                    computed.margin_top = CSSValue(1.0f, CSSValue::Unit::EM);
+                    computed.margin_bottom = CSSValue(1.0f, CSSValue::Unit::EM);
+                    computed.margin_left = CSSValue(0.0f, CSSValue::Unit::AUTO);
+                    computed.margin_right = CSSValue(0.0f, CSSValue::Unit::AUTO);
                 }
             }
-            if (!cs.isExplicitlySet("border-style")) {
-                cs.border_style = CSSBorderStyle::Solid;
-                cs.border_top_style = CSSBorderStyle::Solid; cs.border_right_style = CSSBorderStyle::Solid;
-                cs.border_bottom_style = CSSBorderStyle::Solid; cs.border_left_style = CSSBorderStyle::Solid;
+            if (!computed.isExplicitlySet(CSSPropertyId::BorderStyle)) {
+                computed.border_style = CSSBorderStyle::Solid;
+                computed.border_top_style = CSSBorderStyle::Solid; computed.border_right_style = CSSBorderStyle::Solid;
+                computed.border_bottom_style = CSSBorderStyle::Solid; computed.border_left_style = CSSBorderStyle::Solid;
             }
-            if (!cs.isExplicitlySet("border-width")) {
-                cs.border_width = 1.0f;
-                cs.border_top_width = 1.0f; cs.border_right_width = 1.0f;
-                cs.border_bottom_width = 1.0f; cs.border_left_width = 1.0f;
+            if (!computed.isExplicitlySet(CSSPropertyId::BorderWidth)) {
+                computed.border_width = 1.0f;
+                computed.border_top_width = 1.0f; computed.border_right_width = 1.0f;
+                computed.border_bottom_width = 1.0f; computed.border_left_width = 1.0f;
             }
-            if (!cs.isExplicitlySet("border-color")) {
-                cs.border_top_color = "#000000"; cs.border_right_color = "#000000";
-                cs.border_bottom_color = "#000000"; cs.border_left_color = "#000000";
+            if (!computed.isExplicitlySet(CSSPropertyId::BorderColor)) {
+                computed.border_top_color = "#000000"; computed.border_right_color = "#000000";
+                computed.border_bottom_color = "#000000"; computed.border_left_color = "#000000";
             }
-            if (!cs.isExplicitlySet("padding")) {
-                cs.padding_top = CSSValue(16.0f, CSSValue::Unit::PIXEL); cs.padding_right = CSSValue(16.0f, CSSValue::Unit::PIXEL);
-                cs.padding_bottom = CSSValue(16.0f, CSSValue::Unit::PIXEL); cs.padding_left = CSSValue(16.0f, CSSValue::Unit::PIXEL);
+            if (!computed.isExplicitlySet(CSSPropertyId::Padding)) {
+                computed.padding_top = CSSValue(16.0f, CSSValue::Unit::PIXEL); computed.padding_right = CSSValue(16.0f, CSSValue::Unit::PIXEL);
+                computed.padding_bottom = CSSValue(16.0f, CSSValue::Unit::PIXEL); computed.padding_left = CSSValue(16.0f, CSSValue::Unit::PIXEL);
             }
-            if (!cs.isExplicitlySet("background-color") && cs.background_color == "transparent") {
-                cs.background_color = "#FFFFFF";
+            if (!computed.isExplicitlySet(CSSPropertyId::BackgroundColor) && computed.background_color == "transparent") {
+                computed.background_color = "#FFFFFF";
             }
         }
     }
 
-    // [dir] attribute mapping to CSS direction property
-    // Only apply if direction is not explicitly set by CSS
-    auto& computed = node->getComputedStyle();
-    if (node->hasAttribute("dir") && !computed.isExplicitlySet("direction")) {
-        computed.direction = directionFromString(node->getEffectiveDirection());
-        computed.markExplicitlySet("direction");
-    }
-
     // Resolve logical text-align (start/end) based on final direction.
-    style_engine_internal::resolveTextAlignForDirection(node->getComputedStyle());
+    style_engine_internal::resolveTextAlignForDirection(computed);
 
-    node->getComputedStyle().layout_mode = deriveLayoutModeFromDisplay(node->getComputedStyle().display);
-    node->getComputedStyle().updateBFCFlag();
+    computed.layout_mode = deriveLayoutModeFromDisplay(computed.display);
+    computed.updateBFCFlag();
 
     // Resolve light-dark() functions based on color-scheme
     resolveLightDarkFunctions(node);
+
+    node->setHasComputedStyle(true);
+
+    // Notify animation/transition observer with base cascaded style before applying animated overrides
+    if (restyle_observer_) {
+        restyle_observer_(node, had_prior_style ? prev_style : computed, computed, had_prior_style);
+    }
+
+    // Apply non-destructive animated style overrides (after base cascade; !important wins per CSS Cascade L4)
+    if (node->hasAnimatedStyleOverrides()) {
+        for (const auto& [anim_prop, anim_val] : node->getAnimatedStyleOverrides()) {
+            if (!computed.isImportant(anim_prop)) {
+                CSSParser::applyProperty(anim_prop, anim_val, computed);
+            }
+        }
+        computed.layout_mode = deriveLayoutModeFromDisplay(computed.display);
+        computed.updateBFCFlag();
+    }
 
     processPseudoElements(node);
 }
@@ -566,8 +743,8 @@ void StyleEngine::resolveLightDarkFunctions(DOMNodePtr node) {
     if (style.text_decoration_color.find("light-dark(") == 0) {
         style.text_decoration_color = resolveLightDarkColor(style.text_decoration_color, color_scheme);
     }
-    if (style.text_shadow_color.find("light-dark(") == 0) {
-        style.text_shadow_color = resolveLightDarkColor(style.text_shadow_color, color_scheme);
+    if (style.hasRare() && style.rare().text_shadow_color.find("light-dark(") == 0) {
+        style.mutRare().text_shadow_color = resolveLightDarkColor(style.rare().text_shadow_color, color_scheme);
     }
     if (style.caret_color.find("light-dark(") == 0) {
         style.caret_color = resolveLightDarkColor(style.caret_color, color_scheme);
@@ -579,20 +756,6 @@ void StyleEngine::resolveLightDarkFunctions(DOMNodePtr node) {
 
 void StyleEngine::resolveEnvFunctions(DOMNodePtr node) {
     if (!node) return;
-
-    auto& style = node->getComputedStyle();
-
-    // Resolve env() functions in all CSS properties that support them
-    // This is a simplified implementation - in a real system, we would need to
-    // check each property value for env() function calls and resolve them
-
-    // For now, we'll implement a basic version that checks for env() in common properties
-    // In a complete implementation, we would need to parse each property value
-    // and replace env() function calls with their resolved values
-
-    // TODO: Implement comprehensive env() resolution for all CSS properties
-    // This would require parsing each property value string and replacing
-    // env() function calls with their computed values from env_variables_
 }
 
 std::string StyleEngine::resolveLightDarkColor(const std::string& light_dark_value, const std::string& color_scheme) {
@@ -648,14 +811,14 @@ CSSValue StyleEngine::resolveEnvValue(const CSSValue& env_value, const CSSEnviro
         return env_value; // Not an env() value, return as-is
     }
 
-    CSSValue env_var_value = env.get(env_value.env_name, CSSValue());
+    CSSValue env_var_value = env.get(env_value.envName(), CSSValue());
 
     if (env_var_value.isSet() && !env_var_value.isUnset()) {
         return env_var_value;
     }
 
-    if (env_value.env_fallback && env_value.env_fallback->isSet()) {
-        return *env_value.env_fallback;
+    if (const CSSValue* fb = env_value.envFallback(); fb && fb->isSet()) {
+        return *fb;
     }
 
     return CSSValue(0.0f, CSSValue::Unit::PIXEL);
@@ -694,22 +857,27 @@ int StyleEngine::getLayerPriority(const std::string& layer_name) const {
     return -1;
 }
 
-void StyleEngine::sortRulesWithLayerPriority(std::vector<CSSRule>& rules) {
-    // CSS cascade application order: apply low priority first, then higher priority overrides.
+void StyleEngine::sortRulesWithLayerPriority(std::vector<const CSSRule*>& rules, bool important_pass) {
+    // CSS Cascade L5:
+    // - Normal declarations: earlier layers < later layers < unlayered (apply low priority first).
+    // - !important declarations: unlayered < later layers < earlier layers (reverse layer order;
+    //   within the same layer, higher specificity and later source order still win).
     std::sort(rules.begin(), rules.end(),
-        [this](const CSSRule& a, const CSSRule& b) {
-            const int layer_priority_a = getLayerPriority(a.layer_name);
-            const int layer_priority_b = getLayerPriority(b.layer_name);
+        [this, important_pass](const CSSRule* a, const CSSRule* b) {
+            const int layer_priority_a = getLayerPriority(a->layer_name);
+            const int layer_priority_b = getLayerPriority(b->layer_name);
 
             if (layer_priority_a != layer_priority_b) {
-                return layer_priority_a < layer_priority_b;
+                return important_pass
+                    ? (layer_priority_a > layer_priority_b)
+                    : (layer_priority_a < layer_priority_b);
             }
 
-            if (a.specificity != b.specificity) {
-                return a.specificity < b.specificity;
+            if (a->specificity != b->specificity) {
+                return a->specificity < b->specificity;
             }
 
-            return a.source_order < b.source_order;
+            return a->source_order < b->source_order;
         });
 }
 

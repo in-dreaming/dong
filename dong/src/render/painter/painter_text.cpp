@@ -47,7 +47,8 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
                               const dom::ComputedStyle* after_style,
                               float bl, float bt, float br, float bb,
                               TextShaper& shaper,
-                              DisplayListBuilder& builder);
+                              DisplayListBuilder& builder,
+                              Painter::PaintFrameContext* frame_ctx);
 
 
 // ========== 内容分析 ==========
@@ -152,7 +153,8 @@ MixedPathState initMixedPath(const dom::DOMNodePtr& node,
                              const layout::LayoutNode* layout,
                              const dom::ComputedStyle& style,
                              float bl, float bt, float br, float bb,
-                             TextShaper& shaper) {
+                             TextShaper& shaper,
+                             Painter::PaintFrameContext* frame_ctx) {
     MixedPathState s;
     float origin_x = 0.0f, origin_y = 0.0f;
     getPaintOrigin(layout, origin_x, origin_y);
@@ -162,12 +164,11 @@ MixedPathState initMixedPath(const dom::DOMNodePtr& node,
     s.pad_left = style.padding_left.isPixel() ? style.padding_left.value : 0.0f;
     float pad_right = style.padding_right.isPixel() ? style.padding_right.value : 0.0f;
     // For list-style-position: inside, shift text start past the marker.
-    if (node && node->getTagName() == "li") {
-        const std::string& imw_str = node->getAttribute("__inside_marker_width__");
-        if (!imw_str.empty()) {
-            float imw = std::stof(imw_str);
-            s.pad_left += imw;
-            node->setAttribute("__inside_marker_width__", "");
+    if (node && frame_ctx && node->getTagName() == "li") {
+        auto it = frame_ctx->inside_marker_width.find(node.get());
+        if (it != frame_ctx->inside_marker_width.end()) {
+            s.pad_left += it->second;
+            frame_ctx->inside_marker_width.erase(it);
         }
     }
     s.inner_width = std::max(0.0f, width - s.pad_left - pad_right);
@@ -400,12 +401,12 @@ void renderInlineSubtree(const dom::DOMNodePtr& node,
         auto pseudo_before = node->getPseudoBefore();
         if (pseudo_before) {
             const auto& ps = pseudo_before->getComputedStyle();
-            if (!ps.content_tokens.empty() || !ps.content.empty()) {
+            if (!ps.rare().content_tokens.empty() || !ps.rare().content.empty()) {
                 // Pass the originating element (node) for lang-based quote resolution
                 std::string before_text = state.painter->evaluateContentText(ps, node);
                 if (!before_text.empty()) {
                     emitInlineTextRun(before_text, merged, container_style, state, shaper, builder, pseudo_before);
-                    node->setAttribute("__dong_pseudo_before_inflow__", "1");
+                    state.painter->paintFrameContext().pseudo_before_inflow.insert(node.get());
                 }
             }
         }
@@ -418,12 +419,12 @@ void renderInlineSubtree(const dom::DOMNodePtr& node,
         auto pseudo_after = node->getPseudoAfter();
         if (pseudo_after) {
             const auto& ps = pseudo_after->getComputedStyle();
-            if (!ps.content_tokens.empty() || !ps.content.empty()) {
+            if (!ps.rare().content_tokens.empty() || !ps.rare().content.empty()) {
                 // Pass the originating element (node) for lang-based quote resolution
                 std::string after_text = state.painter->evaluateContentText(ps, node);
                 if (!after_text.empty()) {
                     emitInlineTextRun(after_text, merged, container_style, state, shaper, builder, pseudo_after);
-                    node->setAttribute("__dong_pseudo_after_inflow__", "1");
+                    state.painter->paintFrameContext().pseudo_after_inflow.insert(node.get());
                 }
             }
         }
@@ -446,7 +447,9 @@ void renderInlineSubtree(const dom::DOMNodePtr& node,
     }
 
     state.cumulative_x += pad_r;
-    node->setAttribute("__inline_rendered__", "1");
+    if (state.painter) {
+        state.painter->paintFrameContext().inline_rendered.insert(node.get());
+    }
 }
 
 void drawInlineChild(const dom::DOMNodePtr& child,
@@ -580,7 +583,8 @@ void renderMixedPath(const dom::DOMNodePtr& node,
                      layout::Engine* engine,
                      DisplayListBuilder& builder,
                      Painter* painter = nullptr) {
-    MixedPathState state = initMixedPath(node, layout, style, bl, bt, br, bb, shaper);
+    MixedPathState state = initMixedPath(node, layout, style, bl, bt, br, bb, shaper,
+                                         painter ? &painter->paintFrameContext() : nullptr);
     state.painter = painter;
 
     for (const auto& child : node->getChildren()) {
@@ -775,7 +779,9 @@ void renderFullText(const dom::DOMNodePtr& node,
                     const std::string& raw_text,
                     float bl, float bt, float br, float bb,
                     TextShaper& shaper,
-                    DisplayListBuilder& builder);
+                    layout::Engine* layout_engine,
+                    DisplayListBuilder& builder,
+                    Painter::PaintFrameContext* frame_ctx);
 
 } // anonymous namespace
 
@@ -876,15 +882,15 @@ void Painter::paintTextAndInput(const dom::DOMNodePtr& node,
                                                          before_raw, before_style,
                                                          after_raw, after_style,
                                                          bl, bt, br, bb,
-                                                         text_shaper_, builder);
+                                                         text_shaper_, builder, &frame_ctx_);
                 if (ok) {
-                    if (before_style) node->setAttribute("__dong_pseudo_before_inflow__", "1");
-                    if (after_style) node->setAttribute("__dong_pseudo_after_inflow__", "1");
+                    if (before_style) frame_ctx_.pseudo_before_inflow.insert(node.get());
+                    if (after_style) frame_ctx_.pseudo_after_inflow.insert(node.get());
                     return;
                 }
             }
 
-            renderFullText(node, layout_node, style, raw_text, bl, bt, br, bb, text_shaper_, builder);
+            renderFullText(node, layout_node, style, raw_text, bl, bt, br, bb, text_shaper_, layout_engine_, builder, &frame_ctx_);
         } else if (path == TextRenderPath::None) {
             // Block-only children: if a ::before inline affix exists, render it as a standalone
             // header line at the top of this element's content box.
@@ -900,9 +906,9 @@ void Painter::paintTextAndInput(const dom::DOMNodePtr& node,
                                                                   before_raw, &ps,
                                                                   "", nullptr,
                                                                   bl, bt, br, bb,
-                                                                  text_shaper_, builder);
+                                                                  text_shaper_, builder, &frame_ctx_);
                         if (ok) {
-                            node->setAttribute("__dong_pseudo_before_inflow__", "1");
+                            frame_ctx_.pseudo_before_inflow.insert(node.get());
                         }
                     }
                 }
@@ -1006,6 +1012,74 @@ inline bool hyphensManualEnabled(const dom::ComputedStyle& style) {
 inline void stripLeadingSoftHyphensInPlace(std::string& s) {
     while (s.size() >= 2 && static_cast<unsigned char>(s[0]) == 0xC2 && static_cast<unsigned char>(s[1]) == 0xAD) {
         s.erase(0, 2);
+    }
+}
+
+// Emit a pre-shaped glyph range [glyph_start, glyph_end) directly without re-shaping.
+// Reused by Painter when LayoutEngine cached the shaped paragraph during YGMeasureFunc.
+void emitShapedLineSlice(const ShapedText& shaped,
+                         uint32_t glyph_start,
+                         uint32_t glyph_end,
+                         float line_width,
+                         int line_index,
+                         const FullTextRenderCtx& ctx) {
+    if (glyph_end <= glyph_start || glyph_end > shaped.glyphs.size()) {
+        return;
+    }
+
+    float line_x = ctx.x + ctx.pad_l;
+    if (ctx.text_align == "center") {
+        line_x += std::max(0.0f, (ctx.inner_width - line_width) * 0.5f);
+    } else if (ctx.text_align == "right") {
+        line_x += std::max(0.0f, ctx.inner_width - line_width);
+    }
+
+    const float baseline_y = ctx.y + ctx.pad_t + ctx.baseline_offset +
+                             static_cast<float>(line_index) * ctx.effective_line_height;
+
+    DrawGlyphRunData run;
+    run.rect = {line_x, baseline_y - ctx.ascent_px, line_width, ctx.effective_line_height};
+    run.color = ctx.text_color;
+    run.font_size = ctx.font_size;
+    run.font_family = ctx.style.font_family;
+    run.font_weight = toString(ctx.style.font_weight);
+    run.font_style = toString(ctx.style.font_style);
+    run.font_paths = shaped.font_paths;
+    run.font_path = shaped.font_path;
+    run.baseline_x = line_x;
+    run.baseline_y = baseline_y;
+    run.units_per_em = shaped.units_per_em;
+    run.scale_to_pixels = shaped.scale_to_pixels;
+    fillTextShadow(run, ctx.style, ctx.node);
+
+    const float origin_x_units = (glyph_start > 0) ? shaped.glyphs[glyph_start].pen_x_units : 0.0f;
+    run.glyphs.reserve(glyph_end - glyph_start);
+    for (uint32_t gi = glyph_start; gi < glyph_end; ++gi) {
+        const auto& sg = shaped.glyphs[gi];
+        run.glyphs.push_back({sg.glyph_id, sg.pen_x_units - origin_x_units, sg.pen_y_units,
+                              sg.font_path_index, sg.units_per_em});
+    }
+    ctx.builder.addGlyphRun(std::move(run));
+
+    const auto text_dec = ctx.style.text_decoration;
+    if (text_dec != dom::CSSTextDecoration::None) {
+        float dec_thickness = ctx.style.text_decoration_thickness > 0.0f
+            ? ctx.style.text_decoration_thickness : std::max(1.0f, ctx.font_size / 14.0f);
+        Color dec_color = !ctx.style.text_decoration_color.empty()
+            ? makeColorFromCss(ctx.style.text_decoration_color) : ctx.text_color;
+
+        if ((text_dec & dom::CSSTextDecoration::Underline) != dom::CSSTextDecoration::None) {
+            float underline_y = baseline_y + ctx.font_size * 0.15f;
+            ctx.builder.addRect({line_x, underline_y, line_width, dec_thickness}, dec_color);
+        }
+        if ((text_dec & dom::CSSTextDecoration::LineThrough) != dom::CSSTextDecoration::None) {
+            float strike_y = baseline_y - ctx.font_size * 0.3f;
+            ctx.builder.addRect({line_x, strike_y, line_width, dec_thickness}, dec_color);
+        }
+        if ((text_dec & dom::CSSTextDecoration::Overline) != dom::CSSTextDecoration::None) {
+            float overline_y = baseline_y - ctx.ascent_px + dec_thickness;
+            ctx.builder.addRect({line_x, overline_y, line_width, dec_thickness}, dec_color);
+        }
     }
 }
 
@@ -1494,7 +1568,8 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
                               const dom::ComputedStyle* after_style,
                               float bl, float bt, float br, float bb,
                               TextShaper& shaper,
-                              DisplayListBuilder& builder) {
+                              DisplayListBuilder& builder,
+                              Painter::PaintFrameContext* frame_ctx) {
     if (!node || !layout) return false;
 
     const std::string main_text = prepareTextForRender(raw_text, style);
@@ -1527,12 +1602,11 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
 
     // For list-style-position: inside, the marker was already drawn at pad_l offset.
     // Shift the text start to the right of the marker.
-    if (node && node->getTagName() == "li") {
-        const std::string& imw_str = node->getAttribute("__inside_marker_width__");
-        if (!imw_str.empty()) {
-            float imw = std::stof(imw_str);
-            pad_l += imw;
-            node->setAttribute("__inside_marker_width__", "");
+    if (node && frame_ctx && node->getTagName() == "li") {
+        auto it = frame_ctx->inside_marker_width.find(node.get());
+        if (it != frame_ctx->inside_marker_width.end()) {
+            pad_l += it->second;
+            frame_ctx->inside_marker_width.erase(it);
         }
     }
 
@@ -1624,13 +1698,14 @@ bool renderFullTextWithAffixes(const dom::DOMNodePtr& node,
 }
 
 void renderFullText(const dom::DOMNodePtr& node,
-
                     const layout::LayoutNode* layout,
                     const dom::ComputedStyle& style,
                     const std::string& raw_text,
                     float bl, float bt, float br, float bb,
                     TextShaper& shaper,
-                    DisplayListBuilder& builder) {
+                    layout::Engine* layout_engine,
+                    DisplayListBuilder& builder,
+                    Painter::PaintFrameContext* frame_ctx) {
     // Apply white-space and text-transform
     std::string text = raw_text;
     auto white_space = style.white_space;
@@ -1666,13 +1741,11 @@ void renderFullText(const dom::DOMNodePtr& node,
 
     // For list-style-position: inside, the marker was already drawn at pad_l offset.
     // Shift the text start to the right of the marker.
-    if (node && node->getTagName() == "li") {
-        const std::string& imw_str = node->getAttribute("__inside_marker_width__");
-        if (!imw_str.empty()) {
-            float imw = std::stof(imw_str);
-            pad_l += imw;
-            // clear after use so it doesn't persist across frames
-            node->setAttribute("__inside_marker_width__", "");
+    if (node && frame_ctx && node->getTagName() == "li") {
+        auto it = frame_ctx->inside_marker_width.find(node.get());
+        if (it != frame_ctx->inside_marker_width.end()) {
+            pad_l += it->second;
+            frame_ctx->inside_marker_width.erase(it);
         }
     }
 
@@ -1680,16 +1753,31 @@ void renderFullText(const dom::DOMNodePtr& node,
 
     Color text_color = resolveTextColorForNode(node, style);
     float font_size = style.font_size > 0.0f ? style.font_size : 16.0f;
+    const std::string lang = node ? node->getEffectiveLang() : std::string();
 
-    // Get metrics
-    TextShapeRequest metrics_req{"X", style.font_family, toString(style.font_weight), toString(style.font_style), font_size};
-    ShapedText metrics;
-    if (!shaper.shape(metrics_req, metrics)) return;
+    // Reuse shaped paragraph cached by LayoutEngine during YGMeasureFunc to avoid shaping twice.
+    const layout::CachedShapedParagraph* cached =
+        layout_engine ? layout_engine->getCachedShapedParagraph(node.get(), text, style, font_size, lang) : nullptr;
 
-    float scale = metrics.scale_to_pixels;
-    float ascent_units = metrics.ascent_units;
-    float descent_units = metrics.descent_units;
-    float line_height_units = metrics.line_height_units;
+    float scale = 0.0f;
+    float ascent_units = 0.0f;
+    float descent_units = 0.0f;
+    float line_height_units = 0.0f;
+    if (cached && cached->scale_to_pixels > 0.0f) {
+        scale = cached->scale_to_pixels;
+        ascent_units = cached->ascent_units;
+        descent_units = cached->descent_units;
+        line_height_units = cached->line_height_units;
+    } else {
+        TextShapeRequest metrics_req{"X", style.font_family, toString(style.font_weight), toString(style.font_style), font_size};
+        metrics_req.lang = lang;
+        ShapedText metrics;
+        if (!shaper.shape(metrics_req, metrics)) return;
+        scale = metrics.scale_to_pixels;
+        ascent_units = metrics.ascent_units;
+        descent_units = metrics.descent_units;
+        line_height_units = metrics.line_height_units;
+    }
 
     if (style.line_height > 0.0f) {
         if (style.line_height_is_unitless) {
@@ -1718,11 +1806,58 @@ void renderFullText(const dom::DOMNodePtr& node,
                           font_size, scale, text_color,
                           toString(style.text_align), style, shaper, builder, node};
 
+    const bool can_slice_directly = (ctx.text_align != "justify") && !containsSoftHyphen(text);
+
     // Path 1: text has forced newlines from pre-wrap / pre / pre-line
     if (has_forced_newlines) {
+        const bool allow_wrap = (white_space != dom::CSSWhiteSpace::Pre && white_space != dom::CSSWhiteSpace::Nowrap);
+        if (cached && cached->has_forced_newlines && can_slice_directly) {
+            int line_index = 0;
+            const bool cached_wrap_matches = (std::fabs(cached->wrap_width_px - inner_width) <= 1.0f);
+            for (const auto& seg : cached->segments) {
+                if (seg.text.empty()) {
+                    ++line_index;
+                    continue;
+                }
+                if (!seg.shaped.glyphs.empty()) {
+                    const float seg_w = seg.shaped.width_units * scale;
+                    if (!allow_wrap || inner_width <= 0.0f || seg_w <= inner_width) {
+                        emitShapedLineSlice(seg.shaped, 0u, static_cast<uint32_t>(seg.shaped.glyphs.size()),
+                                            seg_w, line_index, ctx);
+                        ++line_index;
+                    } else if (cached_wrap_matches && !seg.lines.empty()) {
+                        bool all_fit = true;
+                        for (const auto& sl : seg.lines) {
+                            if (sl.width_px > inner_width + 0.5f) {
+                                all_fit = false;
+                                break;
+                            }
+                        }
+                        if (all_fit) {
+                            for (const auto& sl : seg.lines) {
+                                emitShapedLineSlice(seg.shaped, sl.glyph_start, sl.glyph_end,
+                                                    sl.width_px, line_index, ctx);
+                                ++line_index;
+                                if (line_index > 500) break;
+                            }
+                        } else {
+                            int emitted = wrapAndEmitSegment(seg.text, line_index, ctx);
+                            line_index += std::max(emitted, 1);
+                        }
+                    } else {
+                        int emitted = wrapAndEmitSegment(seg.text, line_index, ctx);
+                        line_index += std::max(emitted, 1);
+                    }
+                } else {
+                    ++line_index;
+                }
+                if (line_index > 500) break;
+            }
+            return;
+        }
+
         auto segments = splitByNewline(text);
         int line_index = 0;
-        bool allow_wrap = (white_space != dom::CSSWhiteSpace::Pre && white_space != dom::CSSWhiteSpace::Nowrap);
         for (const auto& seg : segments) {
             if (seg.empty()) {
                 ++line_index; // empty line (consecutive \n)
@@ -1740,18 +1875,25 @@ void renderFullText(const dom::DOMNodePtr& node,
         return;
     }
 
-    // Path 2: normal / nowrap / no-newline text — original logic
-    TextShapeRequest req{text, style.font_family, toString(style.font_weight), toString(style.font_style), font_size};
-    ShapedText shaped;
-    if (!shaper.shape(req, shaped) || shaped.glyphs.empty()) return;
+    // Path 2: normal / nowrap / no-newline text
+    const ShapedText* shaped_ptr = nullptr;
+    ShapedText local_shaped;
+    if (cached && !cached->has_forced_newlines && !cached->segments.empty() &&
+        !cached->segments[0].shaped.glyphs.empty()) {
+        shaped_ptr = &cached->segments[0].shaped;
+    } else {
+        TextShapeRequest req{text, style.font_family, toString(style.font_weight), toString(style.font_style), font_size};
+        req.lang = lang;
+        if (!shaper.shape(req, local_shaped) || local_shaped.glyphs.empty()) return;
+        shaped_ptr = &local_shaped;
+    }
 
-    float text_width = shaped.width_units * scale;
+    float text_width = shaped_ptr->width_units * scale;
 
     // P1-9: text-overflow: ellipsis — when text overflows in nowrap mode,
     // truncate and append "…" (U+2026) to fit within the container.
     if (nowrap && text_width > inner_width && inner_width > 0.0f &&
         style.text_overflow == dom::CSSTextOverflow::Ellipsis) {
-        // Measure ellipsis width
         const std::string ellipsis = "\xE2\x80\xA6"; // U+2026 "…"
         TextShapeRequest ellipsis_req{ellipsis, style.font_family, toString(style.font_weight), toString(style.font_style), font_size};
         ShapedText ellipsis_shaped;
@@ -1762,11 +1904,9 @@ void renderFullText(const dom::DOMNodePtr& node,
 
         float target_width = inner_width - ellipsis_width;
         if (target_width > 0.0f) {
-            // Binary search for the number of characters that fit
             size_t lo = 0, hi = text.size();
             while (lo < hi) {
                 size_t mid = (lo + hi + 1) / 2;
-                // Ensure we don't split a UTF-8 multi-byte character
                 while (mid < text.size() && (text[mid] & 0xC0) == 0x80) mid++;
                 std::string sub = text.substr(0, mid);
                 TextShapeRequest sub_req{sub, style.font_family, toString(style.font_weight), toString(style.font_style), font_size};
@@ -1781,15 +1921,38 @@ void renderFullText(const dom::DOMNodePtr& node,
             std::string truncated = text.substr(0, lo) + ellipsis;
             emitFullTextLine(truncated, 0, ctx);
         } else {
-            // Not enough space even for ellipsis — just show ellipsis
             emitFullTextLine(ellipsis, 0, ctx);
         }
         return;
     }
 
     if (!nowrap && text_width > inner_width && inner_width > 0.0f) {
+        if (cached && !cached->has_forced_newlines && !cached->segments.empty() &&
+            !cached->segments[0].lines.empty() && can_slice_directly &&
+            std::fabs(cached->wrap_width_px - inner_width) <= 1.0f) {
+            bool all_fit = true;
+            for (const auto& sl : cached->segments[0].lines) {
+                if (sl.width_px > inner_width + 0.5f) {
+                    all_fit = false;
+                    break;
+                }
+            }
+            if (all_fit) {
+                int line_index = 0;
+                for (const auto& sl : cached->segments[0].lines) {
+                    emitShapedLineSlice(*shaped_ptr, sl.glyph_start, sl.glyph_end,
+                                        sl.width_px, line_index, ctx);
+                    ++line_index;
+                    if (line_index > 500) break;
+                }
+                return;
+            }
+        }
         int emitted = wrapAndEmitSegment(text, 0, ctx);
         (void)emitted;
+    } else if (can_slice_directly) {
+        emitShapedLineSlice(*shaped_ptr, 0u, static_cast<uint32_t>(shaped_ptr->glyphs.size()),
+                            text_width, 0, ctx);
     } else {
         emitFullTextLine(text, 0, ctx);
     }

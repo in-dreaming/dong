@@ -4,6 +4,7 @@
 #include <functional>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <cstdint>
 
@@ -20,6 +21,7 @@ enum class EventType {
     MOUSE_UP,
     MOUSE_ENTER,
     MOUSE_LEAVE,
+    CONTEXT_MENU,
 
     // Pointer events (unified mouse/touch/pen)
     POINTER_DOWN,
@@ -70,6 +72,12 @@ enum class EventType {
     DRAG_OVER,
     DROP,
     DRAG_END,
+
+    // CSS Animations & Transitions
+    ANIMATION_START,
+    ANIMATION_END,
+    ANIMATION_ITERATION,
+    TRANSITION_END,
 
     // Fallback
     CUSTOM
@@ -134,6 +142,7 @@ struct Event {
     // Web Event flags
     bool is_trusted = false;   // Event.isTrusted
     bool repeat = false;       // KeyboardEvent.repeat
+    bool bubbles = true;       // Event.bubbles (initialized per EventType in createEvent)
 
     // Drag & Drop specific data
     std::string data_transfer;  // Simplified data transfer (for Phase 1)
@@ -151,8 +160,9 @@ struct Event {
     }
 };
 
-// Event listener callback
-using EventListener = std::function<void(const Event&)>;
+// Event listener callback (mutable Event& allows preventDefault/stopPropagation;
+// lambdas taking `const Event&` still convert implicitly)
+using EventListener = std::function<void(Event&)>;
 
 // Event dispatcher
 class EventDispatcher {
@@ -168,8 +178,22 @@ public:
     void removeEventListener(DOMNodePtr target, EventType type, uint64_t listener_id);
     void removeEventListener(DOMNodePtr target, const std::string& type_name, uint64_t listener_id);
 
-    // Dispatch event
+    // Remove all listeners associated with a destroyed DOMNode
+    void removeAllListenersForNode(const DOMNode* node);
+
+    // Dispatch event (mutable overload lets listeners & callers observe preventDefault/stopPropagation)
+    void dispatch(Event& event);
     void dispatch(const Event& event);
+
+    // EventType <-> string conversion helpers
+    static const char* eventTypeToString(EventType type);
+    static EventType stringToEventType(std::string_view type_name);
+
+    // Per-EventType bubbling table (W3C DOM / HTML / UI Events spec)
+    static bool eventTypeBubbles(EventType type);
+
+    // Lifetime token used by DocumentContext to guard against reverse destruction order
+    std::shared_ptr<int> aliveToken() const { return alive_token_; }
 
     // Create and dispatch event
     Event createEvent(EventType type);
@@ -185,9 +209,10 @@ private:
         EventListener callback;
     };
 
-    // Use raw pointers as keys since DOMNodePtr is a shared_ptr
+    // Use raw pointers as keys since DOMNodePtr is a shared_ptr; cleaned up in ~DOMNode()
     std::unordered_map<uintptr_t, std::unordered_map<int, std::vector<ListenerEntry>>> listeners;
     uint64_t next_listener_id = 1;
+    std::shared_ptr<int> alive_token_ = std::make_shared<int>(1);
 
     // Event handler registry
     std::unordered_map<std::string, EventType> event_type_map = {
@@ -200,6 +225,7 @@ private:
         {"mouseup", EventType::MOUSE_UP},
         {"mouseenter", EventType::MOUSE_ENTER},
         {"mouseleave", EventType::MOUSE_LEAVE},
+        {"contextmenu", EventType::CONTEXT_MENU},
 
         // Pointer
         {"pointerdown", EventType::POINTER_DOWN},
@@ -248,6 +274,12 @@ private:
         {"dragover", EventType::DRAG_OVER},
         {"drop", EventType::DROP},
         {"dragend", EventType::DRAG_END},
+
+        // CSS Animations & Transitions
+        {"animationstart", EventType::ANIMATION_START},
+        {"animationend", EventType::ANIMATION_END},
+        {"animationiteration", EventType::ANIMATION_ITERATION},
+        {"transitionend", EventType::TRANSITION_END},
     };
 };
 

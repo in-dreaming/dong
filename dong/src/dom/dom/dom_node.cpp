@@ -4,6 +4,10 @@
 #include "../focus_manager.hpp"
 #include "../event_system.hpp"
 #include "../html/html_parser.hpp"
+#include "../input_element.hpp"
+#include "../select_element.hpp"
+#include "../details_element.hpp"
+#include "../dialog_element.hpp"
 #include "../../core/string_utils.h"
 #include <iostream>
 #include <algorithm>
@@ -16,12 +20,54 @@
 
 namespace dong::dom {
 
-// Static member definitions
-FocusManager* DOMNode::s_focus_manager_ = nullptr;
-EventDispatcher* DOMNode::s_event_dispatcher_ = nullptr;
-std::string DOMNode::s_current_fragment_ = "";
-DOMNodeWeakPtr DOMNode::s_pointer_capture_;
-DOMNodePtr DOMNode::s_modal_dialog_root_;
+// DocumentContext implementation
+void DocumentContext::setFocusManager(FocusManager* fm) {
+    focus_manager_ = fm;
+    if (fm) {
+        focus_manager_alive_ = fm->aliveToken();
+    } else {
+        focus_manager_alive_.reset();
+    }
+}
+
+FocusManager* DocumentContext::getFocusManager() const {
+    return (focus_manager_ && !focus_manager_alive_.expired()) ? focus_manager_ : nullptr;
+}
+
+void DocumentContext::setEventDispatcher(EventDispatcher* ed) {
+    event_dispatcher_ = ed;
+    if (ed) {
+        event_dispatcher_alive_ = ed->aliveToken();
+    } else {
+        event_dispatcher_alive_.reset();
+    }
+}
+
+EventDispatcher* DocumentContext::getEventDispatcher() const {
+    return (event_dispatcher_ && !event_dispatcher_alive_.expired()) ? event_dispatcher_ : nullptr;
+}
+
+void DocumentContext::setPointerCapture(const DOMNodePtr& element) {
+    if (!element) return;
+    pointer_capture = element;
+}
+
+void DocumentContext::releasePointerCapture(const DOMNodePtr& element) {
+    auto cur = pointer_capture.lock();
+    if (!cur) return;
+    if (!element || cur.get() == element.get()) {
+        pointer_capture.reset();
+    }
+}
+
+// RareData definition (allocated on demand for form controls & animated elements)
+struct DOMNode::RareData {
+    std::unique_ptr<InputElementState> input_state;
+    std::unique_ptr<SelectElementState> select_state;
+    std::unique_ptr<DetailsElementState> details_state;
+    std::unique_ptr<DialogElementState> dialog_state;
+    std::unordered_map<std::string, std::string> animated_style_overrides;
+};
 
 
 // ClassList implementation
@@ -140,6 +186,154 @@ void ClassList::setValue(const std::string& value) {
 DOMNode::DOMNode(NodeType type, const std::string& name)
     : type_(type), tag_name_(name) {}
 
+DOMNode::~DOMNode() {
+    if (auto ctx = doc_ctx_.lock()) {
+        if (auto* ed = ctx->getEventDispatcher()) {
+            ed->removeAllListenersForNode(this);
+        }
+    }
+}
+
+DOMNode::RareData& DOMNode::ensureRareData() {
+    if (!rare_data_) {
+        rare_data_ = std::make_unique<RareData>();
+    }
+    return *rare_data_;
+}
+
+bool DOMNode::hasAnimatedStyleOverrides() const {
+    return rare_data_ && !rare_data_->animated_style_overrides.empty();
+}
+
+const std::unordered_map<std::string, std::string>& DOMNode::getAnimatedStyleOverrides() const {
+    static const std::unordered_map<std::string, std::string> kEmpty;
+    return rare_data_ ? rare_data_->animated_style_overrides : kEmpty;
+}
+
+void DOMNode::setAnimatedStyleOverride(const std::string& property, const std::string& value) {
+    ensureRareData().animated_style_overrides[property] = value;
+}
+
+void DOMNode::removeAnimatedStyleOverride(const std::string& property) {
+    if (rare_data_) {
+        rare_data_->animated_style_overrides.erase(property);
+    }
+}
+
+void DOMNode::clearAnimatedStyleOverrides() {
+    if (rare_data_) {
+        rare_data_->animated_style_overrides.clear();
+    }
+}
+
+InputElementState* DOMNode::getInputStatePtr() const {
+    return rare_data_ ? rare_data_->input_state.get() : nullptr;
+}
+
+void DOMNode::setInputStatePtr(std::unique_ptr<InputElementState> state) {
+    if (!state) {
+        if (rare_data_) rare_data_->input_state.reset();
+        return;
+    }
+    ensureRareData().input_state = std::move(state);
+}
+
+SelectElementState* DOMNode::getSelectStatePtr() const {
+    return rare_data_ ? rare_data_->select_state.get() : nullptr;
+}
+
+void DOMNode::setSelectStatePtr(std::unique_ptr<SelectElementState> state) {
+    if (!state) {
+        if (rare_data_) rare_data_->select_state.reset();
+        return;
+    }
+    ensureRareData().select_state = std::move(state);
+}
+
+DetailsElementState* DOMNode::getDetailsStatePtr() const {
+    return rare_data_ ? rare_data_->details_state.get() : nullptr;
+}
+
+void DOMNode::setDetailsStatePtr(std::unique_ptr<DetailsElementState> state) {
+    if (!state) {
+        if (rare_data_) rare_data_->details_state.reset();
+        return;
+    }
+    ensureRareData().details_state = std::move(state);
+}
+
+DialogElementState* DOMNode::getDialogStatePtr() const {
+    return rare_data_ ? rare_data_->dialog_state.get() : nullptr;
+}
+
+void DOMNode::setDialogStatePtr(std::unique_ptr<DialogElementState> state) {
+    if (!state) {
+        if (rare_data_) rare_data_->dialog_state.reset();
+        return;
+    }
+    ensureRareData().dialog_state = std::move(state);
+}
+
+std::shared_ptr<DocumentContext> DOMNode::getDocumentContext() const {
+    if (auto ctx = doc_ctx_.lock()) {
+        return ctx;
+    }
+    auto p = parent_.lock();
+    while (p) {
+        if (auto ctx = p->doc_ctx_.lock()) {
+            return ctx;
+        }
+        p = p->parent_.lock();
+    }
+    return nullptr;
+}
+
+void DOMNode::setDocumentContextRecursive(const std::shared_ptr<DocumentContext>& ctx) {
+    if (doc_ctx_.lock().get() == ctx.get()) {
+        return;
+    }
+    doc_ctx_ = ctx;
+    for (const auto& child : children_) {
+        if (child) {
+            child->setDocumentContextRecursive(ctx);
+        }
+    }
+}
+
+const std::string& DOMNode::getCurrentFragment() const {
+    static const std::string kEmpty;
+    if (auto ctx = getDocumentContext()) {
+        return ctx->getCurrentFragment();
+    }
+    return kEmpty;
+}
+
+DOMNodePtr DOMNode::getModalDialogRoot() const {
+    if (auto ctx = getDocumentContext()) {
+        return ctx->getModalDialogRoot();
+    }
+    return nullptr;
+}
+
+void DOMNode::setPointerCapture() {
+    if (auto ctx = getDocumentContext()) {
+        ctx->setPointerCapture(shared_from_this());
+    }
+}
+
+void DOMNode::releasePointerCapture() {
+    if (auto ctx = getDocumentContext()) {
+        ctx->releasePointerCapture(shared_from_this());
+    }
+}
+
+DOMNodePtr DOMNode::getPointerCapture() const {
+    if (auto ctx = getDocumentContext()) {
+        return ctx->getPointerCapture();
+    }
+    return nullptr;
+}
+
 std::string DOMNode::getNodeName() const {
     switch (type_) {
         case NodeType::ELEMENT:
@@ -213,6 +407,10 @@ void DOMNode::appendChild(DOMNodePtr child) {
     children_.push_back(child);
     child->parent_ = std::static_pointer_cast<DOMNode>(shared_from_this());
 
+    if (auto ctx = getDocumentContext()) {
+        child->setDocumentContextRecursive(ctx);
+    }
+
     // Adding/removing element children can affect selector matching and computed styles.
     if (child->type_ == NodeType::ELEMENT) {
         markStyleDirty();
@@ -245,6 +443,10 @@ void DOMNode::insertBefore(DOMNodePtr newChild, DOMNodePtr refChild) {
 
     children_.insert(it, newChild);
     newChild->parent_ = std::static_pointer_cast<DOMNode>(shared_from_this());
+
+    if (auto ctx = getDocumentContext()) {
+        newChild->setDocumentContextRecursive(ctx);
+    }
 
     if (newChild->type_ == NodeType::ELEMENT) {
         markStyleDirty();
@@ -285,6 +487,10 @@ void DOMNode::replaceChild(DOMNodePtr newChild, DOMNodePtr oldChild) {
         oldChild->parent_.reset();
         newChild->parent_ = std::static_pointer_cast<DOMNode>(shared_from_this());
 
+        if (auto ctx = getDocumentContext()) {
+            newChild->setDocumentContextRecursive(ctx);
+        }
+
         // Replacing element children can affect selector matching.
         if (newChild->type_ == NodeType::ELEMENT || oldChild->type_ == NodeType::ELEMENT) {
             markStyleDirty();
@@ -301,6 +507,7 @@ DOMNodePtr DOMNode::cloneNode(bool deep) const {
     clone->attributes_ = attributes_;
     clone->inline_styles_ = inline_styles_;
     clone->computed_style_ = computed_style_;
+    clone->doc_ctx_ = doc_ctx_;
     
     if (deep) {
         for (const auto& child : children_) {
@@ -524,12 +731,14 @@ void DOMNode::setAttribute(const std::string& key, const std::string& value) {
 
     // <details open> toggles dispatch a 'toggle' event when the open state changes.
     if (tag_name_ == "details" && key == "open" && !had_attr) {
-        if (s_event_dispatcher_) {
-            Event ev = s_event_dispatcher_->createEvent(EventType::TOGGLE);
-            ev.target = shared_from_this();
-            ev.current_target = shared_from_this();
-            ev.is_trusted = false;
-            s_event_dispatcher_->dispatch(ev);
+        if (auto ctx = getDocumentContext()) {
+            if (auto* ed = ctx->getEventDispatcher()) {
+                Event ev = ed->createEvent(EventType::TOGGLE);
+                ev.target = shared_from_this();
+                ev.current_target = shared_from_this();
+                ev.is_trusted = false;
+                ed->dispatch(ev);
+            }
         }
     }
 
@@ -558,12 +767,14 @@ void DOMNode::removeAttribute(const std::string& key) {
 
     // <details open> toggles dispatch a 'toggle' event when the open state changes.
     if (tag_name_ == "details" && key == "open" && had_attr) {
-        if (s_event_dispatcher_) {
-            Event ev = s_event_dispatcher_->createEvent(EventType::TOGGLE);
-            ev.target = shared_from_this();
-            ev.current_target = shared_from_this();
-            ev.is_trusted = false;
-            s_event_dispatcher_->dispatch(ev);
+        if (auto ctx = getDocumentContext()) {
+            if (auto* ed = ctx->getEventDispatcher()) {
+                Event ev = ed->createEvent(EventType::TOGGLE);
+                ev.target = shared_from_this();
+                ev.current_target = shared_from_this();
+                ev.is_trusted = false;
+                ed->dispatch(ev);
+            }
         }
     }
 
@@ -793,17 +1004,20 @@ std::string DOMNode::getInnerHTML() const {
 }
 
 void DOMNode::setInnerHTML(const std::string& html) {
-    // Clear existing children
+    // Detach and clear existing children
+    for (auto& child : children_) {
+        if (child) child->parent_.reset();
+    }
     children_.clear();
 
-    // Parse HTML fragment and add children
+    // Parse HTML fragment and move children directly (zero redundant cloneNode)
     if (!html.empty()) {
         HTMLParser parser;
         auto fragment = parser.parseFragment(html, shared_from_this());
         if (fragment) {
-            // Move all children from fragment to this node
-            for (const auto& child : fragment->getChildren()) {
-                appendChild(child->cloneNode(true));
+            auto frag_children = fragment->getChildren();
+            for (const auto& child : frag_children) {
+                appendChild(child);
             }
         }
     }
@@ -854,8 +1068,8 @@ void DOMNode::setOuterHTML(const std::string& html) {
         HTMLParser parser;
         auto fragment = parser.parseFragment(html, parent);
         if (fragment && !fragment->getChildren().empty()) {
-            // Replace self with the first child of fragment
-            auto new_node = fragment->getChildren().front()->cloneNode(true);
+            // Replace self with the first child of fragment directly
+            auto new_node = fragment->getChildren().front();
             parent->replaceChild(new_node, shared_from_this());
         } else {
             // If parsing failed or empty, just remove self
@@ -874,35 +1088,36 @@ void DOMNode::insertAdjacentHTML(const std::string& position, const std::string&
     HTMLParser parser;
     auto fragment = parser.parseFragment(html, shared_from_this());
     if (!fragment) return;
+
+    auto frag_children = fragment->getChildren();
     
-    // Insert based on position
+    // Insert based on position (move directly from fragment without cloning)
     if (position == "beforebegin") {
         auto parent = parent_.lock();
         if (parent) {
-            for (const auto& child : fragment->getChildren()) {
-                parent->insertBefore(child->cloneNode(true), shared_from_this());
+            for (const auto& child : frag_children) {
+                parent->insertBefore(child, shared_from_this());
             }
         }
     } else if (position == "afterbegin") {
         // Insert as first children
-        auto children = fragment->getChildren();
-        for (auto it = children.rbegin(); it != children.rend(); ++it) {
-            insertBefore((*it)->cloneNode(true), getFirstChild());
+        for (auto it = frag_children.rbegin(); it != frag_children.rend(); ++it) {
+            insertBefore(*it, getFirstChild());
         }
     } else if (position == "beforeend") {
         // Insert as last children
-        for (const auto& child : fragment->getChildren()) {
-            appendChild(child->cloneNode(true));
+        for (const auto& child : frag_children) {
+            appendChild(child);
         }
     } else if (position == "afterend") {
         auto parent = parent_.lock();
         if (parent) {
             auto next = getNextSibling();
-            for (const auto& child : fragment->getChildren()) {
+            for (const auto& child : frag_children) {
                 if (next) {
-                    parent->insertBefore(child->cloneNode(true), next);
+                    parent->insertBefore(child, next);
                 } else {
-                    parent->appendChild(child->cloneNode(true));
+                    parent->appendChild(child);
                 }
             }
         }
@@ -976,6 +1191,10 @@ void DOMNode::append(DOMNodePtr node) {
 
 namespace {
 std::string normalizePropertyKey(const std::string& property) {
+    // Preserve case for CSS custom properties (--*)
+    if (property.size() >= 2 && property[0] == '-' && property[1] == '-') {
+        return property;
+    }
     std::string key;
     key.reserve(property.size());
     for (char c : property) {
@@ -1016,7 +1235,11 @@ void DOMNode::setInlineStyleProperty(const std::string& property, const std::str
         }
     }
 
-    StyleEngine::applyInlineStyleProperty(key, value, computed_style_);
+    // Preserve previous computed_style_ on already-styled nodes so StyleEngine::recomputeNodeStyleFull
+    // snapshots the true pre-mutation style for CSS transition detection.
+    if (!has_computed_style_) {
+        StyleEngine::applyInlineStyleProperty(key, value, computed_style_);
+    }
     markStyleDirty();
     markLayoutDirty();
 }
@@ -1509,51 +1732,38 @@ DOMNodePtr DOMNode::closest(const std::string& selector) {
 }
 
 void DOMNode::focus() {
-    if (!s_focus_manager_) return;
+    auto ctx = getDocumentContext();
+    auto* fm = ctx ? ctx->getFocusManager() : nullptr;
+    if (!fm) return;
     if (isInert()) return;
 
     // Only focus if element is focusable
     if (FocusManager::isFocusable(shared_from_this())) {
-        s_focus_manager_->setFocus(shared_from_this());
+        fm->setFocus(shared_from_this());
     }
 }
 
 void DOMNode::blur() {
-    if (!s_focus_manager_) return;
+    auto ctx = getDocumentContext();
+    auto* fm = ctx ? ctx->getFocusManager() : nullptr;
+    if (!fm) return;
 
     // Only blur if this element has focus
-    if (s_focus_manager_->hasFocus(shared_from_this())) {
-        s_focus_manager_->blur();
+    if (fm->hasFocus(shared_from_this())) {
+        fm->blur();
     }
-}
-
-void DOMNode::setPointerCapture(const DOMNodePtr& element) {
-    if (!element) return;
-    s_pointer_capture_ = element;
-}
-
-void DOMNode::releasePointerCapture(const DOMNodePtr& element) {
-    auto cur = s_pointer_capture_.lock();
-    if (!cur) return;
-    if (!element || cur.get() == element.get()) {
-        s_pointer_capture_.reset();
-    }
-}
-
-DOMNodePtr DOMNode::getPointerCapture() {
-    return s_pointer_capture_.lock();
 }
 
 void DOMNode::click() {
     // Dispatch click event
-    if (s_event_dispatcher_) {
-        Event event;
-        event.type = EventType::CLICK;
-        event.type_name = "click";
-        event.target = shared_from_this();
-        event.current_target = shared_from_this();
-        event.is_trusted = false;
-        s_event_dispatcher_->dispatch(event);
+    if (auto ctx = getDocumentContext()) {
+        if (auto* ed = ctx->getEventDispatcher()) {
+            Event event = ed->createEvent(EventType::CLICK);
+            event.target = shared_from_this();
+            event.current_target = shared_from_this();
+            event.is_trusted = false;
+            ed->dispatch(event);
+        }
     }
 
     // Also try to focus if focusable
@@ -1572,10 +1782,10 @@ bool DOMNode::isInert() const {
         current = current->getParent();
     }
 
-    // If a modal dialog is active, everything outside it is implicitly inert
-    if (s_modal_dialog_root_) {
+    // If a modal dialog is active in this document, everything outside it is implicitly inert
+    if (auto modal_root = getModalDialogRoot()) {
         auto self = const_cast<DOMNode*>(this)->shared_from_this();
-        if (self != s_modal_dialog_root_ && !s_modal_dialog_root_->contains(self)) {
+        if (self != modal_root && !modal_root->contains(self)) {
             return true;
         }
     }

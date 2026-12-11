@@ -65,7 +65,7 @@ static const char* DEFAULT_HTML =
     "    <div class=\"container\">\n"
     "        <h1>Dong UI Engine</h1>\n"
     "        <p>A lightweight, embeddable HTML/CSS rendering engine</p>\n"
-    "        <button id=\"btn\" onclick=\"alert('Hello from Dong!')\">Click Me</button>\n"
+    "        <button id=\"btn\">Click Me</button>\n"
     "    </div>\n"
     "</body>\n"
     "</html>\n";
@@ -103,13 +103,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    // --watch implies DONG_HOT_RELOAD=1
-    if (watch_mode) {
-        #if defined(_WIN32)
-        _putenv_s("DONG_HOT_RELOAD", "1");
-        #else
-        setenv("DONG_HOT_RELOAD", "1", 1);
-        #endif
+    // Treat --watch, DONG_LIVE_RELOAD=1, and DONG_HOT_RELOAD=1 equivalently
+    {
+        const char* live_env = getenv("DONG_LIVE_RELOAD");
+        const char* hot_env = getenv("DONG_HOT_RELOAD");
+        int live_enabled = (live_env && live_env[0] != '\0' && strcmp(live_env, "0") != 0);
+        int hot_enabled = (hot_env && hot_env[0] != '\0' && strcmp(hot_env, "0") != 0);
+        if (watch_mode || live_enabled || hot_enabled) {
+            #if defined(_WIN32)
+            _putenv_s("DONG_HOT_RELOAD", "1");
+            _putenv_s("DONG_LIVE_RELOAD", "1");
+            #else
+            setenv("DONG_HOT_RELOAD", "1", 1);
+            setenv("DONG_LIVE_RELOAD", "1", 1);
+            #endif
+        }
     }
 
     // Create application

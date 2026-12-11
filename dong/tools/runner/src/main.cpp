@@ -37,9 +37,45 @@ static void usage() {
         << "  --list          List all available test cases\n"
         << "  --run-all       Run all test cases\n"
         << "  --filter <str>  Run only cases matching <str>\n"
-        << "  --bin-dir <dir> Directory containing test executables\n"
-        << "  --timeout <sec> Default timeout per test (default: 10)\n"
-        << "  --json          Output results in JSON format\n";
+        << "  --bin-dir <dir>   Directory containing test executables\n"
+        << "  --data-dir <dir>  Optional source data directory (auto-discovered if omitted)\n"
+        << "  --timeout <sec>   Default timeout per test (default: 10)\n"
+        << "  --json            Output results in JSON format\n";
+}
+
+static fs::path resolve_data_src_dir(const fs::path& explicit_dir, const fs::path& bin_dir, const char* argv0) {
+    std::error_code ec;
+    if (!explicit_dir.empty() && fs::exists(explicit_dir, ec)) {
+        return explicit_dir;
+    }
+    if (const char* env_dir = std::getenv("DONG_DATA_ROOT")) {
+        fs::path p(env_dir);
+        if (fs::exists(p, ec)) return p;
+    }
+
+    std::vector<fs::path> candidates = {
+        bin_dir / "data",
+        bin_dir / ".." / ".." / "examples" / "data",
+        fs::path("examples/data"),
+        fs::path("dong/examples/data"),
+        fs::path("../examples/data"),
+        fs::path("../../examples/data"),
+    };
+    if (argv0 && argv0[0]) {
+        fs::path exe_dir = fs::path(argv0).parent_path();
+        if (!exe_dir.empty()) {
+            candidates.push_back(exe_dir / "data");
+            candidates.push_back(exe_dir / ".." / ".." / "examples" / "data");
+            candidates.push_back(exe_dir / ".." / ".." / ".." / "examples" / "data");
+        }
+    }
+
+    for (const auto& c : candidates) {
+        if (fs::exists(c, ec) && fs::is_directory(c, ec)) {
+            return c.lexically_normal();
+        }
+    }
+    return fs::path("examples/data");
 }
 
 static void ensure_data_dir(const fs::path& bin_dir, const fs::path& data_src_dir) {
@@ -221,6 +257,7 @@ int main(int argc, char** argv) {
     bool json_output = false;
     std::string filter;
     fs::path bin_dir;
+    fs::path explicit_data_dir;
     int default_timeout = kDefaultTimeoutSeconds;
 
     for (int i = 1; i < argc; ++i) {
@@ -233,6 +270,8 @@ int main(int argc, char** argv) {
             filter = argv[++i];
         } else if (a == "--bin-dir" && i + 1 < argc) {
             bin_dir = fs::path(argv[++i]);
+        } else if (a == "--data-dir" && i + 1 < argc) {
+            explicit_data_dir = fs::path(argv[++i]);
         } else if (a == "--timeout" && i + 1 < argc) {
             default_timeout = std::atoi(argv[++i]);
         } else if (a == "--json") {
@@ -259,8 +298,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Source data dir (from repo) used to satisfy 3d_screen_html/script.
-    const fs::path data_src_dir = fs::path("d:/mix/agents/game/indr/dong/dong/examples/data");
+    const fs::path data_src_dir = resolve_data_src_dir(explicit_data_dir, bin_dir, argc > 0 ? argv[0] : nullptr);
 
     std::vector<TestResult> results;
 

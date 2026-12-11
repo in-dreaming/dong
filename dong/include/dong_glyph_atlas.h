@@ -15,6 +15,20 @@
 extern "C" {
 #endif
 
+#ifndef DONG_API
+#if defined(_WIN32) || defined(_WIN64)
+    #ifdef DONG_BUILDING_DLL
+        #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
+    #else
+        #define DONG_API __declspec(dllimport)
+    #endif
+#else
+    #define DONG_API __attribute__((visibility("default")))
+#endif
+#endif
+
 // Opaque handle to a glyph atlas
 typedef struct dong_glyph_atlas_t dong_glyph_atlas_t;
 
@@ -138,24 +152,24 @@ typedef struct dong_font_face_vtable_t {
 // =============================================================================
 
 // Register glyph atlas implementation (call during platform init)
-void dong_glyph_atlas_set_vtable(const dong_glyph_atlas_vtable_t* vtable);
-void dong_font_face_set_vtable(const dong_font_face_vtable_t* vtable);
+DONG_API void dong_glyph_atlas_set_vtable(const dong_glyph_atlas_vtable_t* vtable);
+DONG_API void dong_font_face_set_vtable(const dong_font_face_vtable_t* vtable);
 
 // Get current vtable (for internal use)
-const dong_glyph_atlas_vtable_t* dong_glyph_atlas_get_vtable(void);
-const dong_font_face_vtable_t* dong_font_face_get_vtable(void);
+DONG_API const dong_glyph_atlas_vtable_t* dong_glyph_atlas_get_vtable(void);
+DONG_API const dong_font_face_vtable_t* dong_font_face_get_vtable(void);
 
 // =============================================================================
 // Convenience Functions
 // =============================================================================
 
 // Create atlas using registered vtable
-dong_glyph_atlas_t* dong_glyph_atlas_create(void* gpu_driver, uint32_t width, uint32_t height);
-void dong_glyph_atlas_destroy(dong_glyph_atlas_t* atlas);
+DONG_API dong_glyph_atlas_t* dong_glyph_atlas_create(void* gpu_driver, uint32_t width, uint32_t height);
+DONG_API void dong_glyph_atlas_destroy(dong_glyph_atlas_t* atlas);
 
 // Load font using registered vtable
-dong_font_face_t* dong_font_face_load(const char* path);
-void dong_font_face_free(dong_font_face_t* face);
+DONG_API dong_font_face_t* dong_font_face_load(const char* path);
+DONG_API void dong_font_face_free(dong_font_face_t* face);
 
 #ifdef __cplusplus
 } // extern "C"

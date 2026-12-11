@@ -1,0 +1,8 @@
+{
+  "name": "test_zero_gc_direct_draw",
+  "version": "1.0.0",
+  "entries": ["src/main.ts"],
+  "entryFile": "src/main.ts",
+  "entryFunction": "main",
+  "reflection": "full"
+}

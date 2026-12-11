@@ -1,64 +1,16 @@
-# React / Preact 集成
+# React / Preact 集成（已退役）
 
-Dong 内嵌 QuickJS，提供浏览器级 DOM/CSS/Layout。通过 **react-reconciler**（或 Preact 兼容层）可将 JSX 组件直接映射到 Dong DOM。
+> [!NOTE]
+> QuickJS 运行时以及基于 `react-reconciler` / Preact 的 JS Bundle 方案已从 Dong 主干正式退役移除。
 
-## 架构
+Dong 现已全面切换至 **`tsfg v1.0.0-rc.3` 静态 TypeScript 引擎** 与官方 **`@dong/ui`** 标准库（`dong_ui.tpkg`）：
 
-```
-用户 JSX → react / preact → Host Config 适配层 → Dong DOM API → Layout → GPU
-```
+- **零 JS 引擎与 Node.js 构建链依赖**：不再需要 `esbuild`、`node_modules` 或外部打包器，由 `zig build tsfg-ui` 直接调用 `tsfgc` 编译 `.tbc` 字节码与 AOT 原生动态库（`.dll` / `.so`）。
+- **细粒度响应式 UI**：使用 `@dong/ui` 提供的 `Signal<T>`、`Computed<T>` 与词法闭包事件（`el.on("click", ...)`），直接批量更新 DOM，无需虚拟 DOM Diff。
+- **游戏热路径零 GC**：支持 `@no_alloc @no_gc @no_host_io`、`withScratch` 与 `ByteWriter` 驱动的零 GC Direct Draw 渲染循环。
 
-- **不用 ReactDOM**：跳过浏览器 quirks，直接操作 Dong DOM
-- **Bundle 外置构建**：esbuild 打成 IIFE，`<script src>` 加载到 QuickJS
-- **Core 零修改**：适配在 JS 层；缺失 binding 按需补齐
+## 迁移与参考文档
 
-完整 Host Config 规格见 [react-reconciler-spec.md](../developer/arch/react-reconciler-spec.md)。
-
-## 快速运行
-
-```bash
-cd dong
-zig build examples
-
-# 提高脚本超时（bundle 较大）
-set DONG_SCRIPT_TIMEOUT_MS=10000
-
-cd zig-out/bin
-dong_app.exe --html data/preact-counter/index.html
-dong_app.exe --html data/react-counter/index.html
-```
-
-## 从源码构建 Bundle
-
-需要 Node.js：
-
-```bash
-zig build preact   # 或 zig build react
-```
-
-源码位于 `dong/preact/`、`dong/react/`。
-
-## 关键依赖 API
-
-Preact/React 在 Dong 上运行需要以下 DOM/调度 API（均已实现或持续补齐）：
-
-| API | 用途 |
-|-----|------|
-| `queueMicrotask` | Fiber scheduler |
-| `MessageChannel` | scheduler 通信 |
-| `document.createElement` / `appendChild` | 树操作 |
-| `nodeValue` / `data` setter | 文本节点更新 |
-| `addEventListener` | 事件（含大小写归一化） |
-| `Element.animate()` | Web Animations |
-
-## 调试技巧
-
-- 点击无反应：检查 `nodeValue` 更新、事件名大小写、脚本超时
-- 首屏慢：提高 `DONG_SCRIPT_TIMEOUT_MS`；考虑 P1-8 async shaping
-- 渲染异常：用 `html_render_test` 多帧截图对比
-
-## 相关文档
-
-- [JavaScript API](../reference/js-api.md)
-- [CSS 子集](../reference/css-subset.md)
-- [调试指南](./debugging.md)
+- [脚本 API 参考（`@dong/ui` & C API v3）](../reference/js-api.md)
+- [快速开始](../getting-started/quickstart.md) — 运行 `tsfg-counter`、`tsfg-todo`、`tsfg-game-hud`
+- [tsfg 脚本引擎重构设计](../developer/design/tsfg-script-engine-refactor.md)

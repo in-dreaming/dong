@@ -4,6 +4,7 @@
  * Provides C ABI for Scene3D and other C modules to access GlobalShared
  */
 
+#include "dong_global_shared.h"
 #include "global_shared.hpp"
 #include "dong_gpu_driver.h"
 #include "log.h"

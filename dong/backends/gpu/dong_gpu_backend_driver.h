@@ -44,6 +44,28 @@ DONG_GPU_BACKEND_API int dong_gpu_backend_readback_texture_rgba(DongGPUDriver* d
                                                                 uint8_t* out_rgba,
                                                                 size_t out_rgba_bytes);
 
+DONG_GPU_BACKEND_API int dong_gpu_backend_blit_texture_rect(DongGPUDriver* driver,
+                                                            void* pass_encoder,
+                                                            DongGPUTexture texture,
+                                                            float dst_x, float dst_y,
+                                                            float dst_w, float dst_h,
+                                                            float viewport_w, float viewport_h,
+                                                            float opacity,
+                                                            int use_present_pipeline);
+
+DONG_GPU_BACKEND_API void* dong_gpu_backend_create_overlay_quad_pipeline(void* device,
+                                                                         void* shader_program,
+                                                                         uint32_t color_format,
+                                                                         int premultiplied_alpha);
+
+/* Load a graphics shader program (vsMain/fsMain), trying embedded/cached precompiled
+ * bytecode first and falling back to runtime .slang compilation from fallback_slang_path
+ * (or packaged/build shaders/<shader_name>.slang). Returned GpuShaderProgram is owned by
+ * the caller and released with gpuDestroyShaderProgram(). */
+DONG_GPU_BACKEND_API void* dong_gpu_backend_load_shader_program(void* device,
+                                                                const char* shader_name,
+                                                                const char* fallback_slang_path);
+
 #ifdef __cplusplus
 }
 #endif

@@ -8,6 +8,7 @@
  */
 
 #include "dong_app.h"
+#include "dong.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -122,37 +123,7 @@ static const char* DEMO_HTML =
     "        <div id=\"input-preview\">Preview: (type something above)</div>\n"
     "    </div>\n"
     "    <div class=\"status-bar\" id=\"status\">Ready. Click buttons, scroll, or type.</div>\n"
-    "    <script>\n"
-    "        var clicks = 0;\n"
-    "        var btnPrimary = document.getElementById('btn-primary');\n"
-    "        var btnSecondary = document.getElementById('btn-secondary');\n"
-    "        var btnReset = document.getElementById('btn-reset');\n"
-    "        var clickCount = document.getElementById('click-count');\n"
-    "        var status = document.getElementById('status');\n"
-    "        function updateCount() { clickCount.textContent = 'Clicks: ' + clicks; }\n"
-    "        function setStatus(msg) { status.textContent = msg; }\n"
-    "        btnPrimary.addEventListener('click', function() {\n"
-    "            clicks++; updateCount(); setStatus('Primary clicked! Total: ' + clicks);\n"
-    "        });\n"
-    "        btnSecondary.addEventListener('click', function() {\n"
-    "            clicks++; updateCount(); setStatus('Secondary clicked! Total: ' + clicks);\n"
-    "        });\n"
-    "        btnReset.addEventListener('click', function() {\n"
-    "            clicks = 0; updateCount(); setStatus('Counter reset!');\n"
-    "        });\n"
-    "        var nameInput = document.getElementById('name-input');\n"
-    "        var msgInput = document.getElementById('message-input');\n"
-    "        var preview = document.getElementById('input-preview');\n"
-    "        function updatePreview() {\n"
-    "            var txt = 'Preview: ';\n"
-    "            if (nameInput.value) txt += 'Hello, ' + nameInput.value + '! ';\n"
-    "            if (msgInput.value) txt += 'Message: ' + msgInput.value;\n"
-    "            if (!nameInput.value && !msgInput.value) txt += '(type something above)';\n"
-    "            preview.textContent = txt;\n"
-    "        }\n"
-    "        nameInput.addEventListener('input', function() { updatePreview(); setStatus('Typing name...'); });\n"
-    "        msgInput.addEventListener('input', function() { updatePreview(); setStatus('Typing message...'); });\n"
-    "    </script>\n"
+    "    <script type=\"application/tsfg\" src=\"interactive_demo.tbc\" data-aot=\"interactive_demo.dll\"></script>\n"
     "</body>\n"
     "</html>\n";
 
@@ -172,6 +143,12 @@ int main(void) {
     if (!app) {
         fprintf(stderr, "Failed to create application\n");
         return 1;
+    }
+
+    // Set resource root to data/ so interactive_demo.tbc resolves cleanly
+    dong_engine_t* engine = (dong_engine_t*)dong_app_get_dong_engine(app);
+    if (engine) {
+        dong_engine_set_resource_root(engine, "data");
     }
 
     // Load HTML content

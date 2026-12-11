@@ -40,7 +40,7 @@ typedef struct dong_renderer_t dong_renderer_t;
 // =============================================================================
 // AppCore input event abstraction
 // =============================================================================
-// AppCore must not expose SDL types to its users.
+// AppCore must not expose backend-specific types to its users.
 
 typedef enum dong_app_event_type_t {
     DONG_APP_EVENT_NONE = 0,
@@ -86,9 +86,9 @@ typedef struct dong_app_event_t {
         } mouse_wheel;
 
         struct {
-            // SDL virtual keycode (layout-dependent), e.g. SDLK_W
+            // Platform-neutral virtual keycode (dong_key_code_t from dong.h)
             uint32_t key_code;
-            // SDL physical scancode (layout-independent), e.g. SDL_SCANCODE_W
+            // Physical scancode (layout-independent)
             uint32_t scancode;
             int pressed;
             int repeat;
@@ -194,13 +194,13 @@ DONG_APPCORE_API void dong_app_get_mouse_position(dong_app_t* app, int32_t* out_
 // Get the internal renderer handle (for advanced use).
 DONG_APPCORE_API dong_renderer_t* dong_app_get_renderer(dong_app_t* app);
 
-// Get the native SDL_GPUDevice pointer (cast from void*).
+// Get the native GPU device pointer (GpuDevice cast to void*).
 DONG_APPCORE_API void* dong_app_get_gpu_device(dong_app_t* app);
 
-// Get the native SDL_Window pointer (cast from void*).
+// Get the native window pointer (GpuWindow cast to void*).
 DONG_APPCORE_API void* dong_app_get_window(dong_app_t* app);
 
-// GPU backend accessors (NULL when not using DONG_BACKEND_GPU).
+// GPU surface/queue accessors (in-dreaming/gpu).
 DONG_APPCORE_API void* dong_app_get_gpu_surface(dong_app_t* app);
 DONG_APPCORE_API void* dong_app_get_gpu_queue(dong_app_t* app);
 DONG_APPCORE_API uint32_t dong_app_get_gpu_surface_format(dong_app_t* app);
@@ -231,12 +231,11 @@ DONG_APPCORE_API int dong_app_load_html_file(dong_app_t* app, const char* path);
 // Input Management
 // =============================================================================
 
-// Enable or disable text input mode.
-// Required for receiving SDL_EVENT_TEXT_INPUT events (for input fields).
+// Enable or disable text input mode (for IME and text input fields).
 DONG_APPCORE_API void dong_app_enable_text_input(dong_app_t* app, int enable);
 
 // Set event callback for input handling.
-// This allows external code (e.g., 3D scene) to receive SDL input events.
+// This allows external code (e.g., 3D scene) to receive AppCore input events.
 DONG_APPCORE_API void dong_app_set_event_callback(dong_app_t* app, dong_app_event_callback_t callback, void* user_data);
 
 #ifdef __cplusplus

@@ -1,0 +1,16 @@
+{
+  "name": "dong_ui",
+  "version": "1.0.0",
+  "entries": [
+    "src/host.ts",
+    "src/events.ts",
+    "src/signals.ts",
+    "src/dom.ts",
+    "src/scene.ts",
+    "src/direct_draw.ts",
+    "src/index.ts"
+  ],
+  "entryFile": "src/index.ts",
+  "entryFunction": "__dong_init",
+  "reflection": "full"
+}

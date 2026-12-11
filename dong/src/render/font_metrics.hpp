@@ -3,6 +3,7 @@
 #include <string>
 #include <unordered_map>
 #include <cstdint>
+#include <mutex>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -39,6 +40,50 @@ bool initializeFontLibrary();
 // 获取共享的 FreeType 库句柄，如未初始化则返回 nullptr。
 FT_Library getSharedFreeTypeLibrary();
 
+// 保护共享 FT_Library 以及共享 FT_Face 访问的全局互斥锁。
+std::mutex& getSharedFreeTypeMutex();
+
+// RAII handle holding an FT_Reference_Face reference to an FT_Face so concurrent
+// LRU eviction cannot free the underlying face while a caller is using it.
+class ScopedFTFace {
+public:
+    ScopedFTFace() = default;
+    ~ScopedFTFace() { reset(); }
+
+    ScopedFTFace(const ScopedFTFace&) = delete;
+    ScopedFTFace& operator=(const ScopedFTFace&) = delete;
+
+    ScopedFTFace(ScopedFTFace&& other) noexcept : face_(other.face_) {
+        other.face_ = nullptr;
+    }
+
+    ScopedFTFace& operator=(ScopedFTFace&& other) noexcept {
+        if (this != &other) {
+            reset();
+            face_ = other.face_;
+            other.face_ = nullptr;
+        }
+        return *this;
+    }
+
+    FT_Face get() const noexcept { return face_; }
+    explicit operator bool() const noexcept { return face_ != nullptr; }
+    FT_Face operator->() const noexcept { return face_; }
+
+    void reset() noexcept;
+
+private:
+    friend ScopedFTFace acquireDesignUnitsFace(const std::string& font_path);
+    friend ScopedFTFace getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size);
+
+    explicit ScopedFTFace(FT_Face referenced_face) noexcept : face_(referenced_face) {}
+
+    FT_Face face_ = nullptr;
+};
+
+// 获取或创建指定字体的 FT_Face（无缩放，design units 模式），返回受引用计数保护的句柄。
+ScopedFTFace acquireDesignUnitsFace(const std::string& font_path);
+
 // 获取或创建指定字体的 FT_Face（无缩放，design units 模式）
 // 返回的 FT_Face 由本模块持有与回收，调用方不应调用 FT_Done_Face。
 FT_Face getOrCreateDesignUnitsFace(const std::string& font_path);
@@ -49,7 +94,7 @@ bool getFontMetrics(FT_Face face, UnifiedFontMetrics& out_metrics);
 // 获取字形的统一度量（design units）
 bool getGlyphMetrics(FT_Face face, uint32_t glyph_id, UnifiedGlyphMetrics& out_metrics);
 
-// 【兼容旧接口】获取或创建指定字体与像素大小的 FT_Face（用于过渡期）
-FT_Face getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size);
+// 获取或创建指定字体与像素大小的 FT_Face，返回受引用计数保护的句柄，防止 LRU 淘汰竞争 UAF。
+ScopedFTFace getOrCreateFontFace(const std::string& font_path, uint32_t pixel_size);
 
 } // namespace dong::render

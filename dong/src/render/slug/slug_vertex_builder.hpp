@@ -37,7 +37,7 @@ static_assert(sizeof(SlugVertex) == 80, "SlugVertex must be 80 bytes");
 // Result of building vertex/index data for a batch of glyphs.
 struct SlugMeshData {
     std::vector<SlugVertex> vertices;
-    std::vector<uint16_t> indices;
+    std::vector<uint32_t> indices;
     uint32_t glyph_count = 0;
 };
 
@@ -124,8 +124,6 @@ inline void buildGlyphQuad(const SlugGlyphParams& params,
     const float jac11 = inv_scale;
 
     // Band scale and offset
-    const float bbox_w = gd.bbox.width();
-    const float bbox_h = gd.bbox.height();
     const float band_scale_x = gd.band_scale_x;
     const float band_scale_y = gd.band_scale_y;
     const float band_offset_x = -gd.bbox.min_x * band_scale_x;
@@ -138,7 +136,7 @@ inline void buildGlyphQuad(const SlugGlyphParams& params,
     const float eu[4] = { em_x0, em_x1, em_x0, em_x1 };
     const float ev[4] = { em_y_top, em_y_top, em_y_bottom, em_y_bottom };
 
-    const uint16_t base = static_cast<uint16_t>(mesh.vertices.size());
+    const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
 
     for (int i = 0; i < 4; i++) {
         SlugVertex vtx{};

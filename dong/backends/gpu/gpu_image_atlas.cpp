@@ -74,13 +74,13 @@ static AtlasPage* find_page_for_alloc(GpuImageAtlas* atlas, uint32_t alloc_w, ui
         uint32_t test_x = page->cursor_x;
         uint32_t test_y = page->cursor_y;
         uint32_t test_row_h = page->row_height;
-        if (test_x + alloc_w + padding > page->width) {
+        if (test_x > 0 && test_x + alloc_w > page->width) {
             test_x = 0;
             test_y += test_row_h + padding;
             test_y = ((test_y + atlas->block_h - 1) / atlas->block_h) * atlas->block_h;
             test_row_h = 0;
         }
-        if (test_y + alloc_h <= page->height) {
+        if (test_x + alloc_w <= page->width && test_y + alloc_h <= page->height) {
             return page;
         }
     }
@@ -105,11 +105,14 @@ static DongAtlasResult atlas_alloc(DongImageAtlas* base, uint32_t width, uint32_
 
     uint32_t padding = atlas->base.config.padding;
     padding = ((padding + atlas->block_w - 1) / atlas->block_w) * atlas->block_w;
-    if (page->cursor_x + alloc_w + padding > page->width) {
+    if (page->cursor_x > 0 && page->cursor_x + alloc_w > page->width) {
         page->cursor_x = 0;
         page->cursor_y += page->row_height + padding;
         page->cursor_y = ((page->cursor_y + atlas->block_h - 1) / atlas->block_h) * atlas->block_h;
         page->row_height = 0;
+    }
+    if (page->cursor_x + alloc_w > page->width || page->cursor_y + alloc_h > page->height) {
+        return DONG_ATLAS_ERR_OUT_OF_SPACE;
     }
 
     out_entry->x = page->cursor_x;
@@ -142,6 +145,11 @@ static DongAtlasResult atlas_upload(DongImageAtlas* base, const DongAtlasEntry* 
         return DONG_ATLAS_ERR_INVALID_ARG;
     }
     AtlasPage& page = atlas->pages[entry->atlas_page];
+    if (entry->width == 0 || entry->height == 0 ||
+        entry->x > page.width || entry->y > page.height ||
+        entry->width > page.width - entry->x || entry->height > page.height - entry->y) {
+        return DONG_ATLAS_ERR_INVALID_ARG;
+    }
     const uint32_t stride = entry->width * 4;
     const size_t expected = static_cast<size_t>(stride) * entry->height;
     if (data_size < expected) {

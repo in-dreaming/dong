@@ -16,6 +16,15 @@ typedef struct Scene3DWorldScreenDraw {
     int highlighted;
 } Scene3DWorldScreenDraw;
 
+typedef struct Scene3DWorldOverlayDraw {
+    void* texture;
+    int32_t pos_x;
+    int32_t pos_y;
+    uint32_t width;
+    uint32_t height;
+    float opacity;
+} Scene3DWorldOverlayDraw;
+
 typedef struct Scene3DWorldFrameDesc {
     void* driver;
     void* device;
@@ -30,6 +39,8 @@ typedef struct Scene3DWorldFrameDesc {
     int depth_test;
     int screen_count;
     const Scene3DWorldScreenDraw* screens;
+    int overlay_count;
+    const Scene3DWorldOverlayDraw* overlays;
 } Scene3DWorldFrameDesc;
 
 Scene3DWorldGpu* scene3d_world_gpu_create(void* device, uint32_t color_format, const char* shader_dir);

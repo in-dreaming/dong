@@ -11,10 +11,15 @@
 #include "../core/log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <list>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -117,51 +122,229 @@ struct ShaperDebugFlags {
 };
 
 ShaperDebugFlags getDebugFlags() {
-    ShaperDebugFlags f{};
-    f.glyphs = (std::getenv("DONG_DEBUG_TEXT_SHAPER_GLYPHS") != nullptr);
-    f.ft = (std::getenv("DONG_DEBUG_TEXT_SHAPER_FT") != nullptr);
-    return f;
+    static const ShaperDebugFlags kFlags = []() {
+        ShaperDebugFlags f{};
+        f.glyphs = (std::getenv("DONG_DEBUG_TEXT_SHAPER_GLYPHS") != nullptr);
+        f.ft = (std::getenv("DONG_DEBUG_TEXT_SHAPER_FT") != nullptr);
+        return f;
+    }();
+    return kFlags;
 }
 
+struct ShapedCacheKey {
+    std::string text;
+    std::string font_family;
+    std::string font_weight;
+    std::string font_style;
+    float font_size;
+    std::string lang;
+
+    bool operator==(const ShapedCacheKey& o) const {
+        return text == o.text && font_family == o.font_family &&
+               font_weight == o.font_weight && font_style == o.font_style &&
+               font_size == o.font_size && lang == o.lang;
+    }
+};
+
+struct ShapedCacheKeyHash {
+    std::size_t operator()(const ShapedCacheKey& k) const {
+        std::size_t h = std::hash<std::string>{}(k.text);
+        h ^= std::hash<std::string>{}(k.font_family) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.font_weight) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.font_style)  + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<float>{}(k.font_size)         + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.lang)        + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct ShapedLruCache {
+    using Entry = std::pair<ShapedCacheKey, ShapedText>;
+    using List = std::list<Entry>;
+    List lru_list;
+    std::unordered_map<ShapedCacheKey, List::iterator, ShapedCacheKeyHash> index;
+
+    bool get(const ShapedCacheKey& key, ShapedText& out_text) {
+        auto it = index.find(key);
+        if (it == index.end()) {
+            return false;
+        }
+        lru_list.splice(lru_list.begin(), lru_list, it->second);
+        out_text = it->second->second;
+        return true;
+    }
+
+    bool contains(const ShapedCacheKey& key) const {
+        return index.find(key) != index.end();
+    }
+
+    void put(const ShapedCacheKey& key, const ShapedText& value, size_t max_entries) {
+        if (max_entries == 0) {
+            return;
+        }
+        auto it = index.find(key);
+        if (it != index.end()) {
+            it->second->second = value;
+            lru_list.splice(lru_list.begin(), lru_list, it->second);
+            return;
+        }
+        while (index.size() >= max_entries && !lru_list.empty()) {
+            index.erase(lru_list.back().first);
+            lru_list.pop_back();
+        }
+        lru_list.emplace_front(key, value);
+        index[lru_list.front().first] = lru_list.begin();
+    }
+
+    void clear() {
+        index.clear();
+        lru_list.clear();
+    }
+
+    size_t size() const {
+        return index.size();
+    }
+};
+
+std::mutex& getShapeMutex() {
+    static std::mutex s_shape_mutex;
+    return s_shape_mutex;
+}
+
+ShapedLruCache& getShapedCache() {
+    static ShapedLruCache s_cache;
+    return s_cache;
+}
+
+class SharedBackgroundShaperWorker {
+public:
+    static SharedBackgroundShaperWorker& instance() {
+        static SharedBackgroundShaperWorker s_worker;
+        return s_worker;
+    }
+
+    ~SharedBackgroundShaperWorker() {
+        stop();
+    }
+
+    void submit(std::vector<TextShapeRequest> requests) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        requests_.insert(requests_.end(),
+                         std::make_move_iterator(requests.begin()),
+                         std::make_move_iterator(requests.end()));
+        cv_.notify_one();
+    }
+
+    void start() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (running_) return;
+        running_ = true;
+        thread_ = std::thread([this]() { run(); });
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!running_) return;
+            running_ = false;
+        }
+        cv_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    bool isRunning() const {
+        return running_.load();
+    }
+
+private:
+    void run() {
+        TextShaper shaper;
+        ShapedText dummy;
+        while (running_) {
+            std::vector<TextShapeRequest> batch;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this]() {
+                    return !requests_.empty() || !running_;
+                });
+                if (!running_) break;
+                batch = std::move(requests_);
+                requests_.clear();
+            }
+            for (const auto& req : batch) {
+                if (!running_) break;
+                shaper.shape(req, dummy);
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<TextShapeRequest> requests_;
+    std::thread thread_;
+    std::atomic<bool> running_{false};
+};
+
 struct CachedFontInfo {
+    ScopedFTFace scoped_face;
     FT_Face face = nullptr;
     hb_font_t* hb_font = nullptr;
     uint32_t units_per_em = 0;
 };
 
 using FontCache = std::unordered_map<std::string, CachedFontInfo>;
-FontCache g_font_cache;
+
+FontCache& getFontCache() {
+    // Ensure getSharedFreeTypeMutex() is constructed before s_font_cache so static
+    // destruction releases ScopedFTFace handles while the mutex is still alive.
+    (void)getSharedFreeTypeMutex();
+    static FontCache s_font_cache;
+    return s_font_cache;
+}
 
 CachedFontInfo* getOrCreateFontInfo(const std::string& font_path) {
-    auto it = g_font_cache.find(font_path);
-    if (it != g_font_cache.end()) {
+    FontCache& font_cache = getFontCache();
+    auto it = font_cache.find(font_path);
+    if (it != font_cache.end()) {
         return &it->second;
     }
 
-    FT_Face face = getOrCreateDesignUnitsFace(font_path);
-    if (!face) {
+    ScopedFTFace scoped_face = acquireDesignUnitsFace(font_path);
+    if (!scoped_face) {
         return nullptr;
     }
 
-    hb_font_t* hb_font = hb_ft_font_create_referenced(face);
-    if (!hb_font) {
-        return nullptr;
+    hb_font_t* hb_font = nullptr;
+    uint32_t units_per_em = 0;
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        hb_font = hb_ft_font_create_referenced(scoped_face.get());
+        if (!hb_font) {
+            return nullptr;
+        }
+
+        // hb_ft_font_create_referenced() already attaches hb-ft font funcs and uses the provided FT_Face.
+        // Do NOT call hb_ft_font_set_funcs() here: that API is for hb_font_t created from hb_face_t and it
+        // will create a new internal FT_Face, which breaks metrics for our cached face.
+        units_per_em = scoped_face->units_per_EM;
+        if (units_per_em == 0 && scoped_face->size && scoped_face->size->metrics.y_ppem > 0) {
+            units_per_em = static_cast<uint32_t>(scoped_face->size->metrics.y_ppem);
+        }
+        if (units_per_em > 0) {
+            hb_font_set_scale(hb_font, static_cast<int>(units_per_em), static_cast<int>(units_per_em));
+        }
     }
-
-    // hb_ft_font_create_referenced() already attaches hb-ft font funcs and uses the provided FT_Face.
-    // Do NOT call hb_ft_font_set_funcs() here: that API is for hb_font_t created from hb_face_t and it
-    // will create a new internal FT_Face, which breaks metrics for our cached face.
-
-    const uint32_t units_per_em = face->units_per_EM;
-    hb_font_set_scale(hb_font, static_cast<int>(units_per_em), static_cast<int>(units_per_em));
 
     CachedFontInfo info;
-    info.face = face;
+    info.face = scoped_face.get();
+    info.scoped_face = std::move(scoped_face);
     info.hb_font = hb_font;
     info.units_per_em = units_per_em;
 
-    g_font_cache[font_path] = info;
-    return &g_font_cache[font_path];
+    auto [inserted_it, _] = font_cache.emplace(font_path, std::move(info));
+    return &inserted_it->second;
 }
 
 struct HbBufferHolder {
@@ -446,7 +629,7 @@ class FontChooser {
 public:
     FontChooser(const std::string& primary_path,
                 CachedFontInfo* primary_font,
-                const std::vector<std::string>& fallbacks,
+                const std::vector<std::pair<std::string, CachedFontInfo*>>& fallbacks,
                 std::vector<std::string>& out_font_paths)
         : primary_path_(primary_path)
         , primary_font_(primary_font)
@@ -467,8 +650,7 @@ public:
             return {std::string_view(primary_path_), primary_font_};
         }
 
-        for (const auto& fallback_path : fallbacks_) {
-            CachedFontInfo* fallback_font = getOrCreateFontInfo(fallback_path);
+        for (const auto& [fallback_path, fallback_font] : fallbacks_) {
             if (!fallback_font || !fallback_font->face) {
                 continue;
             }
@@ -500,7 +682,7 @@ public:
 private:
     const std::string& primary_path_;
     CachedFontInfo* primary_font_ = nullptr;
-    const std::vector<std::string>& fallbacks_;
+    const std::vector<std::pair<std::string, CachedFontInfo*>>& fallbacks_;
     std::vector<std::string>& out_font_paths_;
 };
 
@@ -557,12 +739,13 @@ void applyPrimaryFontMetrics(CachedFontInfo* primary_font, const std::string& pr
                        font_metrics.height_units);
     }
 
+    const uint32_t fallback_upem = (out_text.units_per_em > 0) ? out_text.units_per_em : 1000u;
     if (out_text.line_height_units <= 0.0f && primary_font) {
-        out_text.line_height_units = static_cast<float>(primary_font->units_per_em) * kDefaultLineHeightMultiplier;
+        out_text.line_height_units = static_cast<float>(fallback_upem) * kDefaultLineHeightMultiplier;
     }
 
     if (out_text.ascent_units <= 0.0f && primary_font) {
-        out_text.ascent_units = static_cast<float>(primary_font->units_per_em);
+        out_text.ascent_units = static_cast<float>(fallback_upem);
     }
 }
 
@@ -576,19 +759,28 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
 
     ShapedCacheKey cache_key{request.text, request.font_family, request.font_weight,
                             request.font_style, request.font_size, request.lang};
-    auto& cache = getShapedCache();
-    auto it = cache.find(cache_key);
-    if (it != cache.end()) {
-        out_text = it->second;
-        return true;
+
+    {
+        std::lock_guard<std::mutex> lock(getShapeMutex());
+        if (getShapedCache().get(cache_key, out_text)) {
+            return true;
+        }
     }
 
+    // Resolve font path outside shape mutex (FontResolver has its own memoization cache).
     const std::string primary_font_path = resolveFontPath(request.font_family, request.font_weight, request.font_style);
     if (primary_font_path.empty()) {
         DONG_LOG_INFO("TextShaper: failed to resolve font family '%s'", request.font_family.c_str());
         return false;
     }
 
+    std::lock_guard<std::mutex> lock(getShapeMutex());
+    // Re-check cache after acquiring shape mutex in case another thread shaped the same key.
+    if (getShapedCache().get(cache_key, out_text)) {
+        return true;
+    }
+
+    // Lock ordering: getShapeMutex() -> getSharedFreeTypeMutex() for FT/HB face calls.
     CachedFontInfo* primary_font = getOrCreateFontInfo(primary_font_path);
     if (!primary_font) {
         DONG_LOG_INFO("TextShaper: failed to load primary font '%s'", primary_font_path.c_str());
@@ -599,8 +791,14 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
     out_text.font_path = primary_font_path;
     out_text.font_paths.push_back(primary_font_path);
 
-    out_text.units_per_em = primary_font->units_per_em;
-    out_text.scale_to_pixels = request.font_size / static_cast<float>(primary_font->units_per_em);
+    const uint32_t effective_upem = (primary_font->units_per_em > 0) ? primary_font->units_per_em : 1000u;
+    if (primary_font->units_per_em == 0) {
+        DONG_LOG_WARN("TextShaper: primary font '%s' has units_per_em=0; using fallback %u",
+                      primary_font_path.c_str(), effective_upem);
+    }
+
+    out_text.units_per_em = effective_upem;
+    out_text.scale_to_pixels = computeScaleToPixels(request.font_size, primary_font->units_per_em);
     out_text.glyphs.clear();
 
     float pen_x_units = 0.0f;
@@ -609,20 +807,78 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
     std::vector<std::string> fallback_fonts = getEmojiFallbackFonts();
     const std::vector<std::string>& cjk_fallbacks = getCJKFallbackFonts();
     fallback_fonts.insert(fallback_fonts.end(), cjk_fallbacks.begin(), cjk_fallbacks.end());
-    FontChooser chooser(primary_font_path, primary_font, fallback_fonts, out_text.font_paths);
 
-    shapeByFontSegments(request.text, chooser, primary_font->units_per_em, pen_x_units, pen_y_units, out_text.glyphs, request.lang);
+    // Pre-open all fallback faces before acquiring getSharedFreeTypeMutex(), since
+    // getOrCreateFontInfo() calls acquireDesignUnitsFace() which acquires it.
+    std::vector<std::pair<std::string, CachedFontInfo*>> resolved_fallbacks;
+    resolved_fallbacks.reserve(fallback_fonts.size());
+    for (const auto& fb_path : fallback_fonts) {
+        CachedFontInfo* fb_info = getOrCreateFontInfo(fb_path);
+        if (fb_info && fb_info->face) {
+            resolved_fallbacks.emplace_back(fb_path, fb_info);
+        }
+    }
 
-    applyPrimaryFontMetrics(primary_font, primary_font_path, out_text);
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        FontChooser chooser(primary_font_path, primary_font, resolved_fallbacks, out_text.font_paths);
+        shapeByFontSegments(request.text, chooser, effective_upem, pen_x_units, pen_y_units, out_text.glyphs, request.lang);
+        applyPrimaryFontMetrics(primary_font, primary_font_path, out_text);
+    }
 
     out_text.width_units = pen_x_units;
-
-    if (cache.size() >= kMaxShapedCacheEntries) {
-        cache.clear();
-    }
-    cache[cache_key] = out_text;
-
+    getShapedCache().put(cache_key, out_text, kMaxShapedCacheEntries);
     return true;
+}
+
+size_t TextShaper::prewarmCache(const std::vector<TextShapeRequest>& requests) {
+    size_t misses = 0;
+    ShapedText dummy;
+    for (const auto& req : requests) {
+        ShapedCacheKey key{req.text, req.font_family, req.font_weight, req.font_style, req.font_size, req.lang};
+        {
+            std::lock_guard<std::mutex> lock(getShapeMutex());
+            if (getShapedCache().contains(key)) continue;
+        }
+        if (shape(req, dummy)) {
+            ++misses;
+        }
+    }
+    return misses;
+}
+
+void TextShaper::submitBackgroundRequests(std::vector<TextShapeRequest> requests) {
+    SharedBackgroundShaperWorker::instance().submit(std::move(requests));
+}
+
+void TextShaper::startBackgroundThread() {
+    SharedBackgroundShaperWorker::instance().start();
+}
+
+void TextShaper::stopBackgroundThread() {
+    SharedBackgroundShaperWorker::instance().stop();
+}
+
+bool TextShaper::isBackgroundThreadRunning() const {
+    return SharedBackgroundShaperWorker::instance().isRunning();
+}
+
+void TextShaper::clearShapedCache() {
+    std::lock_guard<std::mutex> lock(getShapeMutex());
+    getShapedCache().clear();
+}
+
+size_t TextShaper::shapedCacheSize() const {
+    std::lock_guard<std::mutex> lock(getShapeMutex());
+    return getShapedCache().size();
+}
+
+float TextShaper::computeScaleToPixels(float font_size, uint32_t units_per_em) noexcept {
+    if (!std::isfinite(font_size) || font_size <= 0.0f) {
+        return 0.0f;
+    }
+    const uint32_t safe_upem = (units_per_em > 0) ? units_per_em : 1000u;
+    return font_size / static_cast<float>(safe_upem);
 }
 
 } // namespace dong::render

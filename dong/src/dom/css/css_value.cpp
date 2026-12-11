@@ -27,14 +27,14 @@ float CSSValue::resolvePixels(float parent_size, float root_font_size,
         case Unit::CH:
             return value * root_font_size * 0.5f;  // Approximate ch as 0.5em
         case Unit::CALC:
-            if (calc_expr) {
-                return calc_expr->evaluate(parent_size, root_font_size, viewport_width, viewport_height);
+            if (auto& expr = calcExpr()) {
+                return expr->evaluate(parent_size, root_font_size, viewport_width, viewport_height);
             }
             return 0.0f;
         case Unit::ENV:
             // Resolve via fallback (safe-area-inset vars are 0 on desktop when no fallback)
-            if (env_fallback) {
-                return env_fallback->resolvePixels(parent_size, root_font_size, viewport_width, viewport_height);
+            if (const CSSValue* fb = envFallback()) {
+                return fb->resolvePixels(parent_size, root_font_size, viewport_width, viewport_height);
             }
             return 0.0f;
         case Unit::AUTO:
@@ -145,70 +145,122 @@ void CSSVariables::clear() {
     variables_.clear();
 }
 
+void CSSVariables::mergeFrom(const CSSVariables& other) {
+    for (const auto& [k, v] : other.variables_) {
+        variables_[k] = v;
+    }
+}
+
 std::string CSSVariables::resolveVarReferences(const std::string& value) const {
+    return resolveVarReferencesImpl(value, 0);
+}
+
+std::string CSSVariables::resolveVarReferencesImpl(const std::string& value, int depth) const {
+    constexpr int kMaxVarDepth = 16;
+    if (depth >= kMaxVarDepth || value.find("var(") == std::string::npos) {
+        return value;
+    }
+
+    auto trimSpaces = [](std::string& s) {
+        size_t first = s.find_first_not_of(" \t\n\r");
+        if (first == std::string::npos) {
+            s.clear();
+            return;
+        }
+        size_t last = s.find_last_not_of(" \t\n\r");
+        s = s.substr(first, last - first + 1);
+    };
+
     std::string result = value;
     size_t pos = 0;
-    
+
     while ((pos = result.find("var(", pos)) != std::string::npos) {
-        // Find matching closing parenthesis
-        int depth = 1;
+        // Find matching closing parenthesis (respecting quotes)
+        int paren_depth = 1;
         size_t start = pos + 4;
         size_t end = start;
-        
-        while (end < result.size() && depth > 0) {
-            if (result[end] == '(') ++depth;
-            else if (result[end] == ')') --depth;
+        char quote = '\0';
+
+        while (end < result.size() && paren_depth > 0) {
+            char c = result[end];
+            if (quote != '\0') {
+                if (c == '\\' && end + 1 < result.size()) {
+                    end += 2;
+                    continue;
+                }
+                if (c == quote) quote = '\0';
+            } else {
+                if (c == '\'' || c == '"') quote = c;
+                else if (c == '(') ++paren_depth;
+                else if (c == ')') --paren_depth;
+            }
             ++end;
         }
-        
-        if (depth != 0) {
+
+        if (paren_depth != 0) {
             // Malformed var(), skip
             pos += 4;
             continue;
         }
-        
+
         // Extract var() content
         std::string var_content = result.substr(start, end - start - 1);
-        
-        // Parse variable name and optional fallback
+
+        // Parse variable name and optional fallback (first top-level comma)
         std::string var_name;
         std::string fallback;
-        
-        size_t comma = var_content.find(',');
+
+        size_t comma = std::string::npos;
+        int inner_depth = 0;
+        char inner_quote = '\0';
+        for (size_t i = 0; i < var_content.size(); ++i) {
+            char c = var_content[i];
+            if (inner_quote != '\0') {
+                if (c == '\\' && i + 1 < var_content.size()) {
+                    ++i;
+                    continue;
+                }
+                if (c == inner_quote) inner_quote = '\0';
+            } else {
+                if (c == '\'' || c == '"') inner_quote = c;
+                else if (c == '(') ++inner_depth;
+                else if (c == ')') --inner_depth;
+                else if (c == ',' && inner_depth == 0) {
+                    comma = i;
+                    break;
+                }
+            }
+        }
+
         if (comma != std::string::npos) {
             var_name = var_content.substr(0, comma);
             fallback = var_content.substr(comma + 1);
-            // Trim whitespace
-            while (!var_name.empty() && (var_name.back() == ' ' || var_name.back() == '\t')) {
-                var_name.pop_back();
-            }
-            while (!fallback.empty() && (fallback.front() == ' ' || fallback.front() == '\t')) {
-                fallback.erase(0, 1);
-            }
+            trimSpaces(var_name);
+            trimSpaces(fallback);
         } else {
             var_name = var_content;
+            trimSpaces(var_name);
         }
-        
-        // Trim whitespace from var_name
-        while (!var_name.empty() && (var_name.front() == ' ' || var_name.front() == '\t')) {
-            var_name.erase(0, 1);
+
+        // Lookup variable or use fallback
+        std::string resolved;
+        auto it = variables_.find(var_name);
+        if (it != variables_.end()) {
+            resolved = it->second;
+        } else {
+            resolved = fallback;
         }
-        while (!var_name.empty() && (var_name.back() == ' ' || var_name.back() == '\t')) {
-            var_name.pop_back();
-        }
-        
-        // Get variable value
-        std::string resolved = get(var_name, fallback);
-        
-        // Recursively resolve nested var() references
+
+        // Recursively resolve nested var() references with depth limit
         if (resolved.find("var(") != std::string::npos) {
-            resolved = resolveVarReferences(resolved);
+            resolved = resolveVarReferencesImpl(resolved, depth + 1);
         }
-        
-        // Replace var() with resolved value
+
+        // Replace var() with resolved value and advance past replacement to prevent self-loop
         result.replace(pos, end - pos, resolved);
+        pos += resolved.size();
     }
-    
+
     return result;
 }
 

@@ -58,10 +58,15 @@ struct VectorFrame {
 // Animation state
 enum class PlayState : uint8_t { Stopped, Playing, Paused };
 
+// Explicit type tag so downcasts do not require C++ RTTI (-fno-rtti / /GR-)
+enum class AnimationKind : uint8_t { Lottie, Rive };
+
 // Abstract vector animation instance
 class VectorAnimation {
 public:
     virtual ~VectorAnimation() = default;
+
+    virtual AnimationKind kind() const = 0;
 
     virtual double duration() const = 0;
     virtual float sourceWidth() const = 0;
@@ -92,6 +97,7 @@ protected:
 // Stub Lottie animation (placeholder until rlottie is integrated)
 class LottieAnimation : public VectorAnimation {
 public:
+    AnimationKind kind() const override { return AnimationKind::Lottie; }
     bool load(const void* json_data, size_t len);
     bool loadFile(const std::string& path);
 
@@ -113,6 +119,7 @@ private:
 // Stub Rive animation (placeholder until rive-cpp is integrated)
 class RiveAnimation : public VectorAnimation {
 public:
+    AnimationKind kind() const override { return AnimationKind::Rive; }
     bool load(const void* data, size_t len);
     bool loadFile(const std::string& path);
 

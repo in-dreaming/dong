@@ -621,36 +621,40 @@ inline void fillTextShadow(DrawGlyphRunData& glyph_run, const dong::dom::Compute
     // Check for ::selection pseudo-element styles first
     if (node) {
         auto selection_pseudo = node->getPseudoSelection();
-        if (selection_pseudo && (
-            selection_pseudo->getComputedStyle().text_shadow_offset_x != 0.0f ||
-            selection_pseudo->getComputedStyle().text_shadow_offset_y != 0.0f ||
-            selection_pseudo->getComputedStyle().text_shadow_blur != 0.0f ||
-            !selection_pseudo->getComputedStyle().text_shadow_color.empty())) {
-
-            glyph_run.has_text_shadow = true;
-            glyph_run.text_shadow_offset_x = selection_pseudo->getComputedStyle().text_shadow_offset_x;
-            glyph_run.text_shadow_offset_y = selection_pseudo->getComputedStyle().text_shadow_offset_y;
-            glyph_run.text_shadow_blur = selection_pseudo->getComputedStyle().text_shadow_blur;
-            if (!selection_pseudo->getComputedStyle().text_shadow_color.empty()) {
-                glyph_run.text_shadow_color = makeColorFromCss(selection_pseudo->getComputedStyle().text_shadow_color);
-            } else {
-                glyph_run.text_shadow_color = Color{0.0f, 0.0f, 0.0f, 1.0f};
+        if (selection_pseudo && selection_pseudo->getComputedStyle().hasRare()) {
+            const auto& sr = selection_pseudo->getComputedStyle().rare();
+            if (sr.text_shadow_offset_x != 0.0f ||
+                sr.text_shadow_offset_y != 0.0f ||
+                sr.text_shadow_blur != 0.0f ||
+                !sr.text_shadow_color.empty()) {
+                glyph_run.has_text_shadow = true;
+                glyph_run.text_shadow_offset_x = sr.text_shadow_offset_x;
+                glyph_run.text_shadow_offset_y = sr.text_shadow_offset_y;
+                glyph_run.text_shadow_blur = sr.text_shadow_blur;
+                if (!sr.text_shadow_color.empty()) {
+                    glyph_run.text_shadow_color = makeColorFromCss(sr.text_shadow_color);
+                } else {
+                    glyph_run.text_shadow_color = Color{0.0f, 0.0f, 0.0f, 1.0f};
+                }
+                return;
             }
-            return;
         }
     }
 
     // Fall back to regular style if no ::selection pseudo-element or no text-shadow in it
-    if (style.text_shadow_offset_x != 0.0f || style.text_shadow_offset_y != 0.0f ||
-        style.text_shadow_blur != 0.0f || !style.text_shadow_color.empty()) {
-        glyph_run.has_text_shadow = true;
-        glyph_run.text_shadow_offset_x = style.text_shadow_offset_x;
-        glyph_run.text_shadow_offset_y = style.text_shadow_offset_y;
-        glyph_run.text_shadow_blur = style.text_shadow_blur;
-        if (!style.text_shadow_color.empty()) {
-            glyph_run.text_shadow_color = makeColorFromCss(style.text_shadow_color);
-        } else {
-            glyph_run.text_shadow_color = Color{0.0f, 0.0f, 0.0f, 1.0f};
+    if (style.hasRare()) {
+        const auto& r = style.rare();
+        if (r.text_shadow_offset_x != 0.0f || r.text_shadow_offset_y != 0.0f ||
+            r.text_shadow_blur != 0.0f || !r.text_shadow_color.empty()) {
+            glyph_run.has_text_shadow = true;
+            glyph_run.text_shadow_offset_x = r.text_shadow_offset_x;
+            glyph_run.text_shadow_offset_y = r.text_shadow_offset_y;
+            glyph_run.text_shadow_blur = r.text_shadow_blur;
+            if (!r.text_shadow_color.empty()) {
+                glyph_run.text_shadow_color = makeColorFromCss(r.text_shadow_color);
+            } else {
+                glyph_run.text_shadow_color = Color{0.0f, 0.0f, 0.0f, 1.0f};
+            }
         }
     }
 }

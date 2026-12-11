@@ -6,9 +6,6 @@
 
 namespace dong::dom {
 
-// 全局 input 状态存储（简化实现，生产环境应绑定到 DOMNode）
-static std::unordered_map<void*, std::unique_ptr<InputElementState>> g_input_states;
-
 InputElementState::InputElementState() = default;
 
 void InputElementState::setValue(const std::string& value) {
@@ -323,43 +320,42 @@ void InputElementState::cancelComposition() {
     composition_start_ = 0;
 }
 
-// 辅助函数实现
+// 辅助函数实现（状态存储在 DOMNode 稀有数据中，随节点销毁自动释放）
 InputElementState* getInputState(DOMNodePtr node) {
     if (!node || !isInputElement(node)) return nullptr;
-    
-    void* key = node.get();
-    auto it = g_input_states.find(key);
-    if (it == g_input_states.end()) {
-        auto state = std::make_unique<InputElementState>();
-        // 从 DOM 属性初始化
-        if (node->hasAttribute("value")) {
-            std::string val = node->getAttribute("value");
-            state->setValue(val);
-            state->setDefaultValue(val);
-        }
-        if (node->hasAttribute("placeholder")) {
-            state->setPlaceholder(node->getAttribute("placeholder"));
-        }
-        if (node->hasAttribute("type")) {
-            state->setType(node->getAttribute("type"));
-        }
-        if (node->hasAttribute("pattern")) {
-            state->setPattern(node->getAttribute("pattern"));
-        }
-        if (node->hasAttribute("min")) {
-            state->setMin(node->getAttribute("min"));
-        }
-        if (node->hasAttribute("max")) {
-            state->setMax(node->getAttribute("max"));
-        }
-        if (node->hasAttribute("step")) {
-            state->setStep(node->getAttribute("step"));
-        }
-        auto* ptr = state.get();
-        g_input_states[key] = std::move(state);
-        return ptr;
+
+    if (auto* existing = node->getInputStatePtr()) {
+        return existing;
     }
-    return it->second.get();
+
+    auto state = std::make_unique<InputElementState>();
+    // 从 DOM 属性初始化
+    if (node->hasAttribute("value")) {
+        std::string val = node->getAttribute("value");
+        state->setValue(val);
+        state->setDefaultValue(val);
+    }
+    if (node->hasAttribute("placeholder")) {
+        state->setPlaceholder(node->getAttribute("placeholder"));
+    }
+    if (node->hasAttribute("type")) {
+        state->setType(node->getAttribute("type"));
+    }
+    if (node->hasAttribute("pattern")) {
+        state->setPattern(node->getAttribute("pattern"));
+    }
+    if (node->hasAttribute("min")) {
+        state->setMin(node->getAttribute("min"));
+    }
+    if (node->hasAttribute("max")) {
+        state->setMax(node->getAttribute("max"));
+    }
+    if (node->hasAttribute("step")) {
+        state->setStep(node->getAttribute("step"));
+    }
+    auto* ptr = state.get();
+    node->setInputStatePtr(std::move(state));
+    return ptr;
 }
 
 bool isInputElement(const DOMNodePtr& node) {

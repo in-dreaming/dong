@@ -1,30 +1,41 @@
 /**
- * Multi-View Shared JS Demo
+ * Multi-View Shared tsfg Script Demo (in-dreaming/gpu native)
  *
- * Demonstrates multiple EngineViews sharing a single JavaScript context.
+ * Demonstrates multiple EngineViews sharing a single tsfg ScriptEngine.
  * - "main" view (left):    control panel with buttons and text input
- * - "display" view (right): display panel driven by JS from the main view
+ * - "display" view (right): display panel driven by tsfg from the main view
  *
- * Both views render to offscreen textures and are composited side-by-side
- * via SDL_BlitGPUTexture.
+ * Both views render to offscreen DongGPUTexture targets and are composited
+ * side-by-side onto the swapchain via dong_gpu_backend_blit_texture_rect.
  *
- * JS API:
- *   document / window          -> main view (default, backward compatible)
- *   dong.getView("display")    -> display view's window object
- *     .document.getElementById -> display view's DOM
+ * @dong/ui API:
+ *   getDocument()          -> main view (default)
+ *   getView("display")     -> display view's Document
  */
 
 #include "dong_app.h"
 #include "dong.h"
 #include "dong_platform.h"
 #include "dong_gpu_driver.h"
-#include "dong_sdl_platform.h"
+#include "dong_gpu_backend_driver.h"
 
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_gpu.h>
+#include "gpu/gpu.h"
+#include "gpu/platform/gpu_surface.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else
+#include <unistd.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* HTML content                                                        */
@@ -43,7 +54,7 @@ static const char* MAIN_HTML =
     "<h2>Control Panel (main)</h2>"
     "<div class=\"btn-row\">"
     "  <button id=\"btn-hello\">Say Hello</button>"
-    "  <button id=\"btn-time\">Show Time</button>"
+    "  <button id=\"btn-ping\">Send Ping</button>"
     "  <button id=\"btn-clear\">Clear</button>"
     "</div>"
     "<input id=\"msg-input\" type=\"text\" placeholder=\"Type a message for display view...\" />"
@@ -63,33 +74,69 @@ static const char* DISPLAY_HTML =
     "<div id=\"counter\">Messages received: 0</div>"
     "</body></html>";
 
-static const char* SHARED_JS =
-    "var msgCount = 0;\n"
-    "var displayWin = dong.getView('display');\n"
-    "var displayDoc = displayWin.document;\n"
-    "\n"
-    "function updateDisplay(text) {\n"
-    "    msgCount++;\n"
-    "    displayDoc.getElementById('content').textContent = text;\n"
-    "    displayDoc.getElementById('counter').textContent = 'Messages received: ' + msgCount;\n"
-    "    document.getElementById('status').textContent = 'Sent: ' + text;\n"
-    "}\n"
-    "\n"
-    "document.getElementById('btn-hello').addEventListener('click', function() {\n"
-    "    updateDisplay('Hello from the control panel!');\n"
-    "});\n"
-    "document.getElementById('btn-time').addEventListener('click', function() {\n"
-    "    updateDisplay('Time: ' + new Date().toLocaleTimeString());\n"
-    "});\n"
-    "document.getElementById('btn-clear').addEventListener('click', function() {\n"
-    "    displayDoc.getElementById('content').textContent = 'Waiting for input from control panel...';\n"
-    "    document.getElementById('status').textContent = 'Cleared.';\n"
-    "});\n"
-    "document.getElementById('msg-input').addEventListener('input', function() {\n"
-    "    var val = document.getElementById('msg-input').value;\n"
-    "    if (val) updateDisplay(val);\n"
-    "});\n"
-    "document.getElementById('status').textContent = 'Shared JS loaded. Both views connected.';\n";
+static void get_exe_dir(char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    out[0] = 0;
+#if defined(_WIN32)
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)out_size);
+    if (n == 0 || n >= out_size) {
+        out[0] = 0;
+        return;
+    }
+    size_t len = (size_t)n;
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)out_size;
+    if (_NSGetExecutablePath(out, &sz) != 0) {
+        out[0] = 0;
+        return;
+    }
+    size_t len = strlen(out);
+#else
+    ssize_t n = readlink("/proc/self/exe", out, out_size - 1);
+    if (n <= 0) {
+        out[0] = 0;
+        return;
+    }
+    out[n] = 0;
+    size_t len = (size_t)n;
+#endif
+    for (size_t i = len; i > 0; --i) {
+        if (out[i - 1] == '\\' || out[i - 1] == '/') {
+            out[i - 1] = 0;
+            return;
+        }
+    }
+    out[0] = 0;
+}
+
+static const char* resolve_multiview_root(char* buf, size_t buf_size) {
+    char base[1024];
+    get_exe_dir(base, sizeof(base));
+    if (base[0]) {
+        snprintf(buf, buf_size, "%s/data/multiview_1js", base);
+        char probe[1280];
+        snprintf(probe, sizeof(probe), "%s/multiview.tbc", buf);
+        FILE* f = fopen(probe, "rb");
+        if (f) { fclose(f); return buf; }
+    }
+    const char* candidates[] = {
+        "data/multiview_1js",
+        "examples/data/multiview_1js",
+        "zig-out/bin/data/multiview_1js",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        char probe[1024];
+        snprintf(probe, sizeof(probe), "%s/multiview.tbc", candidates[i]);
+        FILE* f = fopen(probe, "rb");
+        if (f) {
+            fclose(f);
+            snprintf(buf, buf_size, "%s", candidates[i]);
+            return buf;
+        }
+    }
+    snprintf(buf, buf_size, "data/multiview_1js");
+    return buf;
+}
 
 /* ------------------------------------------------------------------ */
 /* Global state for event routing                                      */
@@ -159,18 +206,16 @@ static void event_callback(void* /*user_data*/, const dong_app_event_t* ev) {
 /* Offscreen texture helper                                            */
 /* ------------------------------------------------------------------ */
 
-static SDL_GPUTexture* create_offscreen_texture(SDL_GPUDevice* dev, uint32_t w, uint32_t h) {
-    SDL_GPUTextureCreateInfo ci;
-    SDL_zero(ci);
-    ci.type                 = SDL_GPU_TEXTURETYPE_2D;
-    ci.format               = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    ci.usage                = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    ci.width                = w;
-    ci.height               = h;
-    ci.layer_count_or_depth = 1;
-    ci.num_levels           = 1;
-    ci.sample_count         = SDL_GPU_SAMPLECOUNT_1;
-    return SDL_CreateGPUTexture(dev, &ci);
+static DongGPUTexture create_offscreen_texture(DongGPUDriver* driver, uint32_t w, uint32_t h, const char* label) {
+    if (!driver) return NULL;
+    DongGPUTextureDesc desc{};
+    desc.width = w;
+    desc.height = h;
+    desc.format = DONG_GPU_TEXTURE_FORMAT_RGBA8_UNORM;
+    desc.usage = DONG_GPU_TEXTURE_USAGE_COLOR_TARGET | DONG_GPU_TEXTURE_USAGE_SAMPLER;
+    desc.mip_levels = 1;
+    desc.debug_name = label;
+    return dong_gpu_create_texture(driver, &desc);
 }
 
 /* ------------------------------------------------------------------ */
@@ -178,12 +223,11 @@ static SDL_GPUTexture* create_offscreen_texture(SDL_GPUDevice* dev, uint32_t w, 
 /* ------------------------------------------------------------------ */
 
 int main(void) {
-    printf("=== Multi-View Shared JS Demo ===\n");
+    printf("=== Multi-View Shared tsfg Demo ===\n");
 
-    /* 1. Create AppCore window (no built-in dong engine) */
-    dong_app_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.title       = "Multi-View Shared JS";
+    /* 1. Create AppCore window (no built-in dong engine; AppCore initializes in-dreaming/gpu driver) */
+    dong_app_config_t cfg{};
+    cfg.title       = "Multi-View Shared tsfg";
     cfg.width       = WIN_W;
     cfg.height      = WIN_H;
     cfg.enable_dong = 0;
@@ -192,19 +236,19 @@ int main(void) {
     dong_app_t* app = dong_app_create(&cfg);
     if (!app) { fprintf(stderr, "dong_app_create failed\n"); return 1; }
 
-    SDL_GPUDevice* dev = (SDL_GPUDevice*)dong_app_get_gpu_device(app);
-    SDL_Window*    win = (SDL_Window*)dong_app_get_window(app);
-
-    /* 2. Initialize dong platform (normally done by enable_dong=1) */
-    if (!dong_sdl_platform_init(dev, win)) {
-        fprintf(stderr, "dong_sdl_platform_init failed\n");
+    GpuDevice       dev     = static_cast<GpuDevice>(dong_app_get_gpu_device(app));
+    void*           win     = dong_app_get_window(app);
+    GpuSurface      surface = static_cast<GpuSurface>(dong_app_get_gpu_surface(app));
+    GpuCommandQueue queue   = static_cast<GpuCommandQueue>(dong_app_get_gpu_queue(app));
+    DongGPUDriver*  driver  = dong_platform_get_gpu_driver(dong_platform_get());
+    if (!dev || !surface || !queue || !driver) {
+        fprintf(stderr, "GPU platform handles missing\n");
         dong_app_destroy(app);
         return 1;
     }
 
-    /* 3. Create primary engine ("main", owns JS) */
-    dong_engine_desc_t desc;
-    memset(&desc, 0, sizeof(desc));
+    /* 2. Create primary engine ("main", owns tsfg ScriptEngine) */
+    dong_engine_desc_t desc{};
     desc.api_version        = DONG_API_VERSION;
     desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
     desc.width  = VIEW_W;
@@ -212,121 +256,132 @@ int main(void) {
 
     if (dong_engine_create(&desc, &g_eng_main) != DONG_OK) {
         fprintf(stderr, "main engine create failed\n");
-        dong_app_destroy(app); return 1;
+        dong_app_destroy(app);
+        return 1;
     }
     dong_engine_set_gpu(g_eng_main, dev, win);
 
-    /* 4. Create secondary engine ("display", shares JS) */
-    if (dong_engine_create_shared_js(&desc, g_eng_main, "display", &g_eng_display) != DONG_OK) {
+    /* 3. Create secondary engine ("display", shares tsfg ScriptEngine) */
+    if (dong_engine_create_shared_script(&desc, g_eng_main, "display", &g_eng_display) != DONG_OK) {
         fprintf(stderr, "display engine create failed\n");
         dong_engine_destroy(g_eng_main);
-        dong_app_destroy(app); return 1;
+        dong_app_destroy(app);
+        return 1;
     }
     dong_engine_set_gpu(g_eng_display, dev, win);
 
-    /* 5. Load HTML and eval shared JS */
+    /* 4. Load HTML for both views, then load shared tsfg module */
+    char mv_root[1024];
+    resolve_multiview_root(mv_root, sizeof(mv_root));
+    dong_engine_set_resource_root(g_eng_main, mv_root);
+    dong_engine_set_resource_root(g_eng_display, mv_root);
+
     dong_engine_load_html(g_eng_main, MAIN_HTML);
     dong_engine_load_html(g_eng_display, DISPLAY_HTML);
-    dong_engine_eval_script(g_eng_main, SHARED_JS);
-
-    /* 6. Create offscreen textures */
-    SDL_GPUTexture* tex_main    = create_offscreen_texture(dev, VIEW_W, VIEW_H);
-    SDL_GPUTexture* tex_display = create_offscreen_texture(dev, VIEW_W, VIEW_H);
-    if (!tex_main || !tex_display) {
-        fprintf(stderr, "offscreen texture creation failed\n");
-        dong_engine_destroy(g_eng_display);
-        dong_engine_destroy(g_eng_main);
-        dong_app_destroy(app); return 1;
+    const char* mod_file = "multiview.tbc";
+    if (dong_engine_load_tsfg_module(g_eng_main, mod_file) != DONG_OK) {
+        fprintf(stderr, "WARN: failed to load shared tsfg module '%s' from '%s'\n", mod_file, mv_root);
     }
 
-    /* 7. Set up input routing via event callback */
+    /* 5. Create offscreen textures */
+    DongGPUTexture tex_main    = create_offscreen_texture(driver, VIEW_W, VIEW_H, "multiview_main");
+    DongGPUTexture tex_display = create_offscreen_texture(driver, VIEW_W, VIEW_H, "multiview_display");
+    if (!tex_main || !tex_display) {
+        fprintf(stderr, "offscreen texture creation failed\n");
+        if (tex_display) dong_gpu_destroy_texture(driver, tex_display);
+        if (tex_main)    dong_gpu_destroy_texture(driver, tex_main);
+        dong_engine_destroy(g_eng_display);
+        dong_engine_destroy(g_eng_main);
+        dong_app_destroy(app);
+        return 1;
+    }
+
+    /* 6. Set up input routing via event callback */
     dong_app_set_event_callback(app, event_callback, NULL);
     dong_app_enable_text_input(app, 1);
 
     printf("Running. Left = control, Right = display. Close window to exit.\n");
 
-    DongGPUDriver* driver = dong_platform_get_gpu_driver(dong_platform_get());
-
-    /* 8. Main loop */
+    /* 7. Main loop */
     while (dong_app_is_running(app)) {
         if (!dong_app_poll_events(app)) break;
 
         /* --- offscreen render: main view --- */
-        dong_gpu_begin_frame_offscreen(driver, (DongGPUTexture)tex_main, VIEW_W, VIEW_H);
-        dong_engine_tick(g_eng_main);
-        dong_gpu_end_frame_offscreen(driver);
+        if (dong_gpu_begin_frame_offscreen(driver, tex_main, VIEW_W, VIEW_H)) {
+            dong_engine_tick(g_eng_main);
+            dong_gpu_end_frame_offscreen(driver);
+        }
 
         /* --- offscreen render: display view --- */
-        dong_gpu_begin_frame_offscreen(driver, (DongGPUTexture)tex_display, VIEW_W, VIEW_H);
-        dong_engine_tick(g_eng_display);
-        dong_gpu_end_frame_offscreen(driver);
+        if (dong_gpu_begin_frame_offscreen(driver, tex_display, VIEW_W, VIEW_H)) {
+            dong_engine_tick(g_eng_display);
+            dong_gpu_end_frame_offscreen(driver);
+        }
 
-        /* --- composite to swapchain --- */
-        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
-        if (!cmd) continue;
-
-        SDL_GPUTexture* swapchain = NULL;
-        uint32_t sw = 0, sh = 0;
-        if (!SDL_AcquireGPUSwapchainTexture(cmd, win, &swapchain, &sw, &sh) || !swapchain) {
-            SDL_CancelGPUCommandBuffer(cmd);
+        /* --- composite side-by-side to swapchain --- */
+        GpuSurfaceTexture backbuffer = nullptr;
+        if (gpuSurfaceAcquireNextImage(surface, &backbuffer) != GPU_SUCCESS || !backbuffer) {
             continue;
         }
 
-        /* Clear swapchain */
-        {
-            SDL_GPUColorTargetInfo cti;
-            SDL_zero(cti);
-            cti.texture     = swapchain;
-            cti.load_op     = SDL_GPU_LOADOP_CLEAR;
-            cti.store_op    = SDL_GPU_STOREOP_STORE;
-            cti.clear_color = {0.08f, 0.08f, 0.12f, 1.0f};
-            SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &cti, 1, NULL);
-            if (pass) SDL_EndGPURenderPass(pass);
+        GpuCommandEncoder encoder = gpuBeginCommandEncoder(dev, queue);
+        if (!encoder) {
+            gpuSurfaceTextureRelease(backbuffer);
+            continue;
         }
 
-        /* Blit left half: main */
-        {
-            SDL_GPUBlitInfo blit;
-            SDL_zero(blit);
-            blit.source.texture = tex_main;
-            blit.source.w       = VIEW_W;
-            blit.source.h       = VIEW_H;
-            blit.destination.texture = swapchain;
-            blit.destination.x  = 0;
-            blit.destination.y  = 0;
-            blit.destination.w  = VIEW_W;
-            blit.destination.h  = VIEW_H;
-            blit.load_op        = SDL_GPU_LOADOP_LOAD;
-            blit.filter         = SDL_GPU_FILTER_LINEAR;
-            SDL_BlitGPUTexture(cmd, &blit);
+        uint32_t win_w = WIN_W, win_h = WIN_H;
+        dong_app_get_size(app, &win_w, &win_h);
+        if (win_w == 0) win_w = WIN_W;
+        if (win_h == 0) win_h = WIN_H;
+
+        GpuRenderPassColorAttachment color_att{};
+        color_att.attachment = backbuffer;
+        color_att.loadOp = GPU_LOAD_OP_CLEAR;
+        color_att.storeOp = GPU_STORE_OP_STORE;
+        color_att.clearValue[0] = 0.08f;
+        color_att.clearValue[1] = 0.08f;
+        color_att.clearValue[2] = 0.12f;
+        color_att.clearValue[3] = 1.0f;
+
+        GpuRenderPassDesc rp_desc{};
+        rp_desc.colorAttachmentCount = 1;
+        rp_desc.colorAttachments = &color_att;
+        rp_desc.depthAttachment = nullptr;
+
+        GpuRenderPassEncoder pass = gpuCmdBeginRenderPass(encoder, &rp_desc);
+        if (pass) {
+            gpuCmdSetViewport(pass, 0.0f, 0.0f, static_cast<float>(win_w), static_cast<float>(win_h));
+            const float half_w = static_cast<float>(win_w) * 0.5f;
+            const float full_h = static_cast<float>(win_h);
+            (void)dong_gpu_backend_blit_texture_rect(
+                driver, pass, tex_main,
+                0.0f, 0.0f, half_w, full_h,
+                static_cast<float>(win_w), full_h,
+                1.0f, 1);
+            (void)dong_gpu_backend_blit_texture_rect(
+                driver, pass, tex_display,
+                half_w, 0.0f, static_cast<float>(win_w) - half_w, full_h,
+                static_cast<float>(win_w), full_h,
+                1.0f, 1);
+            gpuCmdEndRenderPass(pass);
         }
 
-        /* Blit right half: display */
-        {
-            SDL_GPUBlitInfo blit;
-            SDL_zero(blit);
-            blit.source.texture = tex_display;
-            blit.source.w       = VIEW_W;
-            blit.source.h       = VIEW_H;
-            blit.destination.texture = swapchain;
-            blit.destination.x  = VIEW_W;
-            blit.destination.y  = 0;
-            blit.destination.w  = VIEW_W;
-            blit.destination.h  = VIEW_H;
-            blit.load_op        = SDL_GPU_LOADOP_LOAD;
-            blit.filter         = SDL_GPU_FILTER_LINEAR;
-            SDL_BlitGPUTexture(cmd, &blit);
+        GpuCommandBuffer cmd = gpuFinishCommandEncoder(encoder);
+        if (cmd) {
+            gpuQueueSubmit(queue, 1, &cmd);
         }
 
-        SDL_SubmitGPUCommandBuffer(cmd);
+        gpuSurfacePresent(surface);
+        gpuSurfaceTextureRelease(backbuffer);
     }
 
-    /* 9. Cleanup */
-    if (tex_display) SDL_ReleaseGPUTexture(dev, tex_display);
-    if (tex_main)    SDL_ReleaseGPUTexture(dev, tex_main);
+    /* 8. Cleanup */
+    gpuQueueWaitOnHost(queue);
+    if (tex_display) dong_gpu_destroy_texture(driver, tex_display);
+    if (tex_main)    dong_gpu_destroy_texture(driver, tex_main);
     dong_engine_destroy(g_eng_display);
     dong_engine_destroy(g_eng_main);
-    /* Note: dong_app_destroy() calls dong_sdl_platform_shutdown() internally */
     dong_app_destroy(app);
 
     printf("=== Demo Complete ===\n");

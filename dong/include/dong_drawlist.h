@@ -34,6 +34,8 @@ extern "C" {
 #if defined(_WIN32) || defined(_WIN64)
     #ifdef DONG_BUILDING_DLL
         #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
     #else
         #define DONG_API __declspec(dllimport)
     #endif
@@ -111,6 +113,32 @@ typedef struct dong_color_t {
     float a;  /**< Alpha (0 = transparent, 1 = opaque) */
 } dong_color_t;
 
+/** Single shaped glyph entry referenced by DONG_DRAW_CMD_TEXT::glyph_data. */
+typedef struct dong_draw_glyph_t {
+    uint32_t glyph_id;        /**< Font glyph index */
+    float pen_x_units;        /**< Horizontal pen offset in font design units */
+    float pen_y_units;        /**< Vertical pen offset in font design units */
+    uint16_t font_path_index; /**< Index into the run's font fallback list */
+    uint16_t _pad;            /**< Reserved padding (0) */
+    uint32_t units_per_em;    /**< Font units-per-em for design-unit scaling */
+} dong_draw_glyph_t;
+
+/** Single gradient color stop referenced by GRADIENT / CONIC_GRADIENT::stop_data. */
+typedef struct dong_draw_gradient_stop_t {
+    float position;           /**< Normalized stop position in [0.0, 1.0] */
+    dong_color_t color;       /**< Stop color (pre-multiplied RGBA) */
+} dong_draw_gradient_stop_t;
+
+/** Texture metadata returned for an image_id emitted by DONG_DRAW_CMD_IMAGE. */
+typedef struct dong_drawlist_texture_info_t {
+    uint32_t image_id;        /**< Stable non-zero image ID from dong_draw_cmd_t::image_id */
+    uint32_t width;           /**< Texture width in pixels (0 if not yet decoded/uploaded) */
+    uint32_t height;          /**< Texture height in pixels (0 if not yet decoded/uploaded) */
+    const char* source_path;  /**< Resolved image source path/URI (valid until engine reload/destroy) */
+    void* native_handle;      /**< Optional backend-specific native texture handle (NULL if unavailable) */
+    uint32_t reserved[2];     /**< Reserved for future ABI extensions (0) */
+} dong_drawlist_texture_info_t;
+
 /* ============================================================================
  * Draw Command Struct
  * ============================================================================
@@ -168,9 +196,8 @@ typedef struct dong_draw_cmd_t {
      *  Used by: TEXT */
     uint32_t glyph_count;
 
-    /** Pointer to glyph position/atlas data array.
-     *  Used by: TEXT. Pointer is valid until the next dong_engine_tick() call.
-     *  The internal layout of each glyph entry is defined separately. */
+    /** Pointer to glyph position/atlas data array (const dong_draw_glyph_t*).
+     *  Used by: TEXT. Pointer is valid until the next dong_engine_tick() call. */
     const void* glyph_data;
 
     /** Gradient angle in degrees (0 = right, 90 = down).
@@ -181,9 +208,8 @@ typedef struct dong_draw_cmd_t {
      *  Used by: GRADIENT, CONIC_GRADIENT */
     uint32_t stop_count;
 
-    /** Pointer to gradient color stop array.
-     *  Used by: GRADIENT, CONIC_GRADIENT. Valid until next dong_engine_tick().
-     *  Each stop is a {float position; dong_color_t color;} pair. */
+    /** Pointer to gradient color stop array (const dong_draw_gradient_stop_t*).
+     *  Used by: GRADIENT, CONIC_GRADIENT. Valid until next dong_engine_tick(). */
     const void* stop_data;
 
     /** Host view identifier for host-rendered content regions.
@@ -245,6 +271,33 @@ DONG_API uint32_t dong_drawlist_get_abi_version(void);
  * @return The command type enum value.
  */
 DONG_API dong_draw_cmd_type_t dong_draw_cmd_get_type(const dong_draw_cmd_t* cmd);
+
+/**
+ * Query texture metadata for an `image_id` from a DONG_DRAW_CMD_IMAGE command.
+ *
+ * @param engine   The engine instance (must not be NULL).
+ * @param image_id Non-zero image_id emitted in a DONG_DRAW_CMD_IMAGE command.
+ * @param out_info Receives texture metadata (must not be NULL).
+ * @return 1 if `image_id` is known for this engine, 0 otherwise.
+ */
+DONG_API int dong_engine_get_drawlist_texture_info(dong_engine_t* engine,
+                                                   uint32_t image_id,
+                                                   dong_drawlist_texture_info_t* out_info);
+
+/**
+ * Typed helper: inspect shaped glyph run from a DONG_DRAW_CMD_TEXT command.
+ * Returns NULL (and sets *out_count = 0) if cmd is NULL or not DONG_DRAW_CMD_TEXT.
+ */
+DONG_API const dong_draw_glyph_t* dong_draw_cmd_get_glyphs(const dong_draw_cmd_t* cmd,
+                                                           uint32_t* out_count);
+
+/**
+ * Typed helper: inspect gradient stops from a DONG_DRAW_CMD_GRADIENT or
+ * DONG_DRAW_CMD_CONIC_GRADIENT command.
+ * Returns NULL (and sets *out_count = 0) if cmd is NULL or not a gradient command.
+ */
+DONG_API const dong_draw_gradient_stop_t* dong_draw_cmd_get_gradient_stops(const dong_draw_cmd_t* cmd,
+                                                                           uint32_t* out_count);
 
 #ifdef __cplusplus
 }

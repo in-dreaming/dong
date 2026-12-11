@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>tsfg Test: DOM Query & Mutation</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { padding: 24px; background: #101828; color: #e2e8f0; font-family: Arial, sans-serif; }
+    h1 { font-size: 22px; color: #38bdf8; margin-bottom: 16px; }
+    .box { padding: 14px; background: #1e293b; border-radius: 8px; margin-bottom: 12px; }
+    .highlight { border: 2px solid #22c55e; background: #14532d; }
+    .item { padding: 6px 10px; margin: 4px 0; background: #334155; border-radius: 4px; font-size: 14px; }
+    #summary { font-size: 16px; font-weight: bold; color: #facc15; margin-top: 12px; }
+  </style>
+  <script type="application/tsfg" src="test_dom_mutation.tbc" data-aot="test_dom_mutation.dll"></script>
+</head>
+<body>
+  <h1 id="title">DOM Mutation Pending</h1>
+  <div id="target-box" class="box">Initial text</div>
+  <input id="input-box" type="text" value="initial" />
+  <div id="list-root" class="box">
+    <div id="anchor" class="item">Anchor Item</div>
+    <div id="to-remove" class="item">Will Be Removed</div>
+  </div>
+  <div id="summary">RUNNING</div>
+</body>
+</html>

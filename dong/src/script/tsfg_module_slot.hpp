@@ -1,0 +1,95 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "dong.h"
+#include "tsfg_runtime.h"
+#include "tsfg_val_helpers.h"
+
+namespace dong::script {
+
+enum class TsfgModuleTier : uint8_t {
+    None = 0,
+    BytecodeVm = 1,
+    AotSharedHost = 2,
+};
+
+// Read a whole binary file into `out`. Returns false if missing/empty/unreadable.
+bool readBinaryFile(const std::string& path, std::vector<uint8_t>& out);
+
+// Format any managed tsfg exception or value as UTF-8 via `tsfg_rt_format_exception_utf8`.
+std::string tsfgFormatExceptionUtf8(TsfgEngineHandle eng, const TsfgVal& exc);
+
+// Capture rich trap diagnostics from `tsfg_engine_get_last_trap_info` into `out_info`.
+// Always populates `out_info` when `trap_code != TSFG_TRAP_NONE`.
+void captureTsfgTrapInfo(TsfgEngineHandle eng,
+                         int32_t trap_code,
+                         const char* fallback_fn,
+                         dong_tsfg_trap_info_t& out_info);
+
+// Unified wrapper around a tsfg v1.0.0-rc.3 `TsfgModuleHandle`
+// (covers BOTH `.tbc` persistent VM modules and AOT `hot-dll`/`.so` shared-host modules).
+class TsfgModuleSlot {
+public:
+    TsfgModuleSlot() = default;
+    ~TsfgModuleSlot();
+
+    TsfgModuleSlot(const TsfgModuleSlot&) = delete;
+    TsfgModuleSlot& operator=(const TsfgModuleSlot&) = delete;
+
+    // Load a `.tbc` bytecode module from memory and auto-run `$moduleInit` via RC3 runtime.
+    bool loadBytecode(TsfgEngineHandle engine,
+                      const std::string& module_name,
+                      const uint8_t* bytes,
+                      size_t len);
+
+    // Load an AOT shared-host `.dll`/`.so` via `tsfg_engine_load_hot_library_ex(..., TSFG_LOAD_AUTO_INIT)`.
+    bool loadAotLibrary(TsfgEngineHandle engine,
+                        const std::string& module_name,
+                        const std::string& dll_path);
+
+    void unload();
+
+    bool isLoaded() const { return tier_ != TsfgModuleTier::None && module_ != nullptr; }
+    TsfgModuleTier tier() const { return tier_; }
+    const std::string& name() const { return name_; }
+    const std::string& sourcePath() const { return source_path_; }
+
+    bool hasExport(const std::string& export_name) const;
+
+    // Unified export invocation for BOTH VM `.tbc` and AOT `hot-dll`/`.so` via `tsfg_module_call`.
+    // Engine-configured default budget & reentrant nested budget are managed by tsfg runtime.
+    bool callExport(const std::string& export_name,
+                    const TsfgVal* args,
+                    uint32_t argc,
+                    TsfgVal* out_val,
+                    bool log_missing = true);
+
+    // Last recorded trap/exception diagnostic from this module.
+    int32_t lastTrapCode() const { return last_trap_code_; }
+    bool lastHadException() const { return last_had_exception_; }
+    bool hasLastTrapInfo() const { return has_last_trap_info_; }
+    const dong_tsfg_trap_info_t& lastTrapInfo() const { return last_trap_info_; }
+    const std::string& lastError() const { return last_error_; }
+
+private:
+    void recordLoadFailureDiagnostics(TsfgEngineHandle engine, const char* tier_tag);
+
+    TsfgEngineHandle engine_ = nullptr;
+    TsfgModuleHandle module_ = nullptr;
+    TsfgModuleTier tier_ = TsfgModuleTier::None;
+    std::string name_;
+    std::string source_path_;
+
+    // Last invocation status
+    int32_t last_trap_code_ = TSFG_TRAP_NONE;
+    bool last_had_exception_ = false;
+    bool has_last_trap_info_ = false;
+    dong_tsfg_trap_info_t last_trap_info_{};
+    std::string last_error_;
+};
+
+} // namespace dong::script

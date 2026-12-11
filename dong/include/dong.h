@@ -12,14 +12,18 @@ extern "C" {
 // =============================================================================
 // DLL export/import macros
 // =============================================================================
+#ifndef DONG_API
 #if defined(_WIN32) || defined(_WIN64)
     #ifdef DONG_BUILDING_DLL
         #define DONG_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_API
     #else
         #define DONG_API __declspec(dllimport)
     #endif
 #else
     #define DONG_API __attribute__((visibility("default")))
+#endif
 #endif
 
 // =============================================================================
@@ -27,9 +31,12 @@ extern "C" {
 // =============================================================================
 
 // Increment this when making a breaking ABI change.
-#define DONG_API_VERSION 2u
+#define DONG_API_VERSION 3u
 
 typedef struct dong_engine_t dong_engine_t;
+typedef struct dong_context_t dong_context_t;
+struct DongGPUDriver;
+typedef struct DongGPUDriver DongGPUDriver;
 
 typedef enum dong_result_t {
     DONG_OK = 0,
@@ -43,6 +50,18 @@ typedef enum dong_result_t {
 // Plugin API is a separate C ABI header.
 #include "dong_plugin_api.h"
 
+typedef struct dong_context_desc_t {
+    uint32_t api_version;        // must be DONG_API_VERSION
+    DongGPUDriver* gpu_driver;   // optional: GPU driver for shared GlyphAtlas initialization (NULL = headless/lazy)
+} dong_context_desc_t;
+
+typedef struct dong_context_stats_t {
+    uint32_t view_count;                 // live EngineViews bound to this context
+    uint32_t glyph_atlas_tier_count;     // initialized shared GlyphAtlas tiers
+    uint64_t glyph_atlas_memory_bytes;   // estimated GPU memory used by shared GlyphAtlas tiers
+    uint64_t total_memory_bytes;         // total shared context cache/atlas memory bytes
+} dong_context_stats_t;
+
 typedef struct dong_engine_desc_t {
     uint32_t api_version;        // must be DONG_API_VERSION
     uint32_t plugin_api_version; // must be DONG_PLUGIN_API_VERSION
@@ -51,11 +70,18 @@ typedef struct dong_engine_desc_t {
     const char* html;            // optional: initial HTML content to load
     uint32_t width;              // window width (0 = default 960)
     uint32_t height;             // window height (0 = default 540)
+    dong_context_t* context;     // optional: shared engine context (NULL = process-default context)
 } dong_engine_desc_t;
 
 
 // ABI version query
 DONG_API uint32_t dong_get_api_version(void);
+
+// Explicit shared engine context lifecycle (per-context GlyphAtlas, SlugFontCache, font caches).
+// Passing NULL in dong_engine_desc_t::context uses the process-default context automatically.
+DONG_API dong_result_t dong_context_create(const dong_context_desc_t* desc, dong_context_t** out_context);
+DONG_API void dong_context_destroy(dong_context_t* context);
+DONG_API dong_result_t dong_context_get_stats(const dong_context_t* context, dong_context_stats_t* out_stats);
 
 // Engine lifecycle
 // NOTE: In current codebase this is a thin wrapper. Full pluginized behavior will
@@ -83,6 +109,57 @@ DONG_API dong_result_t dong_engine_set_resource_root(dong_engine_t* engine, cons
 // Query cursor at a given position (returns CSS cursor name; valid until next tick).
 DONG_API const char* dong_engine_get_cursor_at(dong_engine_t* engine, int32_t x, int32_t y);
 
+// Platform-neutral key codes passed to dong_engine_send_key().
+// Printable ASCII keys ('!'..'~', 0x21..0x7E) use their ASCII code points directly
+// (lowercase 'a'..'z' preferred for letters). Control/whitespace keys match ASCII.
+typedef enum dong_key_code_t {
+    DONG_KEY_UNKNOWN     = 0,
+
+    /* ASCII control & whitespace keys */
+    DONG_KEY_BACKSPACE   = 8,
+    DONG_KEY_TAB         = 9,
+    DONG_KEY_ENTER       = 13,
+    DONG_KEY_ESCAPE      = 27,
+    DONG_KEY_SPACE       = 32,
+    DONG_KEY_DELETE      = 127,
+
+    /* Navigation & editing keys */
+    DONG_KEY_INSERT      = 0x100,
+    DONG_KEY_HOME        = 0x101,
+    DONG_KEY_END         = 0x102,
+    DONG_KEY_PAGE_UP     = 0x103,
+    DONG_KEY_PAGE_DOWN   = 0x104,
+    DONG_KEY_LEFT        = 0x105,
+    DONG_KEY_RIGHT       = 0x106,
+    DONG_KEY_UP          = 0x107,
+    DONG_KEY_DOWN        = 0x108,
+    DONG_KEY_KP_ENTER    = 0x109,
+
+    /* Function keys */
+    DONG_KEY_F1          = 0x110,
+    DONG_KEY_F2          = 0x111,
+    DONG_KEY_F3          = 0x112,
+    DONG_KEY_F4          = 0x113,
+    DONG_KEY_F5          = 0x114,
+    DONG_KEY_F6          = 0x115,
+    DONG_KEY_F7          = 0x116,
+    DONG_KEY_F8          = 0x117,
+    DONG_KEY_F9          = 0x118,
+    DONG_KEY_F10         = 0x119,
+    DONG_KEY_F11         = 0x11A,
+    DONG_KEY_F12         = 0x11B,
+
+    /* Modifier keys */
+    DONG_KEY_LEFT_CTRL   = 0x120,
+    DONG_KEY_LEFT_SHIFT  = 0x121,
+    DONG_KEY_LEFT_ALT    = 0x122,
+    DONG_KEY_LEFT_META   = 0x123,
+    DONG_KEY_RIGHT_CTRL  = 0x124,
+    DONG_KEY_RIGHT_SHIFT = 0x125,
+    DONG_KEY_RIGHT_ALT   = 0x126,
+    DONG_KEY_RIGHT_META  = 0x127,
+} dong_key_code_t;
+
 // Input event handling
 DONG_API dong_result_t dong_engine_send_mouse_move(dong_engine_t* engine, int32_t x, int32_t y);
 
@@ -92,22 +169,107 @@ DONG_API dong_result_t dong_engine_send_key(dong_engine_t* engine, uint32_t key_
 DONG_API dong_result_t dong_engine_send_text(dong_engine_t* engine, const char* text);
 DONG_API dong_result_t dong_engine_send_text_editing(dong_engine_t* engine, const char* text, int32_t cursor, int32_t selection_length);
 
-// Script evaluation
-DONG_API dong_result_t dong_engine_eval_script(dong_engine_t* engine, const char* code);
-
 // =============================================================================
-// Multi-View Shared JS
+// tsfg Script Engine (Bytecode & AOT Modules)
 // =============================================================================
 
-// Create an engine that shares the JavaScript environment (JSRuntime+JSContext)
+// Load a precompiled .tbc bytecode or AOT .dll/.so module (relative to resource_root or absolute path).
+DONG_API dong_result_t dong_engine_load_tsfg_module(
+    dong_engine_t* engine,
+    const char* module_path);
+
+// Load a precompiled .tbc bytecode module directly from memory (e.g., extracted from .dpkg).
+DONG_API dong_result_t dong_engine_load_tsfg_bytecode(
+    dong_engine_t* engine,
+    const char* module_name,
+    const uint8_t* bytecode_ptr,
+    size_t bytecode_len);
+
+typedef enum dong_script_arg_kind_t {
+    DONG_SCRIPT_ARG_I32  = 0,
+    DONG_SCRIPT_ARG_I64  = 1,
+    DONG_SCRIPT_ARG_F64  = 2,
+    DONG_SCRIPT_ARG_BOOL = 3,
+    DONG_SCRIPT_ARG_UTF8 = 4,
+} dong_script_arg_kind_t;
+
+typedef struct dong_script_arg_t {
+    dong_script_arg_kind_t kind;
+    union {
+        int32_t     i32_val;
+        int64_t     i64_val;
+        double      f64_val;
+        int         bool_val;
+        const char* utf8_str;
+    };
+} dong_script_arg_t;
+
+// Call an exported function from a loaded tsfg module.
+// Supports typed scalar / UTF-8 arguments and optional i64 return value.
+DONG_API dong_result_t dong_engine_call_tsfg(
+    dong_engine_t* engine,
+    const char* export_name,
+    const dong_script_arg_t* args,
+    uint32_t argc,
+    int64_t* out_i64_result);
+
+// Query the cumulative managed GC allocation counter of the engine's tsfg runtime
+// (for zero-GC hot-path verification).
+DONG_API uint64_t dong_engine_get_gc_alloc_count(dong_engine_t* engine);
+
+// Query the last TsfgTrapCode recorded by the engine's tsfg runtime (0 = TSFG_TRAP_NONE,
+// 1 = TSFG_TRAP_FUEL, 2 = TSFG_TRAP_DEPTH, 3 = TSFG_TRAP_DIVIDE_ZERO, 4 = TSFG_TRAP_BOUNDS, ...).
+DONG_API int32_t dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
+
+// Rich diagnostics for the last tsfg runtime trap (populated from tsfg_engine_get_last_trap_info).
+typedef struct dong_tsfg_trap_info_t {
+    int32_t  trap_code;
+    uint32_t pc;
+    uint32_t line;
+    uint32_t column;
+    char     trap_name[64];
+    char     function_name[128];
+    char     message[256];
+} dong_tsfg_trap_info_t;
+
+// Query rich diagnostics for the last tsfg runtime trap.
+// Returns 1 if a trap is recorded on the last call (populating *out_info), 0 otherwise.
+DONG_API int dong_engine_get_last_tsfg_trap_info(
+    dong_engine_t* engine,
+    dong_tsfg_trap_info_t* out_info);
+
+// Query the last formatted tsfg error/exception/trap message (UTF-8, NUL-terminated).
+// Writes the full byte length (excluding NUL) to *out_len when non-NULL.
+// If out_buf is NULL or out_cap is 0, performs a size query only (requires out_len != NULL).
+DONG_API dong_result_t dong_engine_get_last_tsfg_error(
+    dong_engine_t* engine,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
+
+// Export the tsfg runtime profiler trace as Chrome Trace JSON (when DONG_PROFILER=1).
+// Writes the full JSON byte length (excluding NUL) to *out_len when non-NULL.
+// If out_buf is NULL or out_cap is 0, performs a size query only (requires out_len != NULL).
+// Otherwise copies min(len, out_cap - 1) bytes plus a NUL terminator into out_buf.
+DONG_API dong_result_t dong_engine_export_tsfg_profile_json(
+    dong_engine_t* engine,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
+
+// =============================================================================
+// Multi-View Shared Script Engine
+// =============================================================================
+
+// Create an engine that shares the tsfg ScriptEngine (TsfgEngineHandle)
 // with an existing engine. The new engine has its own DOM/Layout/Render but runs
-// JS in the same context as script_source.
+// scripts in the same runtime as script_source.
 //
-// In JS, the default `window`/`document` globals point to script_source's DOM.
-// The new view is accessible via `dong.getView(view_name).document`.
+// In TypeScript, the default view targets script_source's DOM.
+// The new view is accessible via `getView(view_name)`.
 //
 // script_source must outlive the returned engine.
-DONG_API dong_result_t dong_engine_create_shared_js(
+DONG_API dong_result_t dong_engine_create_shared_script(
     const dong_engine_desc_t* desc,
     dong_engine_t* script_source,
     const char* view_name,
@@ -187,7 +349,7 @@ typedef enum dong_gamepad_button_t {
 // - DPad -> spatial focus navigation
 // - A -> click focused element
 // - B -> dispatch 'gamepadcancel' event (default: close topmost dialog)
-// All default behaviors can be intercepted via JS 'gamepadbutton' event.
+// All default behaviors can be intercepted via 'gamepadbutton' script listeners.
 DONG_API dong_result_t dong_engine_send_gamepad_button(dong_engine_t* engine,
                                                        int32_t gamepad_id,
                                                        dong_gamepad_button_t button,

@@ -16,10 +16,10 @@ extern "C" {
 // detached into standalone windows and re-attached via drag or API call.
 //
 // Architecture:
-//   - One SDL_GPUDevice shared across all windows
+//   - One in-dreaming/gpu device shared across all windows
 //   - Each pane renders to its own offscreen texture (dong_engine_tick)
 //   - Each OS window composites its panes from a binary split tree
-//   - Optional shared-JS mode: multiple panes share one ScriptEngine
+//   - Optional shared-script mode: multiple panes share one ScriptEngine
 //
 // Relationship to other AppCore modules:
 //   - dong_app:     single-window, single-engine (simple apps)
@@ -64,8 +64,8 @@ typedef struct dong_dock_pane_config_t {
     const char*    html;            // Optional: load HTML on creation
     const char*    html_file;       // Optional: load HTML file on creation
     const char*    resource_root;   // Optional: base dir for relative paths
-    dong_engine_t* shared_js;       // Optional: share JS context with this engine
-    const char*    view_name;       // Optional: register as dong.getView(name)
+    dong_engine_t* shared_script;   // Optional: share tsfg script runtime with this engine
+    const char*    view_name;       // Optional: register as getView(name)
 } dong_dock_pane_config_t;
 
 // =============================================================================
@@ -151,7 +151,7 @@ DONG_APPCORE_API void dong_dock_attach(
 // Pane Properties
 // =============================================================================
 
-// Get the dong_engine_t backing a pane (for advanced use: eval_script, etc.).
+// Get the dong_engine_t backing a pane (for advanced use: call_tsfg, etc.).
 DONG_APPCORE_API dong_engine_t* dong_dock_pane_get_engine(dong_dock_pane_t* pane);
 
 // Load HTML content into a pane.
@@ -169,8 +169,14 @@ DONG_APPCORE_API const char* dong_dock_pane_get_title(dong_dock_pane_t* pane);
 // Set base directory for resolving relative resource paths.
 DONG_APPCORE_API void dong_dock_pane_set_resource_root(dong_dock_pane_t* pane, const char* root);
 
-// Execute JavaScript in a pane.
-DONG_APPCORE_API int dong_dock_pane_eval_script(dong_dock_pane_t* pane, const char* script);
+// Load a precompiled tsfg module (.tbc or AOT .dll/.so) into a pane.
+DONG_APPCORE_API int dong_dock_pane_load_tsfg_module(dong_dock_pane_t* pane, const char* module_path);
+
+// Call an exported tsfg function in a pane.
+DONG_APPCORE_API int dong_dock_pane_call_tsfg(dong_dock_pane_t* pane,
+                                              const char* export_name,
+                                              const dong_script_arg_t* args,
+                                              uint32_t argc);
 
 // =============================================================================
 // Split Ratio Adjustment
@@ -196,7 +202,7 @@ DONG_APPCORE_API dong_dock_window_t* dong_dock_get_window(dong_dock_t* dock, int
 // Get the primary (first-created) window.
 DONG_APPCORE_API dong_dock_window_t* dong_dock_get_primary_window(dong_dock_t* dock);
 
-// Get the OS window handle (SDL_Window* cast to void*).
+// Get the OS window handle (GpuWindow cast to void*).
 DONG_APPCORE_API void* dong_dock_window_get_native(dong_dock_window_t* win);
 
 // =============================================================================

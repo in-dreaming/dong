@@ -362,7 +362,7 @@ void paintContentEditableCaret(const dom::DOMNodePtr& focused_editable,
     }
 
     // Resolve caret color
-    Color caret_color = {0, 0, 0, 255};
+    Color caret_color = {0.0f, 0.0f, 0.0f, 1.0f};
     if (!style.caret_color.empty() && style.caret_color != "auto") {
         caret_color = painter_detail::makeColorFromCss(style.caret_color);
     } else if (!style.color.empty()) {
@@ -685,7 +685,7 @@ void paintInputCaret(const dom::DOMNodePtr& input_node,
     }
 
     // Resolve caret color
-    Color caret_color = {0, 0, 0, 255};
+    Color caret_color = {0.0f, 0.0f, 0.0f, 1.0f};
     if (!style.caret_color.empty() && style.caret_color != "auto") {
         caret_color = painter_detail::makeColorFromCss(style.caret_color);
     } else if (!style.color.empty()) {

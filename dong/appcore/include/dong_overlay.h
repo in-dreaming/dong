@@ -2,6 +2,7 @@
 #define DONG_OVERLAY_H
 
 #include "dong_app.h"
+#include "dong.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,8 +47,14 @@ DONG_APPCORE_API int dong_overlay_load_file(dong_overlay_t* overlay, const char*
 // Set the base directory for resolving relative resource paths.
 DONG_APPCORE_API void dong_overlay_set_resource_root(dong_overlay_t* overlay, const char* root);
 
-// Execute JavaScript in the overlay.
-DONG_APPCORE_API int dong_overlay_eval_script(dong_overlay_t* overlay, const char* script);
+// Load a precompiled tsfg module (.tbc or AOT .dll/.so) into the overlay.
+DONG_APPCORE_API int dong_overlay_load_tsfg_module(dong_overlay_t* overlay, const char* module_path);
+
+// Call an exported tsfg function in the overlay.
+DONG_APPCORE_API int dong_overlay_call_tsfg(dong_overlay_t* overlay,
+                                            const char* export_name,
+                                            const dong_script_arg_t* args,
+                                            uint32_t argc);
 
 // =============================================================================
 // Rendering
@@ -95,7 +102,7 @@ DONG_APPCORE_API void dong_overlay_set_opacity(dong_overlay_t* overlay, float op
 DONG_APPCORE_API void dong_overlay_set_enabled(dong_overlay_t* overlay, int enabled);
 
 // Get overlay texture (for custom rendering).
-// Returns SDL_GPUTexture* cast to void*.
+// Returns DongGPUTexture cast to void*.
 DONG_APPCORE_API void* dong_overlay_get_texture(dong_overlay_t* overlay);
 
 #ifdef __cplusplus

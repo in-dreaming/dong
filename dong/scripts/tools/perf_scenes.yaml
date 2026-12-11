@@ -62,23 +62,22 @@ S3:
       description: "GPU draw calls per frame (multi-screen)"
 
 S2:
-  name: "DOM React Panel"
+  name: "DOM tsfg Game HUD"
   track: dom
   exe: dong_app
-  args: ["--html", "data/react-game-ui/index.html"]
+  args: ["--html", "data/tsfg-game-hud/index.html"]
   warmup_ms: 5000
   run_ms: 3000
   env:
     DONG_PROFILER: "1"
     DONG_GPU_STATS: "1"
     DONG_BENCH_AUTOSTOP: "1"
-    DONG_SCRIPT_TIMEOUT_MS: "15000"
   metrics:
     fps_idle:
       soft: 60
       hard: 30
       unit: fps
-      description: "FPS at idle (React reconciler idle)"
+      description: "FPS at idle (tsfg UI idle)"
     draw_call:
       soft: 80
       hard: 150

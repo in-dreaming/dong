@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
+#include <mutex>
 
 // GPU Driver abstraction (platform-agnostic)
 #include "dong_gpu_driver.h"
@@ -108,27 +109,42 @@ public:
     // 为了兼容旧代码，此接口返回第 0 页的纹理；
     // 新代码应优先使用 getAtlasTextureForPage/ getPageCount 组合。
     // Note: Returns opaque DongGPUTexture. Use dong_gpu_get_native_texture_handle()
-    // to obtain the backend-specific native handle (e.g., SDL_GPUTexture*).
+    // to obtain the backend-specific native handle (e.g., in-dreaming/gpu texture handle).
     GPUTextureHandle getAtlasTexture() const;
 
     // 按页获取 Atlas 纹理；若页索引越界或纹理不存在则返回空 handle。
     GPUTextureHandle getAtlasTextureForPage(uint32_t page_index) const;
 
     // Get the native texture handle for a specific page (backend-specific).
-    // For SDL backend, this returns SDL_GPUTexture*.
     void* getNativeTextureHandleForPage(uint32_t page_index) const;
 
     // 当前已分配的页数
-    uint32_t getPageCount() const { return static_cast<uint32_t>(pages_.size()); }
+    uint32_t getPageCount() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return static_cast<uint32_t>(pages_.size());
+    }
 
     // 获取 Atlas 页的逻辑尺寸（所有页共享相同尺寸）
-    uint32_t getWidth() const { return atlas_width_; }
-    uint32_t getHeight() const { return atlas_height_; }
+    uint32_t getWidth() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return atlas_width_;
+    }
+    uint32_t getHeight() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return atlas_height_;
+    }
 
-    uint32_t getGlyphBitmapSize() const { return glyph_bitmap_size_; }
-    float getGlyphDistanceRange() const { return glyph_distance_range_; }
+    uint32_t getGlyphBitmapSize() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return glyph_bitmap_size_;
+    }
+    float getGlyphDistanceRange() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return glyph_distance_range_;
+    }
 
 private:
+    mutable std::recursive_mutex mutex_;
     DongGPUDriver* driver_ = nullptr;  // Injected GPU driver (must outlive GlyphAtlas)
 
     struct AtlasPage {
@@ -180,11 +196,13 @@ private:
 
     void reapPendingUploads();
     void waitAllPendingUploads();
+    void drainPendingUploadsForPage(uint32_t page_index);
 
     // 页管理
     bool createPage();
-    AtlasPage* selectPageForGlyph(uint32_t glyph_width, uint32_t glyph_height);
-    AtlasPage* evictAndRecyclePage();
+    AtlasPage* selectPageForGlyph(uint32_t glyph_width, uint32_t glyph_height,
+                                  const std::unordered_set<uint32_t>* pinned_pages = nullptr);
+    AtlasPage* evictAndRecyclePage(const std::unordered_set<uint32_t>* pinned_pages = nullptr);
 
     // 内部辅助：为指定字符生成 MSDF 位图（design units 模式）
     bool generateMSDF(uint32_t codepoint, const std::string& font_path,

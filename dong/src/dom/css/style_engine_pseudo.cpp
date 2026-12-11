@@ -6,34 +6,21 @@
 namespace dong::dom {
 
 static bool hasGeneratedContent(const ComputedStyle& style) {
-    if (!style.isExplicitlySet("content")) {
+    if (!style.isExplicitlySet(CSSPropertyId::Content) || !style.hasRare()) {
         return false;
     }
+    const auto& r = style.rare();
     // `content: none/normal` clears content_raw/tokens.
-    if (!style.content_raw.empty()) return true;
-    if (!style.content_tokens.empty()) return true;
-    // Back-compat: literal-only string content may end up here.
-    return !style.content.empty();
+    if (!r.content_raw.empty()) return true;
+    if (!r.content_tokens.empty()) return true;
+    return !r.content.empty();
 }
 
 void StyleEngine::processPseudoElements(DOMNodePtr node) {
     if (!node || node->getType() != DOMNode::NodeType::ELEMENT) return;
 
-    // Pseudo-element cascade must respect specificity + source order.
-    // The previous implementation applied rules in discovery order, which is wrong for cases like:
-    //   ol.nested ol > li::before  (more specific)
-    //   .q::before                (less specific but later)
-    // Browsers keep the more specific rule.
-
     struct PseudoRuleRef {
         const CSSRule* rule = nullptr;
-    };
-
-    auto extractBaseSelector = [&](const std::string& selector, const char* pseudo_a, const char* pseudo_b) -> std::string {
-        size_t pos = selector.find(pseudo_a);
-        if (pos == std::string::npos) pos = selector.find(pseudo_b);
-        if (pos == std::string::npos) return {};
-        return trimWhitespace(selector.substr(0, pos));
     };
 
     auto ruleLess = [](const PseudoRuleRef& a, const PseudoRuleRef& b) {
@@ -48,81 +35,81 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
     std::vector<PseudoRuleRef> selection_rules;
     std::vector<PseudoRuleRef> backdrop_rules;
 
-    for (const auto& sheet : stylesheets_) {
-        for (const auto& rule : sheet.getRules()) {
-            // ::before
-            if (rule.selector.find("::before") != std::string::npos || rule.selector.find(":before") != std::string::npos) {
-                std::string base_selector = extractBaseSelector(rule.selector, "::before", ":before");
-                if (!base_selector.empty() && matcher_.matches(base_selector, node)) {
-                    before_rules.push_back(PseudoRuleRef{&rule});
-                }
-            }
+    if (index_dirty_) {
+        rebuildRuleIndex();
+    }
 
-            // ::after
-            if (rule.selector.find("::after") != std::string::npos || rule.selector.find(":after") != std::string::npos) {
-                std::string base_selector = extractBaseSelector(rule.selector, "::after", ":after");
-                if (!base_selector.empty() && matcher_.matches(base_selector, node)) {
-                    after_rules.push_back(PseudoRuleRef{&rule});
-                }
-            }
+    const std::string& tag = node->getTagName();
 
-            // ::marker
-            if (node->getTagName() == "li" &&
-                (rule.selector.find("::marker") != std::string::npos || rule.selector.find(":marker") != std::string::npos)) {
-                std::string base_selector = extractBaseSelector(rule.selector, "::marker", ":marker");
-                if (!base_selector.empty() && matcher_.matches(base_selector, node)) {
-                    marker_rules.push_back(PseudoRuleRef{&rule});
-                }
-            }
+    for (const auto& rule : all_rules_) {
+        const auto& compiled = rule.compiled_selector;
+        if (!compiled || !compiled->hasPseudoElement()) continue;
 
-            // ::placeholder
-            if ((node->getTagName() == "input" || node->getTagName() == "textarea") &&
-                (rule.selector.find("::placeholder") != std::string::npos || rule.selector.find(":placeholder") != std::string::npos)) {
-                std::string base_selector = extractBaseSelector(rule.selector, "::placeholder", ":placeholder");
-                if (!base_selector.empty() && matcher_.matches(base_selector, node)) {
-                    placeholder_rules.push_back(PseudoRuleRef{&rule});
-                }
+        const std::string& pt = compiled->pseudoElement();
+        if (pt == "before") {
+            if (matcher_.matches(*compiled, node, /*ignore_pseudo_element=*/true)) {
+                before_rules.push_back(PseudoRuleRef{&rule});
             }
-
-            // ::selection
-            if (rule.selector.find("::selection") != std::string::npos || rule.selector.find(":selection") != std::string::npos) {
-                std::string base_selector = extractBaseSelector(rule.selector, "::selection", ":selection");
-                if (!base_selector.empty() && matcher_.matches(base_selector, node)) {
-                    selection_rules.push_back(PseudoRuleRef{&rule});
-                }
+        } else if (pt == "after") {
+            if (matcher_.matches(*compiled, node, /*ignore_pseudo_element=*/true)) {
+                after_rules.push_back(PseudoRuleRef{&rule});
             }
-
-            // ::backdrop (for <dialog> elements)
-            if (node->getTagName() == "dialog" &&
-                rule.selector.find("::backdrop") != std::string::npos) {
-                std::string base_selector = extractBaseSelector(rule.selector, "::backdrop", "::backdrop");
-                if (!base_selector.empty() && matcher_.matches(base_selector, node)) {
-                    backdrop_rules.push_back(PseudoRuleRef{&rule});
-                }
+        } else if (pt == "marker") {
+            if (tag == "li" && matcher_.matches(*compiled, node, /*ignore_pseudo_element=*/true)) {
+                marker_rules.push_back(PseudoRuleRef{&rule});
+            }
+        } else if (pt == "placeholder") {
+            if ((tag == "input" || tag == "textarea") &&
+                matcher_.matches(*compiled, node, /*ignore_pseudo_element=*/true)) {
+                placeholder_rules.push_back(PseudoRuleRef{&rule});
+            }
+        } else if (pt == "selection") {
+            if (matcher_.matches(*compiled, node, /*ignore_pseudo_element=*/true)) {
+                selection_rules.push_back(PseudoRuleRef{&rule});
+            }
+        } else if (pt == "backdrop") {
+            if (tag == "dialog" && matcher_.matches(*compiled, node, /*ignore_pseudo_element=*/true)) {
+                backdrop_rules.push_back(PseudoRuleRef{&rule});
             }
         }
     }
 
-    auto buildPseudoStyle = [&](const std::vector<PseudoRuleRef>& rules) -> std::pair<bool, ComputedStyle> {
-        if (rules.empty()) return {false, ComputedStyle{}};
-
+    auto applyPseudoRules = [&](const std::vector<PseudoRuleRef>& rules, ComputedStyle& target) {
         std::vector<PseudoRuleRef> sorted = rules;
         std::sort(sorted.begin(), sorted.end(), ruleLess);
 
-        // Pseudo-elements inherit from their originating element.
-        ComputedStyle s = node->getComputedStyle();
-        // But counters are not inherited; keep them off the pseudo so we don't double-apply.
-        s.counter_resets.clear();
-        s.counter_increments.clear();
-        // Clear inherited explicitly_set_properties_ so that only the pseudo rule's own
-        // properties are considered explicitly set. This prevents inherited background-color
-        // etc. from blocking inline rendering of ::before/::after content.
-        s.clearExplicitlySet();
-
+        // Cascade custom properties, then normal decls, then !important decls
         for (const auto& rr : sorted) {
-            style_engine_internal::applyRuleProperties(rr.rule->style, s);
+            style_engine_internal::applyCustomPropertyDecls(rr.rule->declarations, target, false);
         }
-        return {true, s};
+        for (const auto& rr : sorted) {
+            style_engine_internal::applyCustomPropertyDecls(rr.rule->declarations, target, true);
+        }
+        for (const auto& rr : sorted) {
+            style_engine_internal::applyRuleDeclarations(rr.rule->declarations, target, false);
+        }
+        for (const auto& rr : sorted) {
+            style_engine_internal::applyRuleDeclarations(rr.rule->declarations, target, true);
+        }
+    };
+
+    auto buildPseudoStyle = [&](const std::vector<PseudoRuleRef>& rules) -> std::pair<bool, ComputedStyle> {
+        if (rules.empty()) return {false, ComputedStyle{}};
+
+        // Pseudo-elements inherit from their originating element (CoW rare_ shared until mutated).
+        ComputedStyle s = node->getComputedStyle();
+        // Counters are not inherited; keep them off the pseudo so we don't double-apply.
+        if (s.hasRare() && (!s.rare().counter_resets.empty() || !s.rare().counter_increments.empty())) {
+            auto& r = s.mutRare();
+            r.counter_resets.clear();
+            r.counter_increments.clear();
+        }
+        // Clear inherited explicitly_set_bits_ so only the pseudo rule's own declarations count.
+        s.clearExplicitlySet();
+        s.important_bits_.reset();
+
+        applyPseudoRules(rules, s);
+        return {true, std::move(s)};
     };
 
     bool has_before = false;
@@ -151,64 +138,62 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
     }
 
     // UA stylesheet: <q> elements get open-quote/close-quote pseudo-elements by default.
-    // If no explicit ::before/::after rule is defined for a <q> element, inject UA defaults.
-    if (node->getTagName() == "q") {
+    if (tag == "q") {
         if (!has_before) {
             before_style = node->getComputedStyle();
             before_style.clearExplicitlySet();
-            before_style.counter_resets.clear();
-            before_style.counter_increments.clear();
+            auto& r = before_style.mutRare();
+            r.counter_resets.clear();
+            r.counter_increments.clear();
             ComputedStyle::ContentToken t;
             t.type = ComputedStyle::ContentToken::Type::OpenQuote;
-            before_style.content_tokens = {t};
-            before_style.markExplicitlySet("content");
+            r.content_tokens = {t};
+            before_style.markExplicitlySet(CSSPropertyId::Content);
             has_before = true;
         }
         if (!has_after) {
             after_style = node->getComputedStyle();
             after_style.clearExplicitlySet();
-            after_style.counter_resets.clear();
-            after_style.counter_increments.clear();
+            auto& r = after_style.mutRare();
+            r.counter_resets.clear();
+            r.counter_increments.clear();
             ComputedStyle::ContentToken t;
             t.type = ComputedStyle::ContentToken::Type::CloseQuote;
-            after_style.content_tokens = {t};
-            after_style.markExplicitlySet("content");
+            r.content_tokens = {t};
+            after_style.markExplicitlySet(CSSPropertyId::Content);
             has_after = true;
         }
     }
 
     // Create ::before pseudo-element if needed
-    // NOTE: `content` may be token-based (counter()/open-quote/etc) and not reflected in `style.content`.
-    // Use token-aware detection so generated content actually appears.
     if (has_before && hasGeneratedContent(before_style)) {
-        // Pseudo-elements default to inline in CSS.
-        before_style.setDisplay("inline");
+        if (!before_style.isExplicitlySet(CSSPropertyId::Display)) {
+            before_style.setDisplay(CSSDisplay::Inline);
+        }
         style_engine_internal::applyLogicalProperties(before_style);
         auto pseudo = createPseudoElement(node, "before");
         if (pseudo) {
-            pseudo->getComputedStyle() = before_style;
+            const auto& br = before_style.rare();
+            const std::string fallback_text = !br.content.empty() ? br.content : br.content_raw;
+            pseudo->getComputedStyle() = std::move(before_style);
             pseudo->getComputedStyle().is_pseudo_element = true;
             pseudo->getComputedStyle().pseudo_type = CSSPseudoType::Before;
-
-            // Best-effort textual representation (rendering uses computed tokens).
-            pseudo->setTextContent(!before_style.content.empty() ? before_style.content : before_style.content_raw);
-
+            pseudo->setTextContent(fallback_text);
             node->setPseudoBefore(pseudo);
         }
     } else {
         node->setPseudoBefore(nullptr);
     }
 
-
     // Create ::after pseudo-element if needed
     if (has_after && hasGeneratedContent(after_style)) {
-        // Pseudo-elements default to inline in CSS.
-        after_style.setDisplay("inline");
+        if (!after_style.isExplicitlySet(CSSPropertyId::Display)) {
+            after_style.setDisplay(CSSDisplay::Inline);
+        }
         style_engine_internal::applyLogicalProperties(after_style);
         auto pseudo = createPseudoElement(node, "after");
-
         if (pseudo) {
-            pseudo->getComputedStyle() = after_style;
+            pseudo->getComputedStyle() = std::move(after_style);
             pseudo->getComputedStyle().is_pseudo_element = true;
             pseudo->getComputedStyle().pseudo_type = CSSPseudoType::After;
             node->setPseudoAfter(pseudo);
@@ -217,11 +202,8 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
         node->setPseudoAfter(nullptr);
     }
 
-
-    // Create ::marker pseudo-element for li elements.
-    // Unlike ::before/::after, ::marker is created automatically for all <li> elements
-    // (unless list-style-type is "none"). Explicit ::marker CSS rules override defaults.
-    if (node->getTagName() == "li") {
+    // Create ::marker pseudo-element for <li> elements
+    if (tag == "li") {
         const auto& node_style = node->getComputedStyle();
         const bool needs_marker = (node_style.list_style_type != CSSListStyleType::None);
         if (needs_marker) {
@@ -229,13 +211,8 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
             if (pseudo) {
                 pseudo->getComputedStyle() = node_style;
                 if (has_marker) {
-                    std::vector<PseudoRuleRef> sorted = marker_rules;
-                    std::sort(sorted.begin(), sorted.end(), ruleLess);
-                    for (const auto& rr : sorted) {
-                        style_engine_internal::applyRuleProperties(rr.rule->style, pseudo->getComputedStyle());
-                    }
+                    applyPseudoRules(marker_rules, pseudo->getComputedStyle());
                 }
-
                 pseudo->getComputedStyle().is_pseudo_element = true;
                 pseudo->getComputedStyle().pseudo_type = CSSPseudoType::Marker;
                 node->setPseudoMarker(pseudo);
@@ -245,31 +222,23 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
         }
     }
 
-    // Create ::placeholder pseudo-element for input and textarea elements.
-    // ::placeholder is shown when the element has no content (empty value).
-    if (node->getTagName() == "input" || node->getTagName() == "textarea") {
+    // Create ::placeholder pseudo-element for <input> and <textarea>
+    if (tag == "input" || tag == "textarea") {
         const bool has_placeholder_attr = node->hasAttribute("placeholder");
         const bool value_is_empty = !node->hasAttribute("value") || node->getAttribute("value").empty();
 
         if (has_placeholder_attr && value_is_empty) {
             auto pseudo = createPseudoElement(node, "placeholder");
             if (pseudo) {
-                // Start with parent's styles for inheritance
                 pseudo->getComputedStyle() = node->getComputedStyle();
-                // Apply explicit ::placeholder rules (with proper cascade)
                 if (has_placeholder) {
-                    std::vector<PseudoRuleRef> sorted = placeholder_rules;
-                    std::sort(sorted.begin(), sorted.end(), ruleLess);
-                    for (const auto& rr : sorted) {
-                        style_engine_internal::applyRuleProperties(rr.rule->style, pseudo->getComputedStyle());
-                    }
+                    applyPseudoRules(placeholder_rules, pseudo->getComputedStyle());
                 }
-
-                // Set placeholder text as content
                 pseudo->getComputedStyle().is_pseudo_element = true;
                 pseudo->getComputedStyle().pseudo_type = CSSPseudoType::Placeholder;
-                pseudo->getComputedStyle().content = node->getAttribute("placeholder");
-                pseudo->setTextContent(node->getAttribute("placeholder"));
+                const std::string ph_text = node->getAttribute("placeholder");
+                pseudo->getComputedStyle().mutRare().content = ph_text;
+                pseudo->setTextContent(ph_text);
                 node->setPseudoPlaceholder(pseudo);
             }
         } else {
@@ -277,13 +246,11 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
         }
     }
 
-    // Create ::selection pseudo-element for text selection styling
-    // ::selection is automatically created for all elements that support text selection
+    // Create ::selection pseudo-element
     if (has_selection) {
         auto pseudo = createPseudoElement(node, "selection");
         if (pseudo) {
-            // Start with parent's styles for inheritance
-            pseudo->getComputedStyle() = selection_style;
+            pseudo->getComputedStyle() = std::move(selection_style);
             pseudo->getComputedStyle().is_pseudo_element = true;
             pseudo->getComputedStyle().pseudo_type = CSSPseudoType::Selection;
             node->setPseudoSelection(pseudo);
@@ -292,20 +259,19 @@ void StyleEngine::processPseudoElements(DOMNodePtr node) {
         node->setPseudoSelection(nullptr);
     }
 
-    // Create ::backdrop pseudo-element for <dialog> elements.
-    // ::backdrop doesn't need `content` — it's automatically generated for modal dialogs.
-    if (node->getTagName() == "dialog" && !backdrop_rules.empty()) {
+    // Create ::backdrop pseudo-element for <dialog>
+    if (tag == "dialog" && !backdrop_rules.empty()) {
         auto [has_backdrop_style, backdrop_style] = buildPseudoStyle(backdrop_rules);
         if (has_backdrop_style) {
             auto pseudo = createPseudoElement(node, "backdrop");
             if (pseudo) {
-                pseudo->getComputedStyle() = backdrop_style;
+                pseudo->getComputedStyle() = std::move(backdrop_style);
                 pseudo->getComputedStyle().is_pseudo_element = true;
                 pseudo->getComputedStyle().pseudo_type = CSSPseudoType::Backdrop;
                 node->setPseudoBackdrop(pseudo);
             }
         }
-    } else if (node->getTagName() == "dialog") {
+    } else if (tag == "dialog") {
         node->setPseudoBackdrop(nullptr);
     }
 }
@@ -314,15 +280,8 @@ DOMNodePtr StyleEngine::createPseudoElement(DOMNodePtr parent, const std::string
     if (!parent) return nullptr;
 
     auto pseudo = std::make_shared<DOMNode>(DOMNode::NodeType::ELEMENT, "::" + pseudo_type);
-
-    // Pseudo-elements inherit from their originating element.
-    // Note: pseudo nodes are not inserted into the DOM tree's children list, so we cannot
-    // rely on DOMNode::getParent() inside inheritFromParent().
     pseudo->getComputedStyle() = parent->getComputedStyle();
-
     return pseudo;
 }
-
-// 优化策略3：重建规则索�?
 
 } // namespace dong::dom

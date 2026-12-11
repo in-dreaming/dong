@@ -90,7 +90,10 @@ public:
     void setModalDialogRoot(DOMNodePtr dialog) { modal_dialog_root_ = dialog; }
     DOMNodePtr getModalDialogRoot() const { return modal_dialog_root_; }
 
+    std::shared_ptr<int> aliveToken() const { return alive_token_; }
+
 private:
+    std::shared_ptr<int> alive_token_ = std::make_shared<int>(1);
     DOMNodePtr focused_element_;
     EventDispatcher* event_dispatcher_ = nullptr;
     FocusChangeCallback focus_change_callback_;
