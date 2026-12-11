@@ -7,8 +7,8 @@
 - [Zig](https://ziglang.org/) 0.16
 - CMake、Ninja
 - Python 3.10+（用于自动拉取 `tsfg` Binary SDK 及编译 `@dong/ui` 与 TypeScript 示例）
-- **Windows**：Visual Studio Build Tools（`clang-cl`）
-- **macOS / Linux**：clang 或 gcc
+- **Windows**：Visual Studio Build Tools（`clang-cl`）与 Vulkan SDK（`VULKAN_SDK`，用于 `in-dreaming/gpu` + Slang）
+- **macOS / Linux**：clang 或 gcc（Linux 需 Vulkan 开发头文件）
 
 ## 构建
 
@@ -24,7 +24,7 @@ zig build examples
 zig build -Dtsfg-aot=true
 ```
 
-构建产物位于 `zig-out/bin/`。首次构建会自动拉取 `tsfg v1.0.0-rc.1` Binary SDK 并编译第三方依赖（Lexbor、Yoga、FreeType、HarfBuzz、SDL3 等），可能需要数分钟。
+构建产物位于 `zig-out/bin/`。首次构建会自动拉取 `tsfg v1.0.0-rc.2` Binary SDK 并编译第三方依赖（Lexbor、Yoga、FreeType、HarfBuzz、msdfgen、`in-dreaming/gpu` + Slang 等），可能需要数分钟。
 
 ## 运行 dong_app
 
@@ -76,10 +76,11 @@ DONG_LIVE_RELOAD=1 dong_app --html data/tsfg-counter/index.html
 
 ## 单元测试与无头渲染（截图）
 
-运行独立的 tsfg C++ 单元回归套件（自动覆盖 VM 与 AOT 双模）：
+运行核心与 tsfg C++ 单元回归套件（自动覆盖 VM 与 AOT 双模）：
 
 ```bash
 cd dong
+zig build run-core-unit-tests
 zig build run-tsfg-unit-tests
 ```
 

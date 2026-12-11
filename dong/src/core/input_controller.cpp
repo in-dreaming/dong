@@ -474,6 +474,8 @@ void EngineView::Impl::dispatchMouseEvent(const char* type, int32_t x, int32_t y
         ev_type = dom::EventType::MOUSE_UP;
     } else if (type_str == "mousemove") {
         ev_type = dom::EventType::MOUSE_MOVE;
+    } else if (type_str == "contextmenu") {
+        ev_type = dom::EventType::CONTEXT_MENU;
     } else {
         return;
     }
@@ -817,21 +819,23 @@ void EngineView::Impl::dispatchClipboardEventIfNeeded(uint32_t key_code) {
                 DongClipboard* cb = dong_platform_get_clipboard(dong_platform_get());
                 if (cb) {
                     char* text = dong_clipboard_get_text(cb);
-                    if (text && text[0]) {
-                        state->insertText(text, target);
-                        target->setAttribute("value", state->getValue());
-                        if (target->getTagName() == "textarea") {
-                            target->setTextContent(state->getValue());
-                            target->markLayoutDirty();
-                        }
-                        resetCaretBlink();
-                        invalidate(InvalidationKind::Paint, nullptr, "input_text");
+                    if (text) {
+                        if (text[0]) {
+                            state->insertText(text, target);
+                            target->setAttribute("value", state->getValue());
+                            if (target->getTagName() == "textarea") {
+                                target->setTextContent(state->getValue());
+                                target->markLayoutDirty();
+                            }
+                            resetCaretBlink();
+                            invalidate(InvalidationKind::Paint, nullptr, "input_text");
 
-                        if (script_bridge && script_engine) {
-                            ensureScriptBridgeInitialized();
-                            uint64_t nid = script_bridge->getNodeIdFor(target);
-                            if (nid) {
-                                script_bridge->dispatchInputEvent(nid, "insertFromPaste", text);
+                            if (script_bridge && script_engine) {
+                                ensureScriptBridgeInitialized();
+                                uint64_t nid = script_bridge->getNodeIdFor(target);
+                                if (nid) {
+                                    script_bridge->dispatchInputEvent(nid, "insertFromPaste", text);
+                                }
                             }
                         }
                         std::free(text);
@@ -1415,28 +1419,41 @@ void EngineView::Impl::sendKey(uint32_t key_code, bool pressed) {
             auto dialog = top_layer.back();
             auto* state = dom::getDialogState(dialog);
             if (state && state->isOpen() && state->isModal()) {
+                bool should_close = true;
                 if (event_dispatcher) {
                     dom::Event cancel_evt = event_dispatcher->createEvent(dom::EventType::CANCEL);
                     cancel_evt.target = dialog;
                     cancel_evt.current_target = dialog;
+                    cancel_evt.is_trusted = true;
                     event_dispatcher->dispatch(cancel_evt);
-                    if (!cancel_evt.prevented) {
+                    should_close = !cancel_evt.prevented;
+                }
+                const bool was_still_open = state->isOpen();
+                if (should_close || !was_still_open) {
+                    if (should_close && was_still_open) {
                         state->close("");
                         dialog->removeAttribute("open");
                         dialog->markStyleDirty();
                         dialog->markLayoutDirty();
-                        top_layer.pop_back();
-                        DOMNodePtr next_modal = top_layer.empty() ? nullptr : top_layer.back();
-                        if (focus_manager) {
-                            focus_manager->setModalDialogRoot(next_modal);
-                        }
-                        if (auto* doc_ctx = dom_manager ? dom_manager->getDocumentContext() : nullptr) {
-                            doc_ctx->setModalDialogRoot(next_modal);
-                        }
+                    }
+                    auto it = std::find(top_layer.begin(), top_layer.end(), dialog);
+                    if (it != top_layer.end()) {
+                        top_layer.erase(it);
+                    }
+                    dialog_scan_needed_ = true;
+                    DOMNodePtr next_modal = top_layer.empty() ? nullptr : top_layer.back();
+                    if (focus_manager) {
+                        focus_manager->setModalDialogRoot(next_modal);
+                    }
+                    if (auto* doc_ctx = dom_manager ? dom_manager->getDocumentContext() : nullptr) {
+                        doc_ctx->setModalDialogRoot(next_modal);
+                    }
 
+                    if (should_close && was_still_open && event_dispatcher) {
                         dom::Event close_evt = event_dispatcher->createEvent(dom::EventType::CLOSE);
                         close_evt.target = dialog;
                         close_evt.current_target = dialog;
+                        close_evt.is_trusted = true;
                         event_dispatcher->dispatch(close_evt);
                     }
                 }
@@ -1446,7 +1463,8 @@ void EngineView::Impl::sendKey(uint32_t key_code, bool pressed) {
         }
 
         if (key_code == DONG_KEY_TAB && focus_manager && dom_manager) {
-            focus_manager->moveFocus(dom_manager->getRoot(), false);
+            focus_manager->moveFocus(dom_manager->getRoot(), mod_shift);
+            invalidate(InvalidationKind::Style, focus_manager->getFocusedElement(), "tab_focus");
             return;
         }
 
@@ -2062,7 +2080,11 @@ bool EngineView::Impl::handleGamepadCancel() {
             dialog->removeAttribute("open");
             dialog->markStyleDirty();
             dialog->markLayoutDirty();
-            top_layer.pop_back();
+            auto it = std::find(top_layer.begin(), top_layer.end(), dialog);
+            if (it != top_layer.end()) {
+                top_layer.erase(it);
+            }
+            dialog_scan_needed_ = true;
             DOMNodePtr next_modal = top_layer.empty() ? nullptr : top_layer.back();
             if (focus_manager) {
                 focus_manager->setModalDialogRoot(next_modal);
@@ -2077,8 +2099,8 @@ bool EngineView::Impl::handleGamepadCancel() {
     return false;
 }
 
-void EngineView::Impl::dispatchCompositionJS(const DOMNodePtr& node,
-                                             const char* type, const char* data) {
+void EngineView::Impl::dispatchCompositionEvent(const DOMNodePtr& node,
+                                                const char* type, const char* data) {
     if (!script_bridge || !script_engine) return;
     ensureScriptBridgeInitialized();
     uint64_t nid = ensureNodeIdForScript(node);
@@ -2113,8 +2135,8 @@ void EngineView::Impl::beginComposition(const DOMNodePtr& focused,
     focused->setAttribute("value", state->getValue());
     invalidate(InvalidationKind::Paint, nullptr, "input_text");
 
-    dispatchCompositionJS(focused, "compositionstart", "");
-    dispatchCompositionJS(focused, "compositionupdate", text);
+    dispatchCompositionEvent(focused, "compositionstart", "");
+    dispatchCompositionEvent(focused, "compositionupdate", text);
     dispatchInputEventForNode(focused, "insertCompositionText", text);
 }
 
@@ -2125,7 +2147,7 @@ void EngineView::Impl::continueComposition(const DOMNodePtr& focused,
     focused->setAttribute("value", state->getValue());
     invalidate(InvalidationKind::Paint, nullptr, "input_text");
 
-    dispatchCompositionJS(focused, "compositionupdate", text);
+    dispatchCompositionEvent(focused, "compositionupdate", text);
     dispatchInputEventForNode(focused, "insertCompositionText", text);
 }
 
@@ -2136,7 +2158,7 @@ void EngineView::Impl::finishComposition(const DOMNodePtr& focused,
     focused->setAttribute("value", state->getValue());
     invalidate(InvalidationKind::Paint, nullptr, "input_text");
 
-    dispatchCompositionJS(focused, "compositionend", final_data.c_str());
+    dispatchCompositionEvent(focused, "compositionend", final_data.c_str());
 }
 
 } // namespace dong

@@ -1,15 +1,18 @@
 #include "gpu_pipeline_registry.hpp"
+#include "dong_gpu_backend_driver.h"
 
+#ifdef DONG_HAS_IN_DREAMING_GPU
 #include "gpu/core/gpu_internal.h"
 #include "gpu/core/gpu_backend.h"
+#include <slang.h>
+#endif
 
 #include "../../src/core/log.h"
-
-#include <slang.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -17,6 +20,10 @@
 
 #ifdef DONG_GPU_PRECOMPILED_HEADER
 #include DONG_GPU_PRECOMPILED_HEADER
+#endif
+
+#ifndef DONG_GPU_SHADER_DIR
+#define DONG_GPU_SHADER_DIR "shaders"
 #endif
 
 namespace dong::gpu_backend {
@@ -50,6 +57,41 @@ const char* targetExtension(GpuShaderTarget target) {
     case GPU_SHADER_TARGET_CUDA:  return "ptx";
     default:                      return "spv";
     }
+}
+
+void ensureEmbeddedPrecompiledShadersRegistered() {
+#ifdef DONG_GPU_PRECOMPILED_HEADER
+    static std::once_flag s_embedded_once;
+    std::call_once(s_embedded_once, []() { registerEmbeddedPrecompiledShaders(); });
+#endif
+}
+
+std::string resolveRuntimeShaderPath(const char* shader_name, const char* explicit_path, const char* shader_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (explicit_path && explicit_path[0] && fs::is_regular_file(explicit_path, ec)) {
+        return explicit_path;
+    }
+    if (!shader_name || !shader_name[0]) {
+        return explicit_path ? explicit_path : "";
+    }
+    const std::string filename = std::string(shader_name) + ".slang";
+    std::vector<std::string> candidates;
+    if (shader_dir && shader_dir[0]) {
+        candidates.push_back(std::string(shader_dir) + "/" + filename);
+    }
+    if (DONG_GPU_SHADER_DIR[0] != '\0') {
+        candidates.push_back(std::string(DONG_GPU_SHADER_DIR) + "/" + filename);
+    }
+    candidates.push_back("share/dong/shaders/" + filename);
+    candidates.push_back("../share/dong/shaders/" + filename);
+    candidates.push_back("shaders/" + filename);
+    for (const auto& cand : candidates) {
+        if (fs::is_regular_file(cand, ec)) {
+            return cand;
+        }
+    }
+    return explicit_path ? explicit_path : (std::string(DONG_GPU_SHADER_DIR) + "/" + filename);
 }
 
 bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
@@ -504,15 +546,16 @@ bool PipelineRegistry::compilePipeline(GpuPipelineKind kind, const char* shader_
     if (!*program_slot) {
         if (!tryLoadPrecompiledShader(device_, shader_name, vs_entry, fs_entry,
                                       shader_target_, shader_dir_, program_slot)) {
+            const std::string resolved_path = resolveRuntimeShaderPath(shader_name, slang_file, shader_dir_);
             GpuShaderCompileDesc compile_desc{};
-            compile_desc.sourcePath = slang_file;
+            compile_desc.sourcePath = resolved_path.c_str();
             compile_desc.entryPoint = vs_entry;
             compile_desc.fragmentEntryPoint = fs_entry;
             compile_desc.target = shader_target_;
 
             if (gpuCompileShader(compiler_, &compile_desc, program_slot) != GPU_SUCCESS) {
                 DONG_LOG_ERROR("PipelineRegistry: compile failed for %s (target=%s): %s",
-                               slang_file, targetSubdir(shader_target_),
+                               resolved_path.c_str(), targetSubdir(shader_target_),
                                gpuGetShaderCompileDiagnostic(compiler_));
                 return false;
             }
@@ -534,6 +577,51 @@ bool PipelineRegistry::compilePipeline(GpuPipelineKind kind, const char* shader_
     return true;
 }
 
+GpuShaderProgram PipelineRegistry::loadShaderProgram(GpuDevice device, const char* shader_name,
+                                                     const char* vs_entry, const char* fs_entry,
+                                                     const char* fallback_slang_path) {
+    if (!device || !shader_name || !vs_entry || !fs_entry) {
+        return nullptr;
+    }
+    ensureEmbeddedPrecompiledShadersRegistered();
+
+    const GpuShaderTarget target = selectNativeShaderTarget(device);
+    std::string fallback_dir;
+    if (fallback_slang_path && fallback_slang_path[0]) {
+        std::filesystem::path p(fallback_slang_path);
+        if (p.has_parent_path()) {
+            fallback_dir = p.parent_path().string();
+        }
+    }
+    const char* search_dir = fallback_dir.empty() ? DONG_GPU_SHADER_DIR : fallback_dir.c_str();
+
+    GpuShaderProgram program = nullptr;
+    if (tryLoadPrecompiledShader(device, shader_name, vs_entry, fs_entry, target, search_dir, &program)) {
+        return program;
+    }
+
+    const std::string resolved_path = resolveRuntimeShaderPath(shader_name, fallback_slang_path, search_dir);
+    GpuShaderCompiler compiler = nullptr;
+    if (gpuCreateShaderCompiler(device, &compiler) != GPU_SUCCESS || !compiler) {
+        DONG_LOG_ERROR("PipelineRegistry: gpuCreateShaderCompiler failed for '%s'", shader_name);
+        return nullptr;
+    }
+
+    GpuShaderCompileDesc compile_desc{};
+    compile_desc.sourcePath = resolved_path.c_str();
+    compile_desc.entryPoint = vs_entry;
+    compile_desc.fragmentEntryPoint = fs_entry;
+    compile_desc.target = target;
+    if (gpuCompileShader(compiler, &compile_desc, &program) != GPU_SUCCESS) {
+        DONG_LOG_ERROR("PipelineRegistry: runtime compile failed for '%s' (%s, target=%s): %s",
+                       shader_name, resolved_path.c_str(), targetSubdir(target),
+                       gpuGetShaderCompileDiagnostic(compiler));
+        program = nullptr;
+    }
+    gpuDestroyShaderCompiler(compiler);
+    return program;
+}
+
 bool PipelineRegistry::initialize(GpuDevice device, GpuFormat color_format, const char* shader_dir,
                                   GpuFormat present_color_format) {
     shutdown();
@@ -544,10 +632,7 @@ bool PipelineRegistry::initialize(GpuDevice device, GpuFormat color_format, cons
     shader_dir_ = shader_dir;
     shader_target_ = selectNativeShaderTarget(device_);
 
-#ifdef DONG_GPU_PRECOMPILED_HEADER
-    static std::once_flag s_embedded_once;
-    std::call_once(s_embedded_once, []() { registerEmbeddedPrecompiledShaders(); });
-#endif
+    ensureEmbeddedPrecompiledShadersRegistered();
 
     if (gpuCreateShaderCompiler(device_, &compiler_) != GPU_SUCCESS) {
         return false;
@@ -697,19 +782,24 @@ void PipelineRegistry::shutdown() {
 
 #else
 
-bool PipelineRegistry::initialize(GpuDevice, GpuFormat, const char*, GpuFormat) {
-    ready_ = true;
-    return true;
-}
-
 void PipelineRegistry::shutdown() {
     ready_ = false;
-}
-
-GpuRenderPipeline PipelineRegistry::pipeline(GpuPipelineKind) const {
-    return nullptr;
 }
 
 #endif
 
 } // namespace dong::gpu_backend
+
+extern "C" DONG_GPU_BACKEND_API void* dong_gpu_backend_load_shader_program(void* device,
+                                                                           const char* shader_name,
+                                                                           const char* fallback_slang_path) {
+#ifdef DONG_HAS_IN_DREAMING_GPU
+    return dong::gpu_backend::PipelineRegistry::loadShaderProgram(
+        static_cast<GpuDevice>(device), shader_name, "vsMain", "fsMain", fallback_slang_path);
+#else
+    (void)device;
+    (void)shader_name;
+    (void)fallback_slang_path;
+    return nullptr;
+#endif
+}

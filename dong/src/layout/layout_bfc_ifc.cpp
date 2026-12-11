@@ -627,19 +627,13 @@ void Engine::layoutInlineFormattingContexts(dom::DOMNodePtr root) {
 
                         for (size_t idx : line.item_indices) {
                             InlineItem& item = items[idx];
-                            auto it_child_layout = layout_cache.find(item.node.get());
-                            if (it_child_layout == layout_cache.end() || !it_child_layout->second) {
-                                // Create synthetic layout entries for nodes without existing
-                                // layout (text nodes, dynamically created inline elements).
-                                if (item.node) {
-                                    auto& new_layout = layout_cache[item.node.get()];
-                                    new_layout = std::make_unique<LayoutNode>();
-                                    it_child_layout = layout_cache.find(item.node.get());
-                                } else {
-                                    continue;
-                                }
+                            if (!item.node) {
+                                continue;
                             }
-                            LayoutNode* child_layout = it_child_layout->second.get();
+                            LayoutNode* child_layout = ensureLayoutEntry(item.node);
+                            if (!child_layout) {
+                                continue;
+                            }
 
                             float new_x = content_x + item.offset_x_in_content;
                             float new_y = 0.0f;

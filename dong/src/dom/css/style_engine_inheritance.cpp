@@ -170,6 +170,14 @@ void StyleEngine::processGlobalKeywords(DOMNodePtr node, DOMNodePtr parent) {
             case CSSPropertyId::WordWrap: computed.overflow_wrap = kInitial.overflow_wrap; break;
             case CSSPropertyId::Hyphens: computed.hyphens = kInitial.hyphens; break;
             case CSSPropertyId::TabSize: computed.tab_size = kInitial.tab_size; break;
+            case CSSPropertyId::ListStyleType: computed.list_style_type = kInitial.list_style_type; break;
+            case CSSPropertyId::ListStylePosition: computed.list_style_position = kInitial.list_style_position; break;
+            case CSSPropertyId::BorderCollapse: computed.border_collapse = kInitial.border_collapse; break;
+            case CSSPropertyId::BorderSpacing:
+                computed.border_spacing_x = kInitial.border_spacing_x;
+                computed.border_spacing_y = kInitial.border_spacing_y;
+                break;
+            case CSSPropertyId::ColorScheme: computed.color_scheme = kInitial.color_scheme; break;
             case CSSPropertyId::Quotes:
                 if (computed.hasRare()) {
                     auto& r = computed.mutRare();
@@ -267,6 +275,8 @@ void StyleEngine::copyPropertyFromParent(CSSPropertyId prop,
         case CSSPropertyId::WordWrap: child_style.overflow_wrap = parent_style.overflow_wrap; break;
         case CSSPropertyId::Hyphens: child_style.hyphens = parent_style.hyphens; break;
         case CSSPropertyId::TabSize: child_style.tab_size = parent_style.tab_size; break;
+        case CSSPropertyId::ListStyleType: child_style.list_style_type = parent_style.list_style_type; break;
+        case CSSPropertyId::ListStylePosition: child_style.list_style_position = parent_style.list_style_position; break;
         case CSSPropertyId::Quotes:
             if (parent_style.hasRare() && (parent_style.rare().has_quotes || parent_style.rare().quotes_auto)) {
                 auto& r = child_style.mutRare();
@@ -380,7 +390,7 @@ void StyleEngine::inheritFromParent(DOMNodePtr node) {
     }
     if (!computed.isExplicitlySet(CSSPropertyId::FontStyle)) computed.font_style = parent_style.font_style;
     if (!computed.isExplicitlySet(CSSPropertyId::TextAlign)) computed.text_align = parent_style.text_align;
-    if (!computed.has_line_height) {
+    if (!computed.has_line_height && !computed.isExplicitlySet(CSSPropertyId::LineHeight)) {
         computed.line_height = parent_style.line_height;
         computed.line_height_is_unitless = parent_style.line_height_is_unitless;
     }

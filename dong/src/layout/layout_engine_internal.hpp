@@ -89,22 +89,9 @@ inline float expectedBorderBoxHeightPx(const dom::ComputedStyle& style) noexcept
     return h;
 }
 
-inline float effective_border_side_width(float side_width,
-                                         dom::CSSBorderStyle side_style,
-                                         float fallback_width,
-                                         dom::CSSBorderStyle fallback_style) noexcept {
-    float w = (side_width >= 0.0f) ? side_width : fallback_width;
-    if (w < 0.0f) w = 0.0f;
-    dom::CSSBorderStyle st = (side_style != dom::CSSBorderStyleUnset) ? side_style : fallback_style;
-    if (st == dom::CSSBorderStyle::None || st == dom::CSSBorderStyle::Hidden) return 0.0f;
-    return w;
-}
-
 inline float effective_border_vertical_px(const dom::ComputedStyle& style) noexcept {
-    const float bt = effective_border_side_width(style.border_top_width, style.border_top_style,
-                                                 style.border_width, style.border_style);
-    const float bb = effective_border_side_width(style.border_bottom_width, style.border_bottom_style,
-                                                 style.border_width, style.border_style);
+    const float bt = effectiveBorderWidthPx(style, style.border_top_width, style.border_top_style);
+    const float bb = effectiveBorderWidthPx(style, style.border_bottom_width, style.border_bottom_style);
     return bt + bb;
 }
 

@@ -288,44 +288,63 @@ private:
 };
 
 struct CachedFontInfo {
+    ScopedFTFace scoped_face;
     FT_Face face = nullptr;
     hb_font_t* hb_font = nullptr;
     uint32_t units_per_em = 0;
 };
 
 using FontCache = std::unordered_map<std::string, CachedFontInfo>;
-FontCache g_font_cache;
+
+FontCache& getFontCache() {
+    // Ensure getSharedFreeTypeMutex() is constructed before s_font_cache so static
+    // destruction releases ScopedFTFace handles while the mutex is still alive.
+    (void)getSharedFreeTypeMutex();
+    static FontCache s_font_cache;
+    return s_font_cache;
+}
 
 CachedFontInfo* getOrCreateFontInfo(const std::string& font_path) {
-    auto it = g_font_cache.find(font_path);
-    if (it != g_font_cache.end()) {
+    FontCache& font_cache = getFontCache();
+    auto it = font_cache.find(font_path);
+    if (it != font_cache.end()) {
         return &it->second;
     }
 
-    FT_Face face = getOrCreateDesignUnitsFace(font_path);
-    if (!face) {
+    ScopedFTFace scoped_face = acquireDesignUnitsFace(font_path);
+    if (!scoped_face) {
         return nullptr;
     }
 
-    hb_font_t* hb_font = hb_ft_font_create_referenced(face);
-    if (!hb_font) {
-        return nullptr;
+    hb_font_t* hb_font = nullptr;
+    uint32_t units_per_em = 0;
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        hb_font = hb_ft_font_create_referenced(scoped_face.get());
+        if (!hb_font) {
+            return nullptr;
+        }
+
+        // hb_ft_font_create_referenced() already attaches hb-ft font funcs and uses the provided FT_Face.
+        // Do NOT call hb_ft_font_set_funcs() here: that API is for hb_font_t created from hb_face_t and it
+        // will create a new internal FT_Face, which breaks metrics for our cached face.
+        units_per_em = scoped_face->units_per_EM;
+        if (units_per_em == 0 && scoped_face->size && scoped_face->size->metrics.y_ppem > 0) {
+            units_per_em = static_cast<uint32_t>(scoped_face->size->metrics.y_ppem);
+        }
+        if (units_per_em > 0) {
+            hb_font_set_scale(hb_font, static_cast<int>(units_per_em), static_cast<int>(units_per_em));
+        }
     }
-
-    // hb_ft_font_create_referenced() already attaches hb-ft font funcs and uses the provided FT_Face.
-    // Do NOT call hb_ft_font_set_funcs() here: that API is for hb_font_t created from hb_face_t and it
-    // will create a new internal FT_Face, which breaks metrics for our cached face.
-
-    const uint32_t units_per_em = face->units_per_EM;
-    hb_font_set_scale(hb_font, static_cast<int>(units_per_em), static_cast<int>(units_per_em));
 
     CachedFontInfo info;
-    info.face = face;
+    info.face = scoped_face.get();
+    info.scoped_face = std::move(scoped_face);
     info.hb_font = hb_font;
     info.units_per_em = units_per_em;
 
-    g_font_cache[font_path] = info;
-    return &g_font_cache[font_path];
+    auto [inserted_it, _] = font_cache.emplace(font_path, std::move(info));
+    return &inserted_it->second;
 }
 
 struct HbBufferHolder {
@@ -720,12 +739,13 @@ void applyPrimaryFontMetrics(CachedFontInfo* primary_font, const std::string& pr
                        font_metrics.height_units);
     }
 
+    const uint32_t fallback_upem = (out_text.units_per_em > 0) ? out_text.units_per_em : 1000u;
     if (out_text.line_height_units <= 0.0f && primary_font) {
-        out_text.line_height_units = static_cast<float>(primary_font->units_per_em) * kDefaultLineHeightMultiplier;
+        out_text.line_height_units = static_cast<float>(fallback_upem) * kDefaultLineHeightMultiplier;
     }
 
     if (out_text.ascent_units <= 0.0f && primary_font) {
-        out_text.ascent_units = static_cast<float>(primary_font->units_per_em);
+        out_text.ascent_units = static_cast<float>(fallback_upem);
     }
 }
 
@@ -771,8 +791,14 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
     out_text.font_path = primary_font_path;
     out_text.font_paths.push_back(primary_font_path);
 
-    out_text.units_per_em = primary_font->units_per_em;
-    out_text.scale_to_pixels = request.font_size / static_cast<float>(primary_font->units_per_em);
+    const uint32_t effective_upem = (primary_font->units_per_em > 0) ? primary_font->units_per_em : 1000u;
+    if (primary_font->units_per_em == 0) {
+        DONG_LOG_WARN("TextShaper: primary font '%s' has units_per_em=0; using fallback %u",
+                      primary_font_path.c_str(), effective_upem);
+    }
+
+    out_text.units_per_em = effective_upem;
+    out_text.scale_to_pixels = computeScaleToPixels(request.font_size, primary_font->units_per_em);
     out_text.glyphs.clear();
 
     float pen_x_units = 0.0f;
@@ -783,7 +809,7 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
     fallback_fonts.insert(fallback_fonts.end(), cjk_fallbacks.begin(), cjk_fallbacks.end());
 
     // Pre-open all fallback faces before acquiring getSharedFreeTypeMutex(), since
-    // getOrCreateFontInfo() calls getOrCreateDesignUnitsFace() which acquires it.
+    // getOrCreateFontInfo() calls acquireDesignUnitsFace() which acquires it.
     std::vector<std::pair<std::string, CachedFontInfo*>> resolved_fallbacks;
     resolved_fallbacks.reserve(fallback_fonts.size());
     for (const auto& fb_path : fallback_fonts) {
@@ -796,7 +822,7 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
     {
         std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
         FontChooser chooser(primary_font_path, primary_font, resolved_fallbacks, out_text.font_paths);
-        shapeByFontSegments(request.text, chooser, primary_font->units_per_em, pen_x_units, pen_y_units, out_text.glyphs, request.lang);
+        shapeByFontSegments(request.text, chooser, effective_upem, pen_x_units, pen_y_units, out_text.glyphs, request.lang);
         applyPrimaryFontMetrics(primary_font, primary_font_path, out_text);
     }
 
@@ -845,6 +871,14 @@ void TextShaper::clearShapedCache() {
 size_t TextShaper::shapedCacheSize() const {
     std::lock_guard<std::mutex> lock(getShapeMutex());
     return getShapedCache().size();
+}
+
+float TextShaper::computeScaleToPixels(float font_size, uint32_t units_per_em) noexcept {
+    if (!std::isfinite(font_size) || font_size <= 0.0f) {
+        return 0.0f;
+    }
+    const uint32_t safe_upem = (units_per_em > 0) ? units_per_em : 1000u;
+    return font_size / static_cast<float>(safe_upem);
 }
 
 } // namespace dong::render

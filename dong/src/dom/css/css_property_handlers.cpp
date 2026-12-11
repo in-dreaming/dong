@@ -241,9 +241,14 @@ const std::array<PropertyHandler, static_cast<size_t>(CSSPropertyId::Count)>& ge
                 return;
             }
             if (val.find("gradient") != std::string::npos) {
-                style.mutRare().background_gradients.push_back(CSSParser::parseGradient(val));
+                auto& r = style.mutRare();
+                r.background_gradients.clear();
+                r.background_image.clear();
+                r.background_gradients.push_back(CSSParser::parseGradient(val));
             } else {
-                style.mutRare().background_image = val;
+                auto& r = style.mutRare();
+                r.background_gradients.clear();
+                r.background_image = val;
             }
         });
         bind(CSSPropertyId::Background, [](const std::string& val, ComputedStyle& style) { parseBackgroundShorthandHelper(val, style); });
@@ -2055,7 +2060,10 @@ inline void parseFlexShorthandHelper(const std::string& value, ComputedStyle& st
 inline void parseBackgroundShorthandHelper(const std::string& value, ComputedStyle& style) {
     // Handle gradients
     if (value.find("gradient") != std::string::npos) {
-        style.mutRare().background_gradients.push_back(CSSParser::parseGradient(value));
+        auto& r = style.mutRare();
+        r.background_gradients.clear();
+        r.background_image.clear();
+        r.background_gradients.push_back(CSSParser::parseGradient(value));
         return;
     }
 

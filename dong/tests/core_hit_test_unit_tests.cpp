@@ -9,28 +9,37 @@
 #include "dong.h"
 #include "dong_drawlist.h"
 #include "dong_decal.h"
+#include "dong_gpu_driver.h"
 #include "dong_world_text.h"
 
 #include "core/dong_context.hpp"
 #include "core/engine_view.hpp"
+#include "core/global_shared.hpp"
 #include "core/hit_tester.hpp"
 
 #include "animation/animation_controller.hpp"
 #include "dom/dialog_element.hpp"
 #include "dom/dom_manager.hpp"
+#include "dom/event_system.hpp"
 #include "dom/focus_manager.hpp"
 #include "dom/select_element.hpp"
 #include "dom/style_engine.hpp"
 #include "layout/layout_engine.hpp"
+#include "render/drawlist_emitter.hpp"
+#include "render/gpu_ir.hpp"
 #include "render/painter.hpp"
 #include "render/render_surface.hpp"
+#include "script/script_host_bridge.hpp"
 #include "world/world_text.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -587,6 +596,8 @@ void testMultiViewIsolationAndDrawListCAbi() {
             dong_drawlist_texture_info_t info{};
             CHECK(dong_engine_get_drawlist_texture_info(e1, c.image_id, &info) == 1);
             CHECK(info.image_id == c.image_id);
+            CHECK(info.width == 1u);
+            CHECK(info.height == 1u);
             CHECK(info.source_path != nullptr);
             CHECK(std::strstr(info.source_path, "data:image/png;base64,") != nullptr);
         } else if (c.type == DONG_DRAW_CMD_GRADIENT) {
@@ -827,6 +838,462 @@ void testAnimationPaintOnlyVsLayoutDirtying() {
     }
 }
 
+// ============================================================================
+// 4. Regression Tests: detachDriver, Animation DOM Events, Dynamic Dialog,
+//    Shift+Tab, ContextMenu, and DrawListEmitter Completeness
+// ============================================================================
+
+struct MockGPUDriverState {
+    DongGPUDriver driver{};
+    DongGPUDriverVTable vtable{};
+    bool alive = true;
+    uintptr_t next_tex_id = 0x1000u;
+    uint32_t create_count = 0;
+    uint32_t destroy_count = 0;
+    uint32_t destroy_after_teardown = 0;
+    std::unordered_set<void*> live_textures;
+
+    MockGPUDriverState() {
+        vtable.create_texture = [](DongGPUDriver* d, const DongGPUTextureDesc*) -> DongGPUTexture {
+            auto* self = static_cast<MockGPUDriverState*>(d->user_data);
+            if (!self || !self->alive) return nullptr;
+            void* handle = reinterpret_cast<void*>(self->next_tex_id++);
+            self->live_textures.insert(handle);
+            ++self->create_count;
+            return handle;
+        };
+        vtable.destroy_texture = [](DongGPUDriver* d, DongGPUTexture tex) {
+            auto* self = static_cast<MockGPUDriverState*>(d->user_data);
+            if (!self || !tex) return;
+            if (!self->alive) {
+                ++self->destroy_after_teardown;
+                return;
+            }
+            if (self->live_textures.erase(tex) > 0) {
+                ++self->destroy_count;
+            }
+        };
+        vtable.upload_texture = [](DongGPUDriver*, DongGPUTexture, const void*, uint32_t, uint32_t, uint32_t, uint32_t) -> int {
+            return 1;
+        };
+        vtable.upload_texture_subrect = [](DongGPUDriver*, DongGPUTexture, const void*, uint32_t, uint32_t,
+                                           uint32_t, uint32_t, uint32_t, void** out_fence) -> int {
+            if (out_fence) *out_fence = nullptr;
+            return 0;
+        };
+        vtable.query_fence = [](DongGPUDriver*, void*) -> int { return 1; };
+        vtable.release_fence = [](DongGPUDriver*, void*) {};
+        vtable.wait_for_gpu = [](DongGPUDriver*) {};
+        driver.vtable = &vtable;
+        driver.user_data = this;
+    }
+};
+
+void testDongContextDetachDriverAndMultiSessionReinit() {
+    auto ctx = std::make_shared<dong::DongContext>();
+
+    // Session 1: bind explicit DongContext and GlobalShared (defaultContext) to driver1.
+    MockGPUDriverState driver1;
+    CHECK(ctx->initializeGlyphAtlas(&driver1.driver));
+    CHECK(dong::GlobalShared::initialize(&driver1.driver));
+    CHECK(ctx->isGlyphAtlasInitialized());
+    CHECK(ctx->gpuDriver() == &driver1.driver);
+    CHECK(dong::GlobalShared::isInitialized());
+    CHECK(dong::GlobalShared::instance() != nullptr);
+    CHECK(dong::GlobalShared::instance()->gpuDriver() == &driver1.driver);
+    CHECK(dong::GlobalShared::instance()->getGlyphAtlasTierForFontSize(16.0f) != nullptr);
+    CHECK(ctx->getGlyphAtlasTierForFontSize(20.0f) != nullptr);
+    CHECK(dong::DongContext::findForDriver(&driver1.driver) != nullptr);
+    CHECK(driver1.create_count == 8u); // 4 tiers on ctx + 4 tiers on defaultContext
+    CHECK(driver1.destroy_count == 0u);
+
+    // Detach driver1 BEFORE driver1 teardown: all textures must be destroyed now.
+    dong::DongContext::detachDriver(&driver1.driver);
+    CHECK(driver1.destroy_count == driver1.create_count);
+    CHECK(driver1.live_textures.empty());
+    CHECK(!ctx->isGlyphAtlasInitialized());
+    CHECK(ctx->gpuDriver() == nullptr);
+    CHECK(ctx->getGlyphAtlasTierForFontSize(16.0f) == nullptr);
+    CHECK(!dong::GlobalShared::isInitialized());
+    CHECK(dong::DongContext::findForDriver(&driver1.driver) == nullptr);
+    driver1.alive = false;
+
+    // Session 2: re-initialize BOTH explicit ctx and GlobalShared with driver2 (no lock-in!).
+    MockGPUDriverState driver2;
+    CHECK(ctx->initializeGlyphAtlas(&driver2.driver));
+    CHECK(dong::GlobalShared::initialize(&driver2.driver));
+    CHECK(ctx->isGlyphAtlasInitialized());
+    CHECK(ctx->gpuDriver() == &driver2.driver);
+    CHECK(dong::GlobalShared::isInitialized());
+    CHECK(dong::GlobalShared::instance()->gpuDriver() == &driver2.driver);
+    CHECK(dong::GlobalShared::instance()->getGlyphAtlasTierForFontSize(32.0f) != nullptr);
+    CHECK(driver2.create_count == 8u);
+    CHECK(driver2.destroy_count == 0u);
+
+    dong::DongContext::detachDriver(&driver2.driver);
+    dong::GlobalShared::shutdown();
+    CHECK(driver2.destroy_count == driver2.create_count);
+    CHECK(driver2.live_textures.empty());
+    driver2.alive = false;
+
+    CHECK(driver1.destroy_after_teardown == 0u);
+    CHECK(driver2.destroy_after_teardown == 0u);
+}
+
+void testAnimationAndTransitionDomEventDispatchViaTick() {
+    dong::EngineView view(400, 300);
+    CHECK(view.loadHTML(R"HTML(
+        <!doctype html>
+        <html><head><style>
+            @keyframes quick_fade {
+                from { opacity: 0.2; }
+                to   { opacity: 1.0; }
+            }
+            #parent { width: 200px; height: 200px; }
+            #anim_el { width: 50px; height: 50px; opacity: 0.2; }
+            #trans_el { width: 50px; height: 50px; opacity: 0.2; transition: opacity 0.025s linear; }
+        </style></head><body>
+            <div id="parent">
+                <div id="anim_el"></div>
+                <div id="trans_el"></div>
+            </div>
+        </body></html>
+    )HTML"));
+
+    auto* dom_mgr = view.getDOMManager();
+    auto* dispatcher = view.getEventDispatcher();
+    CHECK(dom_mgr != nullptr && dispatcher != nullptr);
+
+    auto parent = dom_mgr->getElementById("parent");
+    auto anim_el = dom_mgr->getElementById("anim_el");
+    auto trans_el = dom_mgr->getElementById("trans_el");
+    CHECK(parent != nullptr && anim_el != nullptr && trans_el != nullptr);
+
+    int anim_start_count = 0;
+    int anim_end_count = 0;
+    int trans_end_count = 0;
+    int bubbled_anim_end = 0;
+    int bubbled_trans_end = 0;
+
+    dispatcher->addEventListener(anim_el, dong::dom::EventType::ANIMATION_START,
+                                 [&](dong::dom::Event& ev) {
+                                     CHECK(ev.target == anim_el);
+                                     CHECK_EQ_STR(ev.type_name, "animationstart");
+                                     ++anim_start_count;
+                                 });
+    dispatcher->addEventListener(anim_el, dong::dom::EventType::ANIMATION_END,
+                                 [&](dong::dom::Event& ev) {
+                                     CHECK(ev.target == anim_el);
+                                     CHECK_EQ_STR(ev.type_name, "animationend");
+                                     ++anim_end_count;
+                                 });
+    dispatcher->addEventListener(trans_el, "transitionend",
+                                 [&](dong::dom::Event& ev) {
+                                     CHECK(ev.target == trans_el);
+                                     CHECK_EQ_STR(ev.type_name, "transitionend");
+                                     ++trans_end_count;
+                                 });
+    dispatcher->addEventListener(parent, dong::dom::EventType::ANIMATION_END,
+                                 [&](dong::dom::Event& ev) {
+                                     if (ev.target == anim_el) ++bubbled_anim_end;
+                                 });
+    dispatcher->addEventListener(parent, dong::dom::EventType::TRANSITION_END,
+                                 [&](dong::dom::Event& ev) {
+                                     if (ev.target == trans_el) ++bubbled_trans_end;
+                                 });
+
+    // Trigger both animation and transition after listeners are registered.
+    CHECK(view.tick());
+    anim_el->setInlineStyleProperty("animation", "quick_fade 0.025s linear");
+    anim_el->markStyleDirty();
+    trans_el->setInlineStyleProperty("opacity", "1.0");
+    trans_el->markStyleDirty();
+    if (auto root = dom_mgr->getRoot()) {
+        root->markStyleDirty();
+    }
+    CHECK(view.tick());
+
+    for (int i = 0; i < 12 && (anim_end_count == 0 || trans_end_count == 0); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        CHECK(view.tick());
+    }
+
+    CHECK(anim_start_count >= 1);
+    CHECK(anim_end_count >= 1);
+    CHECK(trans_end_count >= 1);
+    CHECK(bubbled_anim_end >= 1);
+    CHECK(bubbled_trans_end >= 1);
+}
+
+void testDynamicScriptedDialogShowModalAndReentrantEscape() {
+    dong::EngineView view(400, 300);
+    // Initial document has NO <dialog> elements at all.
+    CHECK(view.loadHTML(R"HTML(
+        <!doctype html>
+        <html><body>
+            <button id="bg_btn">Background</button>
+            <div id="host"></div>
+        </body></html>
+    )HTML"));
+    CHECK(view.tick());
+
+    auto* dom_mgr = view.getDOMManager();
+    auto* dispatcher = view.getEventDispatcher();
+    auto* focus_mgr = view.getFocusManager();
+    auto* bridge = view.getScriptHostBridge();
+    CHECK(dom_mgr != nullptr && dispatcher != nullptr && focus_mgr != nullptr && bridge != nullptr);
+
+    auto bg_btn = dom_mgr->getElementById("bg_btn");
+    CHECK(bg_btn != nullptr);
+    CHECK(!bg_btn->isInert());
+
+    // Dynamically create and insert a <dialog> via ScriptHostBridge, then call dialogShowModal.
+    const uint64_t host_id = bridge->getElementById("host");
+    CHECK(host_id != 0u);
+    const uint64_t dialog_id = bridge->createElement("dialog");
+    const uint64_t inner_btn_id = bridge->createElement("button");
+    CHECK(dialog_id != 0u && inner_btn_id != 0u);
+    bridge->appendChild(dialog_id, inner_btn_id);
+    bridge->appendChild(host_id, dialog_id);
+    bridge->dialogShowModal(dialog_id);
+
+    CHECK(view.tick());
+
+    auto dialog = bridge->findNodeById(dialog_id);
+    auto inner_btn = bridge->findNodeById(inner_btn_id);
+    CHECK(dialog != nullptr && inner_btn != nullptr);
+    CHECK(bridge->dialogOpen(dialog_id));
+    CHECK(focus_mgr->getModalDialogRoot() == dialog);
+    CHECK(dom_mgr->getDocumentContext()->getModalDialogRoot() == dialog);
+    CHECK(bg_btn->isInert());
+    CHECK(!inner_btn->isInert());
+
+    // Re-entrant "cancel" handler closes the dialog during Escape dispatch.
+    int cancel_fired = 0;
+    dispatcher->addEventListener(dialog, dong::dom::EventType::CANCEL,
+                                 [&](dong::dom::Event&) {
+                                     ++cancel_fired;
+                                     bridge->dialogClose(dialog_id, "reentrant_close");
+                                 });
+
+    view.sendKey(DONG_KEY_ESCAPE, true);
+    CHECK(cancel_fired == 1);
+    CHECK(!bridge->dialogOpen(dialog_id));
+    CHECK_EQ_STR(bridge->dialogReturnValue(dialog_id), "reentrant_close");
+    CHECK(focus_mgr->getModalDialogRoot() == nullptr);
+    CHECK(dom_mgr->getDocumentContext()->getModalDialogRoot() == nullptr);
+    CHECK(!bg_btn->isInert());
+
+    // Re-open dynamically and test normal Escape close firing both cancel + close.
+    const uint64_t dialog2_id = bridge->createElement("dialog");
+    bridge->appendChild(host_id, dialog2_id);
+    bridge->dialogShowModal(dialog2_id);
+    CHECK(view.tick());
+
+    auto dialog2 = bridge->findNodeById(dialog2_id);
+    CHECK(dialog2 != nullptr);
+    CHECK(focus_mgr->getModalDialogRoot() == dialog2);
+    int d2_cancel = 0;
+    int d2_close = 0;
+    dispatcher->addEventListener(dialog2, dong::dom::EventType::CANCEL,
+                                 [&](dong::dom::Event&) { ++d2_cancel; });
+    dispatcher->addEventListener(dialog2, dong::dom::EventType::CLOSE,
+                                 [&](dong::dom::Event&) { ++d2_close; });
+
+    view.sendKey(DONG_KEY_ESCAPE, true);
+    CHECK(d2_cancel == 1);
+    CHECK(d2_close == 1);
+    CHECK(!bridge->dialogOpen(dialog2_id));
+    CHECK(focus_mgr->getModalDialogRoot() == nullptr);
+}
+
+void testShiftTabReverseFocus() {
+    dong::EngineView view(400, 300);
+    CHECK(view.loadHTML(R"HTML(
+        <!doctype html>
+        <html><body>
+            <button id="b1">One</button>
+            <button id="b2">Two</button>
+            <button id="b3">Three</button>
+        </body></html>
+    )HTML"));
+    CHECK(view.tick());
+
+    auto* dom_mgr = view.getDOMManager();
+    auto* focus_mgr = view.getFocusManager();
+    CHECK(dom_mgr != nullptr && focus_mgr != nullptr);
+
+    auto b1 = dom_mgr->getElementById("b1");
+    auto b2 = dom_mgr->getElementById("b2");
+    auto b3 = dom_mgr->getElementById("b3");
+    CHECK(b1 != nullptr && b2 != nullptr && b3 != nullptr);
+
+    // Forward Tab: b1 -> b2 -> b3
+    view.sendKey(DONG_KEY_TAB, true);
+    view.sendKey(DONG_KEY_TAB, false);
+    CHECK(focus_mgr->getFocusedElement() == b1);
+
+    view.sendKey(DONG_KEY_TAB, true);
+    view.sendKey(DONG_KEY_TAB, false);
+    CHECK(focus_mgr->getFocusedElement() == b2);
+
+    view.sendKey(DONG_KEY_TAB, true);
+    view.sendKey(DONG_KEY_TAB, false);
+    CHECK(focus_mgr->getFocusedElement() == b3);
+
+    // Reverse Shift+Tab: b3 -> b2 -> b1
+    view.sendKey(DONG_KEY_LEFT_SHIFT, true);
+    view.sendKey(DONG_KEY_TAB, true);
+    view.sendKey(DONG_KEY_TAB, false);
+    CHECK(focus_mgr->getFocusedElement() == b2);
+
+    view.sendKey(DONG_KEY_TAB, true);
+    view.sendKey(DONG_KEY_TAB, false);
+    CHECK(focus_mgr->getFocusedElement() == b1);
+    view.sendKey(DONG_KEY_LEFT_SHIFT, false);
+}
+
+void testContextMenuMouseDispatch() {
+    dong::EngineView view(400, 300);
+    CHECK(view.loadHTML(R"HTML(
+        <!doctype html>
+        <html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #parent { position: absolute; left: 0; top: 0; width: 200px; height: 200px; }
+            #box { position: absolute; left: 10px; top: 10px; width: 120px; height: 80px; }
+        </style></head><body>
+            <div id="parent"><div id="box"></div></div>
+        </body></html>
+    )HTML"));
+    CHECK(view.tick());
+
+    auto* dom_mgr = view.getDOMManager();
+    auto* dispatcher = view.getEventDispatcher();
+    CHECK(dom_mgr != nullptr && dispatcher != nullptr);
+
+    auto parent = dom_mgr->getElementById("parent");
+    auto box = dom_mgr->getElementById("box");
+    CHECK(parent != nullptr && box != nullptr);
+
+    int box_hits = 0;
+    int parent_hits = 0;
+    dispatcher->addEventListener(box, dong::dom::EventType::CONTEXT_MENU,
+                                 [&](dong::dom::Event& ev) {
+                                     CHECK(ev.target == box);
+                                     CHECK_EQ_STR(ev.type_name, "contextmenu");
+                                     CHECK(ev.mouse_button == 2);
+                                     CHECK(ev.is_trusted);
+                                     ++box_hits;
+                                 });
+    dispatcher->addEventListener(parent, "contextmenu",
+                                 [&](dong::dom::Event& ev) {
+                                     if (ev.target == box) ++parent_hits;
+                                 });
+
+    view.sendMouseMove(50, 40);
+    view.sendMouseButton(2, true);
+
+    CHECK(box_hits == 1);
+    CHECK(parent_hits == 1);
+}
+
+void testDrawListEmitterNineSliceMaskAndTextureDimensions() {
+    dong::render::GPUCommandList gpu_list;
+    gpu_list.reset();
+
+    // Synthetic 24-byte 16x12 PNG header (PNG sig + IHDR width=16, height=12).
+    const std::string png16x12_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAM";
+    const dong::render::ImageId img_id = gpu_list.internImage(png16x12_uri);
+
+    dong::render::NineSlicePayload ns{};
+    ns.rect = {0.0f, 0.0f, 100.0f, 80.0f};
+    ns.color = {1.0f, 1.0f, 1.0f, 1.0f};
+    ns.image_id = img_id;
+    ns.opacity = 0.8f;
+    ns.slice_top = 4.0f;
+    ns.slice_right = 4.0f;
+    ns.slice_bottom = 4.0f;
+    ns.slice_left = 4.0f;
+    ns.width_top = 10.0f;
+    ns.width_right = 10.0f;
+    ns.width_bottom = 10.0f;
+    ns.width_left = 10.0f;
+
+    dong::render::GPUCommand ns_cmd{};
+    ns_cmd.type = dong::render::GPUCommandType::DrawNineSliceQuad;
+    ns_cmd.payload_offset = gpu_list.arena.emplace(ns);
+    ns_cmd.payload_count = 1;
+    ns_cmd.resource_id = img_id;
+    gpu_list.commands.push_back(ns_cmd);
+
+    dong::render::GradientColorStop stops[2];
+    stops[0].position = 0.0f;
+    stops[0].color = {1.0f, 0.0f, 0.0f, 1.0f};
+    stops[1].position = 1.0f;
+    stops[1].color = {0.0f, 0.0f, 1.0f, 0.0f};
+
+    dong::render::GradientPayload gp{};
+    gp.rect = {10.0f, 20.0f, 60.0f, 60.0f};
+    gp.angle_deg = 45.0f;
+    gp.stops_offset = gpu_list.arena.pushSpan(stops, 2);
+    gp.stop_count = 2;
+
+    dong::render::GPUCommand mask_cmd{};
+    mask_cmd.type = dong::render::GPUCommandType::ApplyMaskConicGradient;
+    mask_cmd.payload_offset = gpu_list.arena.emplace(gp);
+    mask_cmd.payload_count = 1;
+    gpu_list.commands.push_back(mask_cmd);
+
+    dong::render::DrawListEmitter emitter;
+    emitter.emit(gpu_list);
+
+    uint32_t count = 0;
+    const dong_draw_cmd_t* cmds = emitter.getCommands(&count);
+    CHECK(cmds != nullptr);
+
+    uint32_t image_cmds = 0;
+    uint32_t conic_cmds = 0;
+    uint32_t registered_img_id = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (cmds[i].type == DONG_DRAW_CMD_IMAGE) {
+            ++image_cmds;
+            CHECK(cmds[i].image_id > 0u);
+            registered_img_id = cmds[i].image_id;
+            CHECK_NEAR(cmds[i].opacity, 0.8f, 0.01f);
+            CHECK(cmds[i].uv[2] > cmds[i].uv[0]);
+            CHECK(cmds[i].uv[3] > cmds[i].uv[1]);
+        } else if (cmds[i].type == DONG_DRAW_CMD_CONIC_GRADIENT) {
+            ++conic_cmds;
+            uint32_t sc = 0;
+            const dong_draw_gradient_stop_t* out_stops = dong_draw_cmd_get_gradient_stops(&cmds[i], &sc);
+            CHECK(out_stops != nullptr && sc == 2u);
+            CHECK_NEAR(out_stops[0].position, 0.0f, 0.01f);
+            CHECK_NEAR(out_stops[1].position, 1.0f, 0.01f);
+        }
+    }
+    CHECK(image_cmds == 9u);
+    CHECK(conic_cmds == 1u);
+
+    // Top-left corner UV must reflect slice_left/16 = 0.25 and slice_top/12 = 0.3333.
+    CHECK_NEAR(cmds[0].uv[0], 0.0f, 0.01f);
+    CHECK_NEAR(cmds[0].uv[1], 0.0f, 0.01f);
+    CHECK_NEAR(cmds[0].uv[2], 0.25f, 0.01f);
+    CHECK_NEAR(cmds[0].uv[3], 4.0f / 12.0f, 0.01f);
+
+    dong_drawlist_texture_info_t info{};
+    CHECK(emitter.getTextureInfo(registered_img_id, &info));
+    CHECK(info.width == 16u);
+    CHECK(info.height == 12u);
+
+    // Also verify GIF89a (24x18) header dimension decoding.
+    const uint32_t gif_id = emitter.getOrRegisterImageId("data:image/gif;base64,R0lGODlhGAASAAAA");
+    CHECK(gif_id > 0u);
+    dong_drawlist_texture_info_t gif_info{};
+    CHECK(emitter.getTextureInfo(gif_id, &gif_info));
+    CHECK(gif_info.width == 24u);
+    CHECK(gif_info.height == 18u);
+}
+
 } // namespace
 
 int main() {
@@ -844,6 +1311,12 @@ int main() {
     runTest("dong_context_lifecycle_and_stats", testDongContextLifecycleAndStats);
     runTest("multi_view_isolation_and_drawlist_c_abi", testMultiViewIsolationAndDrawListCAbi);
     runTest("animation_paint_only_vs_layout_dirtying", testAnimationPaintOnlyVsLayoutDirtying);
+    runTest("dong_context_detach_driver_and_multi_session_reinit", testDongContextDetachDriverAndMultiSessionReinit);
+    runTest("animation_and_transition_dom_event_dispatch_via_tick", testAnimationAndTransitionDomEventDispatchViaTick);
+    runTest("dynamic_scripted_dialog_show_modal_and_reentrant_escape", testDynamicScriptedDialogShowModalAndReentrantEscape);
+    runTest("shift_tab_reverse_focus", testShiftTabReverseFocus);
+    runTest("context_menu_mouse_dispatch", testContextMenuMouseDispatch);
+    runTest("drawlist_emitter_nineslice_mask_and_texture_dimensions", testDrawListEmitterNineSliceMaskAndTextureDimensions);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

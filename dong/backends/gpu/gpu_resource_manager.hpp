@@ -85,12 +85,9 @@ private:
     GpuDevice device_ = nullptr;
     GpuUploadQueue* upload_queue_ = nullptr;
     GpuCommandQueue queue_ = nullptr;
-    std::unordered_map<DongGPUTexture, TextureRecord*> textures_;
-    std::unordered_map<DongGPUBuffer, BufferRecord*> buffers_;
-    std::unordered_map<DongGPUSampler, SamplerRecord*> samplers_;
-    std::vector<std::unique_ptr<TextureRecord>> texture_storage_;
-    std::vector<std::unique_ptr<BufferRecord>> buffer_storage_;
-    std::vector<std::unique_ptr<SamplerRecord>> sampler_storage_;
+    std::unordered_map<DongGPUTexture, std::unique_ptr<TextureRecord>> textures_;
+    std::unordered_map<DongGPUBuffer, std::unique_ptr<BufferRecord>> buffers_;
+    std::unordered_map<DongGPUSampler, std::unique_ptr<SamplerRecord>> samplers_;
     std::vector<std::unique_ptr<GpuFenceRecord>> fences_;
 };
 #else

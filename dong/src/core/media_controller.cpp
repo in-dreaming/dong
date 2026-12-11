@@ -565,6 +565,7 @@ void EngineView::Impl::syncVideoElements(double wall_time_sec, bool dom_tree_dir
 
         const std::string seek_req = n->getAttribute("__dong_video_seek");
         if (!seek_req.empty() && plugin->video_seek) {
+            n->removeAttribute("__dong_video_seek");
             char* end = nullptr;
             double t = std::strtod(seek_req.c_str(), &end);
             if (end && end != seek_req.c_str()) {

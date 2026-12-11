@@ -12,6 +12,14 @@ extern "C" {
 // Internal helper: return the shared dong_context_t owned by dong_app_t (may be NULL).
 dong_context_t* dong_app_get_context_internal(dong_app_t* app);
 
+// Internal helper: mark that a subsystem (e.g. Scene3D or Overlay) already presented
+// the current frame to the swapchain so dong_app_present() will not clobber it.
+void dong_app_mark_frame_presented_internal(dong_app_t* app);
+
+// Internal helper: pop the next buffered event captured by dong_app_poll_events()
+// when no custom event callback was installed. Returns 1 if an event was returned.
+int dong_app_pop_buffered_event_internal(dong_app_t* app, dong_app_event_t* out_event);
+
 typedef struct DongOverlayDrawDesc {
     void* texture;
     int32_t pos_x;

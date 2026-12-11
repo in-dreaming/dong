@@ -133,27 +133,35 @@ int dong_gpu_app_platform_init(DongGpuAppPlatform* ctx, const DongGpuAppPlatform
     memset(ctx, 0, sizeof(*ctx));
     ctx->width = cfg->width > 0 ? cfg->width : 800;
     ctx->height = cfg->height > 0 ? cfg->height : 600;
+    ctx->vsync = cfg->vsync ? 1 : 0;
 
     fprintf(stderr, "[DongApp] backend=gpu (in-dreaming/gpu native)\n");
 
+    GpuWindow window = NULL;
+    GpuDevice device = NULL;
+    GpuSurface surface = NULL;
+    GpuCommandQueue queue = NULL;
+    DongGPUDriver* driver = NULL;
+    int surface_configured = 0;
+    int driver_initialized = 0;
+
     if (gpuPlatformInit() != GPU_SUCCESS) {
         fprintf(stderr, "[DongGpuAppPlatform] gpuPlatformInit failed\n");
-        return 0;
+        goto fail;
     }
     ctx->platform_ready = 1;
 
-    GpuWindow window = NULL;
     GpuWindowDesc win_desc = {
         .title = cfg->title ? cfg->title : "Dong",
         .width = ctx->width,
         .height = ctx->height,
-        .vsync = cfg->vsync ? true : false,
+        .vsync = ctx->vsync ? true : false,
         .resizable = cfg->resizable ? true : false,
         .fullscreen = cfg->fullscreen ? true : false,
     };
     if (gpuCreateWindow(&win_desc, &window) != GPU_SUCCESS) {
         fprintf(stderr, "[DongGpuAppPlatform] gpuCreateWindow failed\n");
-        return 0;
+        goto fail;
     }
     /* Enable native UTF-8 / CJK / IME text input events from the window system. */
     gpuWindowStartTextInput(window);
@@ -165,50 +173,34 @@ int dong_gpu_app_platform_init(DongGpuAppPlatform* ctx, const DongGpuAppPlatform
         ctx->height = win_desc.height;
     }
 
-    GpuDevice device = NULL;
     GpuDeviceDesc dev_desc = {.appName = "dong_app"};
     if (gpuCreateDevice(&dev_desc, &device) != GPU_SUCCESS) {
         fprintf(stderr, "[DongGpuAppPlatform] gpuCreateDevice failed\n");
-        gpuDestroyWindow(window);
-        return 0;
+        goto fail;
     }
 
-    GpuSurface surface = NULL;
     if (gpuCreateSurface(device, window, dong_gpu_app_surface_type_for_device(device), &surface) != GPU_SUCCESS) {
         fprintf(stderr, "[DongGpuAppPlatform] gpuCreateSurface failed\n");
-        gpuDestroyDevice(device);
-        gpuDestroyWindow(window);
-        return 0;
+        goto fail;
     }
 
     ctx->surface_fmt = (uint32_t)dong_gpu_app_strip_srgb_format(gpuSurfaceGetPreferredFormat(surface));
-    if (gpuSurfaceConfigure(surface, ctx->width, ctx->height, (GpuFormat)ctx->surface_fmt, win_desc.vsync) !=
-        GPU_SUCCESS) {
+    if (gpuSurfaceConfigure(surface, ctx->width, ctx->height, (GpuFormat)ctx->surface_fmt,
+                            ctx->vsync ? true : false) != GPU_SUCCESS) {
         fprintf(stderr, "[DongGpuAppPlatform] gpuSurfaceConfigure failed\n");
-        gpuDestroySurface(device, surface);
-        gpuDestroyDevice(device);
-        gpuDestroyWindow(window);
-        return 0;
+        goto fail;
     }
+    surface_configured = 1;
 
-    GpuCommandQueue queue = NULL;
     if (gpuGetQueue(device, GPU_QUEUE_TYPE_GRAPHICS, &queue) != GPU_SUCCESS) {
         fprintf(stderr, "[DongGpuAppPlatform] gpuGetQueue failed\n");
-        gpuSurfaceUnconfigure(surface);
-        gpuDestroySurface(device, surface);
-        gpuDestroyDevice(device);
-        gpuDestroyWindow(window);
-        return 0;
+        goto fail;
     }
 
-    DongGPUDriver* driver = dong_gpu_backend_create_driver();
+    driver = dong_gpu_backend_create_driver();
     if (!driver) {
         fprintf(stderr, "[DongGpuAppPlatform] dong_gpu_backend_create_driver failed\n");
-        gpuSurfaceUnconfigure(surface);
-        gpuDestroySurface(device, surface);
-        gpuDestroyDevice(device);
-        gpuDestroyWindow(window);
-        return 0;
+        goto fail;
     }
 
     dong_gpu_driver_set_external_device(driver, device, 0);
@@ -217,24 +209,14 @@ int dong_gpu_app_platform_init(DongGpuAppPlatform* ctx, const DongGpuAppPlatform
     dong_gpu_driver_set_embedded_mode(driver, 0);
     if (!dong_gpu_driver_initialize(driver)) {
         fprintf(stderr, "[DongGpuAppPlatform] dong_gpu_driver_initialize failed\n");
-        dong_gpu_backend_destroy_driver(driver);
-        gpuSurfaceUnconfigure(surface);
-        gpuDestroySurface(device, surface);
-        gpuDestroyDevice(device);
-        gpuDestroyWindow(window);
-        return 0;
+        goto fail;
     }
+    driver_initialized = 1;
 
     DongPlatform* platform = dong_platform_get();
     if (!platform) {
         fprintf(stderr, "[DongGpuAppPlatform] dong_platform_get failed\n");
-        dong_gpu_driver_shutdown(driver);
-        dong_gpu_backend_destroy_driver(driver);
-        gpuSurfaceUnconfigure(surface);
-        gpuDestroySurface(device, surface);
-        gpuDestroyDevice(device);
-        gpuDestroyWindow(window);
-        return 0;
+        goto fail;
     }
     dong_platform_set_gpu_driver(platform, driver);
 
@@ -253,6 +235,31 @@ int dong_gpu_app_platform_init(DongGpuAppPlatform* ctx, const DongGpuAppPlatform
     ctx->image_decoder = image_decoder;
     ctx->text_input_enabled = 1;
     return 1;
+
+fail:
+    if (driver) {
+        if (driver_initialized) {
+            dong_gpu_driver_shutdown(driver);
+        }
+        dong_gpu_backend_destroy_driver(driver);
+    }
+    if (surface && device) {
+        if (surface_configured) {
+            gpuSurfaceUnconfigure(surface);
+        }
+        gpuDestroySurface(device, surface);
+    }
+    if (device) {
+        gpuDestroyDevice(device);
+    }
+    if (window) {
+        gpuDestroyWindow(window);
+    }
+    if (ctx->platform_ready) {
+        gpuPlatformShutdown();
+        ctx->platform_ready = 0;
+    }
+    return 0;
 }
 
 void dong_gpu_app_platform_shutdown(DongGpuAppPlatform* ctx) {
@@ -322,21 +329,29 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
         ctx->quit = 1;
         out_event->type = DONG_APP_EVENT_QUIT;
         break;
-    case GPU_PLATFORM_EVENT_RESIZE:
+    case GPU_PLATFORM_EVENT_RESIZE: {
+        uint32_t new_w = 0;
+        uint32_t new_h = 0;
         if (ctx->window) {
-            ctx->width = gpuWindowGetWidthInPixels((GpuWindow)ctx->window);
-            ctx->height = gpuWindowGetHeightInPixels((GpuWindow)ctx->window);
-        } else {
-            ctx->width = ev.resize.width;
-            ctx->height = ev.resize.height;
+            new_w = gpuWindowGetWidthInPixels((GpuWindow)ctx->window);
+            new_h = gpuWindowGetHeightInPixels((GpuWindow)ctx->window);
         }
-        if (ctx->width == 0 || ctx->height == 0) {
-            ctx->width = ev.resize.width;
-            ctx->height = ev.resize.height;
+        if (new_w == 0 || new_h == 0) {
+            new_w = ev.resize.width;
+            new_h = ev.resize.height;
         }
+        /* Skip minimized 0x0 resize events to avoid invalid swapchain reconfiguration. */
+        if (new_w == 0 || new_h == 0) {
+            break;
+        }
+        ctx->width = new_w;
+        ctx->height = new_h;
         if (ctx->surface) {
+            if (ctx->queue) {
+                gpuQueueWaitOnHost((GpuCommandQueue)ctx->queue);
+            }
             gpuSurfaceConfigure((GpuSurface)ctx->surface, ctx->width, ctx->height,
-                                (GpuFormat)ctx->surface_fmt, true);
+                                (GpuFormat)ctx->surface_fmt, ctx->vsync ? true : false);
         }
         out_event->type = DONG_APP_EVENT_WINDOW_RESIZED;
         out_event->window_resized.width = ctx->width;
@@ -345,6 +360,7 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
             (void)dong_engine_resize(engine, ctx->width, ctx->height);
         }
         break;
+    }
     case GPU_PLATFORM_EVENT_MOUSE_MOVE:
         out_event->type = DONG_APP_EVENT_MOUSE_MOVE;
         out_event->mouse_move.x = ev.mouse.x;
@@ -381,19 +397,25 @@ int dong_gpu_app_platform_poll_event(DongGpuAppPlatform* ctx, dong_app_event_t* 
     case GPU_PLATFORM_EVENT_TEXT_INPUT:
         if (ctx->text_input_enabled && ev.text_input.text[0] != '\0') {
             out_event->type = DONG_APP_EVENT_TEXT;
-            static char text_buf[sizeof(ev.text_input.text)];
-            memcpy(text_buf, ev.text_input.text, sizeof(text_buf));
-            text_buf[sizeof(text_buf) - 1] = '\0';
-            out_event->text.text = text_buf;
+            size_t copy_len = sizeof(ev.text_input.text);
+            if (copy_len >= sizeof(ctx->text_buf)) {
+                copy_len = sizeof(ctx->text_buf) - 1;
+            }
+            memcpy(ctx->text_buf, ev.text_input.text, copy_len);
+            ctx->text_buf[copy_len] = '\0';
+            out_event->text.text = ctx->text_buf;
         }
         break;
     case GPU_PLATFORM_EVENT_TEXT_EDITING:
         if (ctx->text_input_enabled) {
             out_event->type = DONG_APP_EVENT_TEXT_EDITING;
-            static char edit_buf[sizeof(ev.text_editing.text)];
-            memcpy(edit_buf, ev.text_editing.text, sizeof(edit_buf));
-            edit_buf[sizeof(edit_buf) - 1] = '\0';
-            out_event->text_editing.text = edit_buf;
+            size_t copy_len = sizeof(ev.text_editing.text);
+            if (copy_len >= sizeof(ctx->edit_buf)) {
+                copy_len = sizeof(ctx->edit_buf) - 1;
+            }
+            memcpy(ctx->edit_buf, ev.text_editing.text, copy_len);
+            ctx->edit_buf[copy_len] = '\0';
+            out_event->text_editing.text = ctx->edit_buf;
             out_event->text_editing.cursor = ev.text_editing.start;
             out_event->text_editing.selection_length = ev.text_editing.length;
         }

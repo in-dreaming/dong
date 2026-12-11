@@ -70,6 +70,8 @@ struct PooledLayerTexture {
     DongGPUTexture texture = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t cached_content_w = 0;
+    uint32_t cached_content_h = 0;
     uint64_t cached_layer_id = 0;
     bool cache_valid = false;
     bool in_use_this_frame = false;
@@ -81,6 +83,19 @@ struct IsolatedLayerPassPayload {
     GpuGPUDriverImpl* impl = nullptr;
     const dong::render::GPUCommandList* list = nullptr;
     size_t plan_index = 0;
+};
+
+struct UiMainPassPayload {
+    GpuGPUDriverImpl* impl = nullptr;
+    const DongUiPassBundle* bundle = nullptr;
+    bool consumed = false;
+};
+
+struct BlitPassPayload {
+    GpuGPUDriverImpl* impl = nullptr;
+    DongGPUTexture intermediate = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
 };
 #endif
 
@@ -130,6 +145,8 @@ public:
     void flushUploadPass(GpuGraphPassContext* ctx);
     void executeUiMainPass(GpuGraphPassContext* ctx, const DongUiPassBundle* bundle);
     void executeIsolatedLayerPass(GpuGraphPassContext* ctx, const render::GPUCommandList* list, size_t plan_index);
+    UiMainPassPayload* allocUiMainPassPayload(const DongUiPassBundle* bundle);
+    void clearFrameGraphPayloads();
 
     void registerIsolatedLayerPasses(GpuGraph graph, const render::GPUCommandList& list,
                                      std::vector<GpuGraphResource>& out_top_level_reads);
@@ -161,7 +178,7 @@ public:
 private:
 #ifdef DONG_HAS_IN_DREAMING_GPU
     size_t acquireLayerPoolSlot(uint64_t layer_id, uint32_t width, uint32_t height,
-                                bool want_cache_reuse, bool& out_reused_cache);
+                                uint32_t max_tex_size, bool want_cache_reuse, bool& out_reused_cache);
     void pruneLayerTexturePool();
     void destroyExternalImageSlot(ExternalImageGpu& slot);
 #endif
@@ -236,6 +253,8 @@ private:
     std::vector<IsolatedLayerPlan> active_frame_layers_;
     std::unordered_map<size_t, const IsolatedLayerPlan*> active_layer_by_begin_cmd_;
     std::deque<IsolatedLayerPassPayload> active_layer_payloads_;
+    std::deque<UiMainPassPayload> active_ui_main_payloads_;
+    std::deque<BlitPassPayload> active_blit_payloads_;
 
     std::unordered_map<std::string, ImageAtlasEntryGpu> image_atlas_entries_;
     std::unordered_map<std::string, ExternalImageGpu> external_images_;
@@ -244,6 +263,7 @@ private:
     const render::GPUCommandList* prepared_command_list_ = nullptr;
     std::string resource_root_;
     uint64_t frame_index_ = 0;
+    bool frame_began_ = false;
     uint64_t dump_frame_counter_ = 0;
 #endif
 };

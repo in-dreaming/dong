@@ -9,11 +9,9 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <iostream>
 #include <unordered_set>
 
 namespace dong::layout {
@@ -58,11 +56,69 @@ LayoutNode::~LayoutNode() {
 Engine::Engine() {
     yoga_config = YGConfigNew();
     if (!yoga_config) {
-        std::cerr << "Failed to create Yoga config\n";
+        DONG_LOG_ERROR("LayoutEngine: failed to create Yoga config");
     } else {
         YGConfigSetContext(yoga_config, this);
         default_style_node_ = YGNodeNewWithConfig(yoga_config);
         scratch_style_node_ = YGNodeNewWithConfig(yoga_config);
+    }
+}
+
+bool Engine::layoutEntryMatchesOwner(const LayoutNode* ln, const dom::DOMNodePtr& dom_node) noexcept {
+    if (!ln || !dom_node || ln->is_anon_wrapper) {
+        return false;
+    }
+    auto locked = ln->owner.lock();
+    return locked && locked == dom_node;
+}
+
+void Engine::releaseLayoutNodeResources(LayoutNode* ln) {
+    if (!ln) {
+        return;
+    }
+    if (ln->has_prev_rect) {
+        dirty_rect_.expand(ln->prev_x, ln->prev_y, ln->prev_width, ln->prev_height);
+    }
+    if (YGNode* yg = ln->yoga_node) {
+        if (YGNode* ow = YGNodeGetOwner(yg)) {
+            YGNodeRemoveChild(ow, yg);
+        }
+        YGNodeRemoveAllChildren(yg);
+        YGNodeFree(yg);
+        ln->yoga_node = nullptr;
+    }
+}
+
+LayoutNode* Engine::ensureLayoutEntry(const dom::DOMNodePtr& dom_node) {
+    if (!dom_node) {
+        return nullptr;
+    }
+    auto it = layout_cache.find(dom_node.get());
+    if (it != layout_cache.end()) {
+        if (layoutEntryMatchesOwner(it->second.get(), dom_node)) {
+            return it->second.get();
+        }
+        // Stale or ABA-colliding entry: detach and free old YGNode* before replacing.
+        releaseLayoutNodeResources(it->second.get());
+        shaped_paragraphs_.erase(dom_node.get());
+        layout_cache.erase(it);
+    }
+    auto entry = std::make_unique<LayoutNode>();
+    entry->owner = dom_node;
+    LayoutNode* raw = entry.get();
+    layout_cache.emplace(dom_node.get(), std::move(entry));
+    return raw;
+}
+
+void Engine::evictStaleLayoutEntry(const dom::DOMNodePtr& dom_node) {
+    if (!dom_node) {
+        return;
+    }
+    auto it = layout_cache.find(dom_node.get());
+    if (it != layout_cache.end() && !layoutEntryMatchesOwner(it->second.get(), dom_node)) {
+        releaseLayoutNodeResources(it->second.get());
+        shaped_paragraphs_.erase(dom_node.get());
+        layout_cache.erase(it);
     }
 }
 
@@ -204,7 +260,7 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
     const bool viewport_changed = (width != last_layout_width_ ||
                                    height != last_layout_height_ ||
                                    new_root_font_size != last_root_font_size_);
-    const bool root_changed = (layout_root_dom.get() != last_root_dom_);
+    const bool root_changed = (last_root_dom_.lock() != layout_root_dom);
 
     viewport_width_ = width;
     viewport_height_ = height;
@@ -278,23 +334,22 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
         }
     }
 
-    // Safely detach and free Yoga nodes for removed / display:none / display:contents DOM nodes.
+    // Safely detach and free Yoga nodes for removed / display:none / display:contents / ABA-replaced DOM nodes.
     for (auto it = layout_cache.begin(); it != layout_cache.end(); ) {
-        if (live_cache_keys.count(it->first) == 0) {
-            if (it->second) {
-                if (it->second->has_prev_rect) {
-                    dirty_rect_.expand(it->second->prev_x, it->second->prev_y,
-                                       it->second->prev_width, it->second->prev_height);
-                }
-                if (YGNode* yg = it->second->yoga_node) {
-                    if (YGNode* ow = YGNodeGetOwner(yg)) {
-                        YGNodeRemoveChild(ow, yg);
-                    }
-                    YGNodeRemoveAllChildren(yg);
-                    YGNodeFree(yg);
-                    it->second->yoga_node = nullptr;
+        bool should_evict = (live_cache_keys.count(it->first) == 0);
+        if (!should_evict && it->second && !it->second->is_anon_wrapper) {
+            auto locked_owner = it->second->owner.lock();
+            if (!locked_owner) {
+                should_evict = true;
+            } else {
+                auto live_it = live_nodes.find(it->first);
+                if (live_it != live_nodes.end() && live_it->second != locked_owner) {
+                    should_evict = true;
                 }
             }
+        }
+        if (should_evict) {
+            releaseLayoutNodeResources(it->second.get());
             shaped_paragraphs_.erase(it->first);
             it = layout_cache.erase(it);
         } else {
@@ -315,10 +370,8 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                                                      float cumulative_sibling_height) {
             if (!dom_node || !yoga_node) return;
 
-            auto& node_layout = layout_cache[dom_node.get()];
-            if (!node_layout) {
-                node_layout = std::make_unique<LayoutNode>();
-            }
+            LayoutNode* node_layout = ensureLayoutEntry(dom_node);
+            if (!node_layout) return;
             node_layout->yoga_node = yoga_node;
 
             const bool had_new_layout = YGNodeGetHasNewLayout(yoga_node);
@@ -363,13 +416,7 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
 
                 if (isSanePositiveLength(derived_h)) {
                     const float pad_bottom = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
-
-                    float bb = 0.0f;
-                    dom::CSSBorderStyle bs = (style.border_bottom_style != dom::CSSBorderStyleUnset) ? style.border_bottom_style : style.border_style;
-                    if (bs != dom::CSSBorderStyle::None && bs != dom::CSSBorderStyle::Hidden) {
-                        bb = (style.border_bottom_width >= 0.0f) ? style.border_bottom_width : std::max(0.0f, style.border_width);
-                    }
-
+                    const float bb = effectiveBorderWidthPx(style, style.border_bottom_width, style.border_bottom_style);
                     new_height = derived_h + pad_bottom + bb;
                 } else if (style.height.isPixel()) {
                     const float expected_h = expectedBorderBoxHeightPx(style);
@@ -441,9 +488,8 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                 const std::string id = dom_node->getAttribute("id");
                 if ((kDbgId[0] == '*' && kDbgId[1] == '\0') || id == kDbgId) {
                     const auto& cs = dom_node->getComputedStyle();
-                    std::fprintf(
-                        stderr,
-                        "[LayoutId] tag=%s id=%s display=%s css_w_unit=%d css_w=%.1f yoga_w=%.1f extracted_w=%.1f css_h_unit=%d css_h=%.1f yoga_h=%.1f extracted_h=%.1f top=%.1f y=%.1f\n",
+                    DONG_LOG_INFO(
+                        "[LayoutId] tag=%s id=%s display=%s css_w_unit=%d css_w=%.1f yoga_w=%.1f extracted_w=%.1f css_h_unit=%d css_h=%.1f yoga_h=%.1f extracted_h=%.1f top=%.1f y=%.1f",
                         node_tag.c_str(),
                         id.c_str(),
                         toString(cs.display),
@@ -489,6 +535,8 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                     if (!anon_layout) {
                         anon_layout = std::make_unique<LayoutNode>();
                     }
+                    anon_layout->is_anon_wrapper = true;
+                    anon_layout->owner.reset();
                     anon_layout->yoga_node = nullptr;
                     anon_layout->x = anon_x;
                     anon_layout->y = anon_y;
@@ -504,10 +552,8 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
                         if (!anon_child_dom || anon_child_dom->getType() == dom::DOMNode::NodeType::ELEMENT) {
                             continue;
                         }
-                        auto& text_layout = layout_cache[anon_child_dom.get()];
-                        if (!text_layout) {
-                            text_layout = std::make_unique<LayoutNode>();
-                        }
+                        LayoutNode* text_layout = ensureLayoutEntry(anon_child_dom);
+                        if (!text_layout) continue;
                         text_layout->x = anon_x;
                         text_layout->y = anon_y;
                         text_layout->width = 0.0f;
@@ -572,13 +618,7 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
 
                 if (isSanePositiveLength(max_rel_bottom)) {
                     const float pad_bottom = style.padding_bottom.isPixel() ? style.padding_bottom.value : 0.0f;
-
-                    float bb = 0.0f;
-                    dom::CSSBorderStyle bs = (style.border_bottom_style != dom::CSSBorderStyleUnset) ? style.border_bottom_style : style.border_style;
-                    if (bs != dom::CSSBorderStyle::None && bs != dom::CSSBorderStyle::Hidden) {
-                        bb = (style.border_bottom_width >= 0.0f) ? style.border_bottom_width : std::max(0.0f, style.border_width);
-                    }
-
+                    const float bb = effectiveBorderWidthPx(style, style.border_bottom_width, style.border_bottom_style);
                     const float corrected_h = max_rel_bottom + pad_bottom + bb;
                     if (isSanePositiveLength(corrected_h)) {
                         if (node_layout->height != corrected_h) {
@@ -627,37 +667,35 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
     }
 
     if (layout_root_dom.get() != root.get()) {
-        auto& doc_layout = layout_cache[root.get()];
-        if (!doc_layout) {
-            doc_layout = std::make_unique<LayoutNode>();
+        if (LayoutNode* doc_layout = ensureLayoutEntry(root)) {
+            doc_layout->x = 0.0f;
+            doc_layout->y = 0.0f;
+            doc_layout->width = width;
+            doc_layout->height = height;
+            doc_layout->layout.position[0] = 0.0f;
+            doc_layout->layout.position[1] = 0.0f;
+            doc_layout->layout.dimensions[0] = width;
+            doc_layout->layout.dimensions[1] = height;
+            doc_layout->prev_x = 0.0f;
+            doc_layout->prev_y = 0.0f;
+            doc_layout->prev_width = width;
+            doc_layout->prev_height = height;
+            doc_layout->has_prev_rect = true;
+            doc_layout->yoga_node = nullptr;
         }
-        doc_layout->x = 0.0f;
-        doc_layout->y = 0.0f;
-        doc_layout->width = width;
-        doc_layout->height = height;
-        doc_layout->layout.position[0] = 0.0f;
-        doc_layout->layout.position[1] = 0.0f;
-        doc_layout->layout.dimensions[0] = width;
-        doc_layout->layout.dimensions[1] = height;
-        doc_layout->prev_x = 0.0f;
-        doc_layout->prev_y = 0.0f;
-        doc_layout->prev_width = width;
-        doc_layout->prev_height = height;
-        doc_layout->has_prev_rect = true;
-        doc_layout->yoga_node = nullptr;
     }
 
     last_layout_width_ = width;
     last_layout_height_ = height;
     last_root_font_size_ = root_font_size_;
-    last_root_dom_ = layout_root_dom.get();
+    last_root_dom_ = layout_root_dom;
 }
 
 const LayoutNode* Engine::getLayout(dom::DOMNodePtr node) const {
     if (!node) return nullptr;
-    
+
     auto it = layout_cache.find(node.get());
-    if (it != layout_cache.end()) {
+    if (it != layout_cache.end() && layoutEntryMatchesOwner(it->second.get(), node)) {
         return it->second.get();
     }
     return nullptr;
@@ -667,7 +705,7 @@ LayoutNode* Engine::getLayoutMutable(dom::DOMNodePtr node) {
     if (!node) return nullptr;
 
     auto it = layout_cache.find(node.get());
-    if (it != layout_cache.end()) {
+    if (it != layout_cache.end() && layoutEntryMatchesOwner(it->second.get(), node)) {
         return it->second.get();
     }
     return nullptr;

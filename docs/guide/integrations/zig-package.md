@@ -12,7 +12,7 @@ cd dong/dong
 git submodule update --init --recursive
 ```
 
-`third_party/gpu` 内含嵌套子模块（slang-rhi、SDL 等），**必须** `--recursive`。
+`third_party/gpu` 内含嵌套子模块（`slang-rhi`、Slang 等），**必须** `--recursive`。
 
 ## 消费方 `build.zig.zon`
 
@@ -44,7 +44,7 @@ pub fn build(b: *std.Build) void {
     const dong = b.dependency("dong", .{
         .target = target,
         .optimize = optimize,
-        .backend = .none, // 仅 Core；或 .sdl / .gpu
+        .backend = .none, // 仅 Core；或 .gpu（in-dreaming/gpu + Slang）
         .package_only = true,
     });
 
@@ -60,9 +60,6 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("dong", dong.module("dong"));
     exe.root_module.linkLibrary(dong.artifact("dong_core"));
 
-    // SDL backend 时额外链接（Zig 侧静态库 + CMake 运行时 DLL）
-  // exe.root_module.linkLibrary(dong.artifact("dong_sdl_backend"));
-
     b.installArtifact(exe);
 }
 ```
@@ -71,18 +68,18 @@ pub fn build(b: *std.Build) void {
 
 | 选项 | 值 | 说明 |
 |------|-----|------|
-| `-Dbackend` | `sdl` / `gpu` / `none` | 图形后端（桌面默认 `sdl`） |
+| `-Dbackend` | `gpu` / `none` | 图形后端（桌面默认 `gpu`，即 `in-dreaming/gpu` + Slang） |
 | `-Dbackend=none` | | 仅 `dong_core` + 第三方静态库 |
 | `-Dlibs-only=true` | | 交叉编译 / 移动平台，同 `backend=none` |
 | `-Dpackage-only=true` | | 跳过 examples/apps（依赖方推荐） |
-| `-Dsdl=false` | | **已废弃**，请用 `-Dbackend=none` |
+| `-Dtsfg-aot=true` | | 额外生成 tsfg AOT 原生动态库（`hot-dll` / `hot-so`） |
 
 ## 传递依赖说明
 
-`dong_core` 依赖 QuickJS、Lexbor、Yoga、FreeType、HarfBuzz、msdfgen 等静态库。作为 Zig 依赖构建时，这些库会安装到依赖包的 `zig-out/lib/`。消费方通常需要：
+`dong_core` 依赖 `tsfg_runtime`（`tsfg v1.0.0-rc.2`）、Lexbor、Yoga、FreeType、HarfBuzz、msdfgen 等静态库。作为 Zig 依赖构建时，这些库会安装到依赖包的 `zig-out/lib/`。消费方通常需要：
 
 1. 链接 `dong.artifact("dong_core")`
-2. 按目标平台补链 `quickjs`、`lexbor`、`yoga` 等同前缀下的库（或预构建 `zig build package` SDK）
+2. 按目标平台补链 `tsfg_runtime`、`lexbor`、`yoga`、`freetype`、`harfbuzz`、`msdfgen` 等同前缀下的库（或预构建 `zig build package` SDK）
 
 推荐引擎集成场景使用：
 
@@ -92,15 +89,12 @@ zig build -Dlibs-only=true -Dbackend=none package
 
 得到仅含 `include/` + `lib/` 的 SDK 压缩包。
 
-## Backend 与 SDL 子树
+## Backend 说明
 
-| backend | SDL 来源 |
-|---------|----------|
-| `sdl` | `dong/third_party/sdl` @ `enjin/gpu/main` |
-| `gpu` | `dong/third_party/gpu/modules/3rd/sdl`（gpu 仓库自带） |
-| `none` | 不构建 SDL |
-
-`gpu` backend 当前为 **stub**（`dong_gpu_backend` 占位实现）；完整 `in-dreaming/gpu` RHI 在 `third_party/gpu` 目录独立构建，尚未嵌入 dong 主 CMake 图。
+| backend | 说明 |
+|---------|------|
+| `gpu` | 唯一 GPU 后端：`in-dreaming/gpu`（`slang-rhi` + Slang）嵌入主 CMake 图，产出 `dong_gpu_backend` |
+| `none` | 无图形后端，仅构建平台无关 `dong_core` 静态库（适用于 headless 与移动端/引擎内嵌） |
 
 ## 本地验证
 
@@ -108,5 +102,5 @@ zig build -Dlibs-only=true -Dbackend=none package
 cd dong
 zig build dong-core -Dbackend=none
 zig build gpu-backend -Dbackend=gpu
-zig build examples -Dbackend=sdl
+zig build examples -Dbackend=gpu
 ```

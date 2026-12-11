@@ -9,23 +9,35 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_OUTLINE_H
 
 #include "dom/dom_manager.hpp"
 #include "layout/layout_engine.hpp"
 #include "render/display_list.hpp"
+#include "render/font_metrics.hpp"
 #include "render/font_resolver.hpp"
 #include "render/frame_arena.hpp"
+#include "render/glyph_atlas.hpp"
 #include "render/gpu_ir.hpp"
 #include "render/painter.hpp"
+#include "render/slug/slug_font_cache.hpp"
 #include "render/slug/slug_outline_loader.hpp"
 #include "render/slug/slug_vertex_builder.hpp"
 #include "render/text_shaper.hpp"
@@ -759,6 +771,624 @@ bool test_text_shaper_measure_cache_font_resolver_thread_safety() {
     return true;
 }
 
+// ============================================================================
+// 8. position: relative shifts descendants while leaving position: fixed unshifted
+// ============================================================================
+bool test_position_relative_shifts_descendants_not_fixed() {
+    const std::string html = R"HTML(
+        <!doctype html>
+        <html>
+        <head>
+            <style>
+                html, body { margin: 0; padding: 0; }
+                #rel {
+                    position: relative;
+                    left: 40px;
+                    top: 30px;
+                    width: 200px;
+                    height: 100px;
+                }
+                #rel-child {
+                    width: 80px;
+                    height: 24px;
+                }
+                #rel-grandchild {
+                    width: 40px;
+                    height: 12px;
+                }
+                #abs-child {
+                    position: absolute;
+                    left: 10px;
+                    top: 15px;
+                    width: 50px;
+                    height: 20px;
+                }
+                #fixed-child {
+                    position: fixed;
+                    left: 5px;
+                    top: 8px;
+                    width: 60px;
+                    height: 25px;
+                }
+                #fixed-inner {
+                    width: 20px;
+                    height: 10px;
+                }
+                #after-rel {
+                    width: 200px;
+                    height: 20px;
+                }
+            </style>
+        </head>
+        <body>
+            <div id="rel">
+                <div id="rel-child">
+                    <div id="rel-grandchild"></div>
+                </div>
+                <div id="abs-child"></div>
+                <div id="fixed-child">
+                    <div id="fixed-inner"></div>
+                </div>
+            </div>
+            <div id="after-rel"></div>
+        </body>
+        </html>
+    )HTML";
+
+    dong::dom::Manager dom;
+    CHECK(dom.loadHTML(html), "loadHTML failed");
+
+    dong::layout::Engine engine;
+    engine.calculateLayout(dom.getRoot(), 800.0f, 600.0f);
+
+    const auto* l_rel = engine.getLayout(dom.getElementById("rel"));
+    const auto* l_child = engine.getLayout(dom.getElementById("rel-child"));
+    const auto* l_grand = engine.getLayout(dom.getElementById("rel-grandchild"));
+    const auto* l_abs = engine.getLayout(dom.getElementById("abs-child"));
+    const auto* l_fixed = engine.getLayout(dom.getElementById("fixed-child"));
+    const auto* l_fixed_inner = engine.getLayout(dom.getElementById("fixed-inner"));
+    const auto* l_after = engine.getLayout(dom.getElementById("after-rel"));
+
+    CHECK(l_rel && l_child && l_grand && l_abs && l_fixed && l_fixed_inner && l_after,
+          "missing layouts for position:relative test");
+
+    CHECK(nearEq(l_rel->x, 40.0f) && nearEq(l_rel->y, 30.0f),
+          "rel expected (40,30), got (%.2f,%.2f)", l_rel->x, l_rel->y);
+    CHECK(nearEq(l_child->x, 40.0f) && nearEq(l_child->y, 30.0f),
+          "rel-child expected (40,30), got (%.2f,%.2f)", l_child->x, l_child->y);
+    CHECK(nearEq(l_grand->x, 40.0f) && nearEq(l_grand->y, 30.0f),
+          "rel-grandchild expected (40,30), got (%.2f,%.2f)", l_grand->x, l_grand->y);
+    CHECK(nearEq(l_abs->x, 50.0f) && nearEq(l_abs->y, 45.0f),
+          "abs-child expected (50,45) relative to shifted rel, got (%.2f,%.2f)", l_abs->x, l_abs->y);
+    CHECK(nearEq(l_fixed->x, 5.0f) && nearEq(l_fixed->y, 8.0f),
+          "fixed-child must stay at viewport (5,8), got (%.2f,%.2f)", l_fixed->x, l_fixed->y);
+    CHECK(nearEq(l_fixed_inner->x, 5.0f) && nearEq(l_fixed_inner->y, 8.0f),
+          "fixed-inner must stay at (5,8), got (%.2f,%.2f)", l_fixed_inner->x, l_fixed_inner->y);
+    CHECK(nearEq(l_after->x, 0.0f) && nearEq(l_after->y, 100.0f),
+          "after-rel sibling must stay in normal flow at (0,100), got (%.2f,%.2f)", l_after->x, l_after->y);
+    return true;
+}
+
+// ============================================================================
+// 9. layout_cache ABA address-reuse eviction & stale-geometry safety
+// ============================================================================
+bool test_layout_cache_aba_replacement_safety() {
+    const std::string html = R"HTML(
+        <!doctype html>
+        <html>
+        <head>
+            <style>
+                html, body { margin: 0; padding: 0; }
+                #host { width: 300px; }
+            </style>
+        </head>
+        <body>
+            <div id="host"></div>
+        </body>
+        </html>
+    )HTML";
+
+    alignas(dong::dom::DOMNode) std::byte slot_storage[sizeof(dong::dom::DOMNode)];
+    auto makeInPlaceNode = [&](dong::dom::DOMNode::NodeType type, const std::string& name) {
+        auto* raw = new (slot_storage) dong::dom::DOMNode(type, name);
+        return dong::dom::DOMNodePtr(raw, [](dong::dom::DOMNode* p) { p->~DOMNode(); });
+    };
+
+    dong::dom::Manager dom;
+    CHECK(dom.loadHTML(html), "loadHTML failed");
+    auto host = dom.getElementById("host");
+    CHECK(host != nullptr, "missing #host");
+
+    dong::layout::Engine engine;
+
+    // Step 1: Lay out an ELEMENT allocated at slot_storage (120x80).
+    auto old_el = makeInPlaceNode(dong::dom::DOMNode::NodeType::ELEMENT, "div");
+    old_el->getComputedStyle().display = dong::dom::CSSDisplay::Block;
+    old_el->getComputedStyle().width = dong::dom::CSSValue(120.0f, dong::dom::CSSValue::Unit::PIXEL);
+    old_el->getComputedStyle().height = dong::dom::CSSValue(80.0f, dong::dom::CSSValue::Unit::PIXEL);
+    host->appendChild(old_el);
+    engine.markDirty(host);
+    engine.calculateLayout(dom.getRoot(), 800.0f, 600.0f);
+
+    const auto* l_old = engine.getLayout(old_el);
+    CHECK(l_old != nullptr && l_old->yoga_node != nullptr, "old_el should have valid Yoga layout");
+    CHECK(nearEq(l_old->width, 120.0f) && nearEq(l_old->height, 80.0f),
+          "old_el expected 120x80, got %.2fx%.2f", l_old->width, l_old->height);
+
+    // Step 2: Destroy old_el and immediately allocate a TEXT node at the exact same address.
+    host->removeChild(old_el);
+    CHECK(old_el.use_count() == 1, "expected sole ref to old_el before ABA reuse");
+    old_el.reset();
+
+    auto new_text = makeInPlaceNode(dong::dom::DOMNode::NodeType::TEXT, "");
+    new_text->setTextContent("ABA replacement text");
+    CHECK(static_cast<const void*>(new_text.get()) == static_cast<const void*>(slot_storage),
+          "expected exact address reuse for ABA test");
+
+    // Owner mismatch must reject old_el's cached LayoutNode even before relayout.
+    CHECK(engine.getLayout(new_text) == nullptr,
+          "getLayout(new_text) returned stale ELEMENT layout on ABA address collision");
+
+    host->appendChild(new_text);
+    engine.markDirty(host);
+    engine.calculateLayout(dom.getRoot(), 800.0f, 600.0f);
+
+    const auto* l_text = engine.getLayout(new_text);
+    CHECK(l_text == nullptr || (l_text->yoga_node == nullptr && !nearEq(l_text->height, 80.0f)),
+          "ABA TEXT node must not retain evicted ELEMENT's YGNode or 80px height");
+
+    // Step 3: Destroy TEXT node and allocate a fresh ELEMENT (50x30) at the exact same address.
+    host->removeChild(new_text);
+    CHECK(new_text.use_count() == 1, "expected sole ref to new_text before ABA reuse");
+    new_text.reset();
+
+    auto new_el = makeInPlaceNode(dong::dom::DOMNode::NodeType::ELEMENT, "div");
+    new_el->getComputedStyle().display = dong::dom::CSSDisplay::Block;
+    new_el->getComputedStyle().width = dong::dom::CSSValue(50.0f, dong::dom::CSSValue::Unit::PIXEL);
+    new_el->getComputedStyle().height = dong::dom::CSSValue(30.0f, dong::dom::CSSValue::Unit::PIXEL);
+    CHECK(engine.getLayout(new_el) == nullptr, "fresh ELEMENT at reused address must not see stale cache");
+
+    host->appendChild(new_el);
+    engine.markDirty(host);
+    engine.calculateLayout(dom.getRoot(), 800.0f, 600.0f);
+
+    const auto* l_new = engine.getLayout(new_el);
+    CHECK(l_new != nullptr && l_new->yoga_node != nullptr, "new_el missing fresh Yoga layout");
+    CHECK(nearEq(l_new->width, 50.0f) && nearEq(l_new->height, 30.0f),
+          "new_el expected 50x30, got %.2fx%.2f", l_new->width, l_new->height);
+
+    // Cleanly detach placement-new node before stack storage unwinds.
+    host->removeChild(new_el);
+    CHECK(new_el.use_count() == 1, "expected sole ref to new_el before cleanup");
+    new_el.reset();
+    engine.markDirty(host);
+    engine.calculateLayout(dom.getRoot(), 800.0f, 600.0f);
+    return true;
+}
+
+// ============================================================================
+// 10. Slug TrueType all-off-curve & off-curve-start contours
+// ============================================================================
+bool test_slug_truetype_all_off_curve_contours() {
+    using namespace dong::render::slug;
+
+    // 10a. All-off-curve 4-point conic diamond (zero on-curve points)
+    {
+        FT_Vector pts[4] = {
+            {0, 1000},
+            {1000, 0},
+            {0, -1000},
+            {-1000, 0},
+        };
+        using TagT = std::remove_pointer_t<decltype(FT_Outline::tags)>;
+        using ContourT = std::remove_pointer_t<decltype(FT_Outline::contours)>;
+        TagT tags[4] = {
+            FT_CURVE_TAG_CONIC,
+            FT_CURVE_TAG_CONIC,
+            FT_CURVE_TAG_CONIC,
+            FT_CURVE_TAG_CONIC,
+        };
+        ContourT contours[1] = {3};
+
+        FT_Outline outline{};
+        outline.n_contours = 1;
+        outline.n_points = 4;
+        outline.points = pts;
+        outline.tags = tags;
+        outline.contours = contours;
+
+        const auto curves = extractOutlineCurves(outline, 1.0f / 1000.0f);
+        CHECK(curves.size() == 4, "all-off-curve 4-pt contour expected 4 quadratics, got %zu", curves.size());
+
+        // Start point is midpoint(last, first) = midpoint((-1,0), (0,1)) = (-0.5, 0.5).
+        CHECK(nearEq(curves[0].p0.x, -0.5f, 1e-5f) && nearEq(curves[0].p0.y, 0.5f, 1e-5f),
+              "first curve start mismatch: (%.4f,%.4f)", curves[0].p0.x, curves[0].p0.y);
+        CHECK(nearEq(curves[0].p1.x, 0.0f, 1e-5f) && nearEq(curves[0].p1.y, 1.0f, 1e-5f),
+              "first curve control mismatch");
+        CHECK(nearEq(curves[0].p2.x, 0.5f, 1e-5f) && nearEq(curves[0].p2.y, 0.5f, 1e-5f),
+              "first curve end mismatch");
+
+        // Closed C0 & C1 loop around all 4 segments.
+        for (size_t i = 0; i < curves.size(); ++i) {
+            const auto& a = curves[i];
+            const auto& b = curves[(i + 1) % curves.size()];
+            CHECK(nearEq(a.p2.x, b.p0.x, 1e-5f) && nearEq(a.p2.y, b.p0.y, 1e-5f),
+                  "C0 discontinuity at segment %zu", i);
+            const float t1x = a.p2.x - a.p1.x;
+            const float t1y = a.p2.y - a.p1.y;
+            const float t2x = b.p1.x - b.p0.x;
+            const float t2y = b.p1.y - b.p0.y;
+            CHECK(nearEq(t1x, t2x, 1e-5f) && nearEq(t1y, t2y, 1e-5f),
+                  "C1 tangent discontinuity at segment %zu", i);
+        }
+    }
+
+    // 10b. Mixed contour starting with an off-curve point: [off, on, off]
+    {
+        FT_Vector pts[3] = {
+            {0, 1000},
+            {1000, 0},
+            {0, -1000},
+        };
+        using TagT = std::remove_pointer_t<decltype(FT_Outline::tags)>;
+        using ContourT = std::remove_pointer_t<decltype(FT_Outline::contours)>;
+        TagT tags[3] = {
+            FT_CURVE_TAG_CONIC,
+            FT_CURVE_TAG_ON,
+            FT_CURVE_TAG_CONIC,
+        };
+        ContourT contours[1] = {2};
+
+        FT_Outline outline{};
+        outline.n_contours = 1;
+        outline.n_points = 3;
+        outline.points = pts;
+        outline.tags = tags;
+        outline.contours = contours;
+
+        const auto curves = extractOutlineCurves(outline, 1.0f / 1000.0f);
+        CHECK(curves.size() == 2, "off-start mixed contour expected 2 quadratics, got %zu", curves.size());
+        CHECK(nearEq(curves.front().p0.x, curves.back().p2.x, 1e-5f) &&
+              nearEq(curves.front().p0.y, curves.back().p2.y, 1e-5f),
+              "mixed off-start contour did not close");
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 11. TextShaper units_per_em == 0 guard & ScopedFTFace LRU eviction safety
+// ============================================================================
+bool test_text_shaper_units_per_em_zero_guard() {
+    using namespace dong::render;
+
+    const float s_zero_upem = TextShaper::computeScaleToPixels(16.0f, 0u);
+    CHECK(std::isfinite(s_zero_upem) && s_zero_upem > 0.0f,
+          "units_per_em==0 must yield finite positive fallback scale, got %.6f", s_zero_upem);
+
+    const float s_zero_both = TextShaper::computeScaleToPixels(0.0f, 0u);
+    CHECK(std::isfinite(s_zero_both) && s_zero_both == 0.0f,
+          "font_size==0 && units_per_em==0 must yield 0.0f (not NaN), got %.6f", s_zero_both);
+
+    const float s_neg = TextShaper::computeScaleToPixels(-12.0f, 0u);
+    CHECK(std::isfinite(s_neg) && s_neg == 0.0f, "negative font_size must yield 0.0f");
+
+    const float s_nan = TextShaper::computeScaleToPixels(std::numeric_limits<float>::quiet_NaN(), 1000u);
+    CHECK(std::isfinite(s_nan) && s_nan == 0.0f, "NaN font_size must yield 0.0f");
+
+    const float s_normal = TextShaper::computeScaleToPixels(20.0f, 1000u);
+    CHECK(nearEq(s_normal, 0.02f, 1e-6f), "normal scale mismatch: %.6f", s_normal);
+
+    // Concurrent ScopedFTFace acquisition across > kMaxPixelFaces (64) pixel sizes
+    // forces continuous LRU evictions while other threads actively hold and use FT_Face handles.
+    const std::string font_path = resolveFontPath("sans-serif", "normal", "normal");
+    CHECK(!font_path.empty(), "resolveFontPath('sans-serif') failed");
+
+    constexpr int kThreads = 4;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([t, &font_path, &failures]() {
+            for (int i = 0; i < 40; ++i) {
+                const uint32_t px = 12u + static_cast<uint32_t>((t * 40 + i) % 96);
+                ScopedFTFace face = getOrCreateFontFace(font_path, px);
+                if (!face) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+                    const FT_UInt gid = FT_Get_Char_Index(face.get(), 'A');
+                    if (gid == 0 || FT_Load_Glyph(face.get(), gid, FT_LOAD_DEFAULT) != 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(failures.load() == 0, "ScopedFTFace LRU stress had %d failures", failures.load());
+    return true;
+}
+
+// ============================================================================
+// 12. GlyphAtlas mid-batch eviction pinning & multi-threaded safety
+// ============================================================================
+bool test_glyph_atlas_mid_batch_eviction_and_thread_safety() {
+    using namespace dong::render;
+
+    struct MockTexture {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        struct Rect { uint32_t x, y, w, h; };
+        std::vector<Rect> uploaded_rects;
+    };
+
+    struct MockDriverState {
+        std::mutex mutex;
+        std::unordered_map<DongGPUTexture, MockTexture> live_textures;
+        uint64_t next_id = 1;
+        uint32_t create_count = 0;
+        uint32_t destroy_count = 0;
+        uint32_t upload_count = 0;
+        std::atomic<int> uaf_errors{0};
+        std::atomic<int> overlap_errors{0};
+    };
+
+    static const DongGPUDriverVTable kMockVTable = []() {
+        DongGPUDriverVTable vt{};
+        vt.create_texture = [](DongGPUDriver* d, const DongGPUTextureDesc* desc) -> DongGPUTexture {
+            auto* st = static_cast<MockDriverState*>(d->user_data);
+            std::lock_guard<std::mutex> lk(st->mutex);
+            DongGPUTexture handle = reinterpret_cast<DongGPUTexture>(static_cast<uintptr_t>(st->next_id++));
+            st->live_textures[handle] = MockTexture{desc->width, desc->height, {}};
+            st->create_count++;
+            return handle;
+        };
+        vt.destroy_texture = [](DongGPUDriver* d, DongGPUTexture tex) {
+            auto* st = static_cast<MockDriverState*>(d->user_data);
+            std::lock_guard<std::mutex> lk(st->mutex);
+            if (st->live_textures.erase(tex) == 0) {
+                st->uaf_errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            st->destroy_count++;
+        };
+        vt.upload_texture_subrect = [](DongGPUDriver* d, DongGPUTexture tex, const void* /*data*/,
+                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                       uint32_t /*stride*/, void** out_fence) -> int {
+            if (out_fence) *out_fence = nullptr;
+            auto* st = static_cast<MockDriverState*>(d->user_data);
+            std::lock_guard<std::mutex> lk(st->mutex);
+            auto it = st->live_textures.find(tex);
+            if (it == st->live_textures.end()) {
+                st->uaf_errors.fetch_add(1, std::memory_order_relaxed);
+                return -1;
+            }
+            auto& mt = it->second;
+            const bool is_full_clear = (x == 0 && y == 0 && w == mt.width && h == mt.height);
+            if (!is_full_clear) {
+                for (const auto& r : mt.uploaded_rects) {
+                    const bool overlap_x = (x < r.x + r.w) && (r.x < x + w);
+                    const bool overlap_y = (y < r.y + r.h) && (r.y < y + h);
+                    if (overlap_x && overlap_y) {
+                        st->overlap_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                mt.uploaded_rects.push_back({x, y, w, h});
+                st->upload_count++;
+            }
+            return 0;
+        };
+        vt.wait_for_gpu = [](DongGPUDriver*) {};
+        return vt;
+    }();
+
+    const std::string font_path = resolveFontPath("sans-serif", "normal", "normal");
+    CHECK(!font_path.empty(), "resolveFontPath('sans-serif') failed");
+
+    // Obtain real glyph IDs via TextShaper.
+    TextShaper shaper;
+    TextShapeRequest shape_req{};
+    shape_req.text = "ABCDEFGHIJKLMNOP";
+    shape_req.font_family = "sans-serif";
+    shape_req.font_size = 16.0f;
+    ShapedText shaped{};
+    CHECK(shaper.shape(shape_req, shaped) && shaped.glyphs.size() >= 12,
+          "failed to shape test glyphs for GlyphAtlas");
+
+    // 12a. Mid-batch eviction pinning: 64x64 pages with 32px glyphs hold 1 glyph/page,
+    // so max_pages=4 holds 4 glyphs; batching 12+ glyphs forces mid-batch flush before recycle.
+    {
+        MockDriverState state;
+        DongGPUDriver driver{};
+        driver.vtable = &kMockVTable;
+        driver.user_data = &state;
+
+        GlyphAtlas atlas(&driver);
+        CHECK(atlas.initialize(64, 64, 32, 4.0f), "GlyphAtlas::initialize(64x64) failed");
+
+        std::vector<GlyphAtlas::GlyphRequest> reqs;
+        reqs.reserve(shaped.glyphs.size());
+        for (const auto& g : shaped.glyphs) {
+            reqs.push_back({g.glyph_id, font_path});
+        }
+
+        atlas.addGlyphsBatched(reqs);
+
+        CHECK(state.uaf_errors.load() == 0, "GlyphAtlas uploaded to destroyed texture (%d errors)",
+              state.uaf_errors.load());
+        CHECK(state.overlap_errors.load() == 0,
+              "GlyphAtlas overwrote pinned page mid-batch (%d overlap errors)",
+              state.overlap_errors.load());
+        CHECK(atlas.getPageCount() == 4, "expected 4 pages allocated, got %u", atlas.getPageCount());
+        CHECK(state.destroy_count >= 1, "expected >= 1 page recycle during oversized batch");
+        CHECK(state.upload_count == shaped.glyphs.size(),
+              "expected %zu glyph uploads, got %u", shaped.glyphs.size(), state.upload_count);
+    }
+
+    // 12b. Multi-threaded GlyphAtlas sharing safety (4 threads concurrently batching & reading)
+    {
+        MockDriverState state;
+        DongGPUDriver driver{};
+        driver.vtable = &kMockVTable;
+        driver.user_data = &state;
+
+        GlyphAtlas atlas(&driver);
+        CHECK(atlas.initialize(512, 512, 32, 4.0f), "GlyphAtlas::initialize(512x512) failed");
+
+        constexpr int kThreads = 4;
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([t, &atlas, &shaped, &font_path, &failures]() {
+                for (int round = 0; round < 8; ++round) {
+                    std::vector<GlyphAtlas::GlyphRequest> batch;
+                    for (size_t i = static_cast<size_t>(t); i < shaped.glyphs.size(); i += 2) {
+                        batch.push_back({shaped.glyphs[i].glyph_id, font_path});
+                    }
+                    atlas.addGlyphsBatched(batch);
+
+                    const uint32_t g_id = shaped.glyphs[static_cast<size_t>((t + round) % shaped.glyphs.size())].glyph_id;
+                    const AtlasEntry* entry = atlas.addGlyph(g_id, font_path);
+                    if (!entry || entry->u1 <= entry->u0 || entry->v1 <= entry->v0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (!atlas.getGlyph(g_id, font_path) || atlas.getPageCount() == 0 ||
+                        atlas.getAtlasTextureForPage(0) == nullptr) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+
+        CHECK(failures.load() == 0, "concurrent GlyphAtlas test had %d failures", failures.load());
+        CHECK(state.uaf_errors.load() == 0 && state.overlap_errors.load() == 0,
+              "concurrent GlyphAtlas mock errors: uaf=%d overlap=%d",
+              state.uaf_errors.load(), state.overlap_errors.load());
+    }
+    return true;
+}
+
+// ============================================================================
+// 13. SlugFontCache multi-row allocation (>4096 texels) & thread safety
+// ============================================================================
+bool test_slug_font_cache_multirow_and_thread_safety() {
+    using namespace dong::render::slug;
+
+    // 13a. Multi-row curve & band allocation (> kMaxCurveTextureWidth == 4096 texels)
+    {
+        SlugFontCache cache;
+
+        // 2,500 disjoint curves -> 5,000 curve texels (> 4096 = 2 rows) and > 4096 band texels.
+        constexpr uint32_t kNumCurves = 2500u;
+        std::vector<QuadraticBezier> big_curves;
+        big_curves.reserve(kNumCurves);
+        for (uint32_t i = 0; i < kNumCurves; ++i) {
+            const float f = static_cast<float>(i) / static_cast<float>(kNumCurves);
+            QuadraticBezier q{};
+            q.p0 = {0.0f, f * 0.01f};
+            q.p1 = {0.5f, 0.5f};
+            q.p2 = {1.0f, 1.0f - f * 0.01f};
+            big_curves.push_back(q);
+        }
+
+        const PreparedGlyph* g1 = cache.prepareGlyphFromCurves("synthetic_big", 1u, big_curves);
+        CHECK(g1 != nullptr && g1->glyph_data.valid, "prepareGlyphFromCurves(2500 curves) failed");
+
+        const uint32_t curve_h = cache.getCurveTextureHeight();
+        const uint32_t band_h = cache.getBandTextureHeight();
+        const auto curve_data = cache.getCurveTextureData();
+        const auto band_data = cache.getBandTextureData();
+
+        CHECK(curve_h >= 2, "expected curve texture height >= 2 for 5000 texels, got %u", curve_h);
+        CHECK(band_h >= 2, "expected band texture height >= 2 for multi-row bands, got %u", band_h);
+        CHECK(curve_data.size() >= static_cast<size_t>(curve_h) * kMaxCurveTextureWidth,
+              "curve_data truncated: size=%zu expected>=%zu",
+              curve_data.size(), static_cast<size_t>(curve_h) * kMaxCurveTextureWidth);
+        CHECK(band_data.size() >= static_cast<size_t>(band_h) * kMaxBandTextureWidth,
+              "band_data truncated: size=%zu expected>=%zu",
+              band_data.size(), static_cast<size_t>(band_h) * kMaxBandTextureWidth);
+
+        // Verify last curve texel (index 4999, well inside row 1) was actually written.
+        const uint32_t last_idx = kNumCurves * 2u - 1u; // 4999
+        CHECK(nearEq(curve_data[last_idx].data[0], 1.0f, 1e-4f) &&
+              curve_data[last_idx].data[1] > 0.9f,
+              "row-1 curve texel at index %u was truncated/corrupted: (%.3f, %.3f)",
+              last_idx, curve_data[last_idx].data[0], curve_data[last_idx].data[1]);
+
+        // Prepare a second glyph and verify it does NOT overwrite row-1's tail.
+        std::vector<QuadraticBezier> small_curves = {
+            {{0.0f, 0.0f}, {0.25f, 0.5f}, {0.5f, 0.0f}},
+            {{0.5f, 0.0f}, {0.25f, -0.5f}, {0.0f, 0.0f}},
+        };
+        const PreparedGlyph* g2 = cache.prepareGlyphFromCurves("synthetic_big", 2u, small_curves);
+        CHECK(g2 != nullptr && g2->glyph_data.valid, "second glyph after multi-row failed");
+        CHECK(cache.getTotalCurveTexels() >= 5003u,
+              "total curve texels expected >= 5003, got %u", cache.getTotalCurveTexels());
+
+        const auto curve_data_after = cache.getCurveTextureData();
+        CHECK(nearEq(curve_data_after[last_idx].data[0], 1.0f, 1e-4f) &&
+              curve_data_after[last_idx].data[1] > 0.9f,
+              "second glyph overwrote multi-row tail at index %u", last_idx);
+    }
+
+    // 13b. Multi-threaded SlugFontCache read/write & accessor thread safety
+    {
+        SlugFontCache cache;
+        const std::vector<QuadraticBezier> tri = {
+            {{0.0f, 0.0f}, {0.25f, 0.5f}, {0.5f, 1.0f}},
+            {{0.5f, 1.0f}, {0.75f, 0.5f}, {1.0f, 0.0f}},
+            {{1.0f, 0.0f}, {0.5f, 0.0f}, {0.0f, 0.0f}},
+        };
+
+        constexpr int kThreads = 4;
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([t, &cache, &tri, &failures]() {
+                for (uint32_t i = 0; i < 64; ++i) {
+                    const uint32_t gid = static_cast<uint32_t>(t * 100 + i);
+                    const PreparedGlyph* pg = cache.prepareGlyphFromCurves("mt_font", gid, tri);
+                    if (!pg || !pg->glyph_data.valid || !cache.hasGlyph("mt_font", gid) ||
+                        cache.getGlyph("mt_font", gid) == nullptr) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    const uint32_t ch = cache.getCurveTextureHeight();
+                    const uint32_t bh = cache.getBandTextureHeight();
+                    const auto cdata = cache.getCurveTextureData();
+                    const auto bdata = cache.getBandTextureData();
+                    if (ch == 0 || bh == 0 ||
+                        cdata.size() < static_cast<size_t>(ch) * kMaxCurveTextureWidth ||
+                        bdata.size() < static_cast<size_t>(bh) * kMaxBandTextureWidth) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    (void)cache.isCurveTextureDirty();
+                    (void)cache.isBandTextureDirty();
+                    (void)cache.getTotalCurveTexels();
+                    (void)cache.getTotalBandTexels();
+                    (void)cache.getCachedGlyphCount();
+                    if ((i % 8u) == 0u) {
+                        cache.clearDirtyFlags();
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+
+        CHECK(failures.load() == 0, "concurrent SlugFontCache test had %d failures", failures.load());
+        CHECK(cache.getCachedGlyphCount() == kThreads * 64u,
+              "expected %u cached glyphs, got %u", kThreads * 64u, cache.getCachedGlyphCount());
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -770,6 +1400,12 @@ int main() {
     runTest("frame_arena_and_compact_render_ir", test_frame_arena_and_compact_render_ir);
     runTest("slug_c1_cubics_and_32bit_indices", test_slug_c1_cubics_and_32bit_indices);
     runTest("text_shaper_measure_cache_font_resolver_thread_safety", test_text_shaper_measure_cache_font_resolver_thread_safety);
+    runTest("position_relative_shifts_descendants_not_fixed", test_position_relative_shifts_descendants_not_fixed);
+    runTest("layout_cache_aba_replacement_safety", test_layout_cache_aba_replacement_safety);
+    runTest("slug_truetype_all_off_curve_contours", test_slug_truetype_all_off_curve_contours);
+    runTest("text_shaper_units_per_em_zero_guard", test_text_shaper_units_per_em_zero_guard);
+    runTest("glyph_atlas_mid_batch_eviction_and_thread_safety", test_glyph_atlas_mid_batch_eviction_and_thread_safety);
+    runTest("slug_font_cache_multirow_and_thread_safety", test_slug_font_cache_multirow_and_thread_safety);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

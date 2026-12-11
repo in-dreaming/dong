@@ -830,8 +830,11 @@ void Engine::mapComputedStylesToYoga(const dom::ComputedStyle& style, YGNode* yo
         return 0.0f;
     };
 
-    // Apply position offsets (top/right/bottom/left)
-    {
+    // Apply position offsets (top/right/bottom/left).
+    // Skip YGNodeStyleSetPosition for position: relative: Engine::layoutPositionedElements()
+    // applies relative offsets once via shiftSubtreeXY(..., /*skip_fixed_descendants=*/true)
+    // so relative boxes are never double-shifted and position: fixed descendants stay anchored.
+    if (style.position != dom::CSSPosition::Relative) {
         auto setPositionIfNeeded = [&](YGEdge edge, const dom::CSSValue& v) {
             using Unit = dom::CSSValue::Unit;
             if (v.unit == Unit::PIXEL) {

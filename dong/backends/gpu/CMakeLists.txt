@@ -34,6 +34,7 @@ add_library(dong_gpu_backend SHARED ${DONG_GPU_BACKEND_SOURCES})
 set_target_properties(dong_gpu_backend PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
 )
 
 target_include_directories(dong_gpu_backend PUBLIC
@@ -98,18 +99,33 @@ if(DONG_GPU_EMBED_IN_DREAMING)
     endif()
 
     if(TARGET gpu)
+        set_target_properties(gpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
         if(MSVC)
             target_compile_options(gpu PRIVATE /W0 /wd4996)
         else()
             target_compile_options(gpu PRIVATE -w)
         endif()
         target_compile_definitions(dong_gpu_backend PRIVATE DONG_HAS_IN_DREAMING_GPU=1)
-        target_include_directories(dong_gpu_backend PRIVATE
+        target_include_directories(dong_gpu_backend PUBLIC
             ${CMAKE_SOURCE_DIR}/third_party/gpu/src
         )
-        target_link_libraries(dong_gpu_backend PRIVATE gpu)
+        if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/gpu/include")
+            target_include_directories(dong_gpu_backend PUBLIC
+                ${CMAKE_SOURCE_DIR}/third_party/gpu/include
+            )
+        endif()
+        if(WIN32)
+            # Embed gpu's object files directly into dong_gpu_backend so CMake's
+            # WINDOWS_EXPORT_ALL_SYMBOLS scans every gpu*.obj and exports the full gpu*
+            # C API from dong_gpu_backend.dll (single process-wide gpu + slang-rhi instance).
+            target_sources(dong_gpu_backend PRIVATE $<TARGET_OBJECTS:gpu>)
+            target_link_libraries(dong_gpu_backend PRIVATE slang-rhi SDL3::SDL3)
+        else()
+            target_link_libraries(dong_gpu_backend PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,gpu>")
+        endif()
     endif()
     if(TARGET slang-rhi)
+        set_target_properties(slang-rhi PROPERTIES POSITION_INDEPENDENT_CODE ON)
         if(MSVC)
             target_compile_options(slang-rhi PRIVATE /W0 /wd4996 /std:c++20)
         else()
@@ -120,6 +136,7 @@ if(DONG_GPU_EMBED_IN_DREAMING)
         endif()
     endif()
     if(TARGET SDL3-static)
+        set_target_properties(SDL3-static PROPERTIES POSITION_INDEPENDENT_CODE ON)
         if(MSVC)
             target_compile_options(SDL3-static PRIVATE /W0)
         endif()
@@ -145,20 +162,27 @@ if(DONG_GPU_EMBED_IN_DREAMING)
 
         set(_dong_slangc "${CMAKE_BINARY_DIR}/_deps/slang-src/bin/slangc${CMAKE_EXECUTABLE_SUFFIX}")
         set(_dong_precompile_script "${CMAKE_SOURCE_DIR}/scripts/precompile_slang_shaders.py")
+        set(_dong_precompiled_header "${CMAKE_CURRENT_BINARY_DIR}/dong_precompiled_shaders.h")
         if(_dong_precompile_py AND EXISTS "${_dong_precompile_script}")
             add_custom_target(dong_gpu_precompile_shaders
                 COMMAND "${_dong_precompile_py}" "${_dong_precompile_script}"
                     --slangc "${_dong_slangc}"
                     --shader-dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
                     --out-dir "${DONG_GPU_PRECOMPILED_SHADER_DIR}"
+                    --emit-header "${_dong_precompiled_header}"
                     --allow-missing-slangc
-                COMMENT "Precompiling Dong .slang shaders to backend bytecode"
+                BYPRODUCTS "${_dong_precompiled_header}"
+                COMMENT "Precompiling Dong .slang shaders to backend bytecode + embedded header"
                 VERBATIM
             )
             if(TARGET slang-rhi-copy-files)
                 add_dependencies(dong_gpu_precompile_shaders slang-rhi-copy-files)
             endif()
             add_dependencies(dong_gpu_backend dong_gpu_precompile_shaders)
+            target_include_directories(dong_gpu_backend PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(dong_gpu_backend PRIVATE
+                DONG_GPU_PRECOMPILED_HEADER="dong_precompiled_shaders.h"
+            )
         else()
             message(STATUS "Skipping offline Slang shader precompilation (Python not found; runtime .slang fallback active)")
         endif()
@@ -186,4 +210,8 @@ install(TARGETS dong_gpu_backend
 install(FILES
     dong_gpu_platform.h
     DESTINATION include/dong/backends/gpu
+)
+
+install(DIRECTORY shaders/
+    DESTINATION share/dong/shaders
 )

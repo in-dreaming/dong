@@ -13,6 +13,8 @@
 #include <string.h>
 
 #define MAX_PATH_LEN 1024
+#define DONG_APP_MAX_BUFFERED_EVENTS 64
+#define DONG_APP_MAX_BUFFERED_TEXT 256
 
 static void extract_dir_from_path(const char* path, char* out_dir, size_t out_size) {
     if (!out_dir || out_size == 0) return;
@@ -74,6 +76,17 @@ typedef struct dong_app_impl_t {
     char hot_reload_path[MAX_PATH_LEN];
     uint64_t hot_reload_last_check_ms;
     int64_t hot_reload_mtime;
+
+    // Set by subsystems (e.g. dong_scene3d_render / dong_overlay_render) when they
+    // already presented the current frame to the swapchain.
+    int frame_presented;
+
+    // Events polled in dong_app_poll_events() when no event_callback is registered,
+    // enabling pull-style consumers such as dong_scene3d_handle_input().
+    dong_app_event_t buffered_events[DONG_APP_MAX_BUFFERED_EVENTS];
+    char buffered_event_text[DONG_APP_MAX_BUFFERED_EVENTS][DONG_APP_MAX_BUFFERED_TEXT];
+    int buffered_event_head;
+    int buffered_event_count;
 } dong_app_impl_t;
 
 static void app_send_event_callback(dong_app_impl_t* app, const dong_app_event_t* ev) {
@@ -284,6 +297,22 @@ dong_context_t* dong_app_get_context_internal(dong_app_t* app_handle) {
     return app ? app->context : NULL;
 }
 
+void dong_app_mark_frame_presented_internal(dong_app_t* app_handle) {
+    dong_app_impl_t* app = (dong_app_impl_t*)app_handle;
+    if (app) {
+        app->frame_presented = 1;
+    }
+}
+
+int dong_app_pop_buffered_event_internal(dong_app_t* app_handle, dong_app_event_t* out_event) {
+    dong_app_impl_t* app = (dong_app_impl_t*)app_handle;
+    if (!app || !out_event || app->buffered_event_head >= app->buffered_event_count) {
+        return 0;
+    }
+    *out_event = app->buffered_events[app->buffered_event_head++];
+    return 1;
+}
+
 DONG_APPCORE_API int dong_app_is_running(dong_app_t* app_handle) {
     dong_app_impl_t* app = (dong_app_impl_t*)app_handle;
     if (!app) return 0;
@@ -334,6 +363,10 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app_handle) {
     dong_app_impl_t* app = (dong_app_impl_t*)app_handle;
     if (!app) return 0;
 
+    app->frame_presented = 0;
+    app->buffered_event_head = 0;
+    app->buffered_event_count = 0;
+
     for (;;) {
         dong_app_event_t ev;
         int alive = dong_gpu_app_platform_poll_event(&app->gpu, &ev, app->engine);
@@ -368,6 +401,19 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app_handle) {
 
         if (!app->event_callback) {
             app_forward_event_to_engine(app, &ev);
+            if (app->buffered_event_count < DONG_APP_MAX_BUFFERED_EVENTS) {
+                int slot = app->buffered_event_count++;
+                app->buffered_events[slot] = ev;
+                if (ev.type == DONG_APP_EVENT_TEXT && ev.text.text) {
+                    strncpy(app->buffered_event_text[slot], ev.text.text, DONG_APP_MAX_BUFFERED_TEXT - 1);
+                    app->buffered_event_text[slot][DONG_APP_MAX_BUFFERED_TEXT - 1] = '\0';
+                    app->buffered_events[slot].text.text = app->buffered_event_text[slot];
+                } else if (ev.type == DONG_APP_EVENT_TEXT_EDITING && ev.text_editing.text) {
+                    strncpy(app->buffered_event_text[slot], ev.text_editing.text, DONG_APP_MAX_BUFFERED_TEXT - 1);
+                    app->buffered_event_text[slot][DONG_APP_MAX_BUFFERED_TEXT - 1] = '\0';
+                    app->buffered_events[slot].text_editing.text = app->buffered_event_text[slot];
+                }
+            }
         }
         app_send_event_callback(app, &ev);
     }
@@ -399,13 +445,21 @@ DONG_APPCORE_API float dong_app_get_delta_time(dong_app_t* app_handle) {
 }
 
 DONG_APPCORE_API int dong_app_begin_frame(dong_app_t* app_handle) {
-    (void)app_handle;
+    dong_app_impl_t* app = (dong_app_impl_t*)app_handle;
+    if (app) {
+        app->frame_presented = 0;
+    }
     return 1;
 }
 
 DONG_APPCORE_API void dong_app_present(dong_app_t* app_handle) {
     dong_app_impl_t* app = (dong_app_impl_t*)app_handle;
     if (!app) return;
+
+    if (app->frame_presented) {
+        app->frame_presented = 0;
+        return;
+    }
 
     if (app->engine) {
         (void)dong_engine_tick(app->engine);

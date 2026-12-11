@@ -155,7 +155,10 @@ DONG_APPCORE_API void dong_dock_attach(
     dong_dock_t* dock, dong_dock_pane_t* pane,
     dong_dock_pane_t* target, dong_dock_edge_t edge)
 {
-    if (!dock || !pane || !target || !pane->alive || !target->alive) return;
+    if (!dock || !pane || !target || pane == target || !pane->alive || !target->alive ||
+        pane->index == target->index) {
+        return;
+    }
 
     int pi = pane->index;
     int old_wi = pane->window_index;

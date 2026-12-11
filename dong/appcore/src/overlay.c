@@ -112,6 +112,9 @@ static DongGPUTexture ensure_offscreen_texture(dong_overlay_t* overlay, uint32_t
         return overlay->texture;
     }
     if (overlay->texture) {
+        if (overlay->queue) {
+            gpuQueueWaitOnHost((GpuCommandQueue)overlay->queue);
+        }
         dong_gpu_destroy_texture(overlay->driver, overlay->texture);
         overlay->texture = NULL;
     }
@@ -341,13 +344,14 @@ DONG_APPCORE_API void dong_overlay_render(dong_overlay_t* overlay) {
 
     gpuSurfacePresent((GpuSurface)overlay->surface);
     gpuSurfaceTextureRelease(backbuffer);
+    dong_app_mark_frame_presented_internal(overlay->app);
 }
 
 DONG_APPCORE_API int dong_overlay_hit_test(dong_overlay_t* overlay, int32_t x, int32_t y) {
     if (!overlay || !overlay->enabled) return 0;
     if (x < overlay->pos_x || y < overlay->pos_y) return 0;
     if (x >= overlay->pos_x + (int32_t)overlay->width || y >= overlay->pos_y + (int32_t)overlay->height) return 0;
-    return 0;
+    return 1;
 }
 
 DONG_APPCORE_API void dong_overlay_send_mouse_move(dong_overlay_t* overlay, int32_t x, int32_t y) {

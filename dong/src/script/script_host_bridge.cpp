@@ -124,6 +124,15 @@ void collectElementsByTagName(const dom::DOMNodePtr& node,
     }
 }
 
+bool subtreeContainsDialog(const dom::DOMNodePtr& node) {
+    if (!node) return false;
+    if (node->getTagName() == "dialog") return true;
+    for (const auto& child : node->getChildren()) {
+        if (subtreeContainsDialog(child)) return true;
+    }
+    return false;
+}
+
 std::string normalizeFetchUrl(const std::string& url) {
     if (url.rfind("ui://", 0) == 0) {
         return url.substr(5);
@@ -315,6 +324,12 @@ bool ScriptHostBridge::consumePendingLayoutInvalidation() {
     return v;
 }
 
+bool ScriptHostBridge::consumePendingDialogScan() {
+    const bool v = pending_dialog_scan_;
+    pending_dialog_scan_ = false;
+    return v;
+}
+
 void ScriptHostBridge::initialize() {
     ensureRegistered();
     overlay_.setTarget(overlay_draw_);
@@ -331,6 +346,7 @@ void ScriptHostBridge::resetForNewDOM() {
     pending_style_index_.clear();
     pending_paint_invalidation_ = false;
     pending_layout_invalidation_ = false;
+    pending_dialog_scan_ = false;
     listeners_.clear();
     timers_.clear();
     raf_queue_.clear();
@@ -624,6 +640,9 @@ void ScriptHostBridge::appendChild(uint64_t parent_id, uint64_t child_id) {
     registerNodeTree(child);
     markNodeTreeDirtyRecursive(child);
     markNodeTreeDirty(parent);
+    if (subtreeContainsDialog(child)) {
+        pending_dialog_scan_ = true;
+    }
     queueStyleUpdate(child, true, true);
 }
 
@@ -640,12 +659,18 @@ void ScriptHostBridge::insertBefore(uint64_t parent_id, uint64_t new_id, uint64_
     registerNodeTree(new_child);
     markNodeTreeDirtyRecursive(new_child);
     markNodeTreeDirty(parent);
+    if (subtreeContainsDialog(new_child)) {
+        pending_dialog_scan_ = true;
+    }
     queueStyleUpdate(new_child, true, true);
 }
 
 void ScriptHostBridge::removeNode(uint64_t node_id) {
     const auto node = resolveNode(node_id, "remove");
     if (!node) return;
+    if (subtreeContainsDialog(node)) {
+        pending_dialog_scan_ = true;
+    }
     if (auto parent = node->getParent()) {
         parent->markStyleDirty();
         parent->markLayoutDirty();
@@ -662,6 +687,9 @@ void ScriptHostBridge::replaceChild(uint64_t parent_id, uint64_t new_id, uint64_
     const auto new_child = resolveNode(new_id, "replaceChild(new)");
     const auto old_child = resolveNode(old_id, "replaceChild(old)");
     if (!parent || !new_child || !old_child) return;
+    if (subtreeContainsDialog(new_child) || subtreeContainsDialog(old_child)) {
+        pending_dialog_scan_ = true;
+    }
     parent->replaceChild(new_child, old_child);
     registerNodeTree(new_child);
     markNodeTreeDirtyRecursive(new_child);
@@ -858,6 +886,9 @@ void ScriptHostBridge::setNodeAttribute(uint64_t node_id,
     if (!node) return;
     node->setAttribute(std::string(name.data(), name.size()),
                        std::string(value.data(), value.size()));
+    if (node->getTagName() == "dialog" && name == "open") {
+        pending_dialog_scan_ = true;
+    }
     queueStyleUpdate(node, false, true);
 }
 
@@ -865,6 +896,9 @@ void ScriptHostBridge::removeNodeAttribute(uint64_t node_id, std::string_view na
     const auto node = findNodeById(node_id);
     if (!node) return;
     node->removeAttribute(std::string(name.data(), name.size()));
+    if (node->getTagName() == "dialog" && name == "open") {
+        pending_dialog_scan_ = true;
+    }
     queueStyleUpdate(node, false, true);
 }
 
@@ -878,11 +912,17 @@ void ScriptHostBridge::setNodeInnerHTML(uint64_t node_id, std::string_view html)
     // Release old descendant subtree registrations & listeners before replacing innerHTML.
     const auto old_children = node->getChildren();
     for (const auto& child : old_children) {
+        if (subtreeContainsDialog(child)) {
+            pending_dialog_scan_ = true;
+        }
         releaseNodeTree(child);
     }
     node->setInnerHTML(clean_html);
     registerNodeTree(node);
     markNodeTreeDirtyRecursive(node);
+    if (subtreeContainsDialog(node)) {
+        pending_dialog_scan_ = true;
+    }
     queueStyleUpdate(node, true, true);
 }
 
@@ -1065,6 +1105,16 @@ void ScriptHostBridge::dialogShow(uint64_t node_id) {
         node->markStyleDirty();
         node->markLayoutDirty();
         node->markPaintDirty();
+        if (dom_manager_) {
+            if (auto root = dom_manager_->getRoot()) {
+                root->markStyleDirty();
+                root->markLayoutDirty();
+            }
+        }
+        pending_dialog_scan_ = true;
+        pending_layout_invalidation_ = true;
+        pending_paint_invalidation_ = true;
+        queueStyleUpdate(node, true, true);
     }
 }
 
@@ -1078,6 +1128,16 @@ void ScriptHostBridge::dialogShowModal(uint64_t node_id) {
         node->markStyleDirty();
         node->markLayoutDirty();
         node->markPaintDirty();
+        if (dom_manager_) {
+            if (auto root = dom_manager_->getRoot()) {
+                root->markStyleDirty();
+                root->markLayoutDirty();
+            }
+        }
+        pending_dialog_scan_ = true;
+        pending_layout_invalidation_ = true;
+        pending_paint_invalidation_ = true;
+        queueStyleUpdate(node, true, true);
     }
 }
 
@@ -1091,6 +1151,16 @@ void ScriptHostBridge::dialogClose(uint64_t node_id, const std::string& return_v
         node->markStyleDirty();
         node->markLayoutDirty();
         node->markPaintDirty();
+        if (dom_manager_) {
+            if (auto root = dom_manager_->getRoot()) {
+                root->markStyleDirty();
+                root->markLayoutDirty();
+            }
+        }
+        pending_dialog_scan_ = true;
+        pending_layout_invalidation_ = true;
+        pending_paint_invalidation_ = true;
+        queueStyleUpdate(node, true, true);
     }
 }
 

@@ -403,32 +403,6 @@ bool isPointInside(float px, float py, float rx, float ry, float rw, float rh) {
     return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
 }
 
-std::string toLowerTrim(std::string s) {
-    auto not_space = [](unsigned char c) { return !std::isspace(c); };
-    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
-    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
-}
-
-std::string toPx(float v) {
-    int iv = static_cast<int>(std::round(v));
-    if (iv < 1) iv = 1;
-    return std::to_string(iv) + "px";
-}
-
-bool isAbsolutePath(const std::string& p) {
-    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
-        return true;
-    }
-    if (!p.empty() && (p[0] == '/' || p[0] == '\\')) {
-        return true;
-    }
-    return false;
-}
-
 dom::DOMNodePtr hitTestElementAt(dom::Manager* dom_mgr,
                                  layout::Engine* layout_engine,
                                  int32_t x, int32_t y) {

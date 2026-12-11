@@ -87,58 +87,88 @@ void processContour(const FT_Outline& outline,
     };
 
     // Walk through the contour emitting quadratic Bezier curves.
-    // TrueType outlines use on-curve and off-curve (conic) points.
-    // CFF outlines may have cubic control points.
-    int i = 0;
-    while (i < count) {
-        if (!isOnCurve(i)) {
-            // Shouldn't normally start off-curve, but handle gracefully
-            i++;
-            continue;
+    // TrueType outlines use on-curve and off-curve (conic) points, including
+    // legal contours where ALL points are off-curve (implicit on-curve midpoints
+    // between every consecutive pair). CFF outlines may have cubic control points.
+    int first_on = -1;
+    for (int k = 0; k < count; ++k) {
+        if (isOnCurve(k)) {
+            first_on = k;
+            break;
         }
+    }
 
-        Point2D p0 = getPoint(i);
-        int next = (i + 1) % count;
+    if (first_on < 0) {
+        // All-off-curve TrueType contour: start at the implicit midpoint between
+        // the last and first off-curve control points.
+        const Point2D last_pt = getPoint(count - 1);
+        const Point2D first_pt = getPoint(0);
+        Point2D prev_on_curve = {(last_pt.x + first_pt.x) * 0.5f,
+                                 (last_pt.y + first_pt.y) * 0.5f};
+
+        for (int k = 0; k < count; ++k) {
+            const Point2D off_curve = getPoint(k);
+            const Point2D next_off = getPoint((k + 1) % count);
+            const Point2D end_pt = {(off_curve.x + next_off.x) * 0.5f,
+                                    (off_curve.y + next_off.y) * 0.5f};
+
+            QuadraticBezier q;
+            q.p0 = {prev_on_curve.x * scale, prev_on_curve.y * scale};
+            q.p1 = {off_curve.x * scale, off_curve.y * scale};
+            q.p2 = {end_pt.x * scale, end_pt.y * scale};
+            out.push_back(q);
+
+            prev_on_curve = end_pt;
+        }
+        return;
+    }
+
+    int step = 0;
+    while (step < count) {
+        const int idx = (first_on + step) % count;
+        const Point2D p0 = getPoint(idx);
+        const int next = (idx + 1) % count;
 
         if (isOnCurve(next)) {
             // Line segment: emit as degenerate quadratic
-            Point2D p1 = getPoint(next);
+            const Point2D p1 = getPoint(next);
             QuadraticBezier q;
             q.p0 = {p0.x * scale, p0.y * scale};
             q.p1 = {(p0.x + p1.x) * 0.5f * scale, (p0.y + p1.y) * 0.5f * scale};
             q.p2 = {p1.x * scale, p1.y * scale};
             out.push_back(q);
-            i++;
+            step += 1;
             continue;
         }
 
         if (isCubic(next)) {
             // Cubic Bezier: need two off-curve control points
-            int next2 = (next + 1) % count;
-            int next3 = (next2 + 1) % count;
-            Point2D c0 = getPoint(next);
-            Point2D c1 = getPoint(next2);
-            Point2D endPt = getPoint(next3);
+            const int next2 = (next + 1) % count;
+            const int next3 = (next2 + 1) % count;
+            const Point2D c0 = getPoint(next);
+            const Point2D c1 = getPoint(next2);
+            const Point2D endPt = getPoint(next3);
             cubicToQuadratics(p0, c0, c1, endPt, scale, out);
-            i += 3;
+            step += 3;
             continue;
         }
 
         // Off-curve conic (TrueType quadratic)
         // Handle consecutive off-curve points by inserting implicit on-curve midpoints
         int j = next;
+        int consumed = 0;
         Point2D prevOnCurve = p0;
 
         while (!isOnCurve(j)) {
-            int jnext = (j + 1) % count;
-            Point2D offCurve = getPoint(j);
+            const int jnext = (j + 1) % count;
+            const Point2D offCurve = getPoint(j);
             Point2D endPt;
 
             if (isOnCurve(jnext)) {
                 endPt = getPoint(jnext);
             } else {
                 // Implicit on-curve midpoint
-                Point2D nextOff = getPoint(jnext);
+                const Point2D nextOff = getPoint(jnext);
                 endPt = {(offCurve.x + nextOff.x) * 0.5f,
                          (offCurve.y + nextOff.y) * 0.5f};
             }
@@ -150,52 +180,55 @@ void processContour(const FT_Outline& outline,
             out.push_back(q);
 
             prevOnCurve = endPt;
-            j = (j + 1) % count;
-
-            if (isOnCurve(j)) break;
+            j = jnext;
+            ++consumed;
         }
 
-        // Advance past the consumed points
-        int consumed = ((j - next) % count + count) % count;
-        i += consumed + 1;
+        // Advance past the consumed off-curve points to the terminating on-curve point
+        step += consumed + 1;
     }
 }
 
 } // namespace
 
-std::vector<QuadraticBezier> loadGlyphOutline(FT_Face face, uint32_t glyph_id) {
+std::vector<QuadraticBezier> extractOutlineCurves(const FT_Outline& outline, float scale) {
     std::vector<QuadraticBezier> curves;
+    if (outline.n_contours <= 0 || outline.n_points <= 0 || !outline.points || !outline.tags || !outline.contours) {
+        return curves;
+    }
 
-    if (!face) return curves;
+    curves.reserve(static_cast<size_t>(outline.n_points));
+    for (int c = 0; c < outline.n_contours; c++) {
+        processContour(outline, c, scale, curves);
+    }
+    return curves;
+}
+
+std::vector<QuadraticBezier> loadGlyphOutline(FT_Face face, uint32_t glyph_id) {
+    if (!face) return {};
 
     FT_Error err = FT_Load_Glyph(face, glyph_id,
                                   FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP);
     if (err) {
         DONG_LOG_WARN("[SlugOutline] FT_Load_Glyph failed for glyph %u: error %d",
                       glyph_id, err);
-        return curves;
+        return {};
     }
 
     if (face->glyph->format != FT_GLYPH_FORMAT_OUTLINE) {
-        return curves;  // No outline (e.g. bitmap-only or space glyph)
+        return {};  // No outline (e.g. bitmap-only or space glyph)
     }
 
     const FT_Outline& outline = face->glyph->outline;
     if (outline.n_contours <= 0 || outline.n_points <= 0) {
-        return curves;
+        return {};
     }
 
     // Normalize to em-space
     float units_per_em = static_cast<float>(face->units_per_EM);
     float scale = (units_per_em > 0.0f) ? (1.0f / units_per_em) : 1.0f;
 
-    curves.reserve(static_cast<size_t>(outline.n_points));
-
-    for (int c = 0; c < outline.n_contours; c++) {
-        processContour(outline, c, scale, curves);
-    }
-
-    return curves;
+    return extractOutlineCurves(outline, scale);
 }
 
 void cubicToQuadratics(Point2D p0, Point2D c0, Point2D c1, Point2D p1,

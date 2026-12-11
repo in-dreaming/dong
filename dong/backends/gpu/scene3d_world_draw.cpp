@@ -3,8 +3,8 @@
 #include "gpu/gpu.h"
 #include "gpu/core/gpu_internal.h"
 #include "gpu_shader_bindings.hpp"
+#include "../../src/core/log.h"
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -123,21 +123,21 @@ extern "C" DONG_GPU_BACKEND_API int dong_gpu_backend_scene3d_bind_textured_draw(
     if (!dong::gpu_backend::gpuPassSetCbuffer(pass, "uniforms", uniforms, uniform_size)) {
         if (s_debug) {
             static int n = 0;
-            if (n++ == 0) std::fprintf(stderr, "[Scene3DWorldDraw] gpuPassSetCbuffer(uniforms) failed\n");
+            if (n++ == 0) DONG_LOG_WARN("Scene3DWorldDraw: gpuPassSetCbuffer(uniforms) failed");
         }
         return 0;
     }
     if (!dong::gpu_backend::gpuPassBindTexture(gpu_dev, pass, "screenTexture", tex_view)) {
         if (s_debug) {
             static int n = 0;
-            if (n++ == 0) std::fprintf(stderr, "[Scene3DWorldDraw] gpuPassBindTexture(screenTexture) failed\n");
+            if (n++ == 0) DONG_LOG_WARN("Scene3DWorldDraw: gpuPassBindTexture(screenTexture) failed");
         }
         return 0;
     }
     if (!dong::gpu_backend::gpuPassBindSampler(gpu_dev, pass, "screenSampler", sampler)) {
         if (s_debug) {
             static int n = 0;
-            if (n++ == 0) std::fprintf(stderr, "[Scene3DWorldDraw] gpuPassBindSampler(screenSampler) failed\n");
+            if (n++ == 0) DONG_LOG_WARN("Scene3DWorldDraw: gpuPassBindSampler(screenSampler) failed");
         }
         return 0;
     }

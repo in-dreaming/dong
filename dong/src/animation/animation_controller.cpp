@@ -449,13 +449,27 @@ void AnimationController::clear() {
     active_transitions_.clear();
 }
 
+void AnimationController::dispatchPendingEvents(std::vector<PendingEvent>& pending_events) {
+    for (const auto& ev : pending_events) {
+        if (auto cb = animation_callback_) {
+            cb(ev.id, ev.event_name);
+        }
+        if (ev.node) {
+            if (auto dom_cb = dom_event_callback_) {
+                dom_cb(ev.node, ev.event_name);
+            }
+        }
+    }
+}
+
 AnimationUpdateResult AnimationController::update(double current_time) {
     AnimationUpdateResult result;
+    std::vector<PendingEvent> pending_events;
 
     // Update active animations
     for (auto& anim : active_animations_) {
         if (!anim.is_finished && anim.is_playing) {
-            updateAnimation(anim, current_time, result);
+            updateAnimation(anim, current_time, result, pending_events);
         } else if (anim.target.expired()) {
             anim.is_finished = true;
             anim.holds_forwards_fill = false;
@@ -465,7 +479,7 @@ AnimationUpdateResult AnimationController::update(double current_time) {
     // Update active transitions
     for (auto& trans : active_transitions_) {
         if (!trans.is_finished) {
-            updateTransition(trans, current_time, result);
+            updateTransition(trans, current_time, result, pending_events);
         }
     }
 
@@ -485,6 +499,10 @@ AnimationUpdateResult AnimationController::update(double current_time) {
                        }),
         active_transitions_.end());
 
+    // Dispatch all callbacks strictly AFTER iterating and pruning active_animations_/active_transitions_
+    // so re-entrant callbacks mutating the controller never invalidate iterators.
+    dispatchPendingEvents(pending_events);
+
     return result;
 }
 
@@ -496,6 +514,7 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
                                              bool allow_transitions) {
     if (!node) return;
     AnimationUpdateResult scratch_result;
+    std::vector<PendingEvent> pending_events;
 
     // --- 1. Sync CSS @keyframes animations ---
     const auto& new_animations = new_style.rare().animations;
@@ -556,29 +575,29 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
         }
         if (resolved_def.keyframes.empty()) continue;
 
-        uint64_t id = startAnimation(node, resolved_def);
-        if (id != 0 && !active_animations_.empty()) {
-            ActiveAnimation& added = active_animations_.back();
-            added.start_time = now_sec + static_cast<double>(added.definition.delay);
-            // Apply initial keyframe immediately if delay <= 0 or fill-mode includes backwards
-            if (added.definition.delay <= 0.0f ||
-                added.definition.fill_mode == "backwards" ||
-                added.definition.fill_mode == "both") {
-                const bool starts_reversed =
-                    (added.definition.direction == "reverse" ||
-                     added.definition.direction == "alternate-reverse");
-                added.progress = starts_reversed ? 1.0f : 0.0f;
-                applyAnimationFrame(added, scratch_result);
+        uint64_t id = startAnimationInternal(node, resolved_def, &pending_events);
+        if (id != 0) {
+            for (auto& active : active_animations_) {
+                if (active.id == id) {
+                    active.start_time = now_sec + static_cast<double>(active.definition.delay);
+                    // Apply initial keyframe immediately if delay <= 0 or fill-mode includes backwards
+                    if (active.definition.delay <= 0.0f ||
+                        active.definition.fill_mode == "backwards" ||
+                        active.definition.fill_mode == "both") {
+                        const bool starts_reversed =
+                            (active.definition.direction == "reverse" ||
+                             active.definition.direction == "alternate-reverse");
+                        active.progress = starts_reversed ? 1.0f : 0.0f;
+                        applyAnimationFrame(active, scratch_result);
+                    }
+                    break;
+                }
             }
         }
     }
 
     // --- 2. Sync CSS transitions ---
     const auto& new_transitions = new_style.rare().transitions;
-    if (!allow_transitions || new_transitions.empty()) {
-        return;
-    }
-
     auto expandTransitionProp = [](const std::string& raw_prop) -> std::vector<std::string> {
         const std::string p = toLowerCopy(trimCopy(raw_prop));
         if (p.empty() || p == "none") return {};
@@ -588,32 +607,69 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
         return {p};
     };
 
+    std::unordered_set<std::string> desired_transition_props;
     for (const auto& trans : new_transitions) {
         if (trans.duration <= 0.0f) continue;
+        for (const auto& prop : expandTransitionProp(trans.property)) {
+            desired_transition_props.insert(prop);
+        }
+    }
 
-        const auto props = expandTransitionProp(trans.property);
-        for (const auto& prop : props) {
-            auto old_val = extractAnimatableProperty(prev_style, prop);
-            auto new_val = extractAnimatableProperty(new_style, prop);
-            if (!old_val || !new_val) continue;
+    // Cancel in-flight transitions when transition: none (new_transitions.empty()) or
+    // when a property was removed from transition-property (or its duration became <= 0).
+    bool canceled_any_transition = false;
+    for (auto& active : active_transitions_) {
+        auto target = active.target.lock();
+        if (target.get() != node.get()) continue;
+        if (new_transitions.empty() || desired_transition_props.count(active.property) == 0) {
+            active.is_finished = true;
+            releasePropertyOverrideIfUnused(node, active.property, 0, active.id, scratch_result);
+            canceled_any_transition = true;
+        }
+    }
+    if (canceled_any_transition) {
+        active_transitions_.erase(
+            std::remove_if(active_transitions_.begin(), active_transitions_.end(),
+                           [](const ActiveTransition& t) {
+                               return t.is_finished || t.target.expired();
+                           }),
+            active_transitions_.end());
+    }
 
-            // Check if a transition is already active for (node, prop)
-            ActiveTransition* existing = nullptr;
-            for (auto& active : active_transitions_) {
-                auto target = active.target.lock();
-                if (target.get() == node.get() && active.property == prop && !active.is_finished) {
-                    existing = &active;
-                    break;
+    if (allow_transitions && !new_transitions.empty()) {
+        bool canceled_reverted = false;
+        for (const auto& trans : new_transitions) {
+            if (trans.duration <= 0.0f) continue;
+
+            const auto props = expandTransitionProp(trans.property);
+            for (const auto& prop : props) {
+                auto old_val = extractAnimatableProperty(prev_style, prop);
+                auto new_val = extractAnimatableProperty(new_style, prop);
+                if (!old_val || !new_val) continue;
+
+                // Check if a transition is already active for (node, prop)
+                ActiveTransition* existing = nullptr;
+                for (auto& active : active_transitions_) {
+                    auto target = active.target.lock();
+                    if (target.get() == node.get() && active.property == prop && !active.is_finished) {
+                        existing = &active;
+                        break;
+                    }
                 }
-            }
 
-            if (existing) {
-                // Already transitioning toward the same target value: keep it running smoothly
-                if (existing->to_value == *new_val) {
-                    continue;
-                }
-                // Target changed mid-flight: retarget smoothly from current rendered value
-                if (*old_val != *new_val) {
+                if (existing) {
+                    // Already transitioning toward the same target value: keep it running smoothly
+                    if (existing->to_value == *new_val) {
+                        continue;
+                    }
+                    // Target reverted to current rendered value (*old_val): cancel the in-flight transition
+                    if (*old_val == *new_val) {
+                        existing->is_finished = true;
+                        releasePropertyOverrideIfUnused(node, prop, 0, existing->id, scratch_result);
+                        canceled_reverted = true;
+                        continue;
+                    }
+                    // Target changed mid-flight: retarget smoothly from current rendered value
                     existing->from_value = *old_val;
                     existing->to_value = *new_val;
                     existing->duration = trans.duration;
@@ -628,25 +684,42 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
                     existing->is_color = !existing->is_transform && !existing->is_numeric &&
                                          isColorString(*old_val) && isColorString(*new_val);
                     applyTransitionFrame(*existing, scratch_result);
+                    continue;
                 }
-                continue;
-            }
 
-            if (*old_val == *new_val) continue;
+                if (*old_val == *new_val) continue;
 
-            uint64_t tid = startTransition(node, prop, *old_val, *new_val, trans);
-            if (tid != 0 && !active_transitions_.empty()) {
-                ActiveTransition& added = active_transitions_.back();
-                added.start_time = now_sec + static_cast<double>(added.delay);
-                added.progress = 0.0f;
-                applyTransitionFrame(added, scratch_result);
+                uint64_t tid = startTransition(node, prop, *old_val, *new_val, trans);
+                if (tid != 0) {
+                    // Look up by returned tid (startTransition may reuse a slot in-place rather than pushing back)
+                    for (auto& active : active_transitions_) {
+                        if (active.id == tid) {
+                            active.start_time = now_sec + static_cast<double>(active.delay);
+                            active.progress = 0.0f;
+                            applyTransitionFrame(active, scratch_result);
+                            break;
+                        }
+                    }
+                }
             }
         }
+
+        if (canceled_reverted) {
+            active_transitions_.erase(
+                std::remove_if(active_transitions_.begin(), active_transitions_.end(),
+                               [](const ActiveTransition& t) {
+                                   return t.is_finished || t.target.expired();
+                               }),
+                active_transitions_.end());
+        }
     }
+
+    dispatchPendingEvents(pending_events);
 }
 
-uint64_t AnimationController::startAnimation(dong::dom::DOMNodePtr node,
-                                             const dong::dom::CSSAnimation& animation) {
+uint64_t AnimationController::startAnimationInternal(dong::dom::DOMNodePtr node,
+                                                     const dong::dom::CSSAnimation& animation,
+                                                     std::vector<PendingEvent>* pending_events) {
     if (!node || animation.name.empty() || animation.duration <= 0.0f) {
         return 0;
     }
@@ -676,10 +749,18 @@ uint64_t AnimationController::startAnimation(dong::dom::DOMNodePtr node,
     const uint64_t id = anim.id;
     active_animations_.push_back(std::move(anim));
 
-    if (animation_callback_) {
-        animation_callback_(id, "animationstart");
+    if (pending_events) {
+        pending_events->push_back({id, std::move(node), "animationstart"});
     }
 
+    return id;
+}
+
+uint64_t AnimationController::startAnimation(dong::dom::DOMNodePtr node,
+                                             const dong::dom::CSSAnimation& animation) {
+    std::vector<PendingEvent> pending;
+    const uint64_t id = startAnimationInternal(std::move(node), animation, &pending);
+    dispatchPendingEvents(pending);
     return id;
 }
 
@@ -740,6 +821,7 @@ uint64_t AnimationController::startTransition(dong::dom::DOMNodePtr node,
 
 void AnimationController::stopAnimation(uint64_t id) {
     AnimationUpdateResult scratch;
+    bool canceled = false;
     for (auto& anim : active_animations_) {
         if (anim.id == id) {
             anim.is_finished = true;
@@ -749,10 +831,13 @@ void AnimationController::stopAnimation(uint64_t id) {
                     releasePropertyOverrideIfUnused(node, prop, anim.id, 0, scratch);
                 }
             }
-            if (animation_callback_) {
-                animation_callback_(id, "animationcancel");
-            }
+            canceled = true;
             break;
+        }
+    }
+    if (canceled) {
+        if (auto cb = animation_callback_) {
+            cb(id, "animationcancel");
         }
     }
 }
@@ -840,6 +925,28 @@ void AnimationController::applyAnimatedPropertyToNode(const dong::dom::DOMNodePt
     }
 }
 
+bool AnimationController::isPropertyOwnedByOther(const dong::dom::DOMNodePtr& node,
+                                                 const std::string& norm_prop,
+                                                 uint64_t ignore_anim_id,
+                                                 uint64_t ignore_trans_id) const {
+    if (!node) return false;
+    for (const auto& a : active_animations_) {
+        if (a.id == ignore_anim_id) continue;
+        if (a.is_finished && !a.holds_forwards_fill) continue;
+        auto t = a.target.lock();
+        if (t.get() != node.get()) continue;
+        for (const auto& p : a.animated_properties) {
+            if (p == norm_prop) return true;
+        }
+    }
+    for (const auto& tr : active_transitions_) {
+        if (tr.id == ignore_trans_id || tr.is_finished) continue;
+        auto t = tr.target.lock();
+        if (t.get() == node.get() && tr.property == norm_prop) return true;
+    }
+    return false;
+}
+
 void AnimationController::releasePropertyOverrideIfUnused(const dong::dom::DOMNodePtr& node,
                                                           const std::string& property,
                                                           uint64_t ignore_anim_id,
@@ -849,19 +956,8 @@ void AnimationController::releasePropertyOverrideIfUnused(const dong::dom::DOMNo
     const std::string norm_prop = toLowerCopy(property);
 
     // Keep override if another still-active animation or transition owns this property
-    for (const auto& a : active_animations_) {
-        if (a.id == ignore_anim_id) continue;
-        if (a.is_finished && !a.holds_forwards_fill) continue;
-        auto t = a.target.lock();
-        if (t.get() != node.get()) continue;
-        for (const auto& p : a.animated_properties) {
-            if (p == norm_prop) return;
-        }
-    }
-    for (const auto& tr : active_transitions_) {
-        if (tr.id == ignore_trans_id || tr.is_finished) continue;
-        auto t = tr.target.lock();
-        if (t.get() == node.get() && tr.property == norm_prop) return;
+    if (isPropertyOwnedByOther(node, norm_prop, ignore_anim_id, ignore_trans_id)) {
+        return;
     }
 
     node->removeAnimatedStyleOverride(norm_prop);
@@ -876,7 +972,8 @@ void AnimationController::releasePropertyOverrideIfUnused(const dong::dom::DOMNo
 
 void AnimationController::updateAnimation(ActiveAnimation& anim,
                                           double current_time,
-                                          AnimationUpdateResult& result) {
+                                          AnimationUpdateResult& result,
+                                          std::vector<PendingEvent>& pending_events) {
     auto node = anim.target.lock();
     if (!node) {
         anim.is_finished = true;
@@ -937,9 +1034,7 @@ void AnimationController::updateAnimation(ActiveAnimation& anim,
             }
         }
 
-        if (animation_callback_) {
-            animation_callback_(anim.id, "animationend");
-        }
+        pending_events.push_back({anim.id, node, "animationend"});
         return;
     }
 
@@ -966,8 +1061,8 @@ void AnimationController::updateAnimation(ActiveAnimation& anim,
     // Per-instance iteration tracking (no static map!)
     if (anim.last_reported_iteration != iteration) {
         anim.last_reported_iteration = iteration;
-        if (iteration > 0 && animation_callback_) {
-            animation_callback_(anim.id, "animationiteration");
+        if (iteration > 0) {
+            pending_events.push_back({anim.id, node, "animationiteration"});
         }
     }
 
@@ -976,7 +1071,8 @@ void AnimationController::updateAnimation(ActiveAnimation& anim,
 
 void AnimationController::updateTransition(ActiveTransition& trans,
                                            double current_time,
-                                           AnimationUpdateResult& result) {
+                                           AnimationUpdateResult& result,
+                                           std::vector<PendingEvent>& pending_events) {
     auto node = trans.target.lock();
     if (!node) {
         trans.is_finished = true;
@@ -997,9 +1093,13 @@ void AnimationController::updateTransition(ActiveTransition& trans,
     if (raw_progress >= 1.0f) {
         trans.progress = 1.0f;
         trans.is_finished = true;
-        // Apply final target value, then drop the override so base cascaded style owns the property again
-        applyTransitionFrame(trans, result);
-        node->removeAnimatedStyleOverride(trans.property);
+        // Apply final target value if no concurrent animation/transition owns this property,
+        // then release the override only if unused (preserving concurrent @keyframes overrides).
+        if (!isPropertyOwnedByOther(node, trans.property, 0, trans.id)) {
+            applyTransitionFrame(trans, result);
+        }
+        releasePropertyOverrideIfUnused(node, trans.property, 0, trans.id, result);
+        pending_events.push_back({trans.id, node, "transitionend"});
         return;
     }
 

@@ -170,15 +170,37 @@ public:
     using AnimationCallback = std::function<void(uint64_t id, const std::string& event)>;
     void setAnimationCallback(AnimationCallback callback) { animation_callback_ = std::move(callback); }
 
+    using AnimationDomEventCallback = std::function<void(const dong::dom::DOMNodePtr& node, const std::string& event_name)>;
+    void setDomEventCallback(AnimationDomEventCallback cb) { dom_event_callback_ = std::move(cb); }
+
 private:
+    struct PendingEvent {
+        uint64_t id = 0;
+        dong::dom::DOMNodePtr node;
+        std::string event_name;
+    };
+
     std::vector<ActiveAnimation> active_animations_;
     std::vector<ActiveTransition> active_transitions_;
     uint64_t next_id_ = 1;
     AnimationCallback animation_callback_;
+    AnimationDomEventCallback dom_event_callback_;
 
     // Internal helpers
-    void updateAnimation(ActiveAnimation& anim, double current_time, AnimationUpdateResult& result);
-    void updateTransition(ActiveTransition& trans, double current_time, AnimationUpdateResult& result);
+    void dispatchPendingEvents(std::vector<PendingEvent>& pending_events);
+    uint64_t startAnimationInternal(dong::dom::DOMNodePtr node,
+                                    const dong::dom::CSSAnimation& animation,
+                                    std::vector<PendingEvent>* pending_events);
+    bool isPropertyOwnedByOther(const dong::dom::DOMNodePtr& node,
+                                const std::string& norm_prop,
+                                uint64_t ignore_anim_id,
+                                uint64_t ignore_trans_id) const;
+    void updateAnimation(ActiveAnimation& anim, double current_time,
+                         AnimationUpdateResult& result,
+                         std::vector<PendingEvent>& pending_events);
+    void updateTransition(ActiveTransition& trans, double current_time,
+                          AnimationUpdateResult& result,
+                          std::vector<PendingEvent>& pending_events);
     void applyAnimationFrame(ActiveAnimation& anim, AnimationUpdateResult& result);
     void applyTransitionFrame(ActiveTransition& trans, AnimationUpdateResult& result);
     void applyAnimatedPropertyToNode(const dong::dom::DOMNodePtr& node,

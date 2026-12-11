@@ -25,27 +25,27 @@ static void upload_pass_callback(GpuGraphPassContext* ctx, void* user_data) {
     }
 }
 
-struct UiMainPassPayload {
-    GpuGPUDriverImpl* impl = nullptr;
-    const DongUiPassBundle* bundle = nullptr;
-};
-
 static void ui_main_pass_callback(GpuGraphPassContext* ctx, void* user_data) {
-    const auto* payload = static_cast<const UiMainPassPayload*>(user_data);
+    auto* payload = static_cast<UiMainPassPayload*>(user_data);
     if (payload && payload->impl && payload->bundle) {
         payload->impl->executeUiMainPass(ctx, payload->bundle);
+        payload->consumed = true;
     }
 }
 
 void gpu_register_ui_passes_on_graph(GpuGraph graph,
                                      const DongUiPassBundle* bundle,
                                      GpuGraphResource color_target,
+                                     DongUiCompositeMode composite_mode,
                                      GpuGPUDriverImpl* impl) {
     if (!graph || !bundle) {
         return;
     }
 
-    bool color_target_initialized = false;
+    // Preserve host-rendered target contents when compositing UI over/with an existing
+    // target (DONG_UI_COMPOSITE_OVERLAY / DONG_UI_COMPOSITE_UNDER_UI_HOOK); only clear on
+    // the first pass when Dong owns a fresh offscreen/standalone target.
+    bool color_target_initialized = (composite_mode != DONG_UI_COMPOSITE_OFFSCREEN);
     auto bindColorTarget = [&](GpuGraphPass pass) {
         if (color_target == GPU_GRAPH_NULL_RESOURCE) {
             return;
@@ -83,15 +83,13 @@ void gpu_register_ui_passes_on_graph(GpuGraph graph,
     }
 
     if (bundle->has_ui_main && impl) {
-        static thread_local UiMainPassPayload payload;
-        payload.impl = impl;
-        payload.bundle = bundle;
+        UiMainPassPayload* payload = impl->allocUiMainPassPayload(bundle);
         GpuGraphPass ui = gpuGraphAddRenderPass(graph, "Dong.UIMain");
         bindColorTarget(ui);
         for (GpuGraphResource layer_res : top_level_layer_reads) {
             gpuGraphPassRead(ui, layer_res);
         }
-        gpuGraphPassSetCallback(ui, ui_main_pass_callback, &payload);
+        gpuGraphPassSetCallback(ui, ui_main_pass_callback, payload);
     }
 }
 #endif
@@ -108,7 +106,7 @@ static void gpu_ui_graph_add_passes(DongGPUDriver* driver, DongUiGraphContext* c
     GpuGraphResource target = ctx->composite_target
         ? static_cast<GpuGraphResource>(reinterpret_cast<uintptr_t>(ctx->composite_target))
         : GPU_GRAPH_NULL_RESOURCE;
-    gpu_register_ui_passes_on_graph(graph, bundle, target, impl);
+    gpu_register_ui_passes_on_graph(graph, bundle, target, ctx->composite_mode, impl);
 #else
     (void)impl;
     (void)ctx;

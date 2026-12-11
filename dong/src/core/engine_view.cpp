@@ -128,6 +128,10 @@ void EngineView::Impl::initCommon() {
                     node, dom_manager->getStyleEngine(), prev_style, new_style, now, had_prior_style);
             });
     }
+    animation_controller.setDomEventCallback(
+        [this](const DOMNodePtr& node, const std::string& event_name) {
+            dispatchAnimationDomEvent(node, event_name);
+        });
     ctx.initialize();
 }
 
@@ -460,6 +464,24 @@ void EngineView::Impl::tickComputeStylesIfNeeded() {
     }
 }
 
+void EngineView::Impl::dispatchAnimationDomEvent(const DOMNodePtr& node,
+                                                 const std::string& event_name) {
+    if (!node || event_name.empty()) return;
+
+    if (event_dispatcher) {
+        const dom::EventType ev_type = dom::EventDispatcher::stringToEventType(event_name);
+        dom::Event ev = event_dispatcher->createEvent(ev_type);
+        ev.type_name = event_name;
+        ev.target = node;
+        ev.current_target = node;
+        ev.bubbles = true;
+        ev.is_trusted = true;
+        event_dispatcher->dispatch(ev);
+    } else if (script_bridge && script_engine) {
+        dispatchSimpleEventForNode(node, event_name.c_str());
+    }
+}
+
 void EngineView::Impl::tickAdvanceAnimations(double current_time) {
     if (scene_mode_active_) return;
     auto res = animation_controller.update(current_time);
@@ -481,10 +503,14 @@ void EngineView::Impl::tickComputeLayoutIfNeeded() {
     DONG_PROFILE_SCOPE_CAT("Layout::calculate", "layout");
     layout_engine->calculateLayout(root, static_cast<float>(width), static_cast<float>(height));
     root->clearLayoutDirtyRecursive();
+    dialog_scan_needed_ = true;
     invalidate(InvalidationKind::Layout, nullptr, "dom_mutation");
 }
 
 void EngineView::Impl::tickSyncDialogTopLayer() {
+    if (script_bridge && script_bridge->consumePendingDialogScan()) {
+        dialog_scan_needed_ = true;
+    }
     if ((!dialog_scan_needed_ && !has_dialog_elements_ && top_layer.empty()) || !dom_manager) return;
     auto root = dom_manager->getRoot();
     if (!root) return;
@@ -787,6 +813,10 @@ void EngineView::setViewName(const char* name) {
 }
 
 script::ScriptEngine* EngineView::getScriptEngine() const { return impl_ ? impl_->script_engine : nullptr; }
+dom::Manager* EngineView::getDOMManager() const { return impl_ ? impl_->dom_manager.get() : nullptr; }
+dom::EventDispatcher* EngineView::getEventDispatcher() const { return impl_ ? impl_->event_dispatcher.get() : nullptr; }
+dom::FocusManager* EngineView::getFocusManager() const { return impl_ ? impl_->focus_manager.get() : nullptr; }
+script::ScriptHostBridge* EngineView::getScriptHostBridge() const { return impl_ ? impl_->script_bridge.get() : nullptr; }
 void EngineView::setTextRendererMode(render::TextRendererMode mode) { if (impl_) impl_->text_renderer_mode = mode; }
 render::TextRendererMode EngineView::getTextRendererMode() const { return impl_ ? impl_->text_renderer_mode : render::TextRendererMode::Auto; }
 

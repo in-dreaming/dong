@@ -280,7 +280,7 @@ pub fn build(b: *std.Build) void {
     // Mobile / Cross-compile / Core-only: libs-only mode
     // ==========================================================================
     if (core_only) {
-        const dong_core = buildDongCore(b, target, optimize, platform, tsfg_sdk_dir, tsfg_sdk_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
+        const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
 
         const libs_only_step = b.step("libs", "Build only static libraries (for mobile/engine integration)");
         if (tsfg_sdk_step) |step| {
@@ -649,7 +649,7 @@ pub fn build(b: *std.Build) void {
     // ==========================================================================
     // Dong Core (Pure Zig Build)
     // ==========================================================================
-    const dong_core = buildDongCore(b, target, optimize, platform, tsfg_sdk_dir, tsfg_sdk_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
+    const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
     const dong_core_step = b.step("dong-core", "Build Dong Core (pure Zig)");
     dong_core_step.dependOn(&dong_core.step);
 
@@ -1416,6 +1416,7 @@ fn buildDongCore(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     platform: PlatformInfo,
+    backend: Backend,
     tsfg_sdk_dir: []const u8,
     tsfg_sdk_step: ?*std.Build.Step,
     lexbor_artifact: *std.Build.Step.InstallArtifact,
@@ -1593,6 +1594,14 @@ fn buildDongCore(
     }
     dong_core.root_module.addCMacro("MSDFGEN_PUBLIC", "");
     dong_core.root_module.addCMacro("MSDFGEN_EXT_PUBLIC", "");
+    if (backend == .none) {
+        dong_core.root_module.addCMacro("DONG_BACKEND_NONE", "1");
+    } else {
+        dong_core.root_module.addCMacro("DONG_BACKEND_GPU", "1");
+    }
+    const gtc_shader_dir_raw = b.pathFromRoot("third_party/gpu_texture_compress/sdk/shaders");
+    const gtc_shader_dir = std.mem.replaceOwned(u8, b.allocator, gtc_shader_dir_raw, "\\", "/") catch unreachable;
+    dong_core.root_module.addCMacro("DONG_GTC_SHADER_DIR", b.fmt("\"{s}\"", .{gtc_shader_dir}));
 
     linkLibCpp(dong_core);
     linkLibC(dong_core);
@@ -1610,6 +1619,9 @@ fn buildDongCore(
         linkSystemLib(dong_core, "shell32");
         linkSystemLib(dong_core, "advapi32");
         linkSystemLib(dong_core, "winhttp");
+    } else if (target.result.os.tag.isDarwin()) {
+        dong_core.root_module.linkFramework("CoreFoundation", .{});
+        dong_core.root_module.linkFramework("CoreText", .{});
     } else if (platform.is_linux) {
         linkSystemLib(dong_core, "pthread");
         linkSystemLib(dong_core, "m");

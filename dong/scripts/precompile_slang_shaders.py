@@ -203,19 +203,23 @@ def emit_embedded_header(header_path, compiled_entries):
             % (name, spec["enum"], prefix, prefix, prefix, prefix, prefix, prefix)
         )
 
-    parts.append("static const PrecompiledShaderEntry kEmbeddedShaders[] = {")
-    parts.extend(table_rows)
-    parts.append("};")
-    parts.append("")
+    if table_rows:
+        parts.append("static const PrecompiledShaderEntry kEmbeddedShaders[] = {")
+        parts.extend(table_rows)
+        parts.append("};")
+        parts.append("")
     parts.append("} // namespace precompiled_shaders")
     parts.append("")
-    parts.append("inline void registerEmbeddedPrecompiledShaders() {")
-    parts.append(
-        "    PipelineRegistry::registerPrecompiledShaders("
-        "precompiled_shaders::kEmbeddedShaders, "
-        "sizeof(precompiled_shaders::kEmbeddedShaders) / sizeof(precompiled_shaders::kEmbeddedShaders[0]));"
-    )
-    parts.append("}")
+    if table_rows:
+        parts.append("inline void registerEmbeddedPrecompiledShaders() {")
+        parts.append(
+            "    PipelineRegistry::registerPrecompiledShaders("
+            "precompiled_shaders::kEmbeddedShaders, "
+            "sizeof(precompiled_shaders::kEmbeddedShaders) / sizeof(precompiled_shaders::kEmbeddedShaders[0]));"
+        )
+        parts.append("}")
+    else:
+        parts.append("inline void registerEmbeddedPrecompiledShaders() {}")
     parts.append("#else")
     parts.append("inline void registerEmbeddedPrecompiledShaders() {}")
     parts.append("#endif")
@@ -248,6 +252,12 @@ def main():
         help="Comma-separated target list (spirv,dxil,msl,wgsl) or 'all'",
     )
     parser.add_argument("--emit-header", default=None, help="Optional path to emit embedded C++ header")
+    parser.add_argument(
+        "--extra-shader",
+        action="append",
+        default=[],
+        help="Extra shader to compile in format name=path (uses vsMain/fsMain)",
+    )
     parser.add_argument("--force", action="store_true", help="Recompile even if outputs are newer than sources")
     parser.add_argument(
         "--jobs",
@@ -266,6 +276,8 @@ def main():
     if not slangc:
         msg = "[precompile_slang_shaders] slangc not found; runtime .slang compilation will be used"
         if args.allow_missing_slangc:
+            if args.emit_header:
+                emit_embedded_header(args.emit_header, [])
             print(msg)
             return 0
         sys.stderr.write(msg + "\n")
@@ -280,9 +292,25 @@ def main():
             sys.stderr.write("[precompile_slang_shaders] unknown target: %s\n" % t)
             return 2
 
+    shader_entries = list(DEFAULT_SHADERS)
+    extra_paths = {}
+    for spec in args.extra_shader:
+        if "=" not in spec:
+            sys.stderr.write("[precompile_slang_shaders] invalid --extra-shader (expected name=path): %s\n" % spec)
+            return 2
+        ename, epath = spec.split("=", 1)
+        ename = ename.strip()
+        epath = epath.strip()
+        if not ename or not epath:
+            sys.stderr.write("[precompile_slang_shaders] invalid --extra-shader: %s\n" % spec)
+            return 2
+        extra_paths[ename] = epath
+        if not any(n == ename for n, _, _ in shader_entries):
+            shader_entries.append((ename, "vsMain", "fsMain"))
+
     work_items = []
-    for name, vs_entry, fs_entry in DEFAULT_SHADERS:
-        src_path = os.path.join(args.shader_dir, name + ".slang")
+    for name, vs_entry, fs_entry in shader_entries:
+        src_path = extra_paths.get(name, os.path.join(args.shader_dir, name + ".slang"))
         if not os.path.isfile(src_path):
             sys.stderr.write("[precompile_slang_shaders] missing shader source: %s\n" % src_path)
             return 1

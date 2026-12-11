@@ -105,6 +105,7 @@ public:
     // Dirty flags consumed by EngineView::flushStyleLayoutAfterScripts()
     bool consumePendingPaintInvalidation();
     bool consumePendingLayoutInvalidation();
+    bool consumePendingDialogScan();
 
     void setViewName(const std::string& name);
     const std::string& getViewName() const { return view_name_; }
@@ -356,6 +357,7 @@ private:
     mutable std::unordered_map<const dom::DOMNode*, size_t> pending_style_index_;
     mutable bool pending_paint_invalidation_ = false;
     mutable bool pending_layout_invalidation_ = false;
+    mutable bool pending_dialog_scan_ = false;
 
     // Listener registry: node_id -> (normalized_event_type -> ordered ListenerEntry)
     std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<ListenerEntry>>> listeners_;

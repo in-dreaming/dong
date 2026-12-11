@@ -23,8 +23,11 @@ typedef struct DongGpuAppPlatform {
     void* image_decoder;
     int quit;
     int platform_ready;
+    int vsync;
     int text_input_enabled;
     int right_mouse_down;
+    char text_buf[64];
+    char edit_buf[64];
 } DongGpuAppPlatform;
 
 typedef struct DongGpuAppPlatformConfig {

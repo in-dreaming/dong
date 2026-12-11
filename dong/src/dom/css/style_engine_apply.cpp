@@ -41,6 +41,24 @@ void markPropertyFlags(ComputedStyle& style, CSSPropertyId id, bool mark_importa
             mark(CSSPropertyId::BorderBottomColor);
             mark(CSSPropertyId::BorderLeftColor);
             break;
+        case CSSPropertyId::BorderWidth:
+            mark(CSSPropertyId::BorderTopWidth);
+            mark(CSSPropertyId::BorderRightWidth);
+            mark(CSSPropertyId::BorderBottomWidth);
+            mark(CSSPropertyId::BorderLeftWidth);
+            break;
+        case CSSPropertyId::BorderStyle:
+            mark(CSSPropertyId::BorderTopStyle);
+            mark(CSSPropertyId::BorderRightStyle);
+            mark(CSSPropertyId::BorderBottomStyle);
+            mark(CSSPropertyId::BorderLeftStyle);
+            break;
+        case CSSPropertyId::BorderColor:
+            mark(CSSPropertyId::BorderTopColor);
+            mark(CSSPropertyId::BorderRightColor);
+            mark(CSSPropertyId::BorderBottomColor);
+            mark(CSSPropertyId::BorderLeftColor);
+            break;
         case CSSPropertyId::BorderTop:
             mark(CSSPropertyId::BorderTopWidth);
             mark(CSSPropertyId::BorderTopStyle);
@@ -61,8 +79,55 @@ void markPropertyFlags(ComputedStyle& style, CSSPropertyId id, bool mark_importa
             mark(CSSPropertyId::BorderLeftStyle);
             mark(CSSPropertyId::BorderLeftColor);
             break;
+        case CSSPropertyId::BorderInline:
+            mark(CSSPropertyId::BorderInlineStart);
+            mark(CSSPropertyId::BorderInlineEnd);
+            mark(CSSPropertyId::BorderInlineStartWidth);
+            mark(CSSPropertyId::BorderInlineEndWidth);
+            mark(CSSPropertyId::BorderInlineStartStyle);
+            mark(CSSPropertyId::BorderInlineEndStyle);
+            mark(CSSPropertyId::BorderInlineStartColor);
+            mark(CSSPropertyId::BorderInlineEndColor);
+            break;
+        case CSSPropertyId::BorderBlock:
+            mark(CSSPropertyId::BorderBlockStart);
+            mark(CSSPropertyId::BorderBlockEnd);
+            mark(CSSPropertyId::BorderBlockStartWidth);
+            mark(CSSPropertyId::BorderBlockEndWidth);
+            mark(CSSPropertyId::BorderBlockStartStyle);
+            mark(CSSPropertyId::BorderBlockEndStyle);
+            mark(CSSPropertyId::BorderBlockStartColor);
+            mark(CSSPropertyId::BorderBlockEndColor);
+            break;
+        case CSSPropertyId::BorderInlineStart:
+            mark(CSSPropertyId::BorderInlineStartWidth);
+            mark(CSSPropertyId::BorderInlineStartStyle);
+            mark(CSSPropertyId::BorderInlineStartColor);
+            break;
+        case CSSPropertyId::BorderInlineEnd:
+            mark(CSSPropertyId::BorderInlineEndWidth);
+            mark(CSSPropertyId::BorderInlineEndStyle);
+            mark(CSSPropertyId::BorderInlineEndColor);
+            break;
+        case CSSPropertyId::BorderBlockStart:
+            mark(CSSPropertyId::BorderBlockStartWidth);
+            mark(CSSPropertyId::BorderBlockStartStyle);
+            mark(CSSPropertyId::BorderBlockStartColor);
+            break;
+        case CSSPropertyId::BorderBlockEnd:
+            mark(CSSPropertyId::BorderBlockEndWidth);
+            mark(CSSPropertyId::BorderBlockEndStyle);
+            mark(CSSPropertyId::BorderBlockEndColor);
+            break;
         case CSSPropertyId::Background:
             mark(CSSPropertyId::BackgroundColor);
+            mark(CSSPropertyId::BackgroundImage);
+            mark(CSSPropertyId::BackgroundSize);
+            mark(CSSPropertyId::BackgroundRepeat);
+            mark(CSSPropertyId::BackgroundPosition);
+            mark(CSSPropertyId::BackgroundAttachment);
+            mark(CSSPropertyId::BackgroundClip);
+            mark(CSSPropertyId::BackgroundOrigin);
             break;
         case CSSPropertyId::Margin:
             mark(CSSPropertyId::MarginTop);
@@ -70,17 +135,49 @@ void markPropertyFlags(ComputedStyle& style, CSSPropertyId id, bool mark_importa
             mark(CSSPropertyId::MarginBottom);
             mark(CSSPropertyId::MarginLeft);
             break;
+        case CSSPropertyId::MarginInline:
+            mark(CSSPropertyId::MarginInlineStart);
+            mark(CSSPropertyId::MarginInlineEnd);
+            mark(CSSPropertyId::MarginLeft);
+            mark(CSSPropertyId::MarginRight);
+            break;
+        case CSSPropertyId::MarginBlock:
+            mark(CSSPropertyId::MarginBlockStart);
+            mark(CSSPropertyId::MarginBlockEnd);
+            mark(CSSPropertyId::MarginTop);
+            mark(CSSPropertyId::MarginBottom);
+            break;
         case CSSPropertyId::Padding:
             mark(CSSPropertyId::PaddingTop);
             mark(CSSPropertyId::PaddingRight);
             mark(CSSPropertyId::PaddingBottom);
             mark(CSSPropertyId::PaddingLeft);
             break;
+        case CSSPropertyId::PaddingInline:
+            mark(CSSPropertyId::PaddingInlineStart);
+            mark(CSSPropertyId::PaddingInlineEnd);
+            mark(CSSPropertyId::PaddingLeft);
+            mark(CSSPropertyId::PaddingRight);
+            break;
+        case CSSPropertyId::PaddingBlock:
+            mark(CSSPropertyId::PaddingBlockStart);
+            mark(CSSPropertyId::PaddingBlockEnd);
+            mark(CSSPropertyId::PaddingTop);
+            mark(CSSPropertyId::PaddingBottom);
+            break;
         case CSSPropertyId::Inset:
             mark(CSSPropertyId::Top);
             mark(CSSPropertyId::Right);
             mark(CSSPropertyId::Bottom);
             mark(CSSPropertyId::Left);
+            break;
+        case CSSPropertyId::InsetInline:
+            mark(CSSPropertyId::Left);
+            mark(CSSPropertyId::Right);
+            break;
+        case CSSPropertyId::InsetBlock:
+            mark(CSSPropertyId::Top);
+            mark(CSSPropertyId::Bottom);
             break;
         case CSSPropertyId::Overflow:
             mark(CSSPropertyId::OverflowX);
@@ -106,6 +203,9 @@ void markPropertyFlags(ComputedStyle& style, CSSPropertyId id, bool mark_importa
             break;
         case CSSPropertyId::TextDecoration:
             mark(CSSPropertyId::TextDecorationLine);
+            mark(CSSPropertyId::TextDecorationColor);
+            mark(CSSPropertyId::TextDecorationStyle);
+            mark(CSSPropertyId::TextDecorationThickness);
             break;
         case CSSPropertyId::TextDecorationLine:
             mark(CSSPropertyId::TextDecoration);
@@ -114,6 +214,22 @@ void markPropertyFlags(ComputedStyle& style, CSSPropertyId id, bool mark_importa
             mark(CSSPropertyId::FlexGrow);
             mark(CSSPropertyId::FlexShrink);
             mark(CSSPropertyId::FlexBasis);
+            break;
+        case CSSPropertyId::FlexFlow:
+            mark(CSSPropertyId::FlexDirection);
+            mark(CSSPropertyId::FlexWrap);
+            break;
+        case CSSPropertyId::PlaceItems:
+            mark(CSSPropertyId::AlignItems);
+            mark(CSSPropertyId::JustifyItems);
+            break;
+        case CSSPropertyId::PlaceContent:
+            mark(CSSPropertyId::AlignContent);
+            mark(CSSPropertyId::JustifyContent);
+            break;
+        case CSSPropertyId::PlaceSelf:
+            mark(CSSPropertyId::AlignSelf);
+            mark(CSSPropertyId::JustifySelf);
             break;
         case CSSPropertyId::Gap:
         case CSSPropertyId::GridGap:

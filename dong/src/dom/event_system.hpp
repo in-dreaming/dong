@@ -4,6 +4,7 @@
 #include <functional>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <cstdint>
 
@@ -20,6 +21,7 @@ enum class EventType {
     MOUSE_UP,
     MOUSE_ENTER,
     MOUSE_LEAVE,
+    CONTEXT_MENU,
 
     // Pointer events (unified mouse/touch/pen)
     POINTER_DOWN,
@@ -70,6 +72,12 @@ enum class EventType {
     DRAG_OVER,
     DROP,
     DRAG_END,
+
+    // CSS Animations & Transitions
+    ANIMATION_START,
+    ANIMATION_END,
+    ANIMATION_ITERATION,
+    TRANSITION_END,
 
     // Fallback
     CUSTOM
@@ -177,6 +185,10 @@ public:
     void dispatch(Event& event);
     void dispatch(const Event& event);
 
+    // EventType <-> string conversion helpers
+    static const char* eventTypeToString(EventType type);
+    static EventType stringToEventType(std::string_view type_name);
+
     // Per-EventType bubbling table (W3C DOM / HTML / UI Events spec)
     static bool eventTypeBubbles(EventType type);
 
@@ -213,6 +225,7 @@ private:
         {"mouseup", EventType::MOUSE_UP},
         {"mouseenter", EventType::MOUSE_ENTER},
         {"mouseleave", EventType::MOUSE_LEAVE},
+        {"contextmenu", EventType::CONTEXT_MENU},
 
         // Pointer
         {"pointerdown", EventType::POINTER_DOWN},
@@ -261,6 +274,12 @@ private:
         {"dragover", EventType::DRAG_OVER},
         {"drop", EventType::DROP},
         {"dragend", EventType::DRAG_END},
+
+        // CSS Animations & Transitions
+        {"animationstart", EventType::ANIMATION_START},
+        {"animationend", EventType::ANIMATION_END},
+        {"animationiteration", EventType::ANIMATION_ITERATION},
+        {"transitionend", EventType::TRANSITION_END},
     };
 };
 

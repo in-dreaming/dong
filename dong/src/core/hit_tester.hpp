@@ -41,12 +41,6 @@ DONG_API dom::DOMNodePtr normalizeSelectHit(const dom::DOMNodePtr& hit);
 
 DONG_API bool isPointInside(float px, float py, float rx, float ry, float rw, float rh);
 
-DONG_API std::string toLowerTrim(std::string s);
-
-DONG_API std::string toPx(float v);
-
-DONG_API bool isAbsolutePath(const std::string& p);
-
 DONG_API dom::DOMNodePtr hitTestElementAt(dom::Manager* dom_mgr,
                                           layout::Engine* layout_engine,
                                           int32_t x, int32_t y);

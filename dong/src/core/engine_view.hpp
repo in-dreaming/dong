@@ -8,8 +8,15 @@
 #include "dong_drawlist.h"
 #include "../render/text_renderer_mode.hpp"
 
+namespace dong::dom {
+class Manager;
+class EventDispatcher;
+class FocusManager;
+}
+
 namespace dong::script {
 class ScriptEngine;
+class ScriptHostBridge;
 }
 
 namespace dong::world {
@@ -95,6 +102,12 @@ public:
 
     // Get the raw ScriptEngine pointer (for sharing with other views).
     dong::script::ScriptEngine* getScriptEngine() const;
+
+    // Internal C++ subsystem accessors (used by unit tests and Core integrations).
+    dong::dom::Manager* getDOMManager() const;
+    dong::dom::EventDispatcher* getEventDispatcher() const;
+    dong::dom::FocusManager* getFocusManager() const;
+    dong::script::ScriptHostBridge* getScriptHostBridge() const;
 
     // Rendering
     const void* getCommandList() const;

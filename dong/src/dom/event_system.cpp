@@ -63,6 +63,133 @@ void EventDispatcher::removeAllListenersForNode(const DOMNode* node) {
     listeners.erase(reinterpret_cast<uintptr_t>(node));
 }
 
+const char* EventDispatcher::eventTypeToString(EventType type) {
+    switch (type) {
+        case EventType::CLICK: return "click";
+        case EventType::DOUBLE_CLICK: return "dblclick";
+
+        case EventType::MOUSE_MOVE: return "mousemove";
+        case EventType::MOUSE_DOWN: return "mousedown";
+        case EventType::MOUSE_UP: return "mouseup";
+        case EventType::MOUSE_ENTER: return "mouseenter";
+        case EventType::MOUSE_LEAVE: return "mouseleave";
+        case EventType::CONTEXT_MENU: return "contextmenu";
+
+        case EventType::POINTER_DOWN: return "pointerdown";
+        case EventType::POINTER_UP: return "pointerup";
+        case EventType::POINTER_MOVE: return "pointermove";
+        case EventType::POINTER_ENTER: return "pointerenter";
+        case EventType::POINTER_LEAVE: return "pointerleave";
+        case EventType::POINTER_OVER: return "pointerover";
+        case EventType::POINTER_OUT: return "pointerout";
+        case EventType::POINTER_CANCEL: return "pointercancel";
+
+        case EventType::KEY_DOWN: return "keydown";
+        case EventType::KEY_UP: return "keyup";
+        case EventType::KEY_PRESS: return "keypress";
+
+        case EventType::FOCUS: return "focus";
+        case EventType::BLUR: return "blur";
+
+        case EventType::CHANGE: return "change";
+        case EventType::BEFORE_INPUT: return "beforeinput";
+        case EventType::INPUT: return "input";
+        case EventType::SUBMIT: return "submit";
+
+        case EventType::COPY: return "copy";
+        case EventType::CUT: return "cut";
+        case EventType::PASTE: return "paste";
+
+        case EventType::SCROLL: return "scroll";
+        case EventType::RESIZE: return "resize";
+        case EventType::WHEEL: return "wheel";
+        case EventType::DOM_CONTENT_LOADED: return "DOMContentLoaded";
+
+        case EventType::TOGGLE: return "toggle";
+        case EventType::CLOSE: return "close";
+        case EventType::CANCEL: return "cancel";
+
+        case EventType::DRAG_START: return "dragstart";
+        case EventType::DRAG: return "drag";
+        case EventType::DRAG_ENTER: return "dragenter";
+        case EventType::DRAG_LEAVE: return "dragleave";
+        case EventType::DRAG_OVER: return "dragover";
+        case EventType::DROP: return "drop";
+        case EventType::DRAG_END: return "dragend";
+
+        case EventType::ANIMATION_START: return "animationstart";
+        case EventType::ANIMATION_END: return "animationend";
+        case EventType::ANIMATION_ITERATION: return "animationiteration";
+        case EventType::TRANSITION_END: return "transitionend";
+
+        case EventType::CUSTOM:
+        default:
+            return "custom";
+    }
+}
+
+EventType EventDispatcher::stringToEventType(std::string_view type_name) {
+    static const std::unordered_map<std::string_view, EventType> kTypeMap = {
+        {"click", EventType::CLICK},
+        {"dblclick", EventType::DOUBLE_CLICK},
+
+        {"mousemove", EventType::MOUSE_MOVE},
+        {"mousedown", EventType::MOUSE_DOWN},
+        {"mouseup", EventType::MOUSE_UP},
+        {"mouseenter", EventType::MOUSE_ENTER},
+        {"mouseleave", EventType::MOUSE_LEAVE},
+        {"contextmenu", EventType::CONTEXT_MENU},
+
+        {"pointerdown", EventType::POINTER_DOWN},
+        {"pointerup", EventType::POINTER_UP},
+        {"pointermove", EventType::POINTER_MOVE},
+        {"pointerenter", EventType::POINTER_ENTER},
+        {"pointerleave", EventType::POINTER_LEAVE},
+        {"pointerover", EventType::POINTER_OVER},
+        {"pointerout", EventType::POINTER_OUT},
+        {"pointercancel", EventType::POINTER_CANCEL},
+
+        {"keydown", EventType::KEY_DOWN},
+        {"keyup", EventType::KEY_UP},
+        {"keypress", EventType::KEY_PRESS},
+
+        {"focus", EventType::FOCUS},
+        {"blur", EventType::BLUR},
+        {"change", EventType::CHANGE},
+        {"beforeinput", EventType::BEFORE_INPUT},
+        {"input", EventType::INPUT},
+        {"submit", EventType::SUBMIT},
+
+        {"copy", EventType::COPY},
+        {"cut", EventType::CUT},
+        {"paste", EventType::PASTE},
+
+        {"scroll", EventType::SCROLL},
+        {"resize", EventType::RESIZE},
+        {"wheel", EventType::WHEEL},
+        {"DOMContentLoaded", EventType::DOM_CONTENT_LOADED},
+
+        {"toggle", EventType::TOGGLE},
+        {"close", EventType::CLOSE},
+        {"cancel", EventType::CANCEL},
+
+        {"dragstart", EventType::DRAG_START},
+        {"drag", EventType::DRAG},
+        {"dragenter", EventType::DRAG_ENTER},
+        {"dragleave", EventType::DRAG_LEAVE},
+        {"dragover", EventType::DRAG_OVER},
+        {"drop", EventType::DROP},
+        {"dragend", EventType::DRAG_END},
+
+        {"animationstart", EventType::ANIMATION_START},
+        {"animationend", EventType::ANIMATION_END},
+        {"animationiteration", EventType::ANIMATION_ITERATION},
+        {"transitionend", EventType::TRANSITION_END},
+    };
+    auto it = kTypeMap.find(type_name);
+    return it != kTypeMap.end() ? it->second : EventType::CUSTOM;
+}
+
 bool EventDispatcher::eventTypeBubbles(EventType type) {
     switch (type) {
         // Non-bubbling events per W3C DOM / UI Events / Pointer Events / HTML specs
@@ -88,11 +215,15 @@ void EventDispatcher::dispatch(Event& event) {
 
     // Inert elements do not receive user-interaction events
     if (event.target->isInert()) {
-        // Allow lifecycle events (scroll, resize, DOMContentLoaded) through
+        // Allow lifecycle & animation/transition events through
         switch (event.type) {
             case EventType::SCROLL:
             case EventType::RESIZE:
             case EventType::DOM_CONTENT_LOADED:
+            case EventType::ANIMATION_START:
+            case EventType::ANIMATION_END:
+            case EventType::ANIMATION_ITERATION:
+            case EventType::TRANSITION_END:
                 break;
             default:
                 return;
@@ -157,62 +288,7 @@ Event EventDispatcher::createEvent(EventType type) {
     Event event;
     event.type = type;
     event.bubbles = eventTypeBubbles(type);
-    
-    // Map type to name
-    switch (type) {
-        case EventType::CLICK: event.type_name = "click"; break;
-        case EventType::DOUBLE_CLICK: event.type_name = "dblclick"; break;
-
-        case EventType::MOUSE_MOVE: event.type_name = "mousemove"; break;
-        case EventType::MOUSE_DOWN: event.type_name = "mousedown"; break;
-        case EventType::MOUSE_UP: event.type_name = "mouseup"; break;
-        case EventType::MOUSE_ENTER: event.type_name = "mouseenter"; break;
-        case EventType::MOUSE_LEAVE: event.type_name = "mouseleave"; break;
-
-        case EventType::POINTER_DOWN: event.type_name = "pointerdown"; break;
-        case EventType::POINTER_UP: event.type_name = "pointerup"; break;
-        case EventType::POINTER_MOVE: event.type_name = "pointermove"; break;
-        case EventType::POINTER_ENTER: event.type_name = "pointerenter"; break;
-        case EventType::POINTER_LEAVE: event.type_name = "pointerleave"; break;
-        case EventType::POINTER_OVER: event.type_name = "pointerover"; break;
-        case EventType::POINTER_OUT: event.type_name = "pointerout"; break;
-        case EventType::POINTER_CANCEL: event.type_name = "pointercancel"; break;
-
-        case EventType::KEY_DOWN: event.type_name = "keydown"; break;
-        case EventType::KEY_UP: event.type_name = "keyup"; break;
-        case EventType::KEY_PRESS: event.type_name = "keypress"; break;
-
-        case EventType::FOCUS: event.type_name = "focus"; break;
-        case EventType::BLUR: event.type_name = "blur"; break;
-
-        case EventType::CHANGE: event.type_name = "change"; break;
-        case EventType::BEFORE_INPUT: event.type_name = "beforeinput"; break;
-        case EventType::INPUT: event.type_name = "input"; break;
-        case EventType::SUBMIT: event.type_name = "submit"; break;
-
-        case EventType::COPY: event.type_name = "copy"; break;
-        case EventType::CUT: event.type_name = "cut"; break;
-        case EventType::PASTE: event.type_name = "paste"; break;
-
-        case EventType::SCROLL: event.type_name = "scroll"; break;
-        case EventType::RESIZE: event.type_name = "resize"; break;
-        case EventType::WHEEL: event.type_name = "wheel"; break;
-        case EventType::DOM_CONTENT_LOADED: event.type_name = "DOMContentLoaded"; break;
-
-        case EventType::TOGGLE: event.type_name = "toggle"; break;
-        case EventType::CLOSE: event.type_name = "close"; break;
-        case EventType::CANCEL: event.type_name = "cancel"; break;
-        case EventType::DRAG_START: event.type_name = "dragstart"; break;
-        case EventType::DRAG: event.type_name = "drag"; break;
-        case EventType::DRAG_ENTER: event.type_name = "dragenter"; break;
-        case EventType::DRAG_LEAVE: event.type_name = "dragleave"; break;
-        case EventType::DRAG_OVER: event.type_name = "dragover"; break;
-        case EventType::DROP: event.type_name = "drop"; break;
-        case EventType::DRAG_END: event.type_name = "dragend"; break;
-
-        case EventType::CUSTOM: event.type_name = "custom"; break;
-    }
-
+    event.type_name = eventTypeToString(type);
     return event;
 }
 

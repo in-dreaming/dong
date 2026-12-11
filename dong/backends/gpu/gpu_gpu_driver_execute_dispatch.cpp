@@ -205,6 +205,9 @@ bool GpuExecuteContext::commitRenderState(GpuBufferHandle vb, uint64_t vb_offset
         return false;
     }
     const ScissorRect sc = activeScissor();
+    if (sc.empty()) {
+        return false;
+    }
     return gpuPassApplyRenderState(device, pass,
                                    0.0f, 0.0f,
                                    static_cast<float>(viewport_w),
@@ -599,8 +602,12 @@ static void drawCompositeIsolatedLayer(GpuGPUDriverImpl& driver, GpuExecuteConte
     u.rect[3] = plan.bounds.height;
     u.uv_rect[0] = 0.0f;
     u.uv_rect[1] = 0.0f;
-    u.uv_rect[2] = 1.0f;
-    u.uv_rect[3] = 1.0f;
+    u.uv_rect[2] = (plan.alloc_width > 0)
+                       ? static_cast<float>(plan.tex_width) / static_cast<float>(plan.alloc_width)
+                       : 1.0f;
+    u.uv_rect[3] = (plan.alloc_height > 0)
+                       ? static_cast<float>(plan.tex_height) / static_cast<float>(plan.alloc_height)
+                       : 1.0f;
     ctx.writeViewport(u.viewport);
     writeTransform(u.transform, composite_transform);
     u.tint[0] = 1.0f;
@@ -1065,17 +1072,42 @@ void ExecuteDispatcher::dispatchRange(GpuGPUDriverImpl& driver, GpuExecuteContex
             const ScissorRect parent = ctx.activeScissor();
             const int32_t vp_w = static_cast<int32_t>(ctx.viewport_w);
             const int32_t vp_h = static_cast<int32_t>(ctx.viewport_h);
-            ScissorRect next{};
-            next.min_x = std::clamp(static_cast<int32_t>(std::floor(min_xf)), parent.min_x, vp_w);
-            next.min_y = std::clamp(static_cast<int32_t>(std::floor(min_yf)), parent.min_y, vp_h);
-            next.max_x = std::clamp(static_cast<int32_t>(std::ceil(max_xf)), 0, parent.max_x);
-            next.max_y = std::clamp(static_cast<int32_t>(std::ceil(max_yf)), 0, parent.max_y);
-            if (next.max_x < next.min_x) next.max_x = next.min_x;
-            if (next.max_y < next.min_y) next.max_y = next.min_y;
+            const int32_t lo_x = std::clamp(parent.min_x, 0, vp_w);
+            const int32_t hi_x = std::clamp(parent.max_x, lo_x, vp_w);
+            const int32_t lo_y = std::clamp(parent.min_y, 0, vp_h);
+            const int32_t hi_y = std::clamp(parent.max_y, lo_y, vp_h);
+
+            auto clampFloorToInt = [](float v, int32_t lo, int32_t hi) -> int32_t {
+                if (!std::isfinite(v)) return hi;
+                const float f = std::floor(v);
+                if (f <= static_cast<float>(lo)) return lo;
+                if (f >= static_cast<float>(hi)) return hi;
+                return static_cast<int32_t>(f);
+            };
+            auto clampCeilToInt = [](float v, int32_t lo, int32_t hi) -> int32_t {
+                if (!std::isfinite(v)) return lo;
+                const float c = std::ceil(v);
+                if (c <= static_cast<float>(lo)) return lo;
+                if (c >= static_cast<float>(hi)) return hi;
+                return static_cast<int32_t>(c);
+            };
+
+            ScissorRect next{lo_x, lo_y, lo_x, lo_y};
+            const bool clip_finite = std::isfinite(min_xf) && std::isfinite(min_yf) &&
+                                     std::isfinite(max_xf) && std::isfinite(max_yf) &&
+                                     clip.rect.width > 0.0f && clip.rect.height > 0.0f;
+            if (clip_finite && !parent.empty()) {
+                next.min_x = clampFloorToInt(min_xf, lo_x, hi_x);
+                next.min_y = clampFloorToInt(min_yf, lo_y, hi_y);
+                next.max_x = clampCeilToInt(max_xf, lo_x, hi_x);
+                next.max_y = clampCeilToInt(max_yf, lo_y, hi_y);
+                if (next.max_x < next.min_x) next.max_x = next.min_x;
+                if (next.max_y < next.min_y) next.max_y = next.min_y;
+            }
 
             GpuExecuteContext::ClipEntry entry{};
             entry.scissor = next;
-            if (clip.radius > 0.0f) {
+            if (clip_finite && clip.radius > 0.0f && !next.empty()) {
                 entry.has_shader_clip = true;
                 entry.shader_clip_rect = dong::render::Rect{min_xf, min_yf, max_xf - min_xf, max_yf - min_yf};
                 // Scale corner radius if uniform scale is active in currentTransform().
@@ -1084,14 +1116,18 @@ void ExecuteDispatcher::dispatchRange(GpuGPUDriverImpl& driver, GpuExecuteContex
                 entry.shader_clip_radius = clip.radius * std::min(scale_x, scale_y);
             }
             ctx.clip_stack.push_back(entry);
-            ctx.commitRenderState();
+            if (!next.empty()) {
+                ctx.commitRenderState();
+            }
             break;
         }
         case GPUCommandType::PopClip:
             if (!ctx.clip_stack.empty()) {
                 ctx.clip_stack.pop_back();
             }
-            ctx.commitRenderState();
+            if (!ctx.activeScissor().empty()) {
+                ctx.commitRenderState();
+            }
             break;
         case GPUCommandType::BeginIsolatedLayer: {
             if (ctx.planned_layers) {

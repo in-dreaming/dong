@@ -73,6 +73,10 @@ public:
     void clearShapedCache();
     size_t shapedCacheSize() const;
 
+    // Safely compute font_size / units_per_em, guarding units_per_em == 0 (e.g. bitmap-only fonts)
+    // and non-finite/non-positive font sizes so callers never receive Inf or NaN.
+    static float computeScaleToPixels(float font_size, uint32_t units_per_em) noexcept;
+
 private:
     static constexpr size_t kMaxShapedCacheEntries = 2048;
 };

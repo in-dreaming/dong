@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <vector>
 
 namespace dong {
 
@@ -17,9 +18,39 @@ std::mutex& driverRegistryMutex() {
     return m;
 }
 
-std::unordered_map<DongGPUDriver*, std::weak_ptr<DongContext>>& driverRegistry() {
-    static std::unordered_map<DongGPUDriver*, std::weak_ptr<DongContext>> reg;
+std::unordered_map<DongGPUDriver*, std::vector<std::weak_ptr<DongContext>>>& driverRegistry() {
+    static std::unordered_map<DongGPUDriver*, std::vector<std::weak_ptr<DongContext>>> reg;
     return reg;
+}
+
+struct DefaultContextStorage {
+    std::mutex mutex;
+    std::shared_ptr<DongContext> ctx;
+};
+
+DefaultContextStorage& defaultContextStorage() {
+    static DefaultContextStorage storage;
+    return storage;
+}
+
+void removeFromDriverRegistry(DongGPUDriver* driver, const DongContext* ctx_ptr) {
+    if (!driver) return;
+    std::lock_guard<std::mutex> reg_lock(driverRegistryMutex());
+    auto& reg = driverRegistry();
+    auto it = reg.find(driver);
+    if (it == reg.end()) return;
+
+    auto& vec = it->second;
+    vec.erase(
+        std::remove_if(vec.begin(), vec.end(),
+                       [ctx_ptr](const std::weak_ptr<DongContext>& w) {
+                           auto locked = w.lock();
+                           return !locked || locked.get() == ctx_ptr;
+                       }),
+        vec.end());
+    if (vec.empty()) {
+        reg.erase(it);
+    }
 }
 
 } // namespace
@@ -33,13 +64,18 @@ DongContext::~DongContext() {
 }
 
 std::shared_ptr<DongContext> DongContext::defaultContext() {
-    static std::mutex s_def_mutex;
-    static std::shared_ptr<DongContext> s_default;
-    std::lock_guard<std::mutex> lock(s_def_mutex);
-    if (!s_default) {
-        s_default = std::make_shared<DongContext>();
+    auto& storage = defaultContextStorage();
+    std::lock_guard<std::mutex> lock(storage.mutex);
+    if (!storage.ctx) {
+        storage.ctx = std::make_shared<DongContext>();
     }
-    return s_default;
+    return storage.ctx;
+}
+
+std::shared_ptr<DongContext> DongContext::defaultContextIfCreated() {
+    auto& storage = defaultContextStorage();
+    std::lock_guard<std::mutex> lock(storage.mutex);
+    return storage.ctx;
 }
 
 std::shared_ptr<DongContext> DongContext::findForDriver(DongGPUDriver* driver) {
@@ -48,11 +84,57 @@ std::shared_ptr<DongContext> DongContext::findForDriver(DongGPUDriver* driver) {
     auto& reg = driverRegistry();
     auto it = reg.find(driver);
     if (it == reg.end()) return nullptr;
-    auto locked = it->second.lock();
-    if (!locked) {
+
+    auto& vec = it->second;
+    std::shared_ptr<DongContext> result;
+    for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
+        if (auto locked = rit->lock()) {
+            result = std::move(locked);
+            break;
+        }
+    }
+    vec.erase(
+        std::remove_if(vec.begin(), vec.end(),
+                       [](const std::weak_ptr<DongContext>& w) { return w.expired(); }),
+        vec.end());
+    if (vec.empty()) {
         reg.erase(it);
     }
-    return locked;
+    return result;
+}
+
+void DongContext::detachDriver(DongGPUDriver* driver) {
+    if (!driver) return;
+
+    std::vector<std::shared_ptr<DongContext>> to_detach;
+    {
+        std::lock_guard<std::mutex> lock(driverRegistryMutex());
+        auto& reg = driverRegistry();
+        auto it = reg.find(driver);
+        if (it != reg.end()) {
+            for (const auto& w : it->second) {
+                if (auto locked = w.lock()) {
+                    to_detach.push_back(std::move(locked));
+                }
+            }
+            reg.erase(it);
+        }
+    }
+
+    if (auto def_ctx = defaultContextIfCreated()) {
+        const bool already_present = std::any_of(
+            to_detach.begin(), to_detach.end(),
+            [&def_ctx](const std::shared_ptr<DongContext>& c) { return c.get() == def_ctx.get(); });
+        if (!already_present) {
+            to_detach.push_back(std::move(def_ctx));
+        }
+    }
+
+    for (auto& ctx : to_detach) {
+        if (ctx) {
+            ctx->shutdownGlyphAtlasIfDriver(driver);
+        }
+    }
 }
 
 bool DongContext::initializeGlyphAtlas(DongGPUDriver* driver) {
@@ -62,41 +144,52 @@ bool DongContext::initializeGlyphAtlas(DongGPUDriver* driver) {
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (atlas_initialized_.load(std::memory_order_acquire)) {
-        return gpu_driver_ == driver;
+        return gpu_driver_.load(std::memory_order_acquire) == driver;
     }
 
     struct TierConfig {
         uint32_t bitmap_px;
         float distance_range;
     };
-    const TierConfig tiers[] = {
+    static constexpr std::array<TierConfig, kGlyphAtlasTierCount> kTiers = {{
         {128u, 16.0f},
         {192u, 14.0f},
         {256u, 11.0f},
         {384u, 12.0f},
-    };
+    }};
 
-    std::vector<GlyphAtlasTier> created;
-    created.reserve(4);
-    for (const auto& cfg : tiers) {
+    std::array<GlyphAtlasTier, kGlyphAtlasTierCount> created{};
+    for (size_t i = 0; i < kGlyphAtlasTierCount; ++i) {
+        const auto& cfg = kTiers[i];
         auto atlas = std::make_unique<render::GlyphAtlas>(driver);
         if (!atlas->initialize(2048, 2048, cfg.bitmap_px, cfg.distance_range)) {
             DONG_LOG_ERROR("DongContext: Failed to initialize shared GlyphAtlas tier %u", cfg.bitmap_px);
             return false;
         }
-        created.push_back(GlyphAtlasTier{cfg.bitmap_px, cfg.distance_range, std::move(atlas)});
+        created[i] = GlyphAtlasTier{cfg.bitmap_px, cfg.distance_range, std::move(atlas)};
     }
 
-    glyph_atlas_tiers_ = std::move(created);
-    gpu_driver_ = driver;
+    for (size_t i = 0; i < kGlyphAtlasTierCount; ++i) {
+        glyph_atlas_tiers_[i] = std::move(created[i]);
+    }
+    active_tier_count_ = kGlyphAtlasTierCount;
+    gpu_driver_.store(driver, std::memory_order_release);
     atlas_initialized_.store(true, std::memory_order_release);
 
     if (auto self = weak_from_this().lock()) {
         std::lock_guard<std::mutex> reg_lock(driverRegistryMutex());
-        driverRegistry()[driver] = self;
+        auto& vec = driverRegistry()[driver];
+        vec.erase(
+            std::remove_if(vec.begin(), vec.end(),
+                           [this](const std::weak_ptr<DongContext>& w) {
+                               auto locked = w.lock();
+                               return !locked || locked.get() == this;
+                           }),
+            vec.end());
+        vec.push_back(self);
     }
 
-    DONG_LOG_INFO("DongContext: Initialized %zu shared GlyphAtlas tiers", glyph_atlas_tiers_.size());
+    DONG_LOG_INFO("DongContext: Initialized %zu shared GlyphAtlas tiers", active_tier_count_);
     return true;
 }
 
@@ -104,34 +197,52 @@ bool DongContext::isGlyphAtlasInitialized() const {
     return atlas_initialized_.load(std::memory_order_acquire);
 }
 
+void DongContext::shutdownGlyphAtlasIfDriver(DongGPUDriver* driver) {
+    if (!driver) return;
+    DongGPUDriver* old_driver = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (gpu_driver_.load(std::memory_order_acquire) != driver) {
+            return;
+        }
+        old_driver = driver;
+        for (size_t i = 0; i < kGlyphAtlasTierCount; ++i) {
+            glyph_atlas_tiers_[i] = GlyphAtlasTier{};
+        }
+        active_tier_count_ = 0;
+        gpu_driver_.store(nullptr, std::memory_order_release);
+        atlas_initialized_.store(false, std::memory_order_release);
+    }
+    removeFromDriverRegistry(old_driver, this);
+}
+
 void DongContext::shutdownGlyphAtlas() {
     DongGPUDriver* old_driver = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        old_driver = gpu_driver_;
-        glyph_atlas_tiers_.clear();
-        gpu_driver_ = nullptr;
+        old_driver = gpu_driver_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < kGlyphAtlasTierCount; ++i) {
+            glyph_atlas_tiers_[i] = GlyphAtlasTier{};
+        }
+        active_tier_count_ = 0;
+        gpu_driver_.store(nullptr, std::memory_order_release);
         atlas_initialized_.store(false, std::memory_order_release);
     }
-    if (old_driver) {
-        std::lock_guard<std::mutex> reg_lock(driverRegistryMutex());
-        auto& reg = driverRegistry();
-        auto it = reg.find(old_driver);
-        if (it != reg.end()) {
-            auto locked = it->second.lock();
-            if (!locked || locked.get() == this) {
-                reg.erase(it);
-            }
-        }
-    }
+    removeFromDriverRegistry(old_driver, this);
 }
 
 DongContext::GlyphAtlasTier* DongContext::getGlyphAtlasTier(uint32_t bitmap_px) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (active_tier_count_ == 0) {
+        return nullptr;
+    }
+
     GlyphAtlasTier* best = nullptr;
     uint32_t best_diff = UINT32_MAX;
 
-    for (auto& tier : glyph_atlas_tiers_) {
+    for (size_t i = 0; i < active_tier_count_; ++i) {
+        auto& tier = glyph_atlas_tiers_[i];
+        if (!tier.atlas) continue;
         uint32_t diff = (tier.bitmap_px >= bitmap_px)
             ? (tier.bitmap_px - bitmap_px)
             : (bitmap_px - tier.bitmap_px) * 2u;
@@ -183,9 +294,10 @@ void DongContext::getStats(dong_context_stats_t* out_stats) const {
     out_stats->total_memory_bytes = 0;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    out_stats->glyph_atlas_tier_count = static_cast<uint32_t>(glyph_atlas_tiers_.size());
+    out_stats->glyph_atlas_tier_count = static_cast<uint32_t>(active_tier_count_);
     uint64_t bytes = 0;
-    for (const auto& tier : glyph_atlas_tiers_) {
+    for (size_t i = 0; i < active_tier_count_; ++i) {
+        const auto& tier = glyph_atlas_tiers_[i];
         if (tier.atlas) {
             const uint64_t pages = tier.atlas->getPageCount();
             const uint64_t w = tier.atlas->getWidth();

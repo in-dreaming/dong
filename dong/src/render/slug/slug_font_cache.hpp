@@ -40,6 +40,11 @@ public:
                                 const uint32_t* glyph_ids,
                                 uint32_t count);
 
+    // Prepare a glyph from pre-extracted quadratic curves (useful for custom/synthetic outlines).
+    const PreparedGlyph* prepareGlyphFromCurves(const std::string& font_path,
+                                                uint32_t glyph_id,
+                                                const std::vector<QuadraticBezier>& curves);
+
     // Check if a glyph is already cached.
     bool hasGlyph(const std::string& font_path, uint32_t glyph_id) const;
 
@@ -47,30 +52,32 @@ public:
     const PreparedGlyph* getGlyph(const std::string& font_path,
                                    uint32_t glyph_id) const;
 
-    // Get the consolidated curve texture data (all glyphs combined).
-    const std::vector<CurveTexel>& getCurveTextureData() const { return curve_texture_; }
+    // Get a thread-safe snapshot of the consolidated curve texture data (all glyphs combined).
+    std::vector<CurveTexel> getCurveTextureData() const;
     uint32_t getCurveTextureWidth() const { return kMaxCurveTextureWidth; }
     uint32_t getCurveTextureHeight() const;
 
-    // Get the consolidated band texture data (all glyphs combined).
-    const std::vector<BandTexel>& getBandTextureData() const { return band_texture_; }
+    // Get a thread-safe snapshot of the consolidated band texture data (all glyphs combined).
+    std::vector<BandTexel> getBandTextureData() const;
     uint32_t getBandTextureWidth() const { return kMaxBandTextureWidth; }
     uint32_t getBandTextureHeight() const;
 
     // Mark texture data as dirty (needs re-upload to GPU).
-    bool isCurveTextureDirty() const { return curve_dirty_; }
-    bool isBandTextureDirty() const { return band_dirty_; }
+    bool isCurveTextureDirty() const;
+    bool isBandTextureDirty() const;
     void clearDirtyFlags();
 
     // Statistics
     uint32_t getCachedGlyphCount() const;
-    uint32_t getTotalCurveTexels() const { return curve_write_x_ + curve_write_y_ * kMaxCurveTextureWidth; }
-    uint32_t getTotalBandTexels() const { return band_write_x_ + band_write_y_ * kMaxBandTextureWidth; }
+    uint32_t getTotalCurveTexels() const;
+    uint32_t getTotalBandTexels() const;
 
     // Clear all cached data.
     void clear();
 
 private:
+    const PreparedGlyph* prepareGlyphFromCurvesLocked(const SlugCacheKey& key,
+                                                      const std::vector<QuadraticBezier>& curves);
     // Open or retrieve a cached FreeType face for the given font path.
     FT_Face getOrOpenFace(const std::string& font_path);
 

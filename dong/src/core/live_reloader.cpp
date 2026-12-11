@@ -268,6 +268,10 @@ void EngineView::Impl::flushStyleLayoutAfterScripts() {
     }
 
     if (script_bridge) {
+        if (script_bridge->consumePendingDialogScan()) {
+            dialog_scan_needed_ = true;
+            layout_work = true;
+        }
         if (script_bridge->consumePendingLayoutInvalidation()) {
             layout_work = true;
         }

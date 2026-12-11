@@ -131,9 +131,6 @@ void GpuResourceManager::shutdown() {
     textures_.clear();
     buffers_.clear();
     samplers_.clear();
-    texture_storage_.clear();
-    buffer_storage_.clear();
-    sampler_storage_.clear();
     fences_.clear();
     device_ = nullptr;
     upload_queue_ = nullptr;
@@ -180,10 +177,8 @@ DongGPUTexture GpuResourceManager::createTexture(const DongGPUTextureDesc* desc)
         }
     }
 
-    TextureRecord* raw = rec.get();
-    DongGPUTexture handle = static_cast<DongGPUTexture>(raw);
-    texture_storage_.push_back(std::move(rec));
-    textures_[handle] = raw;
+    DongGPUTexture handle = static_cast<DongGPUTexture>(rec.get());
+    textures_.emplace(handle, std::move(rec));
     return handle;
 }
 
@@ -192,7 +187,7 @@ void GpuResourceManager::destroyTexture(DongGPUTexture texture) {
     if (it == textures_.end()) {
         return;
     }
-    TextureRecord* rec = it->second;
+    TextureRecord* rec = it->second.get();
     if (rec) {
         if (rec->shader_view.index != 0) {
             gpuDestroyTextureView(device_, rec->shader_view);
@@ -220,10 +215,8 @@ DongGPUBuffer GpuResourceManager::createBuffer(const DongGPUBufferDesc* desc) {
     if (gpuCreateBuffer(device_, &gpu_desc, &rec->handle) != GPU_SUCCESS) {
         return nullptr;
     }
-    BufferRecord* raw = rec.get();
-    DongGPUBuffer handle = static_cast<DongGPUBuffer>(raw);
-    buffer_storage_.push_back(std::move(rec));
-    buffers_[handle] = raw;
+    DongGPUBuffer handle = static_cast<DongGPUBuffer>(rec.get());
+    buffers_.emplace(handle, std::move(rec));
     return handle;
 }
 
@@ -232,7 +225,7 @@ void GpuResourceManager::destroyBuffer(DongGPUBuffer buffer) {
     if (it == buffers_.end()) {
         return;
     }
-    BufferRecord* rec = it->second;
+    BufferRecord* rec = it->second.get();
     if (rec && rec->handle.index != 0) {
         gpuDestroyBuffer(device_, rec->handle);
     }
@@ -248,10 +241,8 @@ DongGPUSampler GpuResourceManager::createSampler(const DongGPUSamplerDesc* desc)
     if (gpuCreateSampler(device_, &gpu_desc, &rec->handle) != GPU_SUCCESS) {
         return nullptr;
     }
-    SamplerRecord* raw = rec.get();
-    DongGPUSampler handle = static_cast<DongGPUSampler>(raw);
-    sampler_storage_.push_back(std::move(rec));
-    samplers_[handle] = raw;
+    DongGPUSampler handle = static_cast<DongGPUSampler>(rec.get());
+    samplers_.emplace(handle, std::move(rec));
     return handle;
 }
 
@@ -260,7 +251,7 @@ void GpuResourceManager::destroySampler(DongGPUSampler sampler) {
     if (it == samplers_.end()) {
         return;
     }
-    SamplerRecord* rec = it->second;
+    SamplerRecord* rec = it->second.get();
     if (rec && rec->handle.index != 0) {
         gpuDestroySampler(device_, rec->handle);
     }
@@ -293,56 +284,34 @@ int GpuResourceManager::uploadTextureSubrectInternal(TextureRecord* rec, const v
     if (src_stride_bytes == 0) {
         src_stride_bytes = row_bytes;
     }
-    const uint32_t total_bytes = row_bytes * height;
-
-    GpuUploadQueue::Allocation staging{};
-    if (upload_queue_) {
-        staging = upload_queue_->acquire(total_bytes);
-    }
-    if (staging.buffer.index == 0) {
-        GpuBufferDesc staging_desc{};
-        staging_desc.size = total_bytes;
-        staging_desc.usage = GPU_BUFFER_USAGE_COPY_SOURCE;
-        staging_desc.label = "dong_upload_temp";
-        if (gpuCreateBuffer(device_, &staging_desc, &staging.buffer) != GPU_SUCCESS) {
-            return -1;
-        }
-    }
-
-    std::vector<uint8_t> packed(total_bytes);
-    const auto* src = static_cast<const uint8_t*>(data);
-    for (uint32_t y = 0; y < height; ++y) {
-        std::memcpy(packed.data() + y * row_bytes, src + y * src_stride_bytes, row_bytes);
-    }
-    if (gpuUploadToBuffer(device_, staging.buffer, packed.data(), total_bytes, staging.offset) != GPU_SUCCESS) {
-        if (upload_queue_) {
-            upload_queue_->release(staging);
-        } else if (staging.buffer.index != 0) {
-            gpuDestroyBuffer(device_, staging.buffer);
-        }
-        return -1;
-    }
+    const size_t total_bytes = static_cast<size_t>(row_bytes) * height;
 
     rhi::ITexture* rhi_tex = device_->texturePool.resolve(rec->handle.index, rec->handle.generation);
     if (!rhi_tex) {
-        if (upload_queue_) {
-            upload_queue_->release(staging);
-        }
         return -1;
+    }
+
+    std::vector<uint8_t> packed;
+    const void* upload_ptr = data;
+    if (src_stride_bytes != row_bytes) {
+        packed.resize(total_bytes);
+        const auto* src = static_cast<const uint8_t*>(data);
+        for (uint32_t y = 0; y < height; ++y) {
+            std::memcpy(packed.data() + static_cast<size_t>(y) * row_bytes,
+                        src + static_cast<size_t>(y) * src_stride_bytes, row_bytes);
+        }
+        upload_ptr = packed.data();
     }
 
     rhi::ComPtr<rhi::ICommandEncoder> encoder;
     if (SLANG_FAILED(device_->graphicsQueue->createCommandEncoder(encoder.writeRef()))) {
-        if (upload_queue_) {
-            upload_queue_->release(staging);
-        }
         return -1;
     }
 
     encoder->setTextureState(rhi_tex, rhi::ResourceState::CopyDestination);
 
     rhi::SubresourceData sub{};
-    sub.data = packed.data();
+    sub.data = upload_ptr;
     sub.rowPitch = row_bytes;
     sub.slicePitch = total_bytes;
     // SubresourceRange{} default-initializes to {0,0,0,0} (zero layers/mips),
@@ -363,12 +332,6 @@ int GpuResourceManager::uploadTextureSubrectInternal(TextureRecord* rec, const v
     submit.commandBufferCount = 1;
     device_->graphicsQueue->submit(submit);
     device_->graphicsQueue->waitOnHost();
-
-    if (upload_queue_) {
-        upload_queue_->release(staging);
-    } else if (staging.buffer.index != 0) {
-        gpuDestroyBuffer(device_, staging.buffer);
-    }
 
     device_->textureStates[rec->handle.index] = GPU_RESOURCE_STATE_SHADER_RESOURCE;
 
@@ -396,7 +359,8 @@ int GpuResourceManager::uploadTextureSubrect(DongGPUTexture texture, const void*
     if (it == textures_.end()) {
         return -1;
     }
-    return uploadTextureSubrectInternal(it->second, data, dest_x, dest_y, width, height, src_stride_bytes, out_fence);
+    return uploadTextureSubrectInternal(it->second.get(), data, dest_x, dest_y, width, height, src_stride_bytes,
+                                        out_fence);
 }
 
 int GpuResourceManager::uploadBuffer(DongGPUBuffer buffer, const void* data, uint32_t size, uint32_t offset) {

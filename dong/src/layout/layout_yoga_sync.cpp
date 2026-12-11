@@ -91,10 +91,8 @@ YGNode* Engine::syncYogaSubtree(const dom::DOMNodePtr& dom_node,
     live_nodes[dom_node.get()] = dom_node;
     live_cache_keys.insert(dom_node.get());
 
-    auto& node_layout = layout_cache[dom_node.get()];
-    if (!node_layout) {
-        node_layout = std::make_unique<LayoutNode>();
-    }
+    LayoutNode* node_layout = ensureLayoutEntry(dom_node);
+    if (!node_layout) return nullptr;
 
     YGNode* yoga_node = node_layout->yoga_node;
     const bool is_new = (yoga_node == nullptr);
@@ -217,6 +215,7 @@ void Engine::collectDesiredChildYogaNodes(const dom::DOMNodePtr& dom_node,
         for (const auto& inline_child : inline_run) {
             if (!inline_child) continue;
             if (inline_child->getType() == dom::DOMNode::NodeType::TEXT) {
+                evictStaleLayoutEntry(inline_child);
                 live_cache_keys.insert(inline_child.get());
                 std::string text = collapseWhitespace(inline_child->getRawTextContent());
                 if (!text.empty() && !isWhitespaceOnlyText(text)) {
@@ -361,6 +360,7 @@ void Engine::collectDesiredChildYogaNodes(const dom::DOMNodePtr& dom_node,
         for (const auto& child : dom_node->getChildren()) {
             if (!child) continue;
             if (child->getType() == dom::DOMNode::NodeType::TEXT) {
+                evictStaleLayoutEntry(child);
                 live_cache_keys.insert(child.get());
                 continue;
             }

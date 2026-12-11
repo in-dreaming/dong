@@ -318,10 +318,6 @@ void Engine::layoutPositionedElements(dom::DOMNodePtr root) {
     if (!root) {
         return;
     }
-    if (std::getenv("DONG_DEBUG_FIXED")) {
-        std::fprintf(stderr, "[FixedDebug] layoutPositionedElements called\n");
-        std::fflush(stderr);
-    }
 
     std::function<void(const dom::DOMNodePtr&)> walk;
     walk = [this, root, &walk](const dom::DOMNodePtr& node) {
@@ -339,13 +335,32 @@ void Engine::layoutPositionedElements(dom::DOMNodePtr root) {
             if (it_layout != layout_cache.end() && it_layout->second) {
                 LayoutNode* layout = it_layout->second.get();
 
-                // Compute offset values
-                auto computeOffsetPx = [this](const dom::CSSValue& v, float reference_size) -> float {
+                // Compute offset values across all supported CSS length units.
+                auto computeOffsetPx = [this, &style](const auto& self, const dom::CSSValue& v, float reference_size) -> float {
+                    using Unit = dom::CSSValue::Unit;
                     if (v.isPixel()) {
                         return v.value;
                     }
                     if (v.isPercent()) {
                         return parsePercentValue(v, reference_size);
+                    }
+                    if (v.unit == Unit::EM) {
+                        const float fs = (style.font_size > 0.0f) ? style.font_size : root_font_size_;
+                        return v.value * fs;
+                    }
+                    if (v.unit == Unit::REM ||
+                        v.unit == Unit::VW || v.unit == Unit::VH ||
+                        v.unit == Unit::VMIN || v.unit == Unit::VMAX) {
+                        return v.resolvePixels(reference_size, root_font_size_, viewport_width_, viewport_height_);
+                    }
+                    if (v.isEnv()) {
+                        if (const dom::CSSValue* fb_ptr = v.envFallback()) {
+                            return self(self, *fb_ptr, reference_size);
+                        }
+                        return 0.0f;
+                    }
+                    if (v.isCalc()) {
+                        return v.resolvePixels(reference_size, root_font_size_, viewport_width_, viewport_height_);
                     }
                     return 0.0f;
                 };
@@ -372,33 +387,21 @@ void Engine::layoutPositionedElements(dom::DOMNodePtr root) {
 
                 // Horizontal: left takes precedence over right
                 if (has_left) {
-                    offset_x = computeOffsetPx(style.left, ref_w);
+                    offset_x = computeOffsetPx(computeOffsetPx, style.left, ref_w);
                 } else if (has_right) {
-                    offset_x = -computeOffsetPx(style.right, ref_w);
+                    offset_x = -computeOffsetPx(computeOffsetPx, style.right, ref_w);
                 }
 
                 // Vertical: top takes precedence over bottom
                 if (has_top) {
-                    offset_y = computeOffsetPx(style.top, ref_h);
+                    offset_y = computeOffsetPx(computeOffsetPx, style.top, ref_h);
                 } else if (has_bottom) {
-                    offset_y = -computeOffsetPx(style.bottom, ref_h);
+                    offset_y = -computeOffsetPx(computeOffsetPx, style.bottom, ref_h);
                 }
 
-                // Apply offset to the layout position
+                // Apply offset to the element and its non-fixed descendants
                 if (offset_x != 0.0f || offset_y != 0.0f) {
-                    float new_x = layout->x + offset_x;
-                    float new_y = layout->y + offset_y;
-
-                    bool layout_changed = (layout->x != new_x) || (layout->y != new_y);
-
-                    layout->x = new_x;
-                    layout->y = new_y;
-                    layout->layout.position[0] = new_x;
-                    layout->layout.position[1] = new_y;
-
-                    if (layout_changed) {
-                        dirty_rect_.expand(new_x, new_y, layout->width, layout->height);
-                    }
+                    shiftSubtreeXY(node, offset_x, offset_y, /*skip_fixed_descendants=*/true);
                 }
             }
         }
@@ -438,58 +441,6 @@ void Engine::layoutPositionedElements(dom::DOMNodePtr root) {
                 LayoutNode* cb_layout = it_cb_layout->second.get();
 
                 const auto& abs_style = node->getComputedStyle();
-
-                if (std::getenv("DONG_DEBUG_FIXED")) {
-                    const std::string cls = node->getAttribute("class");
-                    const std::string id = node->getAttribute("id");
-                    if (abs_style.position == dom::CSSPosition::Fixed) {
-                        std::fprintf(stderr,
-                                     "[FixedDebug] tag=%s id=%s class=%s top=(%d,%.1f) right=(%d,%.1f) bottom=(%d,%.1f) left=(%d,%.1f) cb=(%.1f,%.1f,%.1f,%.1f) layout=(%.1f,%.1f,%.1f,%.1f)\n",
-                                     node->getTagName().c_str(), id.c_str(), cls.c_str(),
-                                     (int)abs_style.top.unit, abs_style.top.value,
-                                     (int)abs_style.right.unit, abs_style.right.value,
-                                     (int)abs_style.bottom.unit, abs_style.bottom.value,
-                                     (int)abs_style.left.unit, abs_style.left.value,
-                                     cb_layout->x, cb_layout->y, cb_layout->width, cb_layout->height,
-                                     layout->x, layout->y, layout->width, layout->height);
-
-                        if (cls.find("nav-links") != std::string::npos) {
-                            int shown = 0;
-                            for (const auto& ch : node->getChildren()) {
-                                if (!ch) continue;
-                                if (++shown > 8) break;
-                                const int ty = (int)ch->getType();
-                                if (ch->getType() == dom::DOMNode::NodeType::ELEMENT) {
-                                    std::fprintf(stderr, "  child[%d] ELEMENT tag=%s class=%s\n",
-                                                 shown, ch->getTagName().c_str(), ch->getAttribute("class").c_str());
-
-                                    int sub_shown = 0;
-                                    for (const auto& sub : ch->getChildren()) {
-                                        if (!sub) continue;
-                                        if (++sub_shown > 4) break;
-                                        const int sub_ty = (int)sub->getType();
-                                        if (sub->getType() == dom::DOMNode::NodeType::TEXT) {
-                                            std::fprintf(stderr, "    -> sub[%d] TEXT raw=\"%s\"\n",
-                                                         sub_shown, sub->getRawTextContent().c_str());
-                                        } else if (sub->getType() == dom::DOMNode::NodeType::ELEMENT) {
-                                            std::fprintf(stderr, "    -> sub[%d] ELEMENT tag=%s\n",
-                                                         sub_shown, sub->getTagName().c_str());
-                                        } else {
-                                            std::fprintf(stderr, "    -> sub[%d] type=%d\n", sub_shown, sub_ty);
-                                        }
-                                    }
-                                } else if (ch->getType() == dom::DOMNode::NodeType::TEXT) {
-                                    std::fprintf(stderr, "  child[%d] TEXT raw=\"%s\"\n",
-                                                 shown, ch->getRawTextContent().c_str());
-                                } else {
-                                    std::fprintf(stderr, "  child[%d] type=%d\n", shown, ty);
-                                }
-                            }
-                        }
-
-                        std::fflush(stderr);
-                    }
-                }
 
                 float cb_x = cb_layout->x;
                 float cb_y = cb_layout->y;

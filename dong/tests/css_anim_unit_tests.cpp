@@ -10,6 +10,7 @@
 #include "dom/css/selector_matcher.hpp"
 #include "dom/css/style_engine.hpp"
 #include "dom/dom/dom_node.hpp"
+#include "dom/event_system.hpp"
 #include "dom/html/html_parser.hpp"
 #include "animation/animation_controller.hpp"
 
@@ -611,6 +612,521 @@ bool testAnimationController() {
     return true;
 }
 
+// ============================================================================
+// 9. Inheritance & Global Keywords (line-height: initial, list-style-*, table, color-scheme)
+// ============================================================================
+bool testInheritanceAndGlobalKeywords() {
+    static const char* kTestName = "InheritanceAndGlobalKeywords";
+
+    const std::string html = R"(
+        <div id="parent">
+            <div id="lh-default"></div>
+            <div id="lh-initial"></div>
+            <div id="lh-inherit"></div>
+            <div id="reset-all"></div>
+            <div id="ls-inherit" class="override-ls inherit-ls"></div>
+            <div id="ls-unset"></div>
+        </div>
+    )";
+    const std::string css = R"(
+        #parent {
+            line-height: 2;
+            list-style-type: square;
+            list-style-position: inside;
+            border-collapse: collapse;
+            border-spacing: 8px 12px;
+            color-scheme: dark;
+        }
+        #lh-initial {
+            line-height: initial;
+        }
+        #lh-inherit {
+            line-height: 3;
+        }
+        #parent #lh-inherit {
+            line-height: inherit;
+        }
+        #reset-all {
+            list-style-type: initial;
+            list-style-position: initial;
+            border-collapse: initial;
+            border-spacing: initial;
+            color-scheme: initial;
+        }
+        .override-ls {
+            list-style-type: disc;
+            list-style-position: outside;
+        }
+        .inherit-ls {
+            list-style-type: inherit;
+            list-style-position: inherit;
+        }
+        #ls-unset {
+            list-style-type: unset;
+            list-style-position: unset;
+        }
+    )";
+
+    auto doc = buildStyledDoc(html, css);
+    auto lh_default = findById(doc.root, "lh-default");
+    auto lh_initial = findById(doc.root, "lh-initial");
+    auto lh_inherit = findById(doc.root, "lh-inherit");
+    auto reset_all = findById(doc.root, "reset-all");
+    auto ls_inherit = findById(doc.root, "ls-inherit");
+    auto ls_unset = findById(doc.root, "ls-unset");
+    CHECK(lh_default && lh_initial && lh_inherit && reset_all && ls_inherit && ls_unset);
+
+    // Default child inherits parent's line-height: 2
+    CHECK_MSG(approxEq(lh_default->getComputedStyle().line_height, 2.0f),
+              "lh_default=" + std::to_string(lh_default->getComputedStyle().line_height));
+
+    // line-height: initial must NOT be undone by parent inheritance
+    CHECK(!lh_initial->getComputedStyle().has_line_height);
+    CHECK_MSG(approxEq(lh_initial->getComputedStyle().line_height, -1.0f),
+              "lh_initial=" + std::to_string(lh_initial->getComputedStyle().line_height));
+
+    // line-height: inherit explicitly copies parent's 2.0 over earlier 3.0
+    CHECK(lh_inherit->getComputedStyle().has_line_height);
+    CHECK_MSG(approxEq(lh_inherit->getComputedStyle().line_height, 2.0f),
+              "lh_inherit=" + std::to_string(lh_inherit->getComputedStyle().line_height));
+
+    // initial resets list-style-type, list-style-position, border-collapse, border-spacing, color-scheme
+    const auto& rs = reset_all->getComputedStyle();
+    CHECK(rs.list_style_type == CSSListStyleType::None);
+    CHECK(rs.list_style_position == CSSListStylePosition::Outside);
+    CHECK(rs.border_collapse == CSSBorderCollapse::Separate);
+    CHECK(approxEq(rs.border_spacing_x, 2.0f) && approxEq(rs.border_spacing_y, 2.0f));
+    CHECK(rs.color_scheme == CSSColorScheme::Normal);
+
+    // list-style-type / list-style-position: inherit & unset copy parent values
+    CHECK(ls_inherit->getComputedStyle().list_style_type == CSSListStyleType::Square);
+    CHECK(ls_inherit->getComputedStyle().list_style_position == CSSListStylePosition::Inside);
+    CHECK(ls_unset->getComputedStyle().list_style_type == CSSListStyleType::Square);
+    CHECK(ls_unset->getComputedStyle().list_style_position == CSSListStylePosition::Inside);
+
+    return true;
+}
+
+// ============================================================================
+// 10. Shorthand !important Flag Expansion & background Gradient Override
+// ============================================================================
+bool testShorthandFlagsAndGradientOverride() {
+    static const char* kTestName = "ShorthandFlagsAndGradientOverride";
+
+    const std::string html = R"(
+        <div id="flags-css" class="shorthands"></div>
+        <div id="grad-override" class="grad-base"></div>
+        <div id="grad-inline" class="grad-base" style="background: linear-gradient(45deg, #111111, #eeeeee);"></div>
+        <div id="grad-over-img" class="img-base" style="background: linear-gradient(60deg, #222222, #dddddd);"></div>
+    )";
+    const std::string css = R"(
+        .shorthands {
+            border-width: 4px !important;
+            border-style: dashed !important;
+            border-color: #112233 !important;
+            background: #445566 !important;
+            margin-inline: 10px !important;
+            margin-block: 12px !important;
+            padding-inline: 6px !important;
+            padding-block: 8px !important;
+            inset-inline: 4px !important;
+            inset-block: 5px !important;
+            border-inline: 2px solid #abcdef !important;
+            border-block: 3px dotted #fedcba !important;
+            flex-flow: column wrap !important;
+            place-items: center start !important;
+            place-content: space-between center !important;
+            place-self: end stretch !important;
+        }
+        .grad-base {
+            background: linear-gradient(90deg, #ff0000, #00ff00);
+        }
+        #grad-override {
+            background: linear-gradient(180deg, #0000ff, #ffff00);
+        }
+        .img-base {
+            background-image: url(bg.png);
+        }
+    )";
+
+    auto doc = buildStyledDoc(html, css);
+    auto flags_css = findById(doc.root, "flags-css");
+    auto grad_override = findById(doc.root, "grad-override");
+    auto grad_inline = findById(doc.root, "grad-inline");
+    auto grad_over_img = findById(doc.root, "grad-over-img");
+    CHECK(flags_css && grad_override && grad_inline && grad_over_img);
+
+    auto verifyShorthandFlags = [&](const ComputedStyle& s) -> bool {
+        const CSSPropertyId expected_longhands[] = {
+            CSSPropertyId::BorderTopWidth, CSSPropertyId::BorderRightWidth,
+            CSSPropertyId::BorderBottomWidth, CSSPropertyId::BorderLeftWidth,
+            CSSPropertyId::BorderTopStyle, CSSPropertyId::BorderRightStyle,
+            CSSPropertyId::BorderBottomStyle, CSSPropertyId::BorderLeftStyle,
+            CSSPropertyId::BorderTopColor, CSSPropertyId::BorderRightColor,
+            CSSPropertyId::BorderBottomColor, CSSPropertyId::BorderLeftColor,
+            CSSPropertyId::BackgroundColor, CSSPropertyId::BackgroundImage,
+            CSSPropertyId::BackgroundSize, CSSPropertyId::BackgroundRepeat,
+            CSSPropertyId::BackgroundPosition, CSSPropertyId::BackgroundAttachment,
+            CSSPropertyId::BackgroundClip, CSSPropertyId::BackgroundOrigin,
+            CSSPropertyId::MarginInlineStart, CSSPropertyId::MarginInlineEnd,
+            CSSPropertyId::MarginBlockStart, CSSPropertyId::MarginBlockEnd,
+            CSSPropertyId::PaddingInlineStart, CSSPropertyId::PaddingInlineEnd,
+            CSSPropertyId::PaddingBlockStart, CSSPropertyId::PaddingBlockEnd,
+            CSSPropertyId::Left, CSSPropertyId::Right, CSSPropertyId::Top, CSSPropertyId::Bottom,
+            CSSPropertyId::BorderInlineStartWidth, CSSPropertyId::BorderInlineEndColor,
+            CSSPropertyId::BorderBlockStartStyle, CSSPropertyId::BorderBlockEndWidth,
+            CSSPropertyId::FlexDirection, CSSPropertyId::FlexWrap,
+            CSSPropertyId::AlignItems, CSSPropertyId::JustifyItems,
+            CSSPropertyId::AlignContent, CSSPropertyId::JustifyContent,
+            CSSPropertyId::AlignSelf, CSSPropertyId::JustifySelf,
+        };
+        for (CSSPropertyId pid : expected_longhands) {
+            CHECK_MSG(s.isExplicitlySet(pid), "missing explicitly_set for " + std::string(cssPropertyNameFromId(pid)));
+            CHECK_MSG(s.isImportant(pid), "missing important for " + std::string(cssPropertyNameFromId(pid)));
+        }
+        return true;
+    };
+
+    // Stylesheet cascade expansion
+    CHECK(verifyShorthandFlags(flags_css->getComputedStyle()));
+
+    // CSSParser::parseInlineStyle must ALSO expand shorthand flags
+    ComputedStyle inline_style;
+    CSSParser::parseInlineStyle(
+        "border-width: 4px !important; border-style: solid !important; border-color: #112233 !important; "
+        "background: #445566 !important; margin-inline: 10px !important; margin-block: 12px !important; "
+        "padding-inline: 6px !important; padding-block: 8px !important; inset-inline: 4px !important; "
+        "inset-block: 5px !important; border-inline: 2px solid #abcdef !important; "
+        "border-block: 3px dotted #fedcba !important; flex-flow: column wrap !important; "
+        "place-items: center !important; place-content: center !important; place-self: center !important;",
+        inline_style);
+    CHECK(verifyShorthandFlags(inline_style));
+
+    // Higher-specificity gradient replaces earlier gradient (no stacking!)
+    CHECK(grad_override->getComputedStyle().hasRare());
+    const auto& go_grads = grad_override->getComputedStyle().rare().background_gradients;
+    CHECK_MSG(go_grads.size() == 1, "expected 1 gradient, got " + std::to_string(go_grads.size()));
+    CHECK_MSG(approxEq(go_grads[0].angle, 180.0f, 0.5f), "angle=" + std::to_string(go_grads[0].angle));
+
+    // Inline gradient replaces stylesheet gradient (no stacking!)
+    CHECK(grad_inline->getComputedStyle().hasRare());
+    const auto& gi_grads = grad_inline->getComputedStyle().rare().background_gradients;
+    CHECK_MSG(gi_grads.size() == 1, "expected 1 inline gradient, got " + std::to_string(gi_grads.size()));
+    CHECK_MSG(approxEq(gi_grads[0].angle, 45.0f, 0.5f), "angle=" + std::to_string(gi_grads[0].angle));
+
+    // Gradient shorthand clears earlier background-image
+    CHECK(grad_over_img->getComputedStyle().hasRare());
+    CHECK(grad_over_img->getComputedStyle().rare().background_image.empty());
+    CHECK(grad_over_img->getComputedStyle().rare().background_gradients.size() == 1);
+
+    return true;
+}
+
+// ============================================================================
+// 11. AnimationController & EventSystem Fixes:
+//     - EventType::ANIMATION_*/TRANSITION_END/CONTEXT_MENU & bubbling
+//     - transition: none / property removal / revert-to-old_val cancellation
+//     - Restarted transition isolation across multiple nodes
+//     - Concurrent @keyframes override preservation & DomEventCallback delivery
+//     - Re-entrant callback vector reallocation safety
+// ============================================================================
+bool testAnimationAndTransitionFixes() {
+    static const char* kTestName = "AnimationAndTransitionFixes";
+
+    // 11a. EventSystem types, round-trip strings, and bubbling
+    {
+        const std::pair<EventType, const char*> kEvents[] = {
+            {EventType::ANIMATION_START, "animationstart"},
+            {EventType::ANIMATION_END, "animationend"},
+            {EventType::ANIMATION_ITERATION, "animationiteration"},
+            {EventType::TRANSITION_END, "transitionend"},
+            {EventType::CONTEXT_MENU, "contextmenu"},
+        };
+        for (const auto& [et, name] : kEvents) {
+            CHECK(std::string(EventDispatcher::eventTypeToString(et)) == name);
+            CHECK(EventDispatcher::stringToEventType(name) == et);
+            CHECK(EventDispatcher::eventTypeBubbles(et));
+        }
+
+        auto parent = std::make_shared<DOMNode>(DOMNode::NodeType::ELEMENT, "div");
+        auto child = std::make_shared<DOMNode>(DOMNode::NodeType::ELEMENT, "div");
+        parent->appendChild(child);
+
+        EventDispatcher dispatcher;
+        int bubbled_count = 0;
+        dispatcher.addEventListener(parent, "transitionend", [&](Event& ev) {
+            if (ev.target == child && ev.type == EventType::TRANSITION_END && ev.type_name == "transitionend") {
+                ++bubbled_count;
+            }
+        });
+        Event ev = dispatcher.createEvent(EventType::TRANSITION_END);
+        ev.target = child;
+        CHECK(ev.bubbles);
+        dispatcher.dispatch(ev);
+        CHECK(bubbled_count == 1);
+    }
+
+    // 11b. transition: none, property removal from transition-property, and revert-to-*old_val cancellation
+    {
+        const std::string html = R"(<div id="tbox" class="t-op"></div>)";
+        const std::string css = R"(
+            .t-op { opacity: 1; transition: opacity 1s linear; }
+            .t-op.dim { opacity: 0.2; }
+            .t-none { opacity: 0.9; transition: none; }
+            .t-width-only { opacity: 0.1; transition: width 1s linear; }
+        )";
+        auto doc = buildStyledDoc(html, css);
+        auto tbox = findById(doc.root, "tbox");
+        CHECK(tbox != nullptr);
+
+        AnimationController ctrl;
+        double clock_sec = 0.0;
+        doc.engine.setRestyleObserver([&](const DOMNodePtr& node,
+                                          const ComputedStyle& prev_s,
+                                          const ComputedStyle& new_s,
+                                          bool had_prior) {
+            ctrl.syncNodeAnimations(node, &doc.engine, prev_s, new_s, clock_sec, had_prior);
+        });
+
+        // Start opacity transition 1.0 -> 0.2
+        tbox->setAttribute("class", "t-op dim");
+        doc.engine.recomputeNodeStyleFull(tbox);
+        CHECK(ctrl.getTransitionCount() == 1);
+
+        clock_sec = 0.5;
+        ctrl.update(clock_sec);
+        CHECK(approxEq(tbox->getComputedStyle().opacity, 0.6f, 0.05f));
+
+        // Applying transition: none cancels in-flight transition & releases override immediately
+        tbox->setAttribute("class", "t-none");
+        doc.engine.recomputeNodeStyleFull(tbox);
+        CHECK(ctrl.getTransitionCount() == 0);
+        CHECK(!tbox->hasAnimatedStyleOverrides());
+        CHECK_MSG(approxEq(tbox->getComputedStyle().opacity, 0.9f, 0.05f),
+                  "after transition:none opacity=" + std::to_string(tbox->getComputedStyle().opacity));
+
+        // Start a fresh opacity transition, then remove opacity from transition-property
+        tbox->setAttribute("class", "t-op");
+        doc.engine.recomputeNodeStyleFull(tbox); // 0.9 -> 1.0
+        CHECK(ctrl.getTransitionCount() == 1);
+        tbox->setAttribute("class", "t-width-only");
+        doc.engine.recomputeNodeStyleFull(tbox);
+        CHECK(ctrl.getTransitionCount() == 0);
+        CHECK_MSG(approxEq(tbox->getComputedStyle().opacity, 0.1f, 0.05f),
+                  "after transition-property removal opacity=" + std::to_string(tbox->getComputedStyle().opacity));
+
+        // Revert to *old_val before transition advances -> cancels in-flight transition
+        clock_sec = 1.0;
+        tbox->setAttribute("class", "t-op");
+        doc.engine.recomputeNodeStyleFull(tbox);
+        ctrl.update(2.5); // finish transition to 1.0
+        CHECK(ctrl.getTransitionCount() == 0);
+
+        clock_sec = 3.0;
+        tbox->setAttribute("class", "t-op dim"); // starts 1.0 -> 0.2; rendered value is still 1.0
+        doc.engine.recomputeNodeStyleFull(tbox);
+        CHECK(ctrl.getTransitionCount() == 1);
+        // Immediately revert back to 1.0 while rendered value is still 1.0 (*old_val == *new_val)
+        tbox->setAttribute("class", "t-op");
+        doc.engine.recomputeNodeStyleFull(tbox);
+        CHECK(ctrl.getTransitionCount() == 0);
+        ctrl.update(3.5);
+        CHECK_MSG(approxEq(tbox->getComputedStyle().opacity, 1.0f, 0.05f),
+                  "reverted transition kept running, opacity=" + std::to_string(tbox->getComputedStyle().opacity));
+
+        // setInlineStyleProperty on an already-styled node must preserve prev_style so transitions fire
+        int inline_trans_end = 0;
+        ctrl.setDomEventCallback([&](const DOMNodePtr& n, const std::string& ev) {
+            if (n == tbox && ev == "transitionend") ++inline_trans_end;
+        });
+        clock_sec = 4.0;
+        tbox->setInlineStyleProperty("opacity", "0.2");
+        doc.engine.computeStylesIncremental(doc.root);
+        doc.root->clearStyleDirtyRecursive();
+        CHECK_MSG(ctrl.getTransitionCount() == 1, "setInlineStyleProperty failed to trigger CSS transition");
+        ctrl.update(4.5);
+        CHECK_MSG(approxEq(tbox->getComputedStyle().opacity, 0.6f, 0.05f),
+                  "inline transition midpoint opacity=" + std::to_string(tbox->getComputedStyle().opacity));
+        ctrl.update(5.1);
+        CHECK(inline_trans_end == 1);
+        CHECK_MSG(approxEq(tbox->getComputedStyle().opacity, 0.2f, 0.05f),
+                  "inline transition end opacity=" + std::to_string(tbox->getComputedStyle().opacity));
+
+        doc.engine.setRestyleObserver(nullptr);
+    }
+
+    // 11c. Restarted transition isolation across multiple nodes (no active_transitions_.back() corruption)
+    {
+        const std::string html = R"(
+            <div id="node-a" class="box"></div>
+            <div id="node-b" class="box"></div>
+        )";
+        const std::string css = R"(
+            .box { opacity: 1; transition: opacity 1s linear; }
+            .box.dim { opacity: 0.2; }
+            .box.gone { opacity: 0; }
+        )";
+        auto doc = buildStyledDoc(html, css);
+        auto node_a = findById(doc.root, "node-a");
+        auto node_b = findById(doc.root, "node-b");
+        CHECK(node_a && node_b);
+
+        AnimationController ctrl;
+        double clock_sec = 0.0;
+        doc.engine.setRestyleObserver([&](const DOMNodePtr& node,
+                                          const ComputedStyle& prev_s,
+                                          const ComputedStyle& new_s,
+                                          bool had_prior) {
+            ctrl.syncNodeAnimations(node, &doc.engine, prev_s, new_s, clock_sec, had_prior);
+        });
+
+        // Node A at index 0, Node B at index 1 (.back())
+        node_a->setAttribute("class", "box dim");
+        doc.engine.recomputeNodeStyleFull(node_a);
+        node_b->setAttribute("class", "box gone");
+        doc.engine.recomputeNodeStyleFull(node_b);
+        CHECK(ctrl.getTransitionCount() == 2);
+
+        clock_sec = 0.5;
+        ctrl.update(clock_sec);
+        CHECK(approxEq(node_a->getComputedStyle().opacity, 0.6f, 0.05f));
+        CHECK(approxEq(node_b->getComputedStyle().opacity, 0.5f, 0.05f));
+
+        // Mark Node A's slot finished without pruning yet, then restart Node A's transition (reuses slot 0, NOT .back()!)
+        ctrl.stopAllTransitions(node_a);
+        node_a->setAttribute("class", "box gone");
+        doc.engine.recomputeNodeStyleFull(node_a);
+
+        // Node B MUST remain undisturbed at midpoint 0.5 (NOT reset to start_time=0.5 / opacity=1.0!)
+        CHECK_MSG(approxEq(node_b->getComputedStyle().opacity, 0.5f, 0.05f),
+                  "node_b corrupted right after node_a restart: " + std::to_string(node_b->getComputedStyle().opacity));
+
+        // At t=1.0, Node B completes at 0.0 while Node A is at midpoint (0.6 -> 0.0 => 0.3)
+        clock_sec = 1.0;
+        ctrl.update(clock_sec);
+        CHECK_MSG(approxEq(node_b->getComputedStyle().opacity, 0.0f, 0.05f),
+                  "node_b at t=1.0: " + std::to_string(node_b->getComputedStyle().opacity));
+        CHECK_MSG(approxEq(node_a->getComputedStyle().opacity, 0.3f, 0.05f),
+                  "node_a at t=1.0: " + std::to_string(node_a->getComputedStyle().opacity));
+
+        doc.engine.setRestyleObserver(nullptr);
+    }
+
+    // 11d. Concurrent @keyframes override preservation & DomEventCallback delivery
+    {
+        const std::string html = R"(<div id="combo" class="anim-box"></div>)";
+        const std::string css = R"(
+            @keyframes pulseOp {
+                0% { opacity: 0.2; }
+                100% { opacity: 0.8; }
+            }
+            .anim-box {
+                opacity: 1;
+                animation: pulseOp 1s linear 2;
+            }
+        )";
+        auto doc = buildStyledDoc(html, css);
+        auto combo = findById(doc.root, "combo");
+        CHECK(combo != nullptr);
+
+        AnimationController ctrl;
+        std::vector<std::string> legacy_events;
+        std::vector<std::pair<DOMNodePtr, std::string>> dom_events;
+        ctrl.setAnimationCallback([&](uint64_t, const std::string& ev) {
+            legacy_events.push_back(ev);
+        });
+        ctrl.setDomEventCallback([&](const DOMNodePtr& node, const std::string& ev) {
+            dom_events.emplace_back(node, ev);
+        });
+
+        ctrl.syncNodeAnimations(combo, &doc.engine,
+                                combo->getComputedStyle(), combo->getComputedStyle(),
+                                /*now_sec=*/0.0, /*allow_transitions=*/false);
+
+        // Start a shorter concurrent 0.4s transition on the same property ("opacity")
+        CSSTransition short_trans;
+        short_trans.property = "opacity";
+        short_trans.duration = 0.4f;
+        short_trans.timing_function = "linear";
+        ctrl.startTransition(combo, "opacity", "1", "0.1", short_trans);
+
+        ctrl.update(0.0);
+        // At t=0.5, transition ends while @keyframes is still mid-flight at opacity=0.5
+        ctrl.update(0.5);
+        CHECK_MSG(combo->hasAnimatedStyleOverrides(),
+                  "finishing transition wiped concurrent @keyframes override!");
+        CHECK_MSG(approxEq(combo->getComputedStyle().opacity, 0.5f, 0.05f),
+                  "concurrent @keyframes opacity clobbered: " + std::to_string(combo->getComputedStyle().opacity));
+
+        // Advance into second iteration (animationiteration) and then completion (animationend)
+        ctrl.update(1.2);
+        ctrl.update(2.1);
+
+        auto hasDomEvent = [&](const std::string& name) {
+            for (const auto& [n, ev] : dom_events) {
+                if (n == combo && ev == name) return true;
+            }
+            return false;
+        };
+        CHECK(hasDomEvent("animationstart"));
+        CHECK(hasDomEvent("transitionend"));
+        CHECK(hasDomEvent("animationiteration"));
+        CHECK(hasDomEvent("animationend"));
+        CHECK(legacy_events.size() == dom_events.size());
+    }
+
+    // 11e. Re-entrant callback safety (spawning many animations/transitions during completion callbacks)
+    {
+        auto n1 = std::make_shared<DOMNode>(DOMNode::NodeType::ELEMENT, "div");
+        auto n2 = std::make_shared<DOMNode>(DOMNode::NodeType::ELEMENT, "div");
+        AnimationController ctrl;
+
+        CSSAnimation anim_def;
+        anim_def.name = "reentrantAnim";
+        anim_def.duration = 0.5f;
+        anim_def.timing_function = "linear";
+        anim_def.iteration_count = 1;
+        CSSKeyframe kf0; kf0.offset = 0.0f; kf0.properties["opacity"] = "0.2";
+        CSSKeyframe kf1; kf1.offset = 1.0f; kf1.properties["opacity"] = "1.0";
+        anim_def.keyframes = {kf0, kf1};
+
+        CSSTransition trans_def;
+        trans_def.property = "opacity";
+        trans_def.duration = 0.5f;
+        trans_def.timing_function = "linear";
+
+        int end_events = 0;
+        bool spawned = false;
+        ctrl.setDomEventCallback([&](const DOMNodePtr&, const std::string& ev) {
+            if (ev == "animationend" || ev == "transitionend") {
+                ++end_events;
+                if (!spawned) {
+                    spawned = true;
+                    // Force vector reallocations in both active_animations_ and active_transitions_
+                    for (int i = 0; i < 32; ++i) {
+                        auto tmp = std::make_shared<DOMNode>(DOMNode::NodeType::ELEMENT, "div");
+                        ctrl.startAnimation(tmp, anim_def);
+                        ctrl.startTransition(tmp, "opacity", "0", "1", trans_def);
+                    }
+                }
+            }
+        });
+
+        ctrl.startAnimation(n1, anim_def);
+        ctrl.startAnimation(n2, anim_def);
+        ctrl.startTransition(n1, "opacity", "0", "1", trans_def);
+        ctrl.startTransition(n2, "opacity", "0", "1", trans_def);
+
+        ctrl.update(0.0);
+        ctrl.update(1.0); // All 4 finish in one update; first callback forces reallocations
+        CHECK_MSG(end_events == 4, "expected 4 end events, got " + std::to_string(end_events));
+        CHECK(ctrl.getAnimationCount() == 32);
+        CHECK(ctrl.getTransitionCount() == 32);
+    }
+
+    return true;
+}
+
 using TestFn = bool (*)();
 
 struct TestCase {
@@ -630,6 +1146,9 @@ int main() {
         {"CustomPropertiesAndVar", testCustomPropertiesAndVar},
         {"MediaQueries", testMediaQueries},
         {"AnimationController", testAnimationController},
+        {"InheritanceAndGlobalKeywords", testInheritanceAndGlobalKeywords},
+        {"ShorthandFlagsAndGradientOverride", testShorthandFlagsAndGradientOverride},
+        {"AnimationAndTransitionFixes", testAnimationAndTransitionFixes},
     };
 
     for (const auto& t : tests) {

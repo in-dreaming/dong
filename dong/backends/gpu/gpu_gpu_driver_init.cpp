@@ -182,7 +182,14 @@ void GpuGPUDriverImpl::shutdown() {
         return;
     }
 #ifdef DONG_HAS_IN_DREAMING_GPU
+    if (gpu_queue_) {
+        gpuQueueWaitOnHost(static_cast<GpuCommandQueue>(gpu_queue_));
+    }
     resources_.waitForGpu();
+
+    // Detach any DongContext instances holding shared GlyphAtlas GPU textures bound to this
+    // driver BEFORE tearing down driver resources, pipelines, surface, or device.
+    dong::DongContext::detachDriver(&api_driver_);
 
     if (use_global_shared_glyph_atlas_) {
         if (auto* global_shared = dong::GlobalShared::instance()) {
@@ -242,6 +249,7 @@ void GpuGPUDriverImpl::shutdown() {
     active_frame_layers_.clear();
     active_layer_by_begin_cmd_.clear();
     active_layer_payloads_.clear();
+    clearFrameGraphPayloads();
 
     slug_font_cache_.reset();
     text_renderer_selector_.setSlugAvailable(false);
@@ -272,6 +280,15 @@ void GpuGPUDriverImpl::shutdown() {
         gtc_ctx_ = nullptr;
     }
 
+    // Drain the GPU queue and tear down pipelines, resources, and staging buffers BEFORE
+    // destroying the surface, device, window, or platform.
+    if (gpu_queue_) {
+        gpuQueueWaitOnHost(static_cast<GpuCommandQueue>(gpu_queue_));
+    }
+    pipeline_registry_->shutdown();
+    resources_.shutdown();
+    upload_queue_.shutdown();
+
     // Only destroy the surface if *this driver* created it internally, or the host explicitly
     // transferred ownership via owns_surface=1 in setExternalSwapchain().
     if (gpu_surface_ && gpu_device_ && owns_gpu_surface_) {
@@ -295,9 +312,7 @@ void GpuGPUDriverImpl::shutdown() {
         owns_platform_ = 0;
     }
     gpu_queue_ = nullptr;
-    pipeline_registry_->shutdown();
-    resources_.shutdown();
-    upload_queue_.shutdown();
+    frame_began_ = false;
 #endif
     dong_ui_graph_reset(&ui_graph_);
     initialized_ = 0;
@@ -306,8 +321,10 @@ void GpuGPUDriverImpl::shutdown() {
 int GpuGPUDriverImpl::beginFrame() {
 #ifdef DONG_HAS_IN_DREAMING_GPU
     if (initialized_) {
+        clearFrameGraphPayloads();
         upload_queue_.beginFrame();
         ++frame_index_;
+        frame_began_ = true;
     }
 #endif
     return initialized_ ? 1 : 0;
@@ -317,6 +334,8 @@ int GpuGPUDriverImpl::endFrame() {
 #ifdef DONG_HAS_IN_DREAMING_GPU
     if (initialized_) {
         upload_queue_.endFrame();
+        pruneLayerTexturePool();
+        frame_began_ = false;
     }
 #endif
     return initialized_ ? 1 : 0;

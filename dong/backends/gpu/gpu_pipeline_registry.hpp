@@ -44,10 +44,13 @@ public:
 #ifdef DONG_HAS_IN_DREAMING_GPU
     static void registerPrecompiledShaders(const PrecompiledShaderEntry* entries, size_t count);
     static GpuShaderTarget selectNativeShaderTarget(GpuDevice device);
-#endif
+    static GpuShaderProgram loadShaderProgram(GpuDevice device, const char* shader_name,
+                                              const char* vs_entry, const char* fs_entry,
+                                              const char* fallback_slang_path);
 
     bool initialize(GpuDevice device, GpuFormat color_format, const char* shader_dir,
                     GpuFormat present_color_format = GPU_FORMAT_UNDEFINED);
+#endif
     void shutdown();
     bool isReady() const { return ready_; }
 

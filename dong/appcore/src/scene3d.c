@@ -268,6 +268,7 @@ static dong_ray_t make_mouse_ray(const dong_scene3d_t* scene, int32_t mx, int32_
 }
 
 static int ray_hit_screen(const dong_ray_t* ray, const dong_screen3d_t* scr, float* out_u, float* out_v, float* out_t) {
+    if (!ray || !scr || scr->screen_width <= 0.0f || scr->screen_height <= 0.0f) return 0;
     const float sw = scr->screen_width, sh = scr->screen_height;
     const float hw = sw * 0.5f, hh = sh * 0.5f;
     dong_mat4_t R = dong_mat4_multiply(dong_mat4_rotate_y(scr->yaw), dong_mat4_rotate_x(scr->pitch));
@@ -319,6 +320,35 @@ static void send_mouse_move_to_screen(dong_scene3d_t* scene, int idx, int32_t x,
     scr->dirty = 1;
 }
 
+static void set_focused_screen_index(dong_scene3d_t* scene, int idx) {
+    if (!scene) return;
+    for (int i = 0; i < scene->screen_count; i++) {
+        if (scene->screens[i]) {
+            scene->screens[i]->focused = (i == idx) ? 1 : 0;
+        }
+    }
+    scene->focused_idx = (idx >= 0 && idx < scene->screen_count) ? idx : -1;
+}
+
+static void uv_to_screen_pixels(const dong_screen3d_t* scr, float u, float v, int32_t* out_x, int32_t* out_y) {
+    int32_t sx = (int32_t)(u * (float)scr->tex_width);
+    int32_t sy = (int32_t)((1.0f - v) * (float)scr->tex_height);
+    if (scr->tex_width > 0) {
+        if (sx < 0) sx = 0;
+        if (sx >= (int32_t)scr->tex_width) sx = (int32_t)scr->tex_width - 1;
+    } else {
+        sx = 0;
+    }
+    if (scr->tex_height > 0) {
+        if (sy < 0) sy = 0;
+        if (sy >= (int32_t)scr->tex_height) sy = (int32_t)scr->tex_height - 1;
+    } else {
+        sy = 0;
+    }
+    *out_x = sx;
+    *out_y = sy;
+}
+
 static void update_hover_from_mouse(dong_scene3d_t* scene, int32_t mx, int32_t my, uint32_t w, uint32_t h) {
     if (!scene || w == 0 || h == 0) return;
     dong_ray_t ray = make_mouse_ray(scene, mx, my, w, h);
@@ -331,8 +361,8 @@ static void update_hover_from_mouse(dong_scene3d_t* scene, int32_t mx, int32_t m
     if (hovered < 0) return;
     dong_screen3d_t* scr = scene->screens[hovered];
     scr->hovered = 1;
-    int32_t sx = (int32_t)(u * (float)scr->tex_width);
-    int32_t sy = (int32_t)((1.0f - v) * (float)scr->tex_height);
+    int32_t sx = 0, sy = 0;
+    uv_to_screen_pixels(scr, u, v, &sx, &sy);
     send_mouse_move_to_screen(scene, hovered, sx, sy);
 }
 
@@ -611,14 +641,41 @@ DONG_APPCORE_API void dong_scene3d_process_event(dong_scene3d_t* scene, const do
             update_hover_from_mouse(scene, event->mouse_button.x, event->mouse_button.y, w, h);
             if (scene->hovered_idx >= 0 && scene->screens[scene->hovered_idx]) {
                 dong_screen3d_t* scr = scene->screens[scene->hovered_idx];
-                scene->focused_idx = scene->hovered_idx;
+                if (event->mouse_button.pressed) {
+                    set_focused_screen_index(scene, scene->hovered_idx);
+                    scene->pressed_idx = scene->hovered_idx;
+                    scene->pressed_x = scr->mouse_x;
+                    scene->pressed_y = scr->mouse_y;
+                }
                 send_mouse_move_to_screen(scene, scene->hovered_idx, scr->mouse_x, scr->mouse_y);
                 dong_engine_send_mouse_button(scr->engine, DONG_MB_LEFT, event->mouse_button.pressed);
                 scr->dirty = 1;
+                if (!event->mouse_button.pressed) {
+                    if (scene->pressed_idx >= 0 && scene->pressed_idx != scene->hovered_idx &&
+                        scene->pressed_idx < scene->screen_count && scene->screens[scene->pressed_idx]) {
+                        dong_screen3d_t* pscr = scene->screens[scene->pressed_idx];
+                        dong_engine_send_mouse_button(pscr->engine, DONG_MB_LEFT, 0);
+                        pscr->dirty = 1;
+                    }
+                    scene->pressed_idx = -1;
+                }
+            } else {
+                if (event->mouse_button.pressed) {
+                    set_focused_screen_index(scene, -1);
+                } else if (scene->pressed_idx >= 0 && scene->pressed_idx < scene->screen_count &&
+                           scene->screens[scene->pressed_idx]) {
+                    dong_screen3d_t* pscr = scene->screens[scene->pressed_idx];
+                    dong_engine_send_mouse_button(pscr->engine, DONG_MB_LEFT, 0);
+                    pscr->dirty = 1;
+                    scene->pressed_idx = -1;
+                }
             }
         }
         break;
     case DONG_APP_EVENT_MOUSE_WHEEL:
+        if (!scene->right_mouse_down) {
+            update_hover_from_mouse(scene, event->mouse_wheel.x, event->mouse_wheel.y, w, h);
+        }
         if (scene->hovered_idx >= 0 && scene->screens[scene->hovered_idx]) {
             dong_screen3d_t* scr = scene->screens[scene->hovered_idx];
             dong_engine_send_mouse_wheel(scr->engine, event->mouse_wheel.delta_x * 3.0f, event->mouse_wheel.delta_y * 3.0f);
@@ -653,7 +710,59 @@ DONG_APPCORE_API void dong_scene3d_process_event(dong_scene3d_t* scene, const do
 }
 
 DONG_APPCORE_API dong_screen3d_t* dong_scene3d_handle_input(dong_scene3d_t* scene) {
-    (void)scene;
+    if (!scene || !scene->app) return NULL;
+
+    int saw_mouse_event = 0;
+    int saw_focused_input = 0;
+    dong_app_event_t ev;
+    while (dong_app_pop_buffered_event_internal(scene->app, &ev)) {
+        if (ev.type == DONG_APP_EVENT_MOUSE_MOVE ||
+            ev.type == DONG_APP_EVENT_MOUSE_BUTTON ||
+            ev.type == DONG_APP_EVENT_MOUSE_WHEEL) {
+            saw_mouse_event = 1;
+        } else if (ev.type == DONG_APP_EVENT_KEY ||
+                   ev.type == DONG_APP_EVENT_TEXT ||
+                   ev.type == DONG_APP_EVENT_TEXT_EDITING) {
+            if (scene->focused_idx >= 0 && scene->focused_idx < scene->screen_count &&
+                scene->screens[scene->focused_idx]) {
+                saw_focused_input = 1;
+            }
+        }
+        dong_scene3d_process_event(scene, &ev);
+    }
+
+    if (!saw_mouse_event && !scene->right_mouse_down) {
+        uint32_t w = 0, h = 0;
+        int32_t mx = 0, my = 0;
+        dong_app_get_size(scene->app, &w, &h);
+        dong_app_get_mouse_position(scene->app, &mx, &my);
+        if (w > 0 && h > 0) {
+            int prev_hovered = scene->hovered_idx;
+            dong_ray_t ray = make_mouse_ray(scene, mx, my, w, h);
+            float u = 0.0f, v = 0.0f;
+            int hovered = pick_hovered_screen(scene, &ray, &u, &v);
+            for (int i = 0; i < scene->screen_count; i++) {
+                if (scene->screens[i]) scene->screens[i]->hovered = 0;
+            }
+            scene->hovered_idx = hovered;
+            if (hovered >= 0 && scene->screens[hovered]) {
+                dong_screen3d_t* scr = scene->screens[hovered];
+                scr->hovered = 1;
+                int32_t sx = 0, sy = 0;
+                uv_to_screen_pixels(scr, u, v, &sx, &sy);
+                if (hovered != prev_hovered || sx != scr->mouse_x || sy != scr->mouse_y) {
+                    send_mouse_move_to_screen(scene, hovered, sx, sy);
+                }
+            }
+        }
+    }
+
+    if (scene->hovered_idx >= 0 && scene->hovered_idx < scene->screen_count) {
+        return scene->screens[scene->hovered_idx];
+    }
+    if (saw_focused_input && scene->focused_idx >= 0 && scene->focused_idx < scene->screen_count) {
+        return scene->screens[scene->focused_idx];
+    }
     return NULL;
 }
 
@@ -691,7 +800,10 @@ DONG_APPCORE_API void dong_scene3d_update(dong_scene3d_t* scene, float dt) {
 
 DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
     if (!scene || !scene->world) return;
-    if (scene->initial_full_update_done && !scene->dirty) return;
+    if (scene->initial_full_update_done && !scene->dirty) {
+        dong_app_mark_frame_presented_internal(scene->app);
+        return;
+    }
 
     uint32_t sw = 0, sh = 0;
     dong_app_get_size(scene->app, &sw, &sh);
@@ -756,5 +868,6 @@ DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
     frame.overlays = ov_draws;
     if (scene3d_world_gpu_render(scene->world, &frame)) {
         scene->dirty = 0;
+        dong_app_mark_frame_presented_internal(scene->app);
     }
 }

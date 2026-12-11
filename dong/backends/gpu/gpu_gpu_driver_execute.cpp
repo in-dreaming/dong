@@ -65,6 +65,9 @@ void GpuGPUDriverImpl::syncSurfaceToWindow() {
     if (pw == gpuSurfaceGetWidth(surf) && ph == gpuSurfaceGetHeight(surf)) {
         return;
     }
+    if (gpu_queue_) {
+        gpuQueueWaitOnHost(static_cast<GpuCommandQueue>(gpu_queue_));
+    }
     gpuSurfaceConfigure(surf, pw, ph, swapchain_format_, true);
 }
 
@@ -208,6 +211,9 @@ bool GpuGPUDriverImpl::ensureImageInAtlas(const std::string& src, ImageAtlasEntr
 
     const uint32_t atlas_w = image_atlas_->config.width;
     const uint32_t atlas_h = image_atlas_->config.height;
+    if (atlas_w == 0 || atlas_h == 0) {
+        return false;
+    }
     if (width > atlas_w || height > atlas_h) {
         const uint32_t src_w = width;
         const uint32_t src_h = height;
@@ -221,8 +227,8 @@ bool GpuGPUDriverImpl::ensureImageInAtlas(const std::string& src, ImageAtlasEntr
             new_w = static_cast<uint32_t>((static_cast<uint64_t>(new_w) * atlas_h) / new_h);
             new_h = atlas_h;
         }
-        new_w = std::max<uint32_t>(1, new_w);
-        new_h = std::max<uint32_t>(1, new_h);
+        new_w = std::clamp<uint32_t>(new_w, 1u, atlas_w);
+        new_h = std::clamp<uint32_t>(new_h, 1u, atlas_h);
 
         DONG_LOG_INFO("GpuGPUDriver: ensureImageInAtlas downscaling '%s' from %ux%u to %ux%u to fit atlas",
                       src.c_str(), src_w, src_h, new_w, new_h);
@@ -411,15 +417,35 @@ bool GpuGPUDriverImpl::uploadUberInstancePool(const render::GPUCommandList& list
 }
 
 size_t GpuGPUDriverImpl::acquireLayerPoolSlot(uint64_t layer_id, uint32_t width, uint32_t height,
-                                              bool want_cache_reuse, bool& out_reused_cache) {
+                                              uint32_t max_tex_size, bool want_cache_reuse,
+                                              bool& out_reused_cache) {
     out_reused_cache = false;
+    const uint32_t safe_max = std::max<uint32_t>(1u, max_tex_size);
+    const uint32_t req_w = std::clamp<uint32_t>(width, 1u, safe_max);
+    const uint32_t req_h = std::clamp<uint32_t>(height, 1u, safe_max);
 
-    // 1. Exact cached layer reuse when clean & matching size.
+    auto quantize64 = [&](uint32_t v) -> uint32_t {
+        const uint32_t q = ((v + 63u) / 64u) * 64u;
+        return std::min<uint32_t>(q, safe_max);
+    };
+    const uint32_t alloc_w = quantize64(req_w);
+    const uint32_t alloc_h = quantize64(req_h);
+    const uint32_t max_bucket_w = std::max(alloc_w, req_w + req_w / 2u);
+    const uint32_t max_bucket_h = std::max(alloc_h, req_h + req_h / 2u);
+
+    auto fitsBucket = [&](const PooledLayerTexture& slot) -> bool {
+        return slot.width >= req_w && slot.height >= req_h &&
+               slot.width <= max_bucket_w && slot.height <= max_bucket_h;
+    };
+
+    // 1. Exact cached layer reuse when clean & matching rendered content dimensions.
     if (want_cache_reuse && layer_id != 0) {
         for (size_t i = 0; i < layer_texture_pool_.size(); ++i) {
             auto& slot = layer_texture_pool_[i];
             if (!slot.in_use_this_frame && slot.texture && slot.cache_valid &&
-                slot.cached_layer_id == layer_id && slot.width == width && slot.height == height) {
+                slot.cached_layer_id == layer_id &&
+                slot.cached_content_w == req_w && slot.cached_content_h == req_h &&
+                slot.width >= req_w && slot.height >= req_h) {
                 slot.in_use_this_frame = true;
                 slot.last_used_frame = frame_index_;
                 out_reused_cache = true;
@@ -428,13 +454,15 @@ size_t GpuGPUDriverImpl::acquireLayerPoolSlot(uint64_t layer_id, uint32_t width,
         }
     }
 
-    // 2. Reuse the same layer_id's existing slot (now dirty) if same dimensions.
+    // 2. Reuse the same layer_id's existing slot (now dirty) if it fits the size bucket.
     if (layer_id != 0) {
         for (size_t i = 0; i < layer_texture_pool_.size(); ++i) {
             auto& slot = layer_texture_pool_[i];
             if (!slot.in_use_this_frame && slot.texture &&
-                slot.cached_layer_id == layer_id && slot.width == width && slot.height == height) {
+                slot.cached_layer_id == layer_id && fitsBucket(slot)) {
                 slot.in_use_this_frame = true;
+                slot.cached_content_w = req_w;
+                slot.cached_content_h = req_h;
                 slot.cache_valid = false;
                 slot.last_used_frame = frame_index_;
                 return i;
@@ -442,19 +470,22 @@ size_t GpuGPUDriverImpl::acquireLayerPoolSlot(uint64_t layer_id, uint32_t width,
         }
     }
 
-    // 3. Reuse any free matching-size slot (preferring uncached / oldest).
+    // 3. Reuse any free bucket-fitting slot (preferring uncached, smallest area, then oldest).
     size_t best_free = static_cast<size_t>(-1);
     for (size_t i = 0; i < layer_texture_pool_.size(); ++i) {
         auto& slot = layer_texture_pool_[i];
-        if (!slot.in_use_this_frame && slot.texture && slot.width == width && slot.height == height) {
+        if (!slot.in_use_this_frame && slot.texture && fitsBucket(slot)) {
             if (best_free == static_cast<size_t>(-1)) {
                 best_free = i;
             } else {
                 const auto& cur_best = layer_texture_pool_[best_free];
+                const uint64_t slot_area = static_cast<uint64_t>(slot.width) * slot.height;
+                const uint64_t best_area = static_cast<uint64_t>(cur_best.width) * cur_best.height;
                 if (!slot.cache_valid && cur_best.cache_valid) {
                     best_free = i;
                 } else if (slot.cache_valid == cur_best.cache_valid &&
-                           slot.last_used_frame < cur_best.last_used_frame) {
+                           (slot_area < best_area ||
+                            (slot_area == best_area && slot.last_used_frame < cur_best.last_used_frame))) {
                     best_free = i;
                 }
             }
@@ -464,15 +495,17 @@ size_t GpuGPUDriverImpl::acquireLayerPoolSlot(uint64_t layer_id, uint32_t width,
         auto& slot = layer_texture_pool_[best_free];
         slot.in_use_this_frame = true;
         slot.cached_layer_id = layer_id;
+        slot.cached_content_w = req_w;
+        slot.cached_content_h = req_h;
         slot.cache_valid = false;
         slot.last_used_frame = frame_index_;
         return best_free;
     }
 
-    // 4. Allocate a new pooled render target texture.
+    // 4. Allocate a new 64px-quantized pooled render target texture.
     DongGPUTextureDesc desc{};
-    desc.width = width;
-    desc.height = height;
+    desc.width = alloc_w;
+    desc.height = alloc_h;
     desc.format = DONG_GPU_TEXTURE_FORMAT_RGBA8_UNORM;
     desc.usage = DONG_GPU_TEXTURE_USAGE_COLOR_TARGET | DONG_GPU_TEXTURE_USAGE_SAMPLER;
     desc.mip_levels = 1;
@@ -484,8 +517,10 @@ size_t GpuGPUDriverImpl::acquireLayerPoolSlot(uint64_t layer_id, uint32_t width,
 
     PooledLayerTexture entry{};
     entry.texture = tex;
-    entry.width = width;
-    entry.height = height;
+    entry.width = alloc_w;
+    entry.height = alloc_h;
+    entry.cached_content_w = req_w;
+    entry.cached_content_h = req_h;
     entry.cached_layer_id = layer_id;
     entry.cache_valid = false;
     entry.in_use_this_frame = true;
@@ -498,11 +533,11 @@ size_t GpuGPUDriverImpl::acquireLayerPoolSlot(uint64_t layer_id, uint32_t width,
 void GpuGPUDriverImpl::pruneLayerTexturePool() {
     constexpr size_t kMaxPoolSize = 32;
     constexpr uint64_t kStaleFrames = 120;
-    if (layer_texture_pool_.size() <= kMaxPoolSize) {
-        return;
-    }
+    constexpr uint64_t kMinRetireFrames = 8;
+
+    // Always reclaim expired layer RTs that have been idle for > kStaleFrames.
     auto it = layer_texture_pool_.begin();
-    while (it != layer_texture_pool_.end() && layer_texture_pool_.size() > kMaxPoolSize) {
+    while (it != layer_texture_pool_.end()) {
         if (!it->in_use_this_frame && frame_index_ > it->last_used_frame + kStaleFrames) {
             if (it->texture) {
                 resources_.destroyTexture(it->texture);
@@ -511,6 +546,27 @@ void GpuGPUDriverImpl::pruneLayerTexturePool() {
         } else {
             ++it;
         }
+    }
+
+    // If still above pool cap, evict oldest idle slots past the GPU retire delay.
+    while (layer_texture_pool_.size() > kMaxPoolSize) {
+        size_t oldest_idx = static_cast<size_t>(-1);
+        for (size_t i = 0; i < layer_texture_pool_.size(); ++i) {
+            const auto& slot = layer_texture_pool_[i];
+            if (!slot.in_use_this_frame && frame_index_ >= slot.last_used_frame + kMinRetireFrames) {
+                if (oldest_idx == static_cast<size_t>(-1) ||
+                    slot.last_used_frame < layer_texture_pool_[oldest_idx].last_used_frame) {
+                    oldest_idx = i;
+                }
+            }
+        }
+        if (oldest_idx == static_cast<size_t>(-1)) {
+            break;
+        }
+        if (layer_texture_pool_[oldest_idx].texture) {
+            resources_.destroyTexture(layer_texture_pool_[oldest_idx].texture);
+        }
+        layer_texture_pool_.erase(layer_texture_pool_.begin() + static_cast<ptrdiff_t>(oldest_idx));
     }
 }
 
@@ -603,7 +659,8 @@ void GpuGPUDriverImpl::registerIsolatedLayerPasses(GpuGraph graph, const render:
         }();
         const bool want_cache_reuse = kLayerCacheEnabled && !plan.dirty && !child_dirty;
         bool reused_cache = false;
-        const size_t slot_idx = acquireLayerPoolSlot(plan.layer_id, tex_w, tex_h, want_cache_reuse, reused_cache);
+        const size_t slot_idx =
+            acquireLayerPoolSlot(plan.layer_id, tex_w, tex_h, max_tex_size, want_cache_reuse, reused_cache);
         if (slot_idx == static_cast<size_t>(-1)) {
             continue;
         }
@@ -613,6 +670,8 @@ void GpuGPUDriverImpl::registerIsolatedLayerPasses(GpuGraph graph, const render:
         plan.texture = slot.texture;
         plan.tex_width = tex_w;
         plan.tex_height = tex_h;
+        plan.alloc_width = slot.width;
+        plan.alloc_height = slot.height;
         plan.reused_cache = reused_cache;
         plan.valid_offscreen = true;
 
@@ -888,7 +947,7 @@ void GpuGPUDriverImpl::maybeDumpWindowFrame(uint32_t width, uint32_t height, uin
     char path[512];
     std::snprintf(path, sizeof(path), "%s/intermediate_%06llu.bmp", dir, static_cast<unsigned long long>(frame_index));
     if (writeDebugBMP(path, width, height, pixels.data())) {
-        std::fprintf(stderr, "[GpuGPUDriver] dumped intermediate frame -> %s\n", path);
+        DONG_LOG_INFO("GpuGPUDriver: dumped intermediate frame -> %s", path);
     }
 }
 
@@ -911,9 +970,22 @@ void GpuGPUDriverImpl::maybeDumpBackbuffer(GpuSurfaceTexture backbuffer, uint32_
     char path[512];
     std::snprintf(path, sizeof(path), "%s/backbuffer_%06llu.bmp", dir, static_cast<unsigned long long>(frame_index));
     if (writeDebugBMP(path, actual_w ? actual_w : width, actual_h ? actual_h : height, pixels.data())) {
-        std::fprintf(stderr, "[GpuGPUDriver] dumped backbuffer (post-blit, pre-present) -> %s (%ux%u)\n", path,
-                    actual_w, actual_h);
+        DONG_LOG_INFO("GpuGPUDriver: dumped backbuffer (post-blit, pre-present) -> %s (%ux%u)", path,
+                      actual_w, actual_h);
     }
+}
+
+UiMainPassPayload* GpuGPUDriverImpl::allocUiMainPassPayload(const DongUiPassBundle* bundle) {
+    while (!active_ui_main_payloads_.empty() && active_ui_main_payloads_.front().consumed) {
+        active_ui_main_payloads_.pop_front();
+    }
+    active_ui_main_payloads_.push_back(UiMainPassPayload{this, bundle, false});
+    return &active_ui_main_payloads_.back();
+}
+
+void GpuGPUDriverImpl::clearFrameGraphPayloads() {
+    active_ui_main_payloads_.clear();
+    active_blit_payloads_.clear();
 }
 
 void GpuGPUDriverImpl::flushUploadPass(GpuGraphPassContext* ctx) {
@@ -1082,9 +1154,15 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
         return 0;
     }
 
+#ifdef DONG_HAS_IN_DREAMING_GPU
+    if (!frame_began_) {
+        upload_queue_.beginFrame();
+        ++frame_index_;
+    }
     slug_vertex_write_offset_ = 0;
     ++execute_counter_;
     reapRetiredGpuResources();
+#endif
 
     dong_ui_graph_prepare(&ui_graph_, command_list);
     prepareResources(command_list);
@@ -1101,6 +1179,7 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
         return 0;
     }
 
+    clearFrameGraphPayloads();
     syncSurfaceToWindow();
 
     const DongUiPassBundle* bundle = dong_ui_graph_get_pass_bundle(&ui_graph_);
@@ -1122,14 +1201,15 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
     if (window_mode) {
         if (!ensureIntermediateTexture(fb_w, fb_h)) {
             gpuGraphDestroy(graph);
-    pruneLayerTexturePool();
+            pruneLayerTexturePool();
             return 0;
         }
         auto tex = resources_.gpuTextureHandle(intermediate_texture_);
         color_target = gpuGraphImportTexture(graph, tex, GPU_RESOURCE_STATE_RENDER_TARGET, "ui_intermediate");
     } else if (offscreen_.active && offscreen_.target) {
         auto tex = resources_.gpuTextureHandle(offscreen_.target);
-        color_target = gpuGraphImportTexture(graph, tex, GPU_RESOURCE_STATE_RENDER_TARGET, "offscreen");
+        color_target = gpuGraphImportTextureEx(graph, tex, GPU_RESOURCE_STATE_RENDER_TARGET,
+                                               GPU_RESOURCE_STATE_SHADER_RESOURCE, "offscreen");
     } else if (gpu_surface_) {
         if (gpuSurfaceAcquireNextImage(static_cast<GpuSurface>(gpu_surface_), &backbuffer) == GPU_SUCCESS) {
             color_target = gpuGraphImportSurfaceTexture(graph, backbuffer, "backbuffer");
@@ -1137,7 +1217,7 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
         }
     }
 
-    gpu_register_ui_passes_on_graph(graph, bundle, color_target, this);
+    gpu_register_ui_passes_on_graph(graph, bundle, color_target, DONG_UI_COMPOSITE_OFFSCREEN, this);
 
     if (window_mode && color_target != GPU_GRAPH_NULL_RESOURCE) {
         GpuResult acquire_result = gpuSurfaceAcquireNextImage(static_cast<GpuSurface>(gpu_surface_), &backbuffer);
@@ -1155,17 +1235,8 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
             }
         }
         if (backbuffer_res != GPU_GRAPH_NULL_RESOURCE && backbuffer) {
-            struct BlitPassPayload {
-                GpuGPUDriverImpl* impl = nullptr;
-                DongGPUTexture intermediate = nullptr;
-                uint32_t width = 0;
-                uint32_t height = 0;
-            };
-            static thread_local BlitPassPayload blit_payload;
-            blit_payload.impl = this;
-            blit_payload.intermediate = intermediate_texture_;
-            blit_payload.width = fb_w;
-            blit_payload.height = fb_h;
+            active_blit_payloads_.push_back(BlitPassPayload{this, intermediate_texture_, fb_w, fb_h});
+            BlitPassPayload* blit_payload_ptr = &active_blit_payloads_.back();
 
             GpuGraphPass blit = gpuGraphAddRenderPass(graph, "Dong.SwapchainBlit");
             GpuGraphColorAttachment blit_ca{};
@@ -1187,7 +1258,7 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
                                                                 payload->height);
                     }
                 },
-                &blit_payload);
+                blit_payload_ptr);
 
             GpuGraphPass present = gpuGraphAddRenderPass(graph, "Dong.Present");
             gpuGraphPassPresent(present, backbuffer_res);
@@ -1195,9 +1266,6 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
     } else if (color_target != GPU_GRAPH_NULL_RESOURCE && gpu_surface_ && !offscreen_.active) {
         GpuGraphPass present = gpuGraphAddRenderPass(graph, "Dong.Present");
         gpuGraphPassPresent(present, color_target);
-    } else if (offscreen_.active && color_target != GPU_GRAPH_NULL_RESOURCE) {
-        GpuGraphPass export_pass = gpuGraphAddRenderPass(graph, "Dong.OffscreenExport");
-        gpuGraphPassRead(export_pass, color_target);
     }
 
     GpuResult compile_result = gpuGraphCompile(graph);
@@ -1209,6 +1277,7 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
                        (int)compile_result, (int)window_mode, (int)color_target, (int)backbuffer_res);
     }
     gpuGraphDestroy(graph);
+    clearFrameGraphPayloads();
     pruneLayerTexturePool();
 
     if (window_mode) {

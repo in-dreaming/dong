@@ -41,7 +41,6 @@ target_include_directories(dong_appcore PUBLIC
 target_include_directories(dong_appcore PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/backends/gpu
-    ${CMAKE_SOURCE_DIR}/third_party/gpu/src
 )
 
 target_compile_definitions(dong_appcore PRIVATE
@@ -50,9 +49,6 @@ target_compile_definitions(dong_appcore PRIVATE
 )
 
 target_link_libraries(dong_appcore PUBLIC dong dong_gpu_backend)
-if(TARGET gpu)
-    target_link_libraries(dong_appcore PRIVATE gpu)
-endif()
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(dong_appcore PRIVATE stdc++)

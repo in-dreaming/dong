@@ -58,6 +58,10 @@ struct LayoutNode {
 
     std::unique_ptr<StickyMetadata> sticky_metadata;
 
+    // Weak identity of the owning DOMNode to detect and evict ABA address reuse in layout_cache.
+    std::weak_ptr<dom::DOMNode> owner;
+    bool is_anon_wrapper = false;
+
     LayoutNode() = default;
     ~LayoutNode();
 };
@@ -161,7 +165,7 @@ private:
     float last_layout_width_ = -1.0f;
     float last_layout_height_ = -1.0f;
     float last_root_font_size_ = -1.0f;
-    void* last_root_dom_ = nullptr;
+    std::weak_ptr<dom::DOMNode> last_root_dom_;
 
     // Anonymous block wrappers: maps an anonymous YGNode* to its inline-level DOM children.
     // Created when a block container has mixed block + inline-level children (CSS anonymous
@@ -219,7 +223,11 @@ private:
     float parsePixelValue(const dom::CSSValue& value, float parent_size = 0);
     float parsePercentValue(const dom::CSSValue& value, float parent_size);
 
-    // Cleanup
+    // Cleanup & ABA-safe layout_cache entry management
+    static bool layoutEntryMatchesOwner(const LayoutNode* ln, const dom::DOMNodePtr& dom_node) noexcept;
+    void releaseLayoutNodeResources(LayoutNode* ln);
+    LayoutNode* ensureLayoutEntry(const dom::DOMNodePtr& dom_node);
+    void evictStaleLayoutEntry(const dom::DOMNodePtr& dom_node);
     void destroyYogaNode(YGNode* node);
 
     // Block formatting context layout (margin: auto centering, etc.)

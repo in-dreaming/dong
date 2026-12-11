@@ -34,13 +34,18 @@ static void dock_blit_rect(dong_dock_t* dock,
 }
 
 static DongGPUTexture dock_ensure_offscreen_texture(
-    DongGPUDriver* driver, DongGPUTexture cached,
+    DongGPUDriver* driver, GpuCommandQueue queue, DongGPUTexture cached,
     uint32_t* cached_w, uint32_t* cached_h,
     uint32_t width, uint32_t height)
 {
     if (!driver || width == 0 || height == 0) return NULL;
     if (cached && *cached_w == width && *cached_h == height) return cached;
-    if (cached) dong_gpu_destroy_texture(driver, cached);
+    if (cached) {
+        if (queue) {
+            gpuQueueWaitOnHost(queue);
+        }
+        dong_gpu_destroy_texture(driver, cached);
+    }
 
     DongGPUTextureDesc desc;
     memset(&desc, 0, sizeof(desc));
@@ -82,7 +87,7 @@ static void dock_render_tree(dong_dock_t* dock, dock_node_t* node) {
 
         // Ensure offscreen texture sized to content region
         pane->offscreen_tex = dock_ensure_offscreen_texture(
-            dock->driver, pane->offscreen_tex,
+            dock->driver, (GpuCommandQueue)dock->platform.queue, pane->offscreen_tex,
             &pane->tex_w, &pane->tex_h, cw, ch);
         if (!pane->offscreen_tex) return;
 
@@ -410,6 +415,7 @@ DONG_APPCORE_API void dong_dock_render(dong_dock_t* dock) {
         if (cur_w == 0 || cur_h == 0) continue;
 
         if (cur_w != wn->width || cur_h != wn->height) {
+            gpuQueueWaitOnHost((GpuCommandQueue)dock->platform.queue);
             wn->width = cur_w;
             wn->height = cur_h;
             (void)gpuSurfaceConfigure((GpuSurface)wn->surface, wn->width, wn->height,

@@ -1235,7 +1235,11 @@ void DOMNode::setInlineStyleProperty(const std::string& property, const std::str
         }
     }
 
-    StyleEngine::applyInlineStyleProperty(key, value, computed_style_);
+    // Preserve previous computed_style_ on already-styled nodes so StyleEngine::recomputeNodeStyleFull
+    // snapshots the true pre-mutation style for CSS transition detection.
+    if (!has_computed_style_) {
+        StyleEngine::applyInlineStyleProperty(key, value, computed_style_);
+    }
     markStyleDirty();
     markLayoutDirty();
 }

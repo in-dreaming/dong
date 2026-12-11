@@ -743,11 +743,4 @@ std::string ScriptEngine::exportProfileJson() const {
     return out;
 }
 
-struct ScopedActiveModule {
-    uint32_t& slot_ref;
-    uint32_t prev_id;
-    ScopedActiveModule(uint32_t& ref, uint32_t id) : slot_ref(ref), prev_id(ref) { slot_ref = id; }
-    ~ScopedActiveModule() { slot_ref = prev_id; }
-};
-
 } // namespace dong::script

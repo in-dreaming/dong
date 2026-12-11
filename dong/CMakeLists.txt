@@ -11,11 +11,14 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # =============================================================================
-# macOS: Ensure installed executables can locate dylibs in ../lib
+# macOS / Linux: Ensure installed executables and shared libs locate sibling libs
 # =============================================================================
 if(APPLE)
     set(CMAKE_MACOSX_RPATH ON)
     set(CMAKE_INSTALL_RPATH "@executable_path/../lib")
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+elseif(UNIX)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN")
     set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 endif()
 
@@ -406,13 +409,9 @@ if(BUILD_EXAMPLES AND DONG_BACKEND STREQUAL "gpu")
         add_executable(${name} ${ARGN})
         target_include_directories(${name} PRIVATE
             ${CMAKE_SOURCE_DIR}/backends/gpu
-            ${CMAKE_SOURCE_DIR}/third_party/gpu/src
             ${CMAKE_SOURCE_DIR}/include
         )
         target_link_libraries(${name} PRIVATE dong dong_gpu_backend)
-        if(TARGET gpu)
-            target_link_libraries(${name} PRIVATE gpu)
-        endif()
         dong_link_platform_libs(${name})
         install(TARGETS ${name} RUNTIME DESTINATION bin)
     endfunction()
@@ -437,12 +436,8 @@ if(BUILD_EXAMPLES AND DONG_BACKEND STREQUAL "gpu")
             add_dong_appcore_example(multiview_1js "examples/multiview_1js.cpp")
             target_include_directories(multiview_1js PRIVATE
                 ${CMAKE_SOURCE_DIR}/backends/gpu
-                ${CMAKE_SOURCE_DIR}/third_party/gpu/src
             )
             target_link_libraries(multiview_1js PRIVATE dong_gpu_backend)
-            if(TARGET gpu)
-                target_link_libraries(multiview_1js PRIVATE gpu)
-            endif()
         endif()
     endif()
 
@@ -518,7 +513,7 @@ function(add_dong_core_unit_test name source)
         )
     else()
         set_target_properties(${name} PROPERTIES
-            INSTALL_RPATH "$ORIGIN/../lib"
+            INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN"
             BUILD_WITH_INSTALL_RPATH ON
         )
         target_link_libraries(${name} PRIVATE stdc++)

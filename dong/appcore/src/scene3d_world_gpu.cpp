@@ -21,21 +21,6 @@
 
 namespace {
 
-GpuShaderTarget selectNativeShaderTarget(GpuDevice device) {
-    switch (gpuGetBackendType(device)) {
-    case GPU_BACKEND_D3D12:
-    case GPU_BACKEND_D3D11:
-        return GPU_SHADER_TARGET_DXIL;
-    case GPU_BACKEND_METAL:
-        return GPU_SHADER_TARGET_MSL;
-    case GPU_BACKEND_WGPU:
-        return GPU_SHADER_TARGET_WGSL;
-    case GPU_BACKEND_VULKAN:
-    default:
-        return GPU_SHADER_TARGET_SPIRV;
-    }
-}
-
 bool writeWorldDebugBMP(const char* path, uint32_t width, uint32_t height, const uint8_t* rgba) {
     if (!path || !rgba || width == 0 || height == 0) {
         return false;
@@ -106,13 +91,13 @@ void maybeDumpWorldBackbuffer(GpuDevice device, GpuCommandQueue queue, GpuSurfac
     uint32_t actual_h = 0;
     if (gpuSurfaceTextureReadbackRGBA(device, backbuffer, pixels.data(), pixels.size(), &actual_w, &actual_h) !=
         GPU_SUCCESS) {
-        std::fprintf(stderr, "[Scene3DWorldGpu] world frame dump readback failed\n");
+        DONG_LOG_WARN("scene3d_world: world frame dump readback failed");
         return;
     }
     char path[512];
     std::snprintf(path, sizeof(path), "%s/world_backbuffer_%06llu.bmp", dir, static_cast<unsigned long long>(current));
     if (writeWorldDebugBMP(path, actual_w ? actual_w : width, actual_h ? actual_h : height, pixels.data())) {
-        std::fprintf(stderr, "[Scene3DWorldGpu] dumped world backbuffer -> %s\n", path);
+        DONG_LOG_INFO("scene3d_world: dumped world backbuffer -> %s", path);
     }
 }
 
@@ -120,7 +105,7 @@ void maybeDumpWorldBackbuffer(GpuDevice device, GpuCommandQueue queue, GpuSurfac
 
 struct Scene3DWorldGpu {
     GpuDevice device = nullptr;
-    GpuShaderCompiler compiler = nullptr;
+    GpuCommandQueue last_queue = nullptr;
     GpuShaderProgram program = nullptr;
     GpuRenderPipeline pipeline = nullptr;
     GpuSamplerHandle sampler{};
@@ -154,12 +139,15 @@ static GpuFormat pick_depth_format(GpuDevice device) {
     return GPU_FORMAT_D32_FLOAT;
 }
 
-static bool ensure_depth(Scene3DWorldGpu* world, uint32_t w, uint32_t h) {
+static bool ensure_depth(Scene3DWorldGpu* world, GpuCommandQueue queue, uint32_t w, uint32_t h) {
     if (!world || !world->device || w == 0 || h == 0) {
         return false;
     }
     if (world->depth_tex.index != 0 && world->depth_w == w && world->depth_h == h) {
         return true;
+    }
+    if ((world->depth_view.index != 0 || world->depth_tex.index != 0) && queue) {
+        gpuQueueWaitOnHost(queue);
     }
     if (world->depth_view.index != 0) {
         gpuDestroyTextureView(world->device, world->depth_view);
@@ -186,6 +174,8 @@ static bool ensure_depth(Scene3DWorldGpu* world, uint32_t w, uint32_t h) {
     }
     if (gpuCreateTextureView(world->device, world->depth_tex, GPU_TEXTURE_VIEW_TYPE_DEPTH_STENCIL,
                              &world->depth_view) != GPU_SUCCESS) {
+        gpuDestroyTexture(world->device, world->depth_tex);
+        world->depth_tex = {};
         return false;
     }
     world->depth_w = w;
@@ -194,25 +184,22 @@ static bool ensure_depth(Scene3DWorldGpu* world, uint32_t w, uint32_t h) {
 }
 
 static bool compile_world_pipeline(Scene3DWorldGpu* world, const char* shader_dir) {
-    if (!world || !world->device || !shader_dir) {
+    if (!world || !world->device) {
         return false;
     }
 
     char shader_path[512];
-    std::snprintf(shader_path, sizeof(shader_path), "%s/scene3d_textured.slang", shader_dir);
-
-    if (gpuCreateShaderCompiler(world->device, &world->compiler) != GPU_SUCCESS) {
-        return false;
+    const char* fallback_path = nullptr;
+    if (shader_dir && shader_dir[0] != '\0') {
+        std::snprintf(shader_path, sizeof(shader_path), "%s/scene3d_textured.slang", shader_dir);
+        fallback_path = shader_path;
     }
 
-    GpuShaderCompileDesc compile_desc{};
-    compile_desc.sourcePath = shader_path;
-    compile_desc.entryPoint = "vsMain";
-    compile_desc.fragmentEntryPoint = "fsMain";
-    compile_desc.target = selectNativeShaderTarget(world->device);
-    if (gpuCompileShader(world->compiler, &compile_desc, &world->program) != GPU_SUCCESS) {
-        DONG_LOG_ERROR("scene3d_world: shader compile failed: %s",
-                       gpuGetShaderCompileDiagnostic(world->compiler));
+    world->program = static_cast<GpuShaderProgram>(
+        dong_gpu_backend_load_shader_program(world->device, "scene3d_textured", fallback_path));
+    if (!world->program) {
+        DONG_LOG_ERROR("scene3d_world: failed to load scene3d_textured shader program (fallback=%s)",
+                       fallback_path ? fallback_path : "<default>");
         return false;
     }
 
@@ -257,6 +244,9 @@ extern "C" void scene3d_world_gpu_destroy(Scene3DWorldGpu* world) {
         return;
     }
     if (world->device) {
+        if (world->last_queue) {
+            gpuQueueWaitOnHost(world->last_queue);
+        }
         if (world->sampler.index != 0) {
             gpuDestroySampler(world->device, world->sampler);
         }
@@ -266,9 +256,6 @@ extern "C" void scene3d_world_gpu_destroy(Scene3DWorldGpu* world) {
         }
         if (world->program) {
             gpuDestroyShaderProgram(world->program);
-        }
-        if (world->compiler) {
-            gpuDestroyShaderCompiler(world->compiler);
         }
         if (world->depth_view.index != 0) {
             gpuDestroyTextureView(world->device, world->depth_view);
@@ -297,9 +284,12 @@ extern "C" int scene3d_world_gpu_render(Scene3DWorldGpu* world, const Scene3DWor
         return 0;
     }
 
+    GpuCommandQueue queue = static_cast<GpuCommandQueue>(frame->queue);
+    world->last_queue = queue;
+
     const uint32_t rw = frame->width > 0 ? frame->width : 1;
     const uint32_t rh = frame->height > 0 ? frame->height : 1;
-    if (frame->depth_test && !ensure_depth(world, rw, rh)) {
+    if (frame->depth_test && !ensure_depth(world, queue, rw, rh)) {
         gpuSurfaceTextureRelease(backbuffer);
         return 0;
     }
@@ -371,8 +361,8 @@ extern "C" int scene3d_world_gpu_render(Scene3DWorldGpu* world, const Scene3DWor
             u.highlight[0] = scr.highlighted ? 1.0f : 0.0f;
 
             if (s_debug_scene3d && i == 0) {
-                std::fprintf(stderr, "[Scene3DWorldGpu] screen[0] mvp row0=(%.3f,%.3f,%.3f,%.3f)\n", u.mvp[0], u.mvp[1],
-                             u.mvp[2], u.mvp[3]);
+                DONG_LOG_INFO("scene3d_world: screen[0] mvp row0=(%.3f,%.3f,%.3f,%.3f)", u.mvp[0], u.mvp[1], u.mvp[2],
+                              u.mvp[3]);
             }
 
             if (!dong_gpu_backend_scene3d_bind_textured_draw(world->device, pass, &world->sampler, &view_handle, &u,
@@ -384,9 +374,8 @@ extern "C" int scene3d_world_gpu_render(Scene3DWorldGpu* world, const Scene3DWor
             gpuCmdDraw(pass, 6, 1, 0, 0);
         }
         if (s_debug_scene3d) {
-            std::fprintf(stderr,
-                         "[Scene3DWorldGpu] screen_count=%d drawn=%d null_tex=%d view_fail=%d bind_fail=%d\n",
-                         frame->screen_count, drawn, null_tex, view_fail, bind_fail);
+            DONG_LOG_INFO("scene3d_world: screen_count=%d drawn=%d null_tex=%d view_fail=%d bind_fail=%d",
+                          frame->screen_count, drawn, null_tex, view_fail, bind_fail);
         }
 
         gpuCmdEndRenderPass(pass);

@@ -43,6 +43,12 @@ public:
     /// Resolve a stable non-zero image_id for `image_src` (0 if empty).
     uint32_t getOrRegisterImageId(const std::string& image_src);
 
+    /// Optional hook to record known dimensions / native texture handle for an image source.
+    void setTextureMetadata(const std::string& image_src,
+                            uint32_t width,
+                            uint32_t height,
+                            void* native_handle = nullptr);
+
     /// Query texture metadata associated with a registered non-zero `image_id`.
     bool getTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const;
 

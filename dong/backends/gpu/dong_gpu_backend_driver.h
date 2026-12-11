@@ -58,6 +58,14 @@ DONG_GPU_BACKEND_API void* dong_gpu_backend_create_overlay_quad_pipeline(void* d
                                                                          uint32_t color_format,
                                                                          int premultiplied_alpha);
 
+/* Load a graphics shader program (vsMain/fsMain), trying embedded/cached precompiled
+ * bytecode first and falling back to runtime .slang compilation from fallback_slang_path
+ * (or packaged/build shaders/<shader_name>.slang). Returned GpuShaderProgram is owned by
+ * the caller and released with gpuDestroyShaderProgram(). */
+DONG_GPU_BACKEND_API void* dong_gpu_backend_load_shader_program(void* device,
+                                                                const char* shader_name,
+                                                                const char* fallback_slang_path);
+
 #ifdef __cplusplus
 }
 #endif

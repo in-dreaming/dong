@@ -29,7 +29,10 @@
 #include "../world/decal.hpp"
 #include "../world/world_overlay.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -39,6 +42,32 @@
 #include <vector>
 
 namespace dong {
+
+inline std::string toLowerTrim(std::string s) {
+    auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+inline std::string toPx(float v) {
+    int iv = static_cast<int>(std::round(v));
+    if (iv < 1) iv = 1;
+    return std::to_string(iv) + "px";
+}
+
+inline bool isAbsolutePath(const std::string& p) {
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
+        return true;
+    }
+    if (!p.empty() && (p[0] == '/' || p[0] == '\\')) {
+        return true;
+    }
+    return false;
+}
 
 // --- P0-6 S1: Invalidation tracking ---
 enum class InvalidationKind : uint8_t {
@@ -275,6 +304,7 @@ struct EngineView::Impl {
     void tickAdvanceSmoothScroll(double current_time);
     void tickComputeStylesIfNeeded();
     void tickAdvanceAnimations(double current_time);
+    void dispatchAnimationDomEvent(const dom::DOMNodePtr& node, const std::string& event_name);
     void tickComputeLayoutIfNeeded();
     void tickSyncDialogTopLayer();
     void appendSceneAndOverlay(render::OverlayDraw& overlay);
@@ -364,8 +394,8 @@ struct EngineView::Impl {
     bool dispatchGamepadButtonEvent(int32_t gamepad_id, int button, bool pressed);
     bool clickFocusedElement();
     bool handleGamepadCancel();
-    void dispatchCompositionJS(const dom::DOMNodePtr& node,
-                               const char* type, const char* data);
+    void dispatchCompositionEvent(const dom::DOMNodePtr& node,
+                                  const char* type, const char* data);
     void dispatchInputEventForNode(const dom::DOMNodePtr& node,
                                    const char* input_type, const char* data);
     bool dispatchBeforeInputForNode(const dom::DOMNodePtr& node,

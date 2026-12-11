@@ -53,49 +53,77 @@ FT_Face SlugFontCache::getOrOpenFace(const std::string& font_path) {
 
 bool SlugFontCache::allocateCurveSpace(uint32_t texels_needed,
                                         uint32_t& out_x, uint32_t& out_y) {
-    if (curve_write_x_ + texels_needed > kMaxCurveTextureWidth) {
-        curve_write_x_ = 0;
-        curve_write_y_++;
+    if (texels_needed == 0) {
+        out_x = curve_write_x_;
+        out_y = curve_write_y_;
+        return true;
     }
 
-    if (curve_write_y_ >= kMaxCurveTextureHeight) {
-        DONG_LOG_ERROR("[SlugFontCache] Curve texture full (%u rows)", kMaxCurveTextureHeight);
+    uint32_t start_x = curve_write_x_;
+    uint32_t start_y = curve_write_y_;
+    if (start_x > 0 && static_cast<uint64_t>(start_x) + texels_needed > kMaxCurveTextureWidth) {
+        start_x = 0;
+        start_y++;
+    }
+
+    const uint64_t linear_end = static_cast<uint64_t>(start_x) + texels_needed;
+    const uint64_t rows_spanned = (linear_end + kMaxCurveTextureWidth - 1) / kMaxCurveTextureWidth;
+    const uint64_t end_row_exclusive = static_cast<uint64_t>(start_y) + rows_spanned;
+
+    if (end_row_exclusive > kMaxCurveTextureHeight) {
+        DONG_LOG_ERROR("[SlugFontCache] Curve texture full (need %llu rows, max %u)",
+                       static_cast<unsigned long long>(end_row_exclusive), kMaxCurveTextureHeight);
         return false;
     }
 
-    out_x = curve_write_x_;
-    out_y = curve_write_y_;
-
-    uint32_t row_end = (curve_write_y_ + 1) * kMaxCurveTextureWidth;
-    if (curve_texture_.size() < row_end) {
-        curve_texture_.resize(row_end, CurveTexel{{0, 0, 0, 0}});
+    const size_t required_texels = static_cast<size_t>(end_row_exclusive) * kMaxCurveTextureWidth;
+    if (curve_texture_.size() < required_texels) {
+        curve_texture_.resize(required_texels, CurveTexel{{0, 0, 0, 0}});
     }
 
-    curve_write_x_ += texels_needed;
+    out_x = start_x;
+    out_y = start_y;
+
+    curve_write_y_ = static_cast<uint32_t>(start_y + linear_end / kMaxCurveTextureWidth);
+    curve_write_x_ = static_cast<uint32_t>(linear_end % kMaxCurveTextureWidth);
     return true;
 }
 
 bool SlugFontCache::allocateBandSpace(uint32_t texels_needed,
                                        uint32_t& out_x, uint32_t& out_y) {
-    if (band_write_x_ + texels_needed > kMaxBandTextureWidth) {
-        band_write_x_ = 0;
-        band_write_y_++;
+    if (texels_needed == 0) {
+        out_x = band_write_x_;
+        out_y = band_write_y_;
+        return true;
     }
 
-    if (band_write_y_ >= kMaxBandTextureHeight) {
-        DONG_LOG_ERROR("[SlugFontCache] Band texture full (%u rows)", kMaxBandTextureHeight);
+    uint32_t start_x = band_write_x_;
+    uint32_t start_y = band_write_y_;
+    if (start_x > 0 && static_cast<uint64_t>(start_x) + texels_needed > kMaxBandTextureWidth) {
+        start_x = 0;
+        start_y++;
+    }
+
+    const uint64_t linear_end = static_cast<uint64_t>(start_x) + texels_needed;
+    const uint64_t rows_spanned = (linear_end + kMaxBandTextureWidth - 1) / kMaxBandTextureWidth;
+    const uint64_t end_row_exclusive = static_cast<uint64_t>(start_y) + rows_spanned;
+
+    if (end_row_exclusive > kMaxBandTextureHeight) {
+        DONG_LOG_ERROR("[SlugFontCache] Band texture full (need %llu rows, max %u)",
+                       static_cast<unsigned long long>(end_row_exclusive), kMaxBandTextureHeight);
         return false;
     }
 
-    out_x = band_write_x_;
-    out_y = band_write_y_;
-
-    uint32_t row_end = (band_write_y_ + 1) * kMaxBandTextureWidth;
-    if (band_texture_.size() < row_end) {
-        band_texture_.resize(row_end, BandTexel{{0, 0}});
+    const size_t required_texels = static_cast<size_t>(end_row_exclusive) * kMaxBandTextureWidth;
+    if (band_texture_.size() < required_texels) {
+        band_texture_.resize(required_texels, BandTexel{{0, 0}});
     }
 
-    band_write_x_ += texels_needed;
+    out_x = start_x;
+    out_y = start_y;
+
+    band_write_y_ = static_cast<uint32_t>(start_y + linear_end / kMaxBandTextureWidth);
+    band_write_x_ = static_cast<uint32_t>(linear_end % kMaxBandTextureWidth);
     return true;
 }
 
@@ -130,27 +158,9 @@ void SlugFontCache::writeBandTexels(const BandBuildResult& bands,
     }
 }
 
-const PreparedGlyph* SlugFontCache::prepareGlyph(const std::string& font_path,
-                                                   uint32_t glyph_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    SlugCacheKey key{font_path, glyph_id};
-    auto it = glyph_cache_.find(key);
-    if (it != glyph_cache_.end()) {
-        return it->second.glyph_data.valid ? &it->second : nullptr;
-    }
-
-    FT_Face face = getOrOpenFace(font_path);
-    if (!face) {
-        glyph_cache_[key] = PreparedGlyph{};
-        return nullptr;
-    }
-
-    std::vector<QuadraticBezier> curves;
-    {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
-        curves = loadGlyphOutline(face, glyph_id);
-    }
+const PreparedGlyph* SlugFontCache::prepareGlyphFromCurvesLocked(
+    const SlugCacheKey& key,
+    const std::vector<QuadraticBezier>& curves) {
     if (curves.empty()) {
         glyph_cache_[key] = PreparedGlyph{};
         return nullptr;
@@ -203,6 +213,46 @@ const PreparedGlyph* SlugFontCache::prepareGlyph(const std::string& font_path,
     return &inserted_it->second;
 }
 
+const PreparedGlyph* SlugFontCache::prepareGlyph(const std::string& font_path,
+                                                   uint32_t glyph_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    SlugCacheKey key{font_path, glyph_id};
+    auto it = glyph_cache_.find(key);
+    if (it != glyph_cache_.end()) {
+        return it->second.glyph_data.valid ? &it->second : nullptr;
+    }
+
+    FT_Face face = getOrOpenFace(font_path);
+    if (!face) {
+        glyph_cache_[key] = PreparedGlyph{};
+        return nullptr;
+    }
+
+    std::vector<QuadraticBezier> curves;
+    {
+        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        curves = loadGlyphOutline(face, glyph_id);
+    }
+
+    return prepareGlyphFromCurvesLocked(key, curves);
+}
+
+const PreparedGlyph* SlugFontCache::prepareGlyphFromCurves(
+    const std::string& font_path,
+    uint32_t glyph_id,
+    const std::vector<QuadraticBezier>& curves) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    SlugCacheKey key{font_path, glyph_id};
+    auto it = glyph_cache_.find(key);
+    if (it != glyph_cache_.end()) {
+        return it->second.glyph_data.valid ? &it->second : nullptr;
+    }
+
+    return prepareGlyphFromCurvesLocked(key, curves);
+}
+
 uint32_t SlugFontCache::prepareGlyphBatch(const std::string& font_path,
                                             const uint32_t* glyph_ids,
                                             uint32_t count) {
@@ -233,17 +283,50 @@ const PreparedGlyph* SlugFontCache::getGlyph(const std::string& font_path,
     return nullptr;
 }
 
+std::vector<CurveTexel> SlugFontCache::getCurveTextureData() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return curve_texture_;
+}
+
+std::vector<BandTexel> SlugFontCache::getBandTextureData() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return band_texture_;
+}
+
 uint32_t SlugFontCache::getCurveTextureHeight() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return curve_write_y_ + (curve_write_x_ > 0 ? 1 : 0);
 }
 
 uint32_t SlugFontCache::getBandTextureHeight() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return band_write_y_ + (band_write_x_ > 0 ? 1 : 0);
 }
 
+bool SlugFontCache::isCurveTextureDirty() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return curve_dirty_;
+}
+
+bool SlugFontCache::isBandTextureDirty() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return band_dirty_;
+}
+
 void SlugFontCache::clearDirtyFlags() {
+    std::lock_guard<std::mutex> lock(mutex_);
     curve_dirty_ = false;
     band_dirty_ = false;
+}
+
+uint32_t SlugFontCache::getTotalCurveTexels() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return curve_write_x_ + curve_write_y_ * kMaxCurveTextureWidth;
+}
+
+uint32_t SlugFontCache::getTotalBandTexels() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return band_write_x_ + band_write_y_ * kMaxBandTextureWidth;
 }
 
 uint32_t SlugFontCache::getCachedGlyphCount() const {

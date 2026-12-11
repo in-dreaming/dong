@@ -41,6 +41,8 @@ struct IsolatedLayerPlan {
     bool valid_offscreen = false;
     uint32_t tex_width = 0;
     uint32_t tex_height = 0;
+    uint32_t alloc_width = 0;
+    uint32_t alloc_height = 0;
     size_t pool_slot = static_cast<size_t>(-1);
     DongGPUTexture texture = nullptr;
     GpuGraphResource graph_res = GPU_GRAPH_NULL_RESOURCE;

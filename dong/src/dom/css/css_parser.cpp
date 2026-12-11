@@ -1,4 +1,5 @@
 #include "css_parser.hpp"
+#include "style_engine_internal.hpp"
 #include "../../core/profiler.h"
 #include "../../core/string_utils.h"
 #include <algorithm>
@@ -302,10 +303,7 @@ void CSSParser::parseInlineStyle(const std::string& style_str, ComputedStyle& st
             if (val.empty()) continue;
         }
         applyProperty(d.id, val, style);
-        style.markExplicitlySet(d.id);
-        if (d.isImportant()) {
-            style.markImportant(d.id);
-        }
+        style_engine_internal::markPropertyFlags(style, d.id, d.isImportant());
     }
 }
 
