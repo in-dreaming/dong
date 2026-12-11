@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Unified @dong/ui Host Bridge (tsfg v1.0.0-rc.2).
-// Single-transport direct `declare function dong_host_*` FFI + binary batch command encoder
-// matching dong/src/script/tsfg_cmd_protocol.h identically across VM (.tbc) and AOT (hot-dll).
+// Unified @dong/ui Host Bridge (tsfg v1.0.0-rc.3).
+// Single-transport direct `declare function dong_host_*` FFI (source of truth for `tsfgc bindgen`)
+// + binary batch command encoder matching tsfg_cmd_protocol.h identically across VM (.tbc) and AOT (hot-dll).
 
 // ============================================================================
 // Binary Batch Command Opcodes (u8) — matches tsfg_cmd_protocol.h

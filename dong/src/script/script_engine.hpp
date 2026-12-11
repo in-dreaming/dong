@@ -4,20 +4,23 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "dong.h"
+#include "tsfg_host_bindings_gen.hpp"
 #include "tsfg_host_callbacks.hpp"
 #include "tsfg_module_slot.hpp"
 #include "tsfg_runtime.h"
+#include "tsfg_val_helpers.h"
 
 namespace dong::script {
 
 class ScriptHostBridge;
 struct DongUiEventInfo;
 
-// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.2`.
+// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.3`.
 // Owns one `TsfgEngineHandle` (GenGc heap + ValueArena + HotReloadRuntime + named host FFI)
 // and may be shared across multiple `EngineView` instances (`dong_engine_create_shared_script`).
 class ScriptEngine {
@@ -73,11 +76,6 @@ public:
     // Lifetime token guarded by weak_ptr in external callbacks (e.g. global SceneGraph).
     std::weak_ptr<bool> lifetimeToken() const { return lifetime_token_; }
 
-    // Active script call nesting depth (shared across VM & AOT for reentrant nested budget guards).
-    uint32_t callDepth() const { return call_depth_; }
-    void incrementCallDepth() { ++call_depth_; }
-    void decrementCallDepth() { if (call_depth_ > 0) --call_depth_; }
-
     // Currently executing TsfgModuleSlot identifier (0 when no script frame is active).
     // Used by ScriptHostBridge to bind listeners/timers/rAFs/fetches to their originating module.
     uint32_t activeModuleId() const { return active_module_id_; }
@@ -116,9 +114,35 @@ public:
 
     int32_t lastTrapCode() const { return last_trap_code_; }
     bool lastHadException() const { return last_had_exception_; }
+    bool getLastTrapInfo(dong_tsfg_trap_info_t& out_info) const;
     const std::string& lastError() const { return last_error_; }
 
     size_t loadedModuleCount() const { return modules_.size(); }
+
+    // ========================================================================
+    // Generated Host FFI Targets (`gen::DongHostBindings<ScriptEngine>`, tsfg_host_callbacks.cpp)
+    // ========================================================================
+
+    uint32_t dong_host_get_view(std::string_view name);
+    uint64_t dong_host_get_by_id(uint32_t view_id, std::string_view id);
+    uint64_t dong_host_query_selector(uint32_t view_id, uint64_t root_id, std::string_view sel);
+    uint32_t dong_host_query_selector_all(uint32_t view_id, uint64_t root_id, std::string_view sel, void* out_ids);
+    uint64_t dong_host_create_element(uint32_t view_id, std::string_view tag);
+    uint64_t dong_host_create_text(uint32_t view_id, std::string_view text);
+    uint64_t dong_host_clone_node(uint32_t view_id, uint64_t node_id, bool deep);
+    std::string dong_host_get_str_prop(uint32_t view_id, uint64_t node_id, uint32_t prop_kind, std::string_view key);
+    bool dong_host_get_bool_prop(uint32_t view_id, uint64_t node_id, uint32_t prop_kind, std::string_view key);
+    double dong_host_get_metric(uint32_t view_id, uint64_t node_id, uint32_t metric_id);
+    gen::Vec2f dong_host_measure_text(uint32_t view_id, std::string_view text, float font_size, float max_width);
+    uint32_t dong_host_scene_add(uint32_t view_id, uint32_t kind, uint32_t parent_id, std::string_view name);
+    void dong_host_fetch_start(uint32_t view_id, uint32_t req_id, std::string_view url);
+    void dong_host_listen(uint32_t view_id, uint64_t node_id, std::string_view event_type, uint32_t listener_id);
+    void dong_host_unlisten(uint32_t view_id, uint64_t node_id, std::string_view event_type, uint32_t listener_id);
+    void dong_host_timer_set(uint32_t view_id, uint32_t timer_id, double delay_ms, bool repeat);
+    void dong_host_timer_clear(uint32_t view_id, uint32_t timer_id);
+    void dong_host_raf_request(uint32_t view_id, uint32_t raf_id);
+    uint32_t dong_host_flush_cmds(uint32_t view_id, gen::ByteSlice buf, uint32_t byte_len);
+    uint32_t dong_host_flush_scratch(uint32_t view_id, gen::ByteSlice buf, uint32_t byte_len);
 
 private:
     struct LoadedModule {
@@ -139,12 +163,12 @@ private:
                                              const std::string& export_name) const;
     TsfgModuleSlot* findSlotWithExport(uint32_t view_id, const std::string& export_name) const;
     void recordSlotStatus(const TsfgModuleSlot& slot);
+    void recordEngineTrap(const char* fallback_fn);
     void flushCommandsIfExported(TsfgModuleSlot& slot);
     void clearPendingCommandsAfterFailure(TsfgModuleSlot& slot);
 
     TsfgEngineHandle engine_ = nullptr;
     std::shared_ptr<bool> lifetime_token_ = std::make_shared<bool>(true);
-    uint32_t call_depth_ = 0u;
     uint32_t active_module_id_ = 0u;
     uint32_t next_module_id_ = 1u;
 
@@ -162,6 +186,8 @@ private:
 
     int32_t last_trap_code_ = TSFG_TRAP_NONE;
     bool last_had_exception_ = false;
+    bool has_last_trap_info_ = false;
+    dong_tsfg_trap_info_t last_trap_info_{};
     std::string last_error_;
 };
 

@@ -9,6 +9,15 @@ import {
 
 let gDoc: Document | null = null;
 
+function computeAutoInitSeed(a: i32, b: i32): i32 {
+  return a * 100 + b;
+}
+const gAutoInitCheck: i32 = computeAutoInitSeed(13, 37);
+
+export function getAutoInitCheck(): i32 {
+  return gAutoInitCheck;
+}
+
 export function main(): i32 {
   let checksPassed: i32 = 0;
 

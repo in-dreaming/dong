@@ -3,7 +3,7 @@
 > [!NOTE]
 > QuickJS 运行时以及基于 `react-reconciler` / Preact 的 JS Bundle 方案已从 Dong 主干正式退役移除。
 
-Dong 现已全面切换至 **`tsfg v1.0.0-rc.1` 静态 TypeScript 引擎** 与官方 **`@dong/ui`** 标准库（`dong_ui.tpkg`）：
+Dong 现已全面切换至 **`tsfg v1.0.0-rc.3` 静态 TypeScript 引擎** 与官方 **`@dong/ui`** 标准库（`dong_ui.tpkg`）：
 
 - **零 JS 引擎与 Node.js 构建链依赖**：不再需要 `esbuild`、`node_modules` 或外部打包器，由 `zig build tsfg-ui` 直接调用 `tsfgc` 编译 `.tbc` 字节码与 AOT 原生动态库（`.dll` / `.so`）。
 - **细粒度响应式 UI**：使用 `@dong/ui` 提供的 `Signal<T>`、`Computed<T>` 与词法闭包事件（`el.on("click", ...)`），直接批量更新 DOM，无需虚拟 DOM Diff。

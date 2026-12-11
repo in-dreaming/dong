@@ -1,8 +1,8 @@
 # 脚本引擎重构设计：全面切换至 tsfg（单一引擎架构）
 
-> 状态：Design v2 (RC2 Upgrade) / 2026-12-10
+> 状态：Design v3 (RC3 Upgrade) / 2026-12-10
 > 目标基线：`main` (`fd9e324`) → 新分支 `feature/tsfg`
-> 目标 SDK：[tsfg v1.0.0-rc.2](https://github.com/xuelongling/tsfg/releases/tag/v1.0.0-rc.2)（Zero-Node Native Binary SDK，`ABI v1`）
+> 目标 SDK：[tsfg v1.0.0-rc.3](https://github.com/xuelongling/tsfg/releases/tag/v1.0.0-rc.3)（Zero-Node Native Binary SDK，`ABI v1`）
 
 ---
 
@@ -508,7 +508,7 @@ DONG_API dong_result_t dong_engine_call_tsfg(
 
 `feature/tsfg` 初版基于 `tsfg v1.0.0-rc.1` Binary SDK 完成 QuickJS 全量移除与端到端闭环验证，受限于 `rc.1` C ABI（仅暴露 `tsfg_module_eval_i32`、无统一宿主命名注册与 `.tpkg` 源码打包），临时引入了 AOT 固定槽位闭包绑定（`0x10000001..0x10000013` / `__dong_bind_*`）、VM 双向字流镜像协议（`VmWordReader` / `DongVmInKind` / `__dong_vm_*`）、手写 `.tbc` 导出表解析以及 `compile_tsfg_apps.py` 源码复制与正则重写。
 
-### 8.2 `tsfg v1.0.0-rc.2` 统一单通道架构升级（当前终态）
+### 8.2 `tsfg v1.0.0-rc.2` 统一单通道架构升级
 
 升级至 **`tsfg v1.0.0-rc.2`**（Windows x64 `tsfg-windows-x64-sdk.zip`，SHA-256 `72215c5d1205d5b7b3bc32423fea7cdadac7afdf5d886d0d3e06db520faaa4e9`，manifest `d1fe36e5faa2b9b83676753a398b9063fca06dfcae762e67cfa1322d79f201da`）后，所有 `rc.1` 过渡兼容层已彻底删除，VM `.tbc` 与 AOT `hot-dll`/`hot-so` 收敛为完全一致的单一宿主通道：
 
@@ -525,4 +525,21 @@ DONG_API dong_result_t dong_engine_call_tsfg(
 4. **完整 VM === AOT 回归与 Chrome Trace 剖析导出**：
    - `include/dong.h` 增补 `dong_engine_get_last_tsfg_trap` 与 `dong_engine_export_tsfg_profile_json`（基于 `tsfg_engine_export_profile_json` + `tsfg_engine_free_buffer`，支持 `DONG_PROFILER=1` 导出 Chrome Trace JSON 与 `DONG_TSFG_PROFILE_OUTPUT` 自动落盘）。
    - `examples/tsfg_unit_tests.cpp` 扩展至全量 RC2 双模断言：精确区分 `TSFG_TRAP_FUEL (1)` 与 `TSFG_TRAP_BOUNDS (4)`、真实 `querySelector(".class")` / 布局 `getMetric` (`RECT_W > 0`) / `measureText` (`width > 0`) / `computedStyle` / `cloneNode` 且 VM 与 AOT 返回一致非零值、多类型 `(i32, i64, f64, bool, utf8)` 导出调用、1,000 帧零拷贝 `ScratchSpan<u8>` Direct Draw 以及 Chrome Trace JSON 导出校验。
+
+### 8.3 `tsfg v1.0.0-rc.3` 宿主胶水清零与零 GC 升级（当前终态）
+
+升级至 **`tsfg v1.0.0-rc.3`**（Windows x64 `tsfg-windows-x64-sdk.zip`，SHA-256 `72eb9d1fb818dccf4004487e2fd16689b24252596b81520d813adc037de0b89c`，规范化 manifest `ce7800d89ed63f6c0f88b5a3fb0e3eb4c447286ee30893797e88d754cf1429c1`）后，将 RC2 中所有手工宿主胶水全部下沉至 `tsfg_runtime` 与 `tsfgc bindgen`，形成极简终态：
+
+1. **`tsfgc bindgen --lang cpp` 单一事实源（`host.ts` → `tsfg_host_bindings_gen.hpp`）**：
+   - 新增 `zig build tsfg-bindgen` 步骤，直接从 `packages/dong-ui/src/host.ts` 生成 `dong/src/script/tsfg_host_bindings_gen.hpp`（73 个协议常量 + 20 个 `dong_host_*` 强类型 C++ 绑定模板 `dong::script::gen::DongHostBindings<Host>`），消除手写 `TsfgVal` 拆装箱跳板及 `tsfg_cmd_protocol.h` 重复常量。
+   - `tsfg_host_callbacks.cpp` 删除全局互斥锁与反向查找表（`g_owner_mutex` / `g_engine_owners`），全面切换为无锁 `tsfg_engine_set_user_data` / `tsfg_engine_get_user_data`；批处理缓冲读取切换为零拷贝 `tsfg_rt_scratch_span_bytes` 与批量 `tsfg_rt_array_copy_u8`。
+2. **统一 VM / AOT 模块加载器与自动 `$moduleInit`（`TSFG_LOAD_AUTO_INIT`）**：
+   - `tsfg_module_slot.{hpp,cpp}` 彻底删除手工 98 槽 `getDongTsfgHostApi()`、`LoadLibraryA`/`dlopen`、`g_native_lib_refs`、90 行 `collectTbcInitFnIndices`（`TSFGR05B` 二进制解析）以及手工 `ScopedTsfgCallBudget`、`utf8ToUtf16`、`tsfgTrapCodeName`。
+   - VM 统一调用 `tsfg_engine_load_module_ex(eng, bytes, len, TSFG_LOAD_AUTO_INIT)`，AOT 统一调用 `tsfg_engine_load_hot_library_ex(eng, path, TSFG_LOAD_AUTO_INIT)`（由运行时通过 `tsfg_hot_module_desc` 自动绑定 `tsfg_runtime_get_host_api()` 并按 `initOrder` 执行 `$moduleInit`）。
+   - `ScriptEngine` 通过 `tsfg_engine_set_call_budget(eng, fuel, max_depth)` 声明默认预算，由 `tsfg_module_call()` 自动维护顶层重置与可重入嵌套预算保护，并通过 `tsfg_val_helpers.h`（`tsfg::ScopedShadowFrame` / `tsfg_val_*`）与 `tsfg_rt_alloc_string_utf8` 完成零胶水值转换。
+3. **内置零 GC `ScratchByteWriter` 与无状态 `scratchWrite*` 原语**：
+   - `@dong/ui` `direct_draw.ts` 全面迁移至 RC3 内置 `ScratchByteWriter`（`scratchByteWriter(span)`），`ddWriteText` 采用 `w.writeUtf8(text)` 替代逐字节 `sv.byteAt(i)` 循环并全量通过 `@no_alloc @no_gc @no_host_io` 静态验证；`tsfg-game-hud` 与 `test_zero_gc_direct_draw` 全面启用 `scratchByteWriter`、`w.reset()` 与无状态 `scratchWriteU8/U16LE/U32LE/F32LE/Utf8`，经 `tsfg_rt_scratch_span_bytes` 零拷贝提交，双模 1,000 帧 `GenGc` 分配恒为 `0`。
+4. **结构化 Trap 诊断与完整双模测试矩阵（20/20 PASS）**：
+   - `include/dong.h` 增补 `dong_engine_get_last_tsfg_trap_info`（封装 `tsfg_engine_get_last_trap_info`：`trap_code`/`trap_name`/`function_name`/`pc`/`line`/`column`/`message`）与 `dong_engine_get_last_tsfg_error`（封装格式化 Trap 及 `tsfg_rt_format_exception_utf8`）。
+   - `examples/tsfg_unit_tests.cpp` 扩展至 20 项 VM + AOT 双模单测，覆盖结构化 Trap/异常诊断、1,000 帧 `ScratchByteWriter`/`scratchWrite*` 零 GC Direct Draw、自动预算可重入 `click()` 及 `TSFG_LOAD_AUTO_INIT` 一致性。
 

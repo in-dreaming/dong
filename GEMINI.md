@@ -7,6 +7,6 @@ Please read [`AGENTS.md`](./AGENTS.md) before making changes.
 Quick reminders:
 - Run all `zig build` commands from `dong/`.
 - Sole graphics backend: `in-dreaming/gpu` + Slang (`dong/backends/gpu/`, default `-Dbackend=gpu`; headless/libs-only `-Dbackend=none`).
-- Scripting engine: `tsfg v1.0.0-rc.2` (`.tbc` VM bytecode + AOT native DLL/SO, `@dong/ui` package).
+- Scripting engine: `tsfg v1.0.0-rc.3` (`.tbc` VM bytecode + AOT native DLL/SO, `@dong/ui` package).
 - Core library (`dong.dll`) is 100% platform-agnostic; backend capabilities are injected through `DongPlugin` / `DongGPUDriver`.
 - User-facing docs live in [`docs/`](./docs/); contributor guide in [`CONTRIBUTING.md`](./CONTRIBUTING.md).

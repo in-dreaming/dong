@@ -67,7 +67,7 @@ export function encodeHudOverlayFrame(
 ): u32 {
   return withScratch((arena: ScratchArena): u32 => {
     const scratch: ScratchSpan<u8> = arena.allocSpan<u8>(1536);
-    const w: ByteWriter = byteWriter(scratch);
+    const w: ScratchByteWriter = scratchByteWriter(scratch);
 
     ddWriteClear(w);
 

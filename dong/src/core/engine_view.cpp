@@ -769,6 +769,14 @@ bool EngineView::loadTsfgBytecode(const char* module_name, const uint8_t* byteco
 bool EngineView::callTsfg(const char* export_name, const dong_script_arg_t* args, uint32_t argc, int64_t* out_i64_result) { return impl_ ? impl_->callTsfg(export_name, args, argc, out_i64_result) : false; }
 uint64_t EngineView::getGcAllocCount() const { return impl_ ? impl_->getGcAllocCount() : 0; }
 int32_t EngineView::getLastTsfgTrap() const { return impl_ ? impl_->getLastTsfgTrap() : 0; }
+bool EngineView::getLastTsfgTrapInfo(dong_tsfg_trap_info_t& out_info) const {
+    if (!impl_) {
+        out_info = {};
+        return false;
+    }
+    return impl_->getLastTsfgTrapInfo(out_info);
+}
+std::string EngineView::getLastTsfgError() const { return impl_ ? impl_->getLastTsfgError() : std::string{}; }
 std::string EngineView::exportTsfgProfileJson() const { return impl_ ? impl_->exportTsfgProfileJson() : std::string{}; }
 
 const void* EngineView::getCommandList() const {

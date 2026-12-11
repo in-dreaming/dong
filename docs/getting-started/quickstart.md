@@ -24,7 +24,7 @@ zig build examples
 zig build -Dtsfg-aot=true
 ```
 
-构建产物位于 `zig-out/bin/`。首次构建会自动拉取 `tsfg v1.0.0-rc.2` Binary SDK 并编译第三方依赖（Lexbor、Yoga、FreeType、HarfBuzz、msdfgen、`in-dreaming/gpu` + Slang 等），可能需要数分钟。
+构建产物位于 `zig-out/bin/`。首次构建会自动拉取 `tsfg v1.0.0-rc.3` Binary SDK 并编译第三方依赖（Lexbor、Yoga、FreeType、HarfBuzz、msdfgen、`in-dreaming/gpu` + Slang 等），可能需要数分钟。
 
 ## 运行 dong_app
 

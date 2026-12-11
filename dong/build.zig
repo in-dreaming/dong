@@ -9,7 +9,7 @@ const IoDir = std.Io.Dir;
 // tsfg Binary SDK Configuration
 // =============================================================================
 const TSFG_SDK_DEFAULT_DIR = "third_party/tsfg_sdk";
-const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.2";
+const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.3";
 
 // =============================================================================
 // Build Configuration (loaded from build.env)
@@ -253,6 +253,18 @@ pub fn build(b: *std.Build) void {
     const tsfg_sdk_named_step = b.step("tsfg-sdk", "Ensure tsfg Binary SDK is downloaded and verified");
     tsfg_sdk_named_step.dependOn(&tsfg_sdk_explicit_cmd.step);
 
+    const tsfg_bindgen_cmd = makeTsfgBindgenCmd(b, host_is_windows, tsfg_sdk_dir, tsfg_sdk_step);
+    const tsfg_bindgen_step = b.step("tsfg-bindgen", "Regenerate src/script/tsfg_host_bindings_gen.hpp from packages/dong-ui/src/host.ts");
+    tsfg_bindgen_step.dependOn(&tsfg_bindgen_cmd.step);
+    const tsfg_bindgen_auto_step: ?*std.Build.Step = if (isGeneratedFileStale(
+        io,
+        "packages/dong-ui/src/host.ts",
+        "src/script/tsfg_host_bindings_gen.hpp",
+    ))
+        &tsfg_bindgen_cmd.step
+    else
+        null;
+
     const cmake_build_type = if (platform.is_windows) "Release" else switch (optimize) {
         .Debug => "Debug",
         .ReleaseSafe, .ReleaseFast, .ReleaseSmall => "Release",
@@ -280,7 +292,7 @@ pub fn build(b: *std.Build) void {
     // Mobile / Cross-compile / Core-only: libs-only mode
     // ==========================================================================
     if (core_only) {
-        const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
+        const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, tsfg_bindgen_auto_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
 
         const libs_only_step = b.step("libs", "Build only static libraries (for mobile/engine integration)");
         if (tsfg_sdk_step) |step| {
@@ -301,10 +313,12 @@ pub fn build(b: *std.Build) void {
                     "$prefix = {s}; " ++
                     "$libSrc = Join-Path (Join-Path $sdk 'lib') {s}; " ++
                     "$hdrSrc = Join-Path (Join-Path $sdk 'include') 'tsfg_runtime.h'; " ++
+                    "$hlpSrc = Join-Path (Join-Path $sdk 'include') 'tsfg_val_helpers.h'; " ++
                     "$libDst = Join-Path $prefix 'lib'; " ++
                     "$incDst = Join-Path $prefix 'include'; " ++
                     "if (Test-Path -LiteralPath $libSrc) {{ New-Item -ItemType Directory -Force -Path $libDst | Out-Null; Copy-Item -Force -LiteralPath $libSrc (Join-Path $libDst {s}) }}; " ++
-                    "if (Test-Path -LiteralPath $hdrSrc) {{ New-Item -ItemType Directory -Force -Path $incDst | Out-Null; Copy-Item -Force -LiteralPath $hdrSrc (Join-Path $incDst 'tsfg_runtime.h') }} " ++
+                    "if (Test-Path -LiteralPath $hdrSrc) {{ New-Item -ItemType Directory -Force -Path $incDst | Out-Null; Copy-Item -Force -LiteralPath $hdrSrc (Join-Path $incDst 'tsfg_runtime.h') }}; " ++
+                    "if (Test-Path -LiteralPath $hlpSrc) {{ New-Item -ItemType Directory -Force -Path $incDst | Out-Null; Copy-Item -Force -LiteralPath $hlpSrc (Join-Path $incDst 'tsfg_val_helpers.h') }} " ++
                 "}}",
                 .{
                     psSingleQuote(b.allocator, tsfg_sdk_dir),
@@ -320,7 +334,8 @@ pub fn build(b: *std.Build) void {
                 "set -eu; " ++
                     "sdk={s}; prefix={s}; libname={s}; " ++
                     "if [ -f \"$sdk/lib/$libname\" ]; then mkdir -p \"$prefix/lib\"; cp -f \"$sdk/lib/$libname\" \"$prefix/lib/$libname\"; fi; " ++
-                    "if [ -f \"$sdk/include/tsfg_runtime.h\" ]; then mkdir -p \"$prefix/include\"; cp -f \"$sdk/include/tsfg_runtime.h\" \"$prefix/include/tsfg_runtime.h\"; fi",
+                    "if [ -f \"$sdk/include/tsfg_runtime.h\" ]; then mkdir -p \"$prefix/include\"; cp -f \"$sdk/include/tsfg_runtime.h\" \"$prefix/include/tsfg_runtime.h\"; fi; " ++
+                    "if [ -f \"$sdk/include/tsfg_val_helpers.h\" ]; then mkdir -p \"$prefix/include\"; cp -f \"$sdk/include/tsfg_val_helpers.h\" \"$prefix/include/tsfg_val_helpers.h\"; fi",
                 .{
                     shSingleQuote(b.allocator, tsfg_sdk_dir),
                     shSingleQuote(b.allocator, install_prefix),
@@ -498,6 +513,9 @@ pub fn build(b: *std.Build) void {
     if (tsfg_sdk_step) |step| {
         cmake_config.step.dependOn(step);
     }
+    if (tsfg_bindgen_auto_step) |step| {
+        cmake_config.step.dependOn(step);
+    }
     cmake_config.step.dependOn(&lexbor.step);
     cmake_config.step.dependOn(&yoga.step);
     cmake_config.step.dependOn(&freetype.step);
@@ -649,7 +667,7 @@ pub fn build(b: *std.Build) void {
     // ==========================================================================
     // Dong Core (Pure Zig Build)
     // ==========================================================================
-    const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
+    const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, tsfg_bindgen_auto_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
     const dong_core_step = b.step("dong-core", "Build Dong Core (pure Zig)");
     dong_core_step.dependOn(&dong_core.step);
 
@@ -1113,6 +1131,12 @@ fn fileExists(io: Io, rel_path: []const u8) bool {
     return true;
 }
 
+fn isGeneratedFileStale(io: Io, input_path: []const u8, output_path: []const u8) bool {
+    const out_stat = IoDir.cwd().statFile(io, output_path, .{}) catch return true;
+    const in_stat = IoDir.cwd().statFile(io, input_path, .{}) catch return false;
+    return in_stat.mtime.nanoseconds > out_stat.mtime.nanoseconds;
+}
+
 fn buildHarfBuzz(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -1419,6 +1443,7 @@ fn buildDongCore(
     backend: Backend,
     tsfg_sdk_dir: []const u8,
     tsfg_sdk_step: ?*std.Build.Step,
+    tsfg_bindgen_auto_step: ?*std.Build.Step,
     lexbor_artifact: *std.Build.Step.InstallArtifact,
     yoga_artifact: *std.Build.Step.InstallArtifact,
     freetype_artifact: *std.Build.Step.InstallArtifact,
@@ -1508,7 +1533,7 @@ fn buildDongCore(
             "src/layout/sticky_positioning.cpp",
             "src/layout/table_layout.cpp",
             "src/layout/grid_layout.cpp",
-            // Script (tsfg v1.0.0-rc.2)
+            // Script (tsfg v1.0.0-rc.3)
             "src/script/script_engine.cpp",
             "src/script/script_host_bridge.cpp",
             "src/script/script_host_scene.cpp",
@@ -1629,6 +1654,9 @@ fn buildDongCore(
     }
 
     if (tsfg_sdk_step) |step| {
+        dong_core.step.dependOn(step);
+    }
+    if (tsfg_bindgen_auto_step) |step| {
         dong_core.step.dependOn(step);
     }
     dong_core.step.dependOn(&lexbor_artifact.step);
@@ -1852,6 +1880,44 @@ fn ensureTsfgSdk(
         sdk_dir,
     );
     return &download_cmd.step;
+}
+
+// =============================================================================
+// tsfg C++ Host Bindings Generator (`zig build tsfg-bindgen`)
+// =============================================================================
+fn makeTsfgBindgenCmd(
+    b: *std.Build,
+    host_is_windows: bool,
+    tsfg_sdk_dir: []const u8,
+    tsfg_sdk_step: ?*std.Build.Step,
+) *std.Build.Step.Run {
+    const tsfgc_rel = if (host_is_windows)
+        b.fmt("{s}/bin/tsfgc.exe", .{tsfg_sdk_dir})
+    else
+        b.fmt("{s}/bin/tsfgc", .{tsfg_sdk_dir});
+    const tsfgc_path = if (std.fs.path.isAbsolute(tsfg_sdk_dir))
+        tsfgc_rel
+    else
+        b.pathFromRoot(tsfgc_rel);
+
+    const cmd = b.addSystemCommand(&.{
+        tsfgc_path,
+        "bindgen",
+        "--lang",
+        "cpp",
+        "--input",
+        "packages/dong-ui/src/host.ts",
+        "--output",
+        "src/script/tsfg_host_bindings_gen.hpp",
+        "--namespace",
+        "dong::script::gen",
+        "--class",
+        "DongHostBindings",
+    });
+    if (tsfg_sdk_step) |step| {
+        cmd.step.dependOn(step);
+    }
+    return cmd;
 }
 
 // =============================================================================

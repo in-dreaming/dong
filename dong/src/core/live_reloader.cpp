@@ -400,6 +400,18 @@ int32_t EngineView::Impl::getLastTsfgTrap() const {
     return script_engine ? script_engine->lastTrapCode() : 0;
 }
 
+bool EngineView::Impl::getLastTsfgTrapInfo(dong_tsfg_trap_info_t& out_info) const {
+    if (!script_engine) {
+        out_info = {};
+        return false;
+    }
+    return script_engine->getLastTrapInfo(out_info);
+}
+
+std::string EngineView::Impl::getLastTsfgError() const {
+    return script_engine ? script_engine->lastError() : std::string{};
+}
+
 std::string EngineView::Impl::exportTsfgProfileJson() const {
     return script_engine ? script_engine->exportProfileJson() : std::string{};
 }

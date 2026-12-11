@@ -221,6 +221,32 @@ DONG_API uint64_t dong_engine_get_gc_alloc_count(dong_engine_t* engine);
 // 1 = TSFG_TRAP_FUEL, 2 = TSFG_TRAP_DEPTH, 3 = TSFG_TRAP_DIVIDE_ZERO, 4 = TSFG_TRAP_BOUNDS, ...).
 DONG_API int32_t dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
 
+// Rich diagnostics for the last tsfg runtime trap (populated from tsfg_engine_get_last_trap_info).
+typedef struct dong_tsfg_trap_info_t {
+    int32_t  trap_code;
+    uint32_t pc;
+    uint32_t line;
+    uint32_t column;
+    char     trap_name[64];
+    char     function_name[128];
+    char     message[256];
+} dong_tsfg_trap_info_t;
+
+// Query rich diagnostics for the last tsfg runtime trap.
+// Returns 1 if a trap is recorded on the last call (populating *out_info), 0 otherwise.
+DONG_API int dong_engine_get_last_tsfg_trap_info(
+    dong_engine_t* engine,
+    dong_tsfg_trap_info_t* out_info);
+
+// Query the last formatted tsfg error/exception/trap message (UTF-8, NUL-terminated).
+// Writes the full byte length (excluding NUL) to *out_len when non-NULL.
+// If out_buf is NULL or out_cap is 0, performs a size query only (requires out_len != NULL).
+DONG_API dong_result_t dong_engine_get_last_tsfg_error(
+    dong_engine_t* engine,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
+
 // Export the tsfg runtime profiler trace as Chrome Trace JSON (when DONG_PROFILER=1).
 // Writes the full JSON byte length (excluding NUL) to *out_len when non-NULL.
 // If out_buf is NULL or out_cap is 0, performs a size query only (requires out_len != NULL).

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Zero-GC Direct Draw batching API using ByteWriter, Vec2f, and ScratchSpan<u8>.
+// Zero-GC Direct Draw batching API using ScratchByteWriter, Vec2f, and ScratchSpan<u8>.
 
 import {
   CMD_OVERLAY_CIRCLE,
@@ -26,7 +26,7 @@ export function packRgba(r: u8, g: u8, b: u8, a: u8): u32 {
 @no_alloc
 @no_gc
 @no_host_io
-export function ddWriteClear(w: ByteWriter): void {
+export function ddWriteClear(w: ScratchByteWriter): void {
   w.writeU8(CMD_OVERLAY_CLEAR);
 }
 
@@ -34,7 +34,7 @@ export function ddWriteClear(w: ByteWriter): void {
 @no_gc
 @no_host_io
 export function ddWriteRect(
-  w: ByteWriter,
+  w: ScratchByteWriter,
   x: f32,
   y: f32,
   width: f32,
@@ -55,7 +55,7 @@ export function ddWriteRect(
 @no_gc
 @no_host_io
 export function ddWriteRectVec(
-  w: ByteWriter,
+  w: ScratchByteWriter,
   pos: Vec2f,
   size: Vec2f,
   radius: f32,
@@ -68,7 +68,7 @@ export function ddWriteRectVec(
 @no_gc
 @no_host_io
 export function ddWriteCircle(
-  w: ByteWriter,
+  w: ScratchByteWriter,
   cx: f32,
   cy: f32,
   radius: f32,
@@ -85,7 +85,7 @@ export function ddWriteCircle(
 @no_gc
 @no_host_io
 export function ddWriteCircleVec(
-  w: ByteWriter,
+  w: ScratchByteWriter,
   center: Vec2f,
   radius: f32,
   rgba: u32,
@@ -97,7 +97,7 @@ export function ddWriteCircleVec(
 @no_gc
 @no_host_io
 export function ddWriteTextBytes(
-  w: ByteWriter,
+  w: ScratchByteWriter,
   x: f32,
   y: f32,
   fontSize: f32,
@@ -125,7 +125,7 @@ export function ddWriteTextBytes(
 @no_gc
 @no_host_io
 export function ddWriteTextInt(
-  w: ByteWriter,
+  w: ScratchByteWriter,
   x: f32,
   y: f32,
   fontSize: f32,
@@ -177,26 +177,34 @@ export function ddWriteTextInt(
   });
 }
 
+@no_alloc
+@no_gc
+@no_host_io
 export function ddWriteText(
-  w: ByteWriter,
+  w: ScratchByteWriter,
   x: f32,
   y: f32,
   fontSize: f32,
   rgba: u32,
   text: string,
 ): void {
-  const sv: StringView = stringView(text);
-  const len: u16 = toU16(sv.byteLength);
+  const startPos: u32 = w.offset;
   w.writeU8(CMD_OVERLAY_TEXT);
   w.writeF32LE(x);
   w.writeF32LE(y);
   w.writeF32LE(fontSize);
   w.writeU32LE(rgba);
-  w.writeU16LE(len);
-  const n: u32 = toU32(len);
-  for (let i: u32 = 0; i < n; i = i + 1) {
-    w.writeU8(sv.byteAt(i));
+  const lenPos: u32 = w.offset;
+  w.writeU16LE(0);
+  const written: u32 = w.writeUtf8(text);
+  if (written > 65535) {
+    w.seek(startPos);
+    return;
   }
+  const endPos: u32 = w.offset;
+  w.seek(lenPos);
+  w.writeU16LE(toU16(written));
+  w.seek(endPos);
 }
 
 /**

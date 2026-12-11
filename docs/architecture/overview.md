@@ -40,7 +40,7 @@ Applications (dong_app / dong_appcore / 游戏引擎)
 | `src/dom/` | DOM 树、HTML/CSS 紧凑规则与预编译选择器、CoW `ComputedStyle`、事件与焦点系统 |
 | `src/animation/` | 每 View 独立 `AnimationController`（transition / `@keyframes`，非破坏性覆盖） |
 | `src/layout/` | 模块化持久化 Yoga 引擎：`layout_engine`、`layout_text_measure`（共享整形缓存）、`layout_yoga_sync`、`layout_style_map`、`layout_bfc_ifc`、`layout_positioned`、Grid、Table、sticky、aspect-ratio |
-| `src/script/` | `tsfg v1.0.0-rc.2` 静态 TypeScript 引擎（`ScriptEngine`、`ScriptHostBridge`、`TsfgModuleSlot`、`TsfgCmdDecoder`） |
+| `src/script/` | `tsfg v1.0.0-rc.3` 静态 TypeScript 引擎（`ScriptEngine`、`ScriptHostBridge`、`TsfgModuleSlot`、`TsfgCmdDecoder`） |
 | `packages/dong-ui/` | `@dong/ui` 官方 TypeScript UI 标准包（`Signal`、DOM、SceneGraph、零 GC DirectDraw） |
 | `src/render/` | `FrameArena`、24B `GPUCommand` IR、Painter、`DrawListEmitter`、GlyphAtlas、Slug、UI Graph、GTC、OverlayDraw |
 | `backends/gpu/` | `in-dreaming/gpu` GPU 驱动、Slang 着色器（`shaders/*.slang`）与离线预编译管线、输入/窗口平台 |

@@ -54,7 +54,7 @@
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                                 第三方依赖                                   │
-│  lexbor │ yoga │ tsfg_runtime (v1.0.0-rc.2) │ freetype │ harfbuzz │ msdfgen │
+│  lexbor │ yoga │ tsfg_runtime (v1.0.0-rc.3) │ freetype │ harfbuzz │ msdfgen │
 │  in-dreaming/gpu (slang-rhi + Slang) │ gpu_texture_compress                 │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -70,7 +70,7 @@
 - `src/dom/` - DOM 树管理、Lexbor HTML 解析、CSS 级联/变量/`@media`、事件与焦点系统
 - `src/animation/` - 每 View 独立 `AnimationController`
 - `src/layout/` - 持久化增量 Yoga Flexbox/Grid 布局引擎
-- `src/script/` - `tsfg v1.0.0-rc.2` 脚本引擎（`.tbc` VM 与 AOT `.dll`/`.so`）与 `@dong/ui` 桥接
+- `src/script/` - `tsfg v1.0.0-rc.3` 脚本引擎（`.tbc` VM 与 AOT `.dll`/`.so`）与 `@dong/ui` 桥接
 - `src/render/` - 只读 Painter、DisplayList / GPU IR、`GlyphAtlas`、Slug、UI Graph、GTC
 
 **公开 API** (`include/dong.h`, API version 3)：

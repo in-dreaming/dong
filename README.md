@@ -12,7 +12,7 @@ GPU-accelerated HTML/CSS UI engine for games and interactive applications.
 
 - **三轨渲染与紧凑 IR**：DOM（默认）、Scene Graph（高密度 HUD）、Direct Draw（即时 overlay），基于 24B `GPUCommand` + `FrameArena` + 驻留 `FontId`/`ImageId` 表
 - **现代 CSS 子集与数据导向样式引擎**：Flexbox、Grid、sticky/fixed、gradient、mask、`var(--*)`、`@media`、transition / `@keyframes` 动画；112B 紧凑 `CSSRule` 声明列表 + 预编译选择器 AST + 零分配 CoW `ComputedStyle`（1,400B）
-- **脚本引擎**：`tsfg v1.0.0-rc.2` 静态 TypeScript 引擎（VM `.tbc` 热更新 + AOT 原生 DLL/SO + 零 GC Direct Draw），提供 `@dong/ui` 标准包
+- **脚本引擎**：`tsfg v1.0.0-rc.3` 静态 TypeScript 引擎（VM `.tbc` 热更新 + AOT 原生 DLL/SO + 零 GC Direct Draw），提供 `@dong/ui` 标准包
 - **文本渲染**：MSDF + Slug 双渲染器（Layout 与 Painter 共享段落整形缓存），Color Emoji 与 `text-shadow` 支持
 - **统一 GPU 后端与离线着色器预编译**：平台无关 Core（`dong.dll`）+ 唯一图形后端 `in-dreaming/gpu`（`slang-rhi` + Slang 着色器，支持 Vulkan / D3D12 / Metal；构建期自动预编译 Slang 字节码并带运行时 `.slang` 自动回退）
 - **多 View 上下文与 3D 集成**：显式 `dong_context_t` 共享图集与字体缓存、完整 `DongDrawList` C ABI、3D 多 HTML 屏幕、World Text / Decal / Overlay C API
@@ -91,7 +91,7 @@ zig build dong-core -Dbackend=none
 | [定位与边界](./docs/overview/positioning.md) | Dong 定位与边界 |
 | [渲染模式](./docs/guide/render-modes.md) | DOM / Scene / Overlay 三轨 |
 | [架构概览](./docs/architecture/overview.md) | 库分层与渲染管线 |
-| [脚本 API 参考](./docs/reference/js-api.md) | `@dong/ui`、`tsfg v1.0.0-rc.2` 与 C API v3 |
+| [脚本 API 参考](./docs/reference/js-api.md) | `@dong/ui`、`tsfg v1.0.0-rc.3` 与 C API v3 |
 | [CSS 子集](./docs/reference/css-subset.md) | 支持的 CSS 属性与限制 |
 | [构建指南](./docs/getting-started/build-from-source.md) | 完整构建说明 |
 

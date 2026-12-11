@@ -324,6 +324,44 @@ int32_t dong_engine_get_last_tsfg_trap(dong_engine_t* engine) {
     return e->view->getLastTsfgTrap();
 }
 
+int dong_engine_get_last_tsfg_trap_info(dong_engine_t* engine,
+                                        dong_tsfg_trap_info_t* out_info) {
+    if (!out_info) {
+        return 0;
+    }
+    *out_info = {};
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return 0;
+    }
+    return e->view->getLastTsfgTrapInfo(*out_info) ? 1 : 0;
+}
+
+dong_result_t dong_engine_get_last_tsfg_error(dong_engine_t* engine,
+                                              char* out_buf,
+                                              size_t out_cap,
+                                              size_t* out_len) {
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    if ((!out_buf || out_cap == 0) && !out_len) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    const std::string err = e->view->getLastTsfgError();
+    if (out_len) {
+        *out_len = err.size();
+    }
+    if (out_buf && out_cap > 0) {
+        const size_t copy_len = std::min(err.size(), out_cap - 1u);
+        if (copy_len > 0) {
+            std::memcpy(out_buf, err.data(), copy_len);
+        }
+        out_buf[copy_len] = '\0';
+    }
+    return DONG_OK;
+}
+
 dong_result_t dong_engine_export_tsfg_profile_json(dong_engine_t* engine,
                                                    char* out_buf,
                                                    size_t out_cap,

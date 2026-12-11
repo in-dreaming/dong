@@ -76,7 +76,7 @@ pub fn build(b: *std.Build) void {
 
 ## 传递依赖说明
 
-`dong_core` 依赖 `tsfg_runtime`（`tsfg v1.0.0-rc.2`）、Lexbor、Yoga、FreeType、HarfBuzz、msdfgen 等静态库。作为 Zig 依赖构建时，这些库会安装到依赖包的 `zig-out/lib/`。消费方通常需要：
+`dong_core` 依赖 `tsfg_runtime`（`tsfg v1.0.0-rc.3`）、Lexbor、Yoga、FreeType、HarfBuzz、msdfgen 等静态库。作为 Zig 依赖构建时，这些库会安装到依赖包的 `zig-out/lib/`。消费方通常需要：
 
 1. 链接 `dong.artifact("dong_core")`
 2. 按目标平台补链 `tsfg_runtime`、`lexbor`、`yoga`、`freetype`、`harfbuzz`、`msdfgen` 等同前缀下的库（或预构建 `zig build package` SDK）

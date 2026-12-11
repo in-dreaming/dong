@@ -1,6 +1,6 @@
 # 脚本 API 参考（tsfg & `@dong/ui`）
 
-Dong 使用 **`tsfg v1.0.0-rc.2`** 静态 TypeScript 引擎作为唯一脚本运行时，支持开发态字节码 VM（`.tbc`）与发布态 AOT 原生动态库（`hot-dll` / `hot-so`）统一单通道执行，并通过官方标准库 **`@dong/ui`**（`dong_ui.tpkg`，内嵌源码模块原生链接）提供强类型 DOM、响应式信号、Scene Graph 与零拷贝零 GC Direct Draw API。
+Dong 使用 **`tsfg v1.0.0-rc.3`** 静态 TypeScript 引擎作为唯一脚本运行时，支持开发态字节码 VM（`.tbc`）与发布态 AOT 原生动态库（`hot-dll` / `hot-so`）统一单通道执行，并通过官方标准库 **`@dong/ui`**（`dong_ui.tpkg`，内嵌源码模块原生链接）与 `tsfgc bindgen --lang cpp` 自动生成的 C++ 宿主绑定层提供强类型 DOM、响应式信号、Scene Graph 与零拷贝零 GC Direct Draw API。
 
 ## 1. 在 HTML 中加载 tsfg 模块
 
@@ -86,7 +86,7 @@ export function main(): i32 {
 ### 2.5 Scene Graph 与零 GC Direct Draw
 
 - **Scene Graph**：`getSceneGraph()`、`addBox/addText/addImage(parentId, name)`、`SceneNode.setTransform/setTransformVec/setColor/setVisible/remove()`，以及 `@no_alloc @no_gc @no_host_io` 的 `sceneWriteTransform/Color/Visible/Remove/Clear`。
-- **Direct Draw**：`getDirectDraw()`、`clear()`、`rect/rectVec()`、`circle/circleVec()`、`text()`；以及面向每帧零拷贝零堆分配热循环的 `packRgba`、`ddWriteClear`、`ddWriteRect/Vec`、`ddWriteCircle/Vec`、`ddWriteTextBytes`、`ddWriteTextInt`、`ddFlushScratch` / `hostFlushScratch` 配合 `withScratch` / `ScratchSpan<u8>` / `ByteWriter`（直接提交 `ReadScratchSpan<u8>` 至 C++，无 `u8[]` 拷贝、VM 与 AOT 均 0 次 `GenGc` 分配）。
+- **Direct Draw**：`getDirectDraw()`、`clear()`、`rect/rectVec()`、`circle/circleVec()`、`text()`；以及面向每帧零拷贝零堆分配热循环的 `packRgba`、`ddWriteClear`、`ddWriteRect/Vec`、`ddWriteCircle/Vec`、`ddWriteText`（内置 `w.writeUtf8()`，支持 `@no_alloc @no_gc @no_host_io`）、`ddWriteTextBytes`、`ddWriteTextInt`、`ddFlushScratch` / `hostFlushScratch` 配合 `withScratch` / `ScratchSpan<u8>` / `ScratchByteWriter`（`scratchByteWriter(span)`、`writeUtf8`、`reset`）与无状态 `scratchWriteU8`/`U16LE`/`U32LE`/`U64LE`/`F32LE`/`F64LE`/`Utf8` 内建原语（直接通过 `tsfg_rt_scratch_span_bytes` 零拷贝提交至 C++，VM 与 AOT 均 0 次 `GenGc` 分配）。
 
 ## 3. 公共 C API v3（`include/dong.h`）
 
@@ -111,6 +111,14 @@ uint64_t dong_engine_get_gc_alloc_count(dong_engine_t* engine);
 
 // 查询最近一次脚本调用的精确 Trap 码（0=NONE, 1=FUEL, 4=BOUNDS 等，VM 与 AOT 一致）
 int32_t dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
+
+// 查询最近一次脚本 Trap 的完整结构化诊断（trap_name / function_name / pc / line / column / message）
+int dong_engine_get_last_tsfg_trap_info(
+    dong_engine_t* engine, dong_tsfg_trap_info_t* out_info);
+
+// 查询最近一次脚本 Trap 或未捕获托管异常的格式化 UTF-8 文本（支持 out_buf=NULL 仅查询长度）
+dong_result_t dong_engine_get_last_tsfg_error(
+    dong_engine_t* engine, char* out_buf, size_t out_cap, size_t* out_len);
 
 // 在 DONG_PROFILER=1 时导出 tsfg Chrome Trace JSON（支持 out_buf=NULL 仅查询长度）
 dong_result_t dong_engine_export_tsfg_profile_json(

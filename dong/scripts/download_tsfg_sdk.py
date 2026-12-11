@@ -12,7 +12,7 @@ Usage:
     python scripts/download_tsfg_sdk.py [options]
 
 Options:
-    --version VERSION          Release tag (default: v1.0.0-rc.2)
+    --version VERSION          Release tag (default: v1.0.0-rc.3)
     --platform PLATFORM        Target platform: windows-x64 | linux-x64 (auto-detected)
     --output DIR               Install directory (default: third_party/tsfg_sdk)
     --sha256 HEX               Override expected archive SHA-256 hex digest
@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 TSFG_REPO = "xuelongling/tsfg"
-DEFAULT_VERSION = "v1.0.0-rc.2"
+DEFAULT_VERSION = "v1.0.0-rc.3"
 DEFAULT_OUTPUT = "third_party/tsfg_sdk"
 GITHUB_RELEASE_BASE = "https://github.com"
 STAMP_FILENAME = ".installed.stamp"
@@ -52,6 +52,18 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 # Locked release checksums & asset names per (version, platform).
 KNOWN_RELEASES: Dict[Tuple[str, str], Dict[str, Optional[str]]] = {
+    ("v1.0.0-rc.3", "windows-x64"): {
+        "asset": "tsfg-windows-x64-sdk.zip",
+        "archive_ext": ".zip",
+        "archive_sha256": "72eb9d1fb818dccf4004487e2fd16689b24252596b81520d813adc037de0b89c",
+        "manifest_sha256": "ce7800d89ed63f6c0f88b5a3fb0e3eb4c447286ee30893797e88d754cf1429c1",
+    },
+    ("v1.0.0-rc.3", "linux-x64"): {
+        "asset": "tsfg-linux-x64-sdk.tar.gz",
+        "archive_ext": ".tar.gz",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+    },
     ("v1.0.0-rc.2", "windows-x64"): {
         "asset": "tsfg-windows-x64-sdk.zip",
         "archive_ext": ".zip",

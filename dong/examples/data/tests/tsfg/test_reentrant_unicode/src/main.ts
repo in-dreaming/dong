@@ -20,6 +20,7 @@ let gOuterTargetOk: i32 = 0;
 let gOuterPreventedOk: i32 = 0;
 let gInnerTargetOk: i32 = 0;
 let gInnerNotPreventedOk: i32 = 0;
+let gPostReentrantWork: i32 = 0;
 let gParentStopClicks: i32 = 0;
 let gChildStopClicks: i32 = 0;
 let gTagNameLowerOk: i32 = 0;
@@ -54,6 +55,12 @@ export function main(): i32 {
       if (ev.defaultPrevented) {
         gOuterPreventedOk = 1;
       }
+      // Exercise post-reentry loop to confirm tsfg_module_call preserved outer fuel & depth budget
+      let postSum: i32 = 0;
+      for (let k: i32 = 1; k <= 10; k = k + 1) {
+        postSum = postSum + k;
+      }
+      gPostReentrantWork = postSum;
     });
 
     btnB.on("click", (ev: UiEvent): void => {
@@ -133,7 +140,8 @@ export function getReentrantResult(): i32 {
     gOuterTargetOk === 1 &&
     gOuterPreventedOk === 1 &&
     gInnerTargetOk === 1 &&
-    gInnerNotPreventedOk === 1
+    gInnerNotPreventedOk === 1 &&
+    gPostReentrantWork === 55
   ) {
     return 1;
   }

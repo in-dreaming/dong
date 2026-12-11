@@ -10,7 +10,7 @@ cd dong
 zig build                    # 构建全部（tsfg SDK + deps + dong + dong_gpu_backend + appcore + examples + tsfg-ui）
 zig build examples           # 构建示例到 zig-out/bin
 zig build deps               # 仅第三方依赖
-zig build tsfg-sdk           # 拉取/校验 tsfg v1.0.0-rc.2 Binary SDK
+zig build tsfg-sdk           # 拉取/校验 tsfg v1.0.0-rc.3 Binary SDK
 zig build tsfg-ui            # 编译 @dong/ui (dong_ui.tpkg) 与 tsfg 示例/测试 (.tbc)
 zig build -Dtsfg-aot=true    # 额外编译 AOT 原生 hot-dll / hot-so
 ```
@@ -49,7 +49,7 @@ zig build examples -Doptimize-size=true   # 二进制体积优化
 
 | 命令 | 说明 |
 |------|------|
-| `zig build tsfg-sdk` | `tsfg v1.0.0-rc.2` Binary SDK（静态 `tsfg_runtime` + `tsfgc`） |
+| `zig build tsfg-sdk` | `tsfg v1.0.0-rc.3` Binary SDK（静态 `tsfg_runtime` + `tsfgc`） |
 | `zig build lexbor` | HTML 解析 |
 | `zig build yoga` | Flexbox 布局 |
 | `zig build freetype` | 字体 |
@@ -119,7 +119,7 @@ zig build run-html-test -- <html> [out.bmp] [w] [h] [--frames N] [--call-after-f
 | 依赖 | 构建方式 |
 |------|----------|
 | Lexbor, Yoga, FreeType, HarfBuzz, msdfgen | Pure Zig |
-| tsfg_runtime (`v1.0.0-rc.2`) | Binary SDK (`scripts/download_tsfg_sdk.py`) |
+| tsfg_runtime (`v1.0.0-rc.3`) | Binary SDK (`scripts/download_tsfg_sdk.py`) |
 | Dong Core (`dong.dll`) | Pure Zig (`dong-core`) 或 CMake（单次编译） |
 | GPU Backend (`dong_gpu_backend.dll`) & `in-dreaming/gpu` | CMake (`slang-rhi` + Slang) |
 | AppCore (`dong_appcore.dll`) | CMake |

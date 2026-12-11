@@ -34,6 +34,21 @@ constexpr int32_t kTsfgTrapBounds = 4;
 static int g_passed = 0;
 static int g_failed = 0;
 static int64_t g_vm_layout_text_probe = 0;
+static int64_t g_vm_stateless_scratch_bytes = 0;
+
+static std::string queryLastTsfgError(dong_engine_t* engine) {
+    size_t len = 0;
+    if (dong_engine_get_last_tsfg_error(engine, nullptr, 0, &len) != DONG_OK || len == 0) {
+        return {};
+    }
+    std::string buf(len, '\0');
+    size_t out_len = 0;
+    if (dong_engine_get_last_tsfg_error(engine, buf.data(), buf.size() + 1, &out_len) != DONG_OK) {
+        return {};
+    }
+    buf.resize(out_len);
+    return buf;
+}
 
 static void setEnvVar(const char* name, const char* value) {
 #if defined(_WIN32)
@@ -162,41 +177,68 @@ static void testFuelAndBoundsTraps(const char* mode, const fs::path& test_dir) {
     int64_t fuel_ret = 0;
     dong_result_t fuel_rc = dong_engine_call_tsfg(eng.handle, "triggerInfiniteLoop", nullptr, 0, &fuel_ret);
     int32_t fuel_trap = dong_engine_get_last_tsfg_trap(eng.handle);
-    if (fuel_rc == DONG_OK || fuel_trap != kTsfgTrapFuel) {
+    dong_tsfg_trap_info_t fuel_info{};
+    int fuel_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &fuel_info);
+    std::string fuel_err = queryLastTsfgError(eng.handle);
+    if (fuel_rc == DONG_OK || fuel_trap != kTsfgTrapFuel ||
+        fuel_has_info != 1 || fuel_info.trap_code != kTsfgTrapFuel ||
+        fuel_info.trap_name[0] == '\0' || fuel_err.empty()) {
         reportResult(mode, "fuel_and_bounds_trap_distinction", false,
-                     "expected TSFG_TRAP_FUEL (1), got rc=" + std::to_string((int)fuel_rc) +
-                     " trap=" + std::to_string(fuel_trap));
+                     "expected TSFG_TRAP_FUEL (1) with rich trap_info, got rc=" + std::to_string((int)fuel_rc) +
+                     " trap=" + std::to_string(fuel_trap) +
+                     " hasInfo=" + std::to_string(fuel_has_info) +
+                     " trapName=" + std::string(fuel_info.trap_name));
         return;
     }
+    const bool fuel_vm_loc_ok =
+        (std::strcmp(mode, "VM") != 0) ||
+        (fuel_info.function_name[0] != '\0' || fuel_info.pc > 0);
 
     int64_t rec1 = 0;
     dong_result_t rec1_rc = dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec1);
     int32_t rec1_trap = dong_engine_get_last_tsfg_trap(eng.handle);
+    dong_tsfg_trap_info_t rec1_info{};
+    int rec1_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &rec1_info);
 
     int64_t bounds_ret = 0;
     dong_result_t bounds_rc = dong_engine_call_tsfg(eng.handle, "triggerBoundsTrap", nullptr, 0, &bounds_ret);
     int32_t bounds_trap = dong_engine_get_last_tsfg_trap(eng.handle);
-    if (bounds_rc == DONG_OK || bounds_trap != kTsfgTrapBounds) {
+    dong_tsfg_trap_info_t bounds_info{};
+    int bounds_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &bounds_info);
+    std::string bounds_err = queryLastTsfgError(eng.handle);
+    if (bounds_rc == DONG_OK || bounds_trap != kTsfgTrapBounds ||
+        bounds_has_info != 1 || bounds_info.trap_code != kTsfgTrapBounds ||
+        bounds_info.trap_name[0] == '\0' || bounds_err.empty()) {
         reportResult(mode, "fuel_and_bounds_trap_distinction", false,
-                     "expected TSFG_TRAP_BOUNDS (4), got rc=" + std::to_string((int)bounds_rc) +
-                     " trap=" + std::to_string(bounds_trap));
+                     "expected TSFG_TRAP_BOUNDS (4) with rich trap_info, got rc=" + std::to_string((int)bounds_rc) +
+                     " trap=" + std::to_string(bounds_trap) +
+                     " hasInfo=" + std::to_string(bounds_has_info) +
+                     " trapName=" + std::string(bounds_info.trap_name));
         return;
     }
+    const bool bounds_vm_loc_ok =
+        (std::strcmp(mode, "VM") != 0) ||
+        (bounds_info.function_name[0] != '\0' || bounds_info.pc > 0);
 
     int64_t rec2 = 0;
     dong_result_t rec2_rc = dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec2);
     int32_t rec2_trap = dong_engine_get_last_tsfg_trap(eng.handle);
+    dong_tsfg_trap_info_t rec2_info{};
+    int rec2_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &rec2_info);
     dong_result_t tick_rc = dong_engine_tick(eng.handle);
 
     const bool ok = (fuel_trap == kTsfgTrapFuel &&
                      bounds_trap == kTsfgTrapBounds &&
                      fuel_trap != bounds_trap &&
-                     rec1_rc == DONG_OK && rec1 == 1 && rec1_trap == kTsfgTrapNone &&
-                     rec2_rc == DONG_OK && rec2 == 2 && rec2_trap == kTsfgTrapNone &&
+                     fuel_vm_loc_ok && bounds_vm_loc_ok &&
+                     rec1_rc == DONG_OK && rec1 == 1 && rec1_trap == kTsfgTrapNone && rec1_has_info == 0 &&
+                     rec2_rc == DONG_OK && rec2 == 2 && rec2_trap == kTsfgTrapNone && rec2_has_info == 0 &&
                      tick_rc == DONG_OK);
     reportResult(mode, "fuel_and_bounds_trap_distinction", ok,
-                 "fuelTrap=" + std::to_string(fuel_trap) +
-                 " boundsTrap=" + std::to_string(bounds_trap) +
+                 "fuelTrap=" + std::string(fuel_info.trap_name) +
+                 "(fn=" + std::string(fuel_info.function_name) + ",pc=" + std::to_string(fuel_info.pc) + ")" +
+                 " boundsTrap=" + std::string(bounds_info.trap_name) +
+                 "(fn=" + std::string(bounds_info.function_name) + ",pc=" + std::to_string(bounds_info.pc) + ")" +
                  " rec1=" + std::to_string((long long)rec1) +
                  " rec2=" + std::to_string((long long)rec2));
 }
@@ -217,16 +259,21 @@ static void testExceptionIsolation(const char* mode, const fs::path& test_dir) {
         reportResult(mode, "exception_isolation_and_recovery", false, "expected uncaught exception error, got DONG_OK");
         return;
     }
+    const std::string formatted_exc = queryLastTsfgError(eng.handle);
+    const bool exc_msg_ok = (formatted_exc.find("intentional uncaught managed exception from tsfg") != std::string::npos);
 
     int64_t rec1 = 0;
     dong_result_t rec1_rc = dong_engine_call_tsfg(eng.handle, "verifyPostExceptionRecovery", nullptr, 0, &rec1);
+    const std::string after_rec_err = queryLastTsfgError(eng.handle);
     int64_t rec2 = 0;
     dong_result_t rec2_rc = dong_engine_call_tsfg(eng.handle, "verifyPostExceptionRecovery", nullptr, 0, &rec2);
     dong_result_t tick_rc = dong_engine_tick(eng.handle);
 
-    const bool ok = (rec1_rc == DONG_OK && rec1 == 1 && rec2_rc == DONG_OK && rec2 == 2 && tick_rc == DONG_OK);
+    const bool ok = (exc_msg_ok && after_rec_err.empty() &&
+                     rec1_rc == DONG_OK && rec1 == 1 && rec2_rc == DONG_OK && rec2 == 2 && tick_rc == DONG_OK);
     reportResult(mode, "exception_isolation_and_recovery", ok,
                  "exc_rc=" + std::to_string((int)exc_rc) +
+                 " excMsg=\"" + formatted_exc + "\"" +
                  " rec1=" + std::to_string((long long)rec1) +
                  " rec2=" + std::to_string((long long)rec2));
 }
@@ -539,6 +586,80 @@ static void testProfilerChromeTraceExport(const char* mode, const fs::path& test
     reportResult(mode, "profiler_chrome_trace_export", ok, detail);
 }
 
+// ---------------------------------------------------------------------------
+// 9. RC3 ScratchByteWriter.reset()/writeUtf8() + Stateless scratchWrite*
+//    + Zero-Copy tsfg_rt_scratch_span_bytes (1,000 frames, 0 GC allocs)
+// ---------------------------------------------------------------------------
+static void testRc3ScratchWriteAndReset(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_zero_gc_direct_draw.html", eng)) {
+        reportResult(mode, "rc3_scratch_write_and_reset_1000_frames", false, "engine init failed");
+        return;
+    }
+
+    (void)dong_engine_tick(eng.handle);
+    {
+        dong_script_arg_t warm_arg{};
+        warm_arg.kind = DONG_SCRIPT_ARG_I32;
+        warm_arg.i32_val = 1;
+        int64_t warm_bytes = 0;
+        if (dong_engine_call_tsfg(eng.handle, "runScratchWriteAndResetFrames", &warm_arg, 1, &warm_bytes) != DONG_OK ||
+            warm_bytes <= 0) {
+            reportResult(mode, "rc3_scratch_write_and_reset_1000_frames", false, "warmup failed");
+            return;
+        }
+    }
+
+    const uint64_t gc_before = dong_engine_get_gc_alloc_count(eng.handle);
+    dong_script_arg_t count_arg{};
+    count_arg.kind = DONG_SCRIPT_ARG_I32;
+    count_arg.i32_val = 10;
+    int64_t total_bytes = 0;
+    bool batch_ok = true;
+    for (int b = 0; b < 100; ++b) {
+        int64_t batch_bytes = 0;
+        if (dong_engine_call_tsfg(eng.handle, "runScratchWriteAndResetFrames", &count_arg, 1, &batch_bytes) != DONG_OK ||
+            batch_bytes <= 0) {
+            batch_ok = false;
+            break;
+        }
+        total_bytes += batch_bytes;
+    }
+    const uint64_t gc_after = dong_engine_get_gc_alloc_count(eng.handle);
+    const uint64_t gc_delta = gc_after - gc_before;
+
+    bool cross_mode_match = true;
+    if (std::strcmp(mode, "VM") == 0) {
+        g_vm_stateless_scratch_bytes = total_bytes;
+    } else if (g_vm_stateless_scratch_bytes > 0) {
+        cross_mode_match = (total_bytes == g_vm_stateless_scratch_bytes);
+    }
+
+    // 1,000 frames of (1 clear + 25 rect + 19+13 text = 58 bytes/frame) = 58,000 bytes
+    const bool ok = (batch_ok && total_bytes == 58000 && gc_delta == 0 && cross_mode_match);
+    reportResult(mode, "rc3_scratch_write_and_reset_1000_frames", ok,
+                 "totalBytes=" + std::to_string((long long)total_bytes) +
+                 " gcDelta=" + std::to_string((unsigned long long)gc_delta));
+}
+
+// ---------------------------------------------------------------------------
+// 10. RC3 Unified Loader Auto-Init Parity
+//     (tsfg_engine_load_module_ex vs tsfg_engine_load_hot_library_ex + TSFG_LOAD_AUTO_INIT)
+// ---------------------------------------------------------------------------
+static void testRc3AutoInitParity(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
+        reportResult(mode, "rc3_unified_loader_auto_init_parity", false, "engine init failed");
+        return;
+    }
+
+    int64_t init_val = 0;
+    dong_result_t rc = dong_engine_call_tsfg(eng.handle, "getAutoInitCheck", nullptr, 0, &init_val);
+    const bool ok = (rc == DONG_OK && init_val == 1337);
+    reportResult(mode, "rc3_unified_loader_auto_init_parity", ok,
+                 "autoInitCheck=" + std::to_string((long long)init_val) + "/1337");
+}
+
 static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, const fs::path& test_dir) {
     printf("\n=== Running tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
     setEnvVar("DONG_TSFG_PREFER_AOT", prefer_aot_val);
@@ -551,6 +672,8 @@ static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, 
     testPropagationAndSubtreeRemoval(mode_label, test_dir);
     testRc2DomMetricsAndMultiArg(mode_label, test_dir);
     testProfilerChromeTraceExport(mode_label, test_dir);
+    testRc3ScratchWriteAndReset(mode_label, test_dir);
+    testRc3AutoInitParity(mode_label, test_dir);
 }
 
 } // namespace

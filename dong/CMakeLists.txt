@@ -84,7 +84,7 @@ get_filename_component(TSFG_SDK_PATH_ABS "${TSFG_SDK_PATH}" ABSOLUTE BASE_DIR "$
 
 add_library(tsfg_runtime STATIC IMPORTED GLOBAL)
 if(WIN32)
-    # tsfg v1.0.0-rc.2 bundles compiler-rt builtins directly into tsfg_runtime.lib.
+    # tsfg v1.0.0-rc.3 bundles compiler-rt builtins directly into tsfg_runtime.lib.
     set_target_properties(tsfg_runtime PROPERTIES
         IMPORTED_LOCATION "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib"
         INTERFACE_INCLUDE_DIRECTORIES "${TSFG_SDK_PATH_ABS}/include"
@@ -231,7 +231,7 @@ add_library(dong SHARED
     src/layout/display_contents.cpp
     src/layout/table_layout.cpp
     src/layout/grid_layout.cpp
-    # Script (tsfg v1.0.0-rc.2)
+    # Script (tsfg v1.0.0-rc.3)
     src/script/script_engine.cpp
     src/script/script_host_bridge.cpp
     src/script/script_host_scene.cpp
@@ -538,6 +538,9 @@ install(TARGETS dong lexbor yoga
 install(DIRECTORY include/ DESTINATION include)
 if(EXISTS "${TSFG_SDK_PATH_ABS}/include/tsfg_runtime.h")
     install(FILES "${TSFG_SDK_PATH_ABS}/include/tsfg_runtime.h" DESTINATION include)
+endif()
+if(EXISTS "${TSFG_SDK_PATH_ABS}/include/tsfg_val_helpers.h")
+    install(FILES "${TSFG_SDK_PATH_ABS}/include/tsfg_val_helpers.h" DESTINATION include)
 endif()
 if(WIN32 AND EXISTS "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib")
     install(FILES "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib" DESTINATION lib)

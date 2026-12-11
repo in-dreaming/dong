@@ -340,6 +340,8 @@ struct EngineView::Impl {
                   int64_t* out_i64_result);
     uint64_t getGcAllocCount() const;
     int32_t getLastTsfgTrap() const;
+    bool getLastTsfgTrapInfo(dong_tsfg_trap_info_t& out_info) const;
+    std::string getLastTsfgError() const;
     std::string exportTsfgProfileJson() const;
 
     // ---- Input, hover, select, tooltip, IME & gamepad controller (input_controller.cpp) ----

@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -60,42 +59,12 @@ constexpr const char* kHostNativeLibExt =
     ".so";
 #endif
 
-inline TsfgVal mkF32(float f) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &f, sizeof(bits));
-    return TsfgVal{TSFG_TAG_F32, 0, 0, bits};
-}
-
-inline TsfgVal mkF64(double d) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, &d, sizeof(bits));
-    return TsfgVal{TSFG_TAG_F64, 0, 0, bits};
-}
-
-inline int64_t tsfgValToI64(const TsfgVal& v) {
-    switch (v.tag) {
-        case TSFG_TAG_I32:
-            return static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(v.payload)));
-        case TSFG_TAG_U32:
-        case TSFG_TAG_BOOL:
-            return static_cast<int64_t>(static_cast<uint32_t>(v.payload));
-        case TSFG_TAG_I64:
-        case TSFG_TAG_U64:
-            return static_cast<int64_t>(v.payload);
-        case TSFG_TAG_F64: {
-            double d = 0.0;
-            std::memcpy(&d, &v.payload, sizeof(d));
-            return static_cast<int64_t>(d);
-        }
-        case TSFG_TAG_F32: {
-            uint32_t bits = static_cast<uint32_t>(v.payload);
-            float f = 0.0f;
-            std::memcpy(&f, &bits, sizeof(f));
-            return static_cast<int64_t>(f);
-        }
-        default:
-            return 0;
-    }
+inline TsfgVal allocUtf8StringVal(TsfgEngineHandle eng, const char* data, size_t len) {
+    void* obj = tsfg_rt_alloc_string_utf8(
+        eng,
+        reinterpret_cast<const uint8_t*>(data),
+        static_cast<uint32_t>(len));
+    return tsfg_val_string(obj);
 }
 
 struct ScopedActiveModule {
@@ -131,11 +100,13 @@ ScriptEngine::ScriptEngine() {
         return;
     }
 
+    tsfg_engine_set_call_budget(engine_, call_fuel_budget_, call_max_depth_);
+    tsfg_engine_set_user_data(engine_, this);
+
     if (profiling_enabled_) {
         tsfg_engine_enable_profiling(engine_, 1u);
     }
 
-    registerTsfgEngineOwner(engine_, this);
     if (!registerDongHostCallbacks(engine_)) {
         DONG_LOG_WARN("[tsfg] Failed to register named dong_host_* FFI callbacks");
     }
@@ -175,7 +146,7 @@ ScriptEngine::~ScriptEngine() {
     views_.clear();
     view_name_to_id_.clear();
     if (engine_) {
-        unregisterTsfgEngineOwner(engine_);
+        tsfg_engine_set_user_data(engine_, nullptr);
         tsfg_engine_destroy(engine_);
         engine_ = nullptr;
     }
@@ -249,10 +220,36 @@ uint32_t ScriptEngine::findViewByName(const std::string& view_name) const {
     return (it != view_name_to_id_.end()) ? it->second : 0u;
 }
 
+bool ScriptEngine::getLastTrapInfo(dong_tsfg_trap_info_t& out_info) const {
+    if (!has_last_trap_info_ || last_trap_code_ == TSFG_TRAP_NONE) {
+        out_info = {};
+        return false;
+    }
+    out_info = last_trap_info_;
+    return true;
+}
+
 void ScriptEngine::recordSlotStatus(const TsfgModuleSlot& slot) {
     last_trap_code_ = slot.lastTrapCode();
     last_had_exception_ = slot.lastHadException();
+    has_last_trap_info_ = slot.hasLastTrapInfo();
+    last_trap_info_ = slot.lastTrapInfo();
     last_error_ = slot.lastError();
+}
+
+void ScriptEngine::recordEngineTrap(const char* fallback_fn) {
+    const int32_t trap = engine_ ? tsfg_rt_get_trap(engine_) : TSFG_TRAP_NONE;
+    last_trap_code_ = trap;
+    last_had_exception_ = false;
+    if (trap != TSFG_TRAP_NONE) {
+        has_last_trap_info_ = true;
+        captureTsfgTrapInfo(engine_, trap, fallback_fn, last_trap_info_);
+        last_error_ = last_trap_info_.message;
+    } else {
+        has_last_trap_info_ = false;
+        last_trap_info_ = {};
+        last_error_.clear();
+    }
 }
 
 void ScriptEngine::flushCommandsIfExported(TsfgModuleSlot& slot) {
@@ -260,9 +257,8 @@ void ScriptEngine::flushCommandsIfExported(TsfgModuleSlot& slot) {
     if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE || tsfg_rt_has_exc(engine_)) return;
     if (!slot.hasExport("__dong_flush_cmds")) return;
 
-    TsfgVal dummy{};
-    if (!slot.callExport("__dong_flush_cmds", nullptr, 0, &dummy,
-                         call_fuel_budget_, call_max_depth_, false)) {
+    TsfgVal dummy = tsfg_val_undef();
+    if (!slot.callExport("__dong_flush_cmds", nullptr, 0, &dummy, false)) {
         recordSlotStatus(slot);
         clearPendingCommandsAfterFailure(slot);
     }
@@ -270,14 +266,10 @@ void ScriptEngine::flushCommandsIfExported(TsfgModuleSlot& slot) {
 
 void ScriptEngine::clearPendingCommandsAfterFailure(TsfgModuleSlot& slot) {
     if (!engine_ || !slot.hasExport("__dong_clear_cmds")) return;
-    // When nested inside an active call that trapped, defer clearing to the top-level unwind
-    // so we do not reset the active trap state mid-call.
-    if (call_depth_ > 0u && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
-        return;
-    }
-    TsfgVal dummy{};
-    (void)slot.callExport("__dong_clear_cmds", nullptr, 0, &dummy,
-                          call_fuel_budget_, call_max_depth_, false);
+    // RC3 `tsfg_module_call` automatically preserves an outer active trap when nested,
+    // and resets cleanly at top-level without touching our cached `last_trap_info_`.
+    TsfgVal dummy = tsfg_val_undef();
+    (void)slot.callExport("__dong_clear_cmds", nullptr, 0, &dummy, false);
 }
 
 bool ScriptEngine::initializeLoadedSlot(TsfgModuleSlot& slot, uint32_t module_id, uint32_t view_id) {
@@ -285,19 +277,17 @@ bool ScriptEngine::initializeLoadedSlot(TsfgModuleSlot& slot, uint32_t module_id
     const uint32_t eff_view = view_id ? view_id : default_view_id_;
 
     if (slot.hasExport("__dong_init")) {
-        TsfgVal init_arg{TSFG_TAG_U32, 0, 0, eff_view};
-        TsfgVal ret{};
-        if (!slot.callExport("__dong_init", &init_arg, 1, &ret,
-                             call_fuel_budget_, call_max_depth_, false)) {
+        TsfgVal init_arg = tsfg_val_u32(eff_view);
+        TsfgVal ret = tsfg_val_undef();
+        if (!slot.callExport("__dong_init", &init_arg, 1, &ret, false)) {
             recordSlotStatus(slot);
             return false;
         }
     }
 
     if (slot.hasExport("main")) {
-        TsfgVal ret{};
-        if (!slot.callExport("main", nullptr, 0, &ret,
-                             call_fuel_budget_, call_max_depth_, false)) {
+        TsfgVal ret = tsfg_val_undef();
+        if (!slot.callExport("main", nullptr, 0, &ret, false)) {
             recordSlotStatus(slot);
             clearPendingCommandsAfterFailure(slot);
             return false;
@@ -351,7 +341,7 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         const uint32_t mod_id = next_module_id_++;
         ScopedActiveModule active_guard(active_module_id_, mod_id);
         auto slot = std::make_unique<TsfgModuleSlot>();
-        if (!slot->loadAotLibrary(engine_, chosen_aot, chosen_aot, call_fuel_budget_, call_max_depth_)) {
+        if (!slot->loadAotLibrary(engine_, chosen_aot, chosen_aot)) {
             recordSlotStatus(*slot);
             return false;
         }
@@ -382,8 +372,7 @@ bool ScriptEngine::loadModuleFromBytecode(uint32_t view_id,
     const uint32_t mod_id = next_module_id_++;
     ScopedActiveModule active_guard(active_module_id_, mod_id);
     auto slot = std::make_unique<TsfgModuleSlot>();
-    if (!slot->loadBytecode(engine_, module_name, bytecode_ptr, bytecode_len,
-                            call_fuel_budget_, call_max_depth_)) {
+    if (!slot->loadBytecode(engine_, module_name, bytecode_ptr, bytecode_len)) {
         recordSlotStatus(*slot);
         return false;
     }
@@ -444,68 +433,84 @@ bool ScriptEngine::callExport(uint32_t view_id,
     if (!slot) {
         last_trap_code_ = TSFG_TRAP_NONE;
         last_had_exception_ = false;
+        has_last_trap_info_ = false;
+        last_trap_info_ = {};
         last_error_ = "export-not-found";
         DONG_LOG_WARN("[tsfg] Export '%s' not found in any loaded module", export_name.c_str());
         return false;
     }
 
+    const bool is_top_level = (active_module_id_ == 0u);
     ScopedActiveModule active_guard(active_module_id_, mod->module_id);
-
-    if (call_depth_ == 0u) {
-        tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
-    } else if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
-        return false;
-    }
 
     constexpr uint32_t kMaxArgs = 32u;
     const uint32_t n = args ? std::min(argc, kMaxArgs) : 0u;
+    bool has_utf8_arg = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (args[i].kind == DONG_SCRIPT_ARG_UTF8) {
+            has_utf8_arg = true;
+            break;
+        }
+    }
+
+    bool reset_armed = false;
+    if (has_utf8_arg) {
+        if (is_top_level) {
+            if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+                tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+                reset_armed = true;
+            }
+        } else if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+            return false;
+        }
+    }
+
     alignas(8) TsfgVal tsfg_args[kMaxArgs] = {};
-    ScopedTsfgShadowFrame sf(engine_, tsfg_args, n);
+    tsfg::ScopedShadowFrame sf(engine_, tsfg_args, n);
 
     for (uint32_t i = 0; i < n; ++i) {
         const dong_script_arg_t& a = args[i];
         switch (a.kind) {
             case DONG_SCRIPT_ARG_I32:
-                tsfg_args[i] = TsfgVal{TSFG_TAG_I32, 0, 0, static_cast<uint32_t>(a.i32_val)};
+                tsfg_args[i] = tsfg_val_i32(a.i32_val);
                 break;
             case DONG_SCRIPT_ARG_I64:
-                tsfg_args[i] = TsfgVal{TSFG_TAG_I64, 0, 0, static_cast<uint64_t>(a.i64_val)};
+                tsfg_args[i] = tsfg_val_i64(a.i64_val);
                 break;
             case DONG_SCRIPT_ARG_F64:
-                tsfg_args[i] = mkF64(a.f64_val);
+                tsfg_args[i] = tsfg_val_f64(a.f64_val);
                 break;
             case DONG_SCRIPT_ARG_BOOL:
-                tsfg_args[i] = TsfgVal{TSFG_TAG_BOOL, 0, 0, a.bool_val ? 1ULL : 0ULL};
+                tsfg_args[i] = tsfg_val_bool(a.bool_val != 0);
                 break;
             case DONG_SCRIPT_ARG_UTF8: {
                 const char* s = a.utf8_str ? a.utf8_str : "";
-                void* str_obj = tsfgAllocStringFromUtf8(engine_, s, std::strlen(s));
-                tsfg_args[i] = str_obj
-                    ? TsfgVal{TSFG_TAG_STRING, 0, 0, reinterpret_cast<uintptr_t>(str_obj)}
-                    : TsfgVal{TSFG_TAG_NULL, 0, 0, 0};
+                tsfg_args[i] = allocUtf8StringVal(engine_, s, std::strlen(s));
                 break;
             }
             default:
-                tsfg_args[i] = TsfgVal{TSFG_TAG_UNDEFINED, 0, 0, 0};
+                tsfg_args[i] = tsfg_val_undef();
                 break;
         }
     }
 
-    if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
-        last_trap_code_ = tsfg_rt_get_trap(engine_);
-        last_had_exception_ = false;
-        last_error_ = std::string("trap:") + tsfgTrapCodeName(last_trap_code_);
+    if (has_utf8_arg && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+        recordEngineTrap(export_name.c_str());
+        if (reset_armed) {
+            // Clear the trap while keeping the armed budget fresh so the next top-level
+            // `tsfg_module_call` cannot inherit a stale trap from aborted arg allocation.
+            tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+        }
         return false;
     }
 
-    TsfgVal ret{};
-    const bool ok = slot->callExport(export_name, n > 0 ? tsfg_args : nullptr, n, &ret,
-                                     call_fuel_budget_, call_max_depth_);
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport(export_name, n > 0 ? tsfg_args : nullptr, n, &ret);
     recordSlotStatus(*slot);
     if (ok) {
         flushCommandsIfExported(*slot);
         if (out_i64_result) {
-            *out_i64_result = tsfgValToI64(ret);
+            *out_i64_result = tsfg_val_as_i64(ret);
         }
     } else {
         clearPendingCommandsAfterFailure(*slot);
@@ -520,65 +525,65 @@ void ScriptEngine::dispatchEvent(uint32_t view_id, uint32_t listener_id,
     TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
     if (!slot) return;
 
+    const bool is_top_level = (active_module_id_ == 0u);
     ScopedActiveModule active_guard(active_module_id_, mod->module_id);
 
     const uint32_t eff_view = view_id ? view_id : default_view_id_;
-    if (call_depth_ > 0u && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+    if (!is_top_level && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
         return;
     }
 
     if (slot->hasExport("__dong_set_event_info")) {
-        if (call_depth_ == 0u) {
+        bool reset_armed = false;
+        if (is_top_level && tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
             tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+            reset_armed = true;
         }
         alignas(8) TsfgVal ev_args[17] = {};
-        ScopedTsfgShadowFrame sf(engine_, ev_args, 17);
+        tsfg::ScopedShadowFrame sf(engine_, ev_args, 17);
 
         auto mkStr = [&](const std::string& s) -> TsfgVal {
-            void* obj = tsfgAllocStringFromUtf8(engine_, s.data(), s.size());
-            return obj ? TsfgVal{TSFG_TAG_STRING, 0, 0, reinterpret_cast<uintptr_t>(obj)}
-                       : TsfgVal{TSFG_TAG_NULL, 0, 0, 0};
+            return allocUtf8StringVal(engine_, s.data(), s.size());
         };
 
-        ev_args[0]  = TsfgVal{TSFG_TAG_U64, 0, 0, event_info.target_node_id};
-        ev_args[1]  = TsfgVal{TSFG_TAG_U64, 0, 0, event_info.current_target_node_id};
-        ev_args[2]  = TsfgVal{TSFG_TAG_U64, 0, 0, event_info.related_node_id};
+        ev_args[0]  = tsfg_val_u64(event_info.target_node_id);
+        ev_args[1]  = tsfg_val_u64(event_info.current_target_node_id);
+        ev_args[2]  = tsfg_val_u64(event_info.related_node_id);
         ev_args[3]  = mkStr(event_info.type);
-        ev_args[4]  = TsfgVal{TSFG_TAG_I32, 0, 0, static_cast<uint32_t>(event_info.x)};
-        ev_args[5]  = TsfgVal{TSFG_TAG_I32, 0, 0, static_cast<uint32_t>(event_info.y)};
-        ev_args[6]  = TsfgVal{TSFG_TAG_I32, 0, 0, static_cast<uint32_t>(event_info.offset_x)};
-        ev_args[7]  = TsfgVal{TSFG_TAG_I32, 0, 0, static_cast<uint32_t>(event_info.offset_y)};
-        ev_args[8]  = TsfgVal{TSFG_TAG_I32, 0, 0, static_cast<uint32_t>(event_info.button)};
-        ev_args[9]  = mkF32(event_info.delta_x);
-        ev_args[10] = mkF32(event_info.delta_y);
-        ev_args[11] = TsfgVal{TSFG_TAG_U32, 0, 0, event_info.key_code};
+        ev_args[4]  = tsfg_val_i32(event_info.x);
+        ev_args[5]  = tsfg_val_i32(event_info.y);
+        ev_args[6]  = tsfg_val_i32(event_info.offset_x);
+        ev_args[7]  = tsfg_val_i32(event_info.offset_y);
+        ev_args[8]  = tsfg_val_i32(event_info.button);
+        ev_args[9]  = tsfg_val_f32(event_info.delta_x);
+        ev_args[10] = tsfg_val_f32(event_info.delta_y);
+        ev_args[11] = tsfg_val_u32(event_info.key_code);
         ev_args[12] = mkStr(event_info.key);
         ev_args[13] = mkStr(event_info.code);
-        ev_args[14] = TsfgVal{TSFG_TAG_U32, 0, 0, event_info.modifiers};
+        ev_args[14] = tsfg_val_u32(event_info.modifiers);
         ev_args[15] = mkStr(event_info.input_type);
         ev_args[16] = mkStr(event_info.data);
 
         if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
-            last_trap_code_ = tsfg_rt_get_trap(engine_);
-            last_had_exception_ = false;
-            last_error_ = std::string("trap:") + tsfgTrapCodeName(last_trap_code_);
+            recordEngineTrap("__dong_set_event_info");
+            if (reset_armed) {
+                tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+            }
             return;
         }
-        TsfgVal dummy{};
-        (void)slot->callExport("__dong_set_event_info", ev_args, 17, &dummy,
-                               call_fuel_budget_, call_max_depth_, false);
+        TsfgVal dummy = tsfg_val_undef();
+        (void)slot->callExport("__dong_set_event_info", ev_args, 17, &dummy, false);
     }
 
     TsfgVal args[2] = {
-        TsfgVal{TSFG_TAG_I32, 0, 0, eff_view},
-        TsfgVal{TSFG_TAG_I32, 0, 0, listener_id},
+        tsfg_val_i32(static_cast<int32_t>(eff_view)),
+        tsfg_val_i32(static_cast<int32_t>(listener_id)),
     };
-    TsfgVal ret{};
-    const bool ok = slot->callExport("__dong_on_event", args, 2, &ret,
-                                     call_fuel_budget_, call_max_depth_, false);
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport("__dong_on_event", args, 2, &ret, false);
     recordSlotStatus(*slot);
     if (ok) {
-        const uint32_t flags = static_cast<uint32_t>(tsfgValToI64(ret));
+        const uint32_t flags = static_cast<uint32_t>(tsfg_val_as_i64(ret));
         if (flags & 1u) event_info.default_prevented = true;
         if (flags & 2u) event_info.propagation_stopped = true;
         if (flags & 4u) event_info.immediate_propagation_stopped = true;
@@ -597,12 +602,11 @@ void ScriptEngine::dispatchTimer(uint32_t view_id, uint32_t timer_id, uint32_t m
     ScopedActiveModule active_guard(active_module_id_, mod->module_id);
     const uint32_t eff_view = view_id ? view_id : default_view_id_;
     TsfgVal args[2] = {
-        TsfgVal{TSFG_TAG_I32, 0, 0, eff_view},
-        TsfgVal{TSFG_TAG_I32, 0, 0, timer_id},
+        tsfg_val_i32(static_cast<int32_t>(eff_view)),
+        tsfg_val_i32(static_cast<int32_t>(timer_id)),
     };
-    TsfgVal ret{};
-    const bool ok = slot->callExport("__dong_on_timer", args, 2, &ret,
-                                     call_fuel_budget_, call_max_depth_, false);
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport("__dong_on_timer", args, 2, &ret, false);
     recordSlotStatus(*slot);
     if (ok) {
         flushCommandsIfExported(*slot);
@@ -620,12 +624,11 @@ void ScriptEngine::dispatchAnimationFrame(uint32_t view_id, uint32_t raf_id, dou
 
     ScopedActiveModule active_guard(active_module_id_, mod->module_id);
     TsfgVal args[2] = {
-        TsfgVal{TSFG_TAG_I32, 0, 0, raf_id},
-        mkF64(timestamp_ms),
+        tsfg_val_i32(static_cast<int32_t>(raf_id)),
+        tsfg_val_f64(timestamp_ms),
     };
-    TsfgVal ret{};
-    const bool ok = slot->callExport("__dong_on_raf", args, 2, &ret,
-                                     call_fuel_budget_, call_max_depth_, false);
+    TsfgVal ret = tsfg_val_undef();
+    const bool ok = slot->callExport("__dong_on_raf", args, 2, &ret, false);
     recordSlotStatus(*slot);
     if (ok) {
         flushCommandsIfExported(*slot);
@@ -661,12 +664,11 @@ void ScriptEngine::dispatchFrame(uint32_t view_id, double dt_ms) {
 
         ScopedActiveModule active_guard(active_module_id_, mod_id);
         TsfgVal args[2] = {
-            TsfgVal{TSFG_TAG_I32, 0, 0, eff_view},
-            mkF32(static_cast<float>(dt_ms)),
+            tsfg_val_i32(static_cast<int32_t>(eff_view)),
+            tsfg_val_f32(static_cast<float>(dt_ms)),
         };
-        TsfgVal ret{};
-        const bool ok = slot->callExport("__dong_on_frame", args, 2, &ret,
-                                         call_fuel_budget_, call_max_depth_, false);
+        TsfgVal ret = tsfg_val_undef();
+        const bool ok = slot->callExport("__dong_on_frame", args, 2, &ret, false);
         recordSlotStatus(*slot);
         if (ok) {
             flushCommandsIfExported(*slot);
@@ -688,37 +690,38 @@ void ScriptEngine::dispatchFetchComplete(uint32_t view_id,
     TsfgModuleSlot* slot = mod ? mod->slot.get() : nullptr;
     if (!slot) return;
 
+    const bool is_top_level = (active_module_id_ == 0u);
     ScopedActiveModule active_guard(active_module_id_, mod->module_id);
 
-    if (call_depth_ == 0u) {
-        tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+    bool reset_armed = false;
+    if (is_top_level) {
+        if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
+            tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+            reset_armed = true;
+        }
     } else if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
         return;
     }
 
     alignas(8) TsfgVal args[5] = {};
-    ScopedTsfgShadowFrame sf(engine_, args, 5);
-    args[0] = TsfgVal{TSFG_TAG_U32, 0, 0, req_id};
-    args[1] = TsfgVal{TSFG_TAG_I32, 0, 0, static_cast<uint32_t>(status)};
-    args[2] = TsfgVal{TSFG_TAG_BOOL, 0, 0, ok ? 1ULL : 0ULL};
-    // Root `bobj` into shadowed `args[3]` BEFORE allocating `eobj` (moving GenGc!).
-    void* bobj = tsfgAllocStringFromUtf8(engine_, body.data(), body.size());
-    args[3] = bobj ? TsfgVal{TSFG_TAG_STRING, 0, 0, reinterpret_cast<uintptr_t>(bobj)}
-                   : TsfgVal{TSFG_TAG_NULL, 0, 0, 0};
-    void* eobj = tsfgAllocStringFromUtf8(engine_, error_msg.data(), error_msg.size());
-    args[4] = eobj ? TsfgVal{TSFG_TAG_STRING, 0, 0, reinterpret_cast<uintptr_t>(eobj)}
-                   : TsfgVal{TSFG_TAG_NULL, 0, 0, 0};
+    tsfg::ScopedShadowFrame sf(engine_, args, 5);
+    args[0] = tsfg_val_u32(req_id);
+    args[1] = tsfg_val_i32(status);
+    args[2] = tsfg_val_bool(ok);
+    // Root `args[3]` in the shadow frame BEFORE allocating `args[4]` (moving GenGc!).
+    args[3] = allocUtf8StringVal(engine_, body.data(), body.size());
+    args[4] = allocUtf8StringVal(engine_, error_msg.data(), error_msg.size());
 
     if (tsfg_rt_get_trap(engine_) != TSFG_TRAP_NONE) {
-        last_trap_code_ = tsfg_rt_get_trap(engine_);
-        last_had_exception_ = false;
-        last_error_ = std::string("trap:") + tsfgTrapCodeName(last_trap_code_);
+        recordEngineTrap("__dong_on_fetch");
+        if (reset_armed) {
+            tsfg_rt_reset_call(engine_, call_fuel_budget_, call_max_depth_);
+        }
         return;
     }
 
-    TsfgVal ret{};
-    const bool call_ok = slot->callExport("__dong_on_fetch", args, 5, &ret,
-                                          call_fuel_budget_, call_max_depth_, false);
+    TsfgVal ret = tsfg_val_undef();
+    const bool call_ok = slot->callExport("__dong_on_fetch", args, 5, &ret, false);
     recordSlotStatus(*slot);
     if (call_ok) {
         flushCommandsIfExported(*slot);

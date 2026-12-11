@@ -5,7 +5,7 @@ Dong 本体采用 [MIT License](../LICENSE)。以下为主要 bundled 依赖及�
 | 依赖 | 用途 | 许可证 |
 |------|------|--------|
 | `in-dreaming/gpu`（含 `slang-rhi` / [Slang](https://github.com/shader-slang/slang)） | 跨平台 GPU RHI、窗口输入与 Slang 着色器编译 | MIT / Apache-2.0 with LLVM Exception |
-| `tsfg` (`v1.0.0-rc.2`) | 静态 TypeScript 游戏脚本引擎（VM `.tbc` + AOT 原生模块） | MIT |
+| `tsfg` (`v1.0.0-rc.3`) | 静态 TypeScript 游戏脚本引擎（VM `.tbc` + AOT 原生模块） | MIT |
 | [Lexbor](https://github.com/lexbor/lexbor) | HTML 解析 | Apache-2.0 |
 | [Yoga](https://github.com/facebook/yoga) | Flexbox 布局 | MIT |
 | [FreeType](https://freetype.org/) | 字体光栅化 | [FTL / GPLv2 双许可](https://freetype.org/license.html) |

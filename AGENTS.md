@@ -6,7 +6,7 @@ This file is the single source of truth for AI coding agents working in this rep
 
 ## Project Overview
 
-**Dong** is a GPU-accelerated HTML/CSS rendering engine written in C++20, designed for embedding in games and interactive applications. It provides a complete web-like UI system with DOM, CSS styling, layout (Yoga), TypeScript scripting (**tsfg v1.0.0-rc.2** VM `.tbc` + AOT native `hot-dll`/`hot-so`), and hardware-accelerated rendering via **`in-dreaming/gpu` + Slang** (Dong's sole graphics backend and shader pipeline).
+**Dong** is a GPU-accelerated HTML/CSS rendering engine written in C++20, designed for embedding in games and interactive applications. It provides a complete web-like UI system with DOM, CSS styling, layout (Yoga), TypeScript scripting (**tsfg v1.0.0-rc.3** VM `.tbc` + AOT native `hot-dll`/`hot-so`), and hardware-accelerated rendering via **`in-dreaming/gpu` + Slang** (Dong's sole graphics backend and shader pipeline).
 
 ## Build System
 
@@ -20,6 +20,7 @@ zig build                    # Build everything (tsfg SDK + deps + dong + dong_g
 zig build examples           # Build all examples & tsfg UI apps to zig-out/bin
 zig build deps               # Build only third-party dependencies
 zig build tsfg-sdk           # Ensure/verify tsfg Binary SDK under third_party/tsfg_sdk
+zig build tsfg-bindgen       # Regenerate src/script/tsfg_host_bindings_gen.hpp from packages/dong-ui/src/host.ts
 zig build tsfg-ui            # Compile @dong/ui (dong_ui.tpkg), tsfg examples & tests (.tbc)
 zig build -Dtsfg-aot=true    # Also emit AOT hot-dll / hot-so native modules alongside .tbc
 zig build dong-core -Dbackend=none  # Platform-agnostic core library only (headless / libs-only)
@@ -48,7 +49,7 @@ zig build msdfgen            # Build msdfgen only
 # Development tools
 zig build run-html-test -- <html_file> [output.bmp] [width] [height] [--call-after-frame0 <export>[:args]]
 zig build run-core-unit-tests # Run all core C++ unit tests (CSS/Anim 8, Layout/Render 7, Core/HitTester 12)
-zig build run-tsfg-unit-tests # Run standalone C++ tsfg VM + AOT unit tests (16/16)
+zig build run-tsfg-unit-tests # Run standalone C++ tsfg VM + AOT unit tests (20/20)
 zig build run-feature-tests   # Run feature tests (284/284)
 zig build precompile-shaders  # Precompile backends/gpu/shaders/*.slang via scripts/precompile_slang_shaders.py
 zig build render-all-tests    # Renders all HTML files in examples/data/tests/
@@ -248,6 +249,8 @@ dong_engine_load_tsfg_bytecode(dong_engine_t* engine, const char* module_name, c
 dong_engine_call_tsfg(dong_engine_t* engine, const char* export_name, const dong_script_arg_t* args, uint32_t argc, int64_t* out_i64_result);
 dong_engine_get_gc_alloc_count(dong_engine_t* engine);
 dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
+dong_engine_get_last_tsfg_trap_info(dong_engine_t* engine, dong_tsfg_trap_info_t* out_info);
+dong_engine_get_last_tsfg_error(dong_engine_t* engine, char* out_buf, size_t out_cap, size_t* out_len);
 dong_engine_export_tsfg_profile_json(dong_engine_t* engine, char* out_buf, size_t out_cap, size_t* out_len);
 ```
 
@@ -334,7 +337,7 @@ Orchestrated by Zig & CMake:
 - **HarfBuzz**: Text shaping (pure Zig)
 - **msdfgen**: Multi-channel signed distance field glyph generation (pure Zig)
 - **in-dreaming/gpu**: Cross-platform GPU abstraction + Slang shader compiler (`slang-rhi`, CMake)
-- **tsfg (v1.0.0-rc.2)**: Static TypeScript game script engine (precompiled Binary SDK: self-contained static `tsfg_runtime` + native `tsfgc` with `.tpkg` dependency linking & unified `declare function` host FFI)
+- **tsfg (v1.0.0-rc.3)**: Static TypeScript game script engine (precompiled Binary SDK: self-contained static `tsfg_runtime` with unified `TSFG_LOAD_AUTO_INIT` VM/AOT loader, `tsfg_val_helpers.h`, `ScratchByteWriter`/`scratchWrite*`, and native `tsfgc` with `.tpkg` linking & `tsfgc bindgen --lang cpp`)
 - **lexbor**: Fast HTML parser (pure Zig)
 - **Yoga**: Flexbox layout engine (pure Zig)
 - **gpu_texture_compress**: BC7/ASTC texture compression & `stb_image`
