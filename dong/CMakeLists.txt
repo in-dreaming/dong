@@ -168,7 +168,12 @@ add_library(dong SHARED
     src/vector/vector_api.cpp
     # Core & GlobalShared (sole owner across all DLLs)
     src/core/context.cpp
+    src/core/dong_context.cpp
     src/core/engine_view.cpp
+    src/core/hit_tester.cpp
+    src/core/input_controller.cpp
+    src/core/media_controller.cpp
+    src/core/live_reloader.cpp
     src/core/global_shared.cpp
     src/core/global_shared_c_api.cpp
     src/core/glyph_atlas_c_api.cpp
@@ -213,6 +218,11 @@ add_library(dong SHARED
     src/animation/animation_controller.cpp
     # Layout
     src/layout/layout_engine.cpp
+    src/layout/layout_text_measure.cpp
+    src/layout/layout_yoga_sync.cpp
+    src/layout/layout_style_map.cpp
+    src/layout/layout_bfc_ifc.cpp
+    src/layout/layout_positioned.cpp
     src/layout/aspect_ratio_resolver.cpp
     src/layout/sticky_positioning.cpp
     src/layout/display_contents.cpp
@@ -491,27 +501,35 @@ elseif(BUILD_EXAMPLES)
 endif()
 
 # =============================================================================
-# Standalone tsfg C++ Unit Tests (links dong directly, no GPU required)
+# Standalone Core & tsfg C++ Unit Tests (link dong directly, no GPU required)
 # =============================================================================
-if(EXISTS "${CMAKE_SOURCE_DIR}/examples/tsfg_unit_tests.cpp")
-    add_executable(tsfg_unit_tests examples/tsfg_unit_tests.cpp)
-    target_link_libraries(tsfg_unit_tests PRIVATE dong)
+function(add_dong_core_unit_test name source)
+    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${source}")
+        return()
+    endif()
+    add_executable(${name} ${source})
+    target_link_libraries(${name} PRIVATE dong)
     if(WIN32)
-        target_link_libraries(tsfg_unit_tests PRIVATE user32 gdi32 ole32 shell32 advapi32)
+        target_link_libraries(${name} PRIVATE user32 gdi32 ole32 shell32 advapi32)
     elseif(APPLE)
-        target_link_libraries(tsfg_unit_tests PRIVATE
+        target_link_libraries(${name} PRIVATE
             "-framework CoreFoundation"
             "-framework CoreText"
         )
     else()
-        set_target_properties(tsfg_unit_tests PROPERTIES
+        set_target_properties(${name} PROPERTIES
             INSTALL_RPATH "$ORIGIN/../lib"
             BUILD_WITH_INSTALL_RPATH ON
         )
-        target_link_libraries(tsfg_unit_tests PRIVATE stdc++)
+        target_link_libraries(${name} PRIVATE stdc++)
     endif()
-    install(TARGETS tsfg_unit_tests RUNTIME DESTINATION bin)
-endif()
+    install(TARGETS ${name} RUNTIME DESTINATION bin)
+endfunction()
+
+add_dong_core_unit_test(tsfg_unit_tests "examples/tsfg_unit_tests.cpp")
+add_dong_core_unit_test(css_anim_unit_tests "tests/css_anim_unit_tests.cpp")
+add_dong_core_unit_test(layout_render_unit_tests "tests/layout_render_unit_tests.cpp")
+add_dong_core_unit_test(core_hit_test_unit_tests "tests/core_hit_test_unit_tests.cpp")
 
 # =============================================================================
 # Install core libraries, headers, and in-dreaming/gpu runtime libraries

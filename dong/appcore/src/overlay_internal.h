@@ -2,11 +2,15 @@
 #define OVERLAY_INTERNAL_H
 
 #include "dong_overlay.h"
+#include "dong.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// Internal helper: return the shared dong_context_t owned by dong_app_t (may be NULL).
+dong_context_t* dong_app_get_context_internal(dong_app_t* app);
 
 typedef struct DongOverlayDrawDesc {
     void* texture;

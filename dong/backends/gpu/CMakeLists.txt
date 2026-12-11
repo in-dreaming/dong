@@ -5,6 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 
 option(DONG_GPU_EMBED_IN_DREAMING "Link in-dreaming/gpu into dong_gpu_backend" ON)
+option(DONG_GPU_PRECOMPILE_SHADERS "Precompile .slang shaders offline when slangc + Python are available" ON)
 
 set(DONG_GPU_BACKEND_SOURCES
     dong_gpu_platform.c
@@ -45,8 +46,10 @@ target_include_directories(dong_gpu_backend PUBLIC
 )
 
 target_compile_definitions(dong_gpu_backend PRIVATE DONG_GPU_BUILDING_DLL)
+set(DONG_GPU_PRECOMPILED_SHADER_DIR "${CMAKE_BINARY_DIR}/dong_shaders_precompiled")
 target_compile_definitions(dong_gpu_backend PRIVATE
     DONG_GPU_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+    DONG_GPU_PRECOMPILED_DIR="${DONG_GPU_PRECOMPILED_SHADER_DIR}"
 )
 
 if(DONG_GPU_EMBED_IN_DREAMING)
@@ -123,6 +126,42 @@ if(DONG_GPU_EMBED_IN_DREAMING)
     endif()
     if(NOT TARGET gpu)
         message(WARNING "in-dreaming/gpu target not found; building gpu backend stub")
+    endif()
+
+    # G5: Offline Slang precompilation into build-local binary cache (non-fatal fallback to
+    # runtime .slang compilation if Python or slangc is unavailable).
+    if(DONG_GPU_PRECOMPILE_SHADERS)
+        set(_dong_precompile_py "")
+        if(DEFINED Python3_EXECUTABLE AND EXISTS "${Python3_EXECUTABLE}")
+            set(_dong_precompile_py "${Python3_EXECUTABLE}")
+        elseif(DEFINED ENV{PYTHON_EXE} AND EXISTS "$ENV{PYTHON_EXE}")
+            set(_dong_precompile_py "$ENV{PYTHON_EXE}")
+        else()
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            if(Python3_FOUND AND EXISTS "${Python3_EXECUTABLE}")
+                set(_dong_precompile_py "${Python3_EXECUTABLE}")
+            endif()
+        endif()
+
+        set(_dong_slangc "${CMAKE_BINARY_DIR}/_deps/slang-src/bin/slangc${CMAKE_EXECUTABLE_SUFFIX}")
+        set(_dong_precompile_script "${CMAKE_SOURCE_DIR}/scripts/precompile_slang_shaders.py")
+        if(_dong_precompile_py AND EXISTS "${_dong_precompile_script}")
+            add_custom_target(dong_gpu_precompile_shaders
+                COMMAND "${_dong_precompile_py}" "${_dong_precompile_script}"
+                    --slangc "${_dong_slangc}"
+                    --shader-dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+                    --out-dir "${DONG_GPU_PRECOMPILED_SHADER_DIR}"
+                    --allow-missing-slangc
+                COMMENT "Precompiling Dong .slang shaders to backend bytecode"
+                VERBATIM
+            )
+            if(TARGET slang-rhi-copy-files)
+                add_dependencies(dong_gpu_precompile_shaders slang-rhi-copy-files)
+            endif()
+            add_dependencies(dong_gpu_backend dong_gpu_precompile_shaders)
+        else()
+            message(STATUS "Skipping offline Slang shader precompilation (Python not found; runtime .slang fallback active)")
+        endif()
     endif()
 endif()
 

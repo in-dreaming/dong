@@ -163,6 +163,9 @@ public:
     // Classify whether animating a CSS property requires relayout (true) or paint-only (false)
     static bool isLayoutAffectingProperty(const std::string& property);
 
+    // Interpolate CSS colors (#hex, rgb(), rgba(), named colors)
+    static std::string interpolateColor(const std::string& from, const std::string& to, float t);
+
     // Callbacks
     using AnimationCallback = std::function<void(uint64_t id, const std::string& event)>;
     void setAnimationCallback(AnimationCallback callback) { animation_callback_ = std::move(callback); }
@@ -190,7 +193,6 @@ private:
 
     // Interpolation helpers
     static float interpolateNumeric(float from, float to, float t);
-    static std::string interpolateColor(const std::string& from, const std::string& to, float t);
     static std::string interpolateTransform(const std::string& from, const std::string& to, float t);
     static bool parseNumericValue(const std::string& value, float& out);
     static bool isColorString(const std::string& value);

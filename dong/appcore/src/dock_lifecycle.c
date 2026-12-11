@@ -76,6 +76,7 @@ dong_engine_t* dock_create_engine(dong_dock_t* dock,
     desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
     desc.width = w > 0 ? w : 1;
     desc.height = h > 0 ? h : 1;
+    desc.context = dock->context;
 
     dong_engine_t* engine = NULL;
     dong_result_t rc;
@@ -130,6 +131,15 @@ DONG_APPCORE_API dong_dock_t* dong_dock_create(const dong_dock_config_t* config)
     }
 
     dock->driver = dock->platform.driver;
+    {
+        dong_context_desc_t ctx_desc;
+        memset(&ctx_desc, 0, sizeof(ctx_desc));
+        ctx_desc.api_version = DONG_API_VERSION;
+        ctx_desc.gpu_driver = dock->driver;
+        if (dong_context_create(&ctx_desc, &dock->context) != DONG_OK) {
+            dock->context = NULL;
+        }
+    }
     dock->running = 1;
     dock->last_frame_sec = appcore_now_sec();
     dock->delta_time = 0.016f;
@@ -174,6 +184,10 @@ DONG_APPCORE_API dong_dock_t* dong_dock_create(const dong_dock_config_t* config)
     int wi = dock_alloc_window_slot(dock);
     if (wi < 0) {
         dock_destroy_chrome_textures(dock);
+        if (dock->context) {
+            dong_context_destroy(dock->context);
+            dock->context = NULL;
+        }
         dong_gpu_app_platform_shutdown(&dock->platform);
         free(dock);
         return NULL;
@@ -229,8 +243,12 @@ DONG_APPCORE_API void dong_dock_destroy(dong_dock_t* dock) {
     free(dock->windows);
     dock->windows = NULL;
 
-    // Release chrome textures before shutting down the GPU driver
+    // Release chrome textures and shared context before shutting down the GPU driver
     dock_destroy_chrome_textures(dock);
+    if (dock->context) {
+        dong_context_destroy(dock->context);
+        dock->context = NULL;
+    }
 
     dong_gpu_app_platform_shutdown(&dock->platform);
     free(dock);

@@ -97,7 +97,11 @@ public:
                        size_t start_idx, size_t end_idx);
 };
 
-void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd);
+void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                  const dong::render::GPUCommandList& list,
+                  const dong::render::TextPayload& text,
+                  const dong::render::GlyphInstance* glyphs,
+                  uint32_t glyph_count);
 
 #endif
 

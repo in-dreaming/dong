@@ -32,23 +32,23 @@ void applyPresentationalAttributesIfAny(DOMNodePtr node) {
     auto& cs = node->getComputedStyle();
 
     if (tag == "img" || tag == "video" || tag == "canvas") {
-        if (!cs.isExplicitlySet("width") && node->hasAttribute("width")) {
+        if (!cs.isExplicitlySet(CSSPropertyId::Width) && node->hasAttribute("width")) {
             const std::string& w = node->getAttribute("width");
             if (!w.empty()) {
                 try {
                     float px = std::stof(w);
                     cs.width = CSSValue(px, CSSValue::Unit::PIXEL);
-                    cs.markExplicitlySet("width");
+                    cs.markExplicitlySet(CSSPropertyId::Width);
                 } catch (...) {}
             }
         }
-        if (!cs.isExplicitlySet("height") && node->hasAttribute("height")) {
+        if (!cs.isExplicitlySet(CSSPropertyId::Height) && node->hasAttribute("height")) {
             const std::string& h = node->getAttribute("height");
             if (!h.empty()) {
                 try {
                     float px = std::stof(h);
                     cs.height = CSSValue(px, CSSValue::Unit::PIXEL);
-                    cs.markExplicitlySet("height");
+                    cs.markExplicitlySet(CSSPropertyId::Height);
                 } catch (...) {}
             }
         }
@@ -185,9 +185,15 @@ void applyDefaultStyleForElement(const DOMNodePtr& node) {
 } // anonymous namespace
 
 
-void Stylesheet::addRule(const std::string& selector, const ComputedStyle& style,
+void Stylesheet::addRule(const std::string& selector, std::vector<CSSPropertyDecl> declarations,
                          int specificity, int order) {
-    rules_.push_back({selector, style, specificity, order});
+    CSSRule rule;
+    rule.selector = selector;
+    rule.compiled_selector = SelectorMatcher::compileSelectorShared(selector);
+    rule.declarations = std::move(declarations);
+    rule.specificity = specificity;
+    rule.source_order = order;
+    rules_.push_back(std::move(rule));
 }
 
 bool Stylesheet::insertRuleAt(size_t index, const CSSRule& rule) {

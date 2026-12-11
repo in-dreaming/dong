@@ -27,14 +27,14 @@ float CSSValue::resolvePixels(float parent_size, float root_font_size,
         case Unit::CH:
             return value * root_font_size * 0.5f;  // Approximate ch as 0.5em
         case Unit::CALC:
-            if (calc_expr) {
-                return calc_expr->evaluate(parent_size, root_font_size, viewport_width, viewport_height);
+            if (auto& expr = calcExpr()) {
+                return expr->evaluate(parent_size, root_font_size, viewport_width, viewport_height);
             }
             return 0.0f;
         case Unit::ENV:
             // Resolve via fallback (safe-area-inset vars are 0 on desktop when no fallback)
-            if (env_fallback) {
-                return env_fallback->resolvePixels(parent_size, root_font_size, viewport_width, viewport_height);
+            if (const CSSValue* fb = envFallback()) {
+                return fb->resolvePixels(parent_size, root_font_size, viewport_width, viewport_height);
             }
             return 0.0f;
         case Unit::AUTO:

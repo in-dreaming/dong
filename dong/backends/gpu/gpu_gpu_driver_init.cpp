@@ -3,6 +3,7 @@
 #include "gpu_image_atlas.hpp"
 #include "gpu_gtc_service.hpp"
 
+#include "../../src/core/dong_context.hpp"
 #include "../../src/core/global_shared.hpp"
 #include "../../src/core/log.h"
 #include "dong_gtc.h"
@@ -195,20 +196,29 @@ void GpuGPUDriverImpl::shutdown() {
         resources_.destroyTexture(slug_curve_texture_);
         slug_curve_texture_ = nullptr;
         slug_curve_texture_height_ = 0;
+        slug_curve_uploaded_rows_ = 0;
     }
     if (slug_band_texture_) {
         resources_.destroyTexture(slug_band_texture_);
         slug_band_texture_ = nullptr;
         slug_band_texture_height_ = 0;
+        slug_band_uploaded_rows_ = 0;
     }
+    for (const auto& retired : retired_slug_textures_) {
+        resources_.destroyTexture(retired.texture);
+    }
+    retired_slug_textures_.clear();
+    slug_band_upload_scratch_.clear();
+    last_slug_cache_ptr_ = nullptr;
+
     if (slug_vertex_buffer_) {
         resources_.destroyBuffer(slug_vertex_buffer_);
         slug_vertex_buffer_ = nullptr;
         slug_vertex_buffer_capacity_ = 0;
         slug_vertex_write_offset_ = 0;
     }
-    for (DongGPUBuffer buf : retired_slug_vertex_buffers_) {
-        resources_.destroyBuffer(buf);
+    for (const auto& retired : retired_slug_vertex_buffers_) {
+        resources_.destroyBuffer(retired.buffer);
     }
     retired_slug_vertex_buffers_.clear();
 
@@ -240,6 +250,8 @@ void GpuGPUDriverImpl::shutdown() {
         image_atlas_ = nullptr;
     }
     image_atlas_entries_.clear();
+    frame_images_.clear();
+    prepared_command_list_ = nullptr;
     for (auto& [k, slot] : external_images_) {
         destroyExternalImageSlot(slot);
     }

@@ -39,6 +39,9 @@ jobs:
       - name: Build Dong (core, in-dreaming/gpu backend, AppCore, examples, tsfg-ui)
         run: zig build
 
+      - name: Run core C++ unit tests
+        run: zig build run-core-unit-tests
+
       - name: Run tsfg VM + AOT unit tests
         run: zig build run-tsfg-unit-tests
 
@@ -102,6 +105,9 @@ jobs:
 
       - name: Build Dong (core, in-dreaming/gpu backend, AppCore, examples, tsfg-ui)
         run: zig build
+
+      - name: Run core C++ unit tests
+        run: zig build run-core-unit-tests
 
       - name: Run tsfg VM + AOT unit tests
         run: zig build run-tsfg-unit-tests

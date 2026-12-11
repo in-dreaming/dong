@@ -2,6 +2,7 @@
 #include "dong.h"
 #include "dong_drawlist.h"
 
+#include "core/dong_context.hpp"
 #include "core/engine_view.hpp"
 #include "core/profiler.h"
 #include "render/text_renderer_mode.hpp"
@@ -31,6 +32,10 @@ static inline void pluginLog(const dong_plugin_vtable_t* plugin, void* plugin_us
 } // namespace
 
 extern "C" {
+
+struct dong_context_t {
+    std::shared_ptr<dong::DongContext> impl;
+};
 
 struct dong_engine_t {
     const dong_plugin_vtable_t* plugin = nullptr;
@@ -79,7 +84,10 @@ dong_result_t dong_engine_create(const dong_engine_desc_t* desc, dong_engine_t**
         engine->width = w;
         engine->height = h;
 
-        engine->view = std::make_unique<dong::EngineView>(w, h);
+        auto shared_ctx = desc->context
+            ? dong::unwrapDongContext(desc->context)
+            : dong::DongContext::defaultContext();
+        engine->view = std::make_unique<dong::EngineView>(w, h, std::move(shared_ctx));
         if (!engine->view || !engine->view->isInitialized()) {
             delete engine;
             return DONG_ERR_INTERNAL;
@@ -449,7 +457,13 @@ dong_result_t dong_engine_create_shared_script(
         engine->width = w;
         engine->height = h;
 
-        engine->view = std::make_unique<dong::EngineView>(w, h, shared_se);
+        auto shared_ctx = desc->context
+            ? dong::unwrapDongContext(desc->context)
+            : script_source->view->getContext();
+        if (!shared_ctx) {
+            shared_ctx = dong::DongContext::defaultContext();
+        }
+        engine->view = std::make_unique<dong::EngineView>(w, h, shared_se, std::move(shared_ctx));
         if (!engine->view || !engine->view->isInitialized()) {
             delete engine;
             return DONG_ERR_INTERNAL;
@@ -482,6 +496,51 @@ dong_result_t dong_engine_create_shared_script(
 }
 
 // ============================================================================
+// Shared Context API
+// ============================================================================
+
+dong_result_t dong_context_create(const dong_context_desc_t* desc, dong_context_t** out_ctx) {
+    if (!out_ctx) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    *out_ctx = nullptr;
+
+    if (desc && desc->api_version != 0 && desc->api_version != DONG_API_VERSION) {
+        return DONG_ERR_VERSION_MISMATCH;
+    }
+
+    try {
+        auto ctx = std::make_shared<dong::DongContext>();
+        if (desc && desc->gpu_driver) {
+            if (!ctx->initializeGlyphAtlas(desc->gpu_driver)) {
+                return DONG_ERR_INTERNAL;
+            }
+        }
+        *out_ctx = new dong_context_t{std::move(ctx)};
+        return DONG_OK;
+    } catch (...) {
+        *out_ctx = nullptr;
+        return DONG_ERR_INTERNAL;
+    }
+}
+
+void dong_context_destroy(dong_context_t* ctx) {
+    delete ctx;
+}
+
+dong_result_t dong_context_get_stats(const dong_context_t* ctx, dong_context_stats_t* out_stats) {
+    if (!out_stats) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    auto shared = ctx ? ctx->impl : dong::DongContext::defaultContext();
+    if (!shared) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    shared->getStats(out_stats);
+    return DONG_OK;
+}
+
+// ============================================================================
 // Draw List API
 // ============================================================================
 
@@ -504,12 +563,55 @@ dong_draw_cmd_type_t dong_draw_cmd_get_type(const dong_draw_cmd_t* cmd) {
     return cmd->type;
 }
 
+int dong_engine_get_drawlist_texture_info(dong_engine_t* engine,
+                                          uint32_t image_id,
+                                          dong_drawlist_texture_info_t* out_info) {
+    if (!engine || !engine->view || !out_info || image_id == 0) {
+        return 0;
+    }
+    return engine->view->getDrawListTextureInfo(image_id, out_info) ? 1 : 0;
+}
+
+const dong_draw_glyph_t* dong_draw_cmd_get_glyphs(const dong_draw_cmd_t* cmd,
+                                                  uint32_t* out_count) {
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!cmd || cmd->type != DONG_DRAW_CMD_TEXT || cmd->glyph_count == 0 || !cmd->glyph_data) {
+        return nullptr;
+    }
+    if (out_count) {
+        *out_count = cmd->glyph_count;
+    }
+    return static_cast<const dong_draw_glyph_t*>(cmd->glyph_data);
+}
+
+const dong_draw_gradient_stop_t* dong_draw_cmd_get_gradient_stops(const dong_draw_cmd_t* cmd,
+                                                                  uint32_t* out_count) {
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!cmd ||
+        (cmd->type != DONG_DRAW_CMD_GRADIENT && cmd->type != DONG_DRAW_CMD_CONIC_GRADIENT) ||
+        cmd->stop_count == 0 || !cmd->stop_data) {
+        return nullptr;
+    }
+    if (out_count) {
+        *out_count = cmd->stop_count;
+    }
+    return static_cast<const dong_draw_gradient_stop_t*>(cmd->stop_data);
+}
+
 } // extern "C"
 
 namespace dong {
 
 EngineView* getEngineView(dong_engine_t* engine) {
     return (engine && engine->view) ? engine->view.get() : nullptr;
+}
+
+std::shared_ptr<DongContext> unwrapDongContext(const dong_context_t* ctx) {
+    return ctx ? ctx->impl : nullptr;
 }
 
 } // namespace dong

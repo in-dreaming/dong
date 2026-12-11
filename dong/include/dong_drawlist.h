@@ -129,6 +129,16 @@ typedef struct dong_draw_gradient_stop_t {
     dong_color_t color;       /**< Stop color (pre-multiplied RGBA) */
 } dong_draw_gradient_stop_t;
 
+/** Texture metadata returned for an image_id emitted by DONG_DRAW_CMD_IMAGE. */
+typedef struct dong_drawlist_texture_info_t {
+    uint32_t image_id;        /**< Stable non-zero image ID from dong_draw_cmd_t::image_id */
+    uint32_t width;           /**< Texture width in pixels (0 if not yet decoded/uploaded) */
+    uint32_t height;          /**< Texture height in pixels (0 if not yet decoded/uploaded) */
+    const char* source_path;  /**< Resolved image source path/URI (valid until engine reload/destroy) */
+    void* native_handle;      /**< Optional backend-specific native texture handle (NULL if unavailable) */
+    uint32_t reserved[2];     /**< Reserved for future ABI extensions (0) */
+} dong_drawlist_texture_info_t;
+
 /* ============================================================================
  * Draw Command Struct
  * ============================================================================
@@ -261,6 +271,33 @@ DONG_API uint32_t dong_drawlist_get_abi_version(void);
  * @return The command type enum value.
  */
 DONG_API dong_draw_cmd_type_t dong_draw_cmd_get_type(const dong_draw_cmd_t* cmd);
+
+/**
+ * Query texture metadata for an `image_id` from a DONG_DRAW_CMD_IMAGE command.
+ *
+ * @param engine   The engine instance (must not be NULL).
+ * @param image_id Non-zero image_id emitted in a DONG_DRAW_CMD_IMAGE command.
+ * @param out_info Receives texture metadata (must not be NULL).
+ * @return 1 if `image_id` is known for this engine, 0 otherwise.
+ */
+DONG_API int dong_engine_get_drawlist_texture_info(dong_engine_t* engine,
+                                                   uint32_t image_id,
+                                                   dong_drawlist_texture_info_t* out_info);
+
+/**
+ * Typed helper: inspect shaped glyph run from a DONG_DRAW_CMD_TEXT command.
+ * Returns NULL (and sets *out_count = 0) if cmd is NULL or not DONG_DRAW_CMD_TEXT.
+ */
+DONG_API const dong_draw_glyph_t* dong_draw_cmd_get_glyphs(const dong_draw_cmd_t* cmd,
+                                                           uint32_t* out_count);
+
+/**
+ * Typed helper: inspect gradient stops from a DONG_DRAW_CMD_GRADIENT or
+ * DONG_DRAW_CMD_CONIC_GRADIENT command.
+ * Returns NULL (and sets *out_count = 0) if cmd is NULL or not a gradient command.
+ */
+DONG_API const dong_draw_gradient_stop_t* dong_draw_cmd_get_gradient_stops(const dong_draw_cmd_t* cmd,
+                                                                           uint32_t* out_count);
 
 #ifdef __cplusplus
 }

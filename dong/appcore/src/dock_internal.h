@@ -197,6 +197,7 @@ struct dong_dock_window_t {
 struct dong_dock_t {
     DongGpuAppPlatform platform;
     DongGPUDriver* driver;
+    dong_context_t* context;
     int running;
     float delta_time;
     double last_frame_sec;

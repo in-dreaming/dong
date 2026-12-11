@@ -62,6 +62,47 @@ struct LayoutNode {
     ~LayoutNode();
 };
 
+// Pre-broken visual line slice into a shaped segment's glyph array.
+struct ShapedLineSlice {
+    uint32_t glyph_start = 0; // Inclusive start index into segment.shaped.glyphs
+    uint32_t glyph_end = 0;   // Exclusive end index into segment.shaped.glyphs
+    float width_px = 0.0f;    // Measured visual width of this line in pixels
+};
+
+struct ShapedParagraphSegment {
+    std::string text;
+    render::ShapedText shaped;
+    std::vector<ShapedLineSlice> lines;
+};
+
+// Shared shaped paragraph cached during LayoutEngine measurement (YGMeasureFunc)
+// and reused by Painter to avoid shaping the same text twice per frame.
+struct CachedShapedParagraph {
+    std::string text;
+    std::string font_family;
+    std::string font_weight;
+    std::string font_style;
+    std::string lang;
+    float font_size = 0.0f;
+    float letter_spacing_em = 0.0f;
+    float word_spacing_px = 0.0f;
+    dom::CSSWhiteSpace white_space = dom::CSSWhiteSpace::Normal;
+    bool has_forced_newlines = false;
+    float wrap_width_px = -1.0f;
+    std::vector<ShapedParagraphSegment> segments;
+    float scale_to_pixels = 0.0f;
+    float ascent_units = 0.0f;
+    float descent_units = 0.0f;
+    float line_height_units = 0.0f;
+    uint32_t units_per_em = 0;
+    bool valid = false;
+
+    bool matches(const std::string& req_text,
+                 const dom::ComputedStyle& style,
+                 float req_font_size,
+                 const std::string& req_lang) const;
+};
+
 // Yoga-based layout engine
 class Engine {
 public:
@@ -97,12 +138,23 @@ public:
                              float height, int height_mode,
                              float& out_width, float& out_height);
 
+    // Query a shaped paragraph cached during layout for reuse by Painter.
+    // Returns nullptr if no matching cached entry exists for `dom_node`.
+    const CachedShapedParagraph* getCachedShapedParagraph(const dom::DOMNode* dom_node,
+                                                          const std::string& normalized_text,
+                                                          const dom::ComputedStyle& style,
+                                                          float font_size,
+                                                          const std::string& lang) const;
+
+    size_t getCachedShapedParagraphCount() const { return shaped_paragraphs_.size(); }
+
 private:
     YGConfig* yoga_config = nullptr;
     YGNode* default_style_node_ = nullptr;
     YGNode* scratch_style_node_ = nullptr;
     render::TextShaper text_shaper_;
     std::unordered_map<void*, std::unique_ptr<LayoutNode>> layout_cache;
+    std::unordered_map<const void*, CachedShapedParagraph> shaped_paragraphs_;
     DirtyRect dirty_rect_;  // Accumulates all regions that changed this frame
 
     // Persistent incremental Yoga tree tracking

@@ -193,20 +193,27 @@ struct LayerData {
 };
 
 struct DisplayItem {
-    DisplayItemType type;
+    DisplayItemType type = DisplayItemType::DrawRect;
 
-    // 为简化实现，这里不用 union，而是根据 type 只访问对应字段
-    DrawRectData rect;
-    DrawRoundedRectData rounded_rect;
-    DrawShadowData shadow;
+    // All trivially-copyable POD payloads share a single zero-initialized union
+    // to reduce per-item memory footprint while keeping direct member accessors
+    // 100% source-compatible for all DisplayList builders and SceneGraph/Overlay callers.
+    union {
+        uint8_t raw_pod_storage[sizeof(DrawConicGradientData)]{};
+        DrawRectData rect;
+        DrawRoundedRectData rounded_rect;
+        DrawShadowData shadow;
+        DrawLinearGradientData gradient;
+        DrawConicGradientData conic_gradient;
+        ClipData clip;
+        LayerData layer;
+        DrawHostViewData host_view;
+    };
+
+    // Non-trivial payloads (contain std::string / std::vector; empty SSO = 0 heap allocs)
     DrawImageData image;
     DrawNineSliceData nine_slice;
     DrawGlyphRunData glyph_run;
-    DrawLinearGradientData gradient;
-    DrawConicGradientData conic_gradient;
-    ClipData clip;
-    LayerData layer;
-    DrawHostViewData host_view;
 };
 
 struct DisplayList {

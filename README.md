@@ -10,12 +10,12 @@ GPU-accelerated HTML/CSS UI engine for games and interactive applications.
 
 ## 特性
 
-- **三轨渲染**：DOM（默认）、Scene Graph（高密度 HUD）、Direct Draw（即时 overlay）
-- **现代 CSS 子集**：Flexbox、Grid、sticky/fixed、gradient、mask、CSS 变量（`var(--*)`）、`@media`、transition / `@keyframes` 动画
+- **三轨渲染与紧凑 IR**：DOM（默认）、Scene Graph（高密度 HUD）、Direct Draw（即时 overlay），基于 24B `GPUCommand` + `FrameArena` + 驻留 `FontId`/`ImageId` 表
+- **现代 CSS 子集与数据导向样式引擎**：Flexbox、Grid、sticky/fixed、gradient、mask、`var(--*)`、`@media`、transition / `@keyframes` 动画；112B 紧凑 `CSSRule` 声明列表 + 预编译选择器 AST + 零分配 CoW `ComputedStyle`（1,400B）
 - **脚本引擎**：`tsfg v1.0.0-rc.2` 静态 TypeScript 引擎（VM `.tbc` 热更新 + AOT 原生 DLL/SO + 零 GC Direct Draw），提供 `@dong/ui` 标准包
-- **文本渲染**：MSDF + Slug 双渲染器，Color Emoji 与 `text-shadow` 支持
-- **统一 GPU 后端**：平台无关 Core（`dong.dll`）+ 唯一图形后端 `in-dreaming/gpu`（`slang-rhi` + Slang 着色器，支持 Vulkan / D3D12 / Metal）
-- **3D 集成**：多 HTML 屏幕、World Text / Decal / Overlay C API
+- **文本渲染**：MSDF + Slug 双渲染器（Layout 与 Painter 共享段落整形缓存），Color Emoji 与 `text-shadow` 支持
+- **统一 GPU 后端与离线着色器预编译**：平台无关 Core（`dong.dll`）+ 唯一图形后端 `in-dreaming/gpu`（`slang-rhi` + Slang 着色器，支持 Vulkan / D3D12 / Metal；构建期自动预编译 Slang 字节码并带运行时 `.slang` 自动回退）
+- **多 View 上下文与 3D 集成**：显式 `dong_context_t` 共享图集与字体缓存、完整 `DongDrawList` C ABI、3D 多 HTML 屏幕、World Text / Decal / Overlay C API
 - **开发工具**：DevTools (F12)、Live Reload、Chrome Trace Profiler
 
 ## 快速开始
@@ -59,6 +59,12 @@ zig build -Dbackend=gpu
 .\zig-out\bin\3d_screens_simple.exe
 .\zig-out\bin\gpu_ui_inject.exe
 .\zig-out\bin\html_render_test.exe data\gamelikeui\game_ui_offline.html out.bmp 800 600
+
+# 运行单元测试与特性测试
+zig build run-core-unit-tests       # 核心 C++ 单元测试（CSS/Animation、Layout/Render IR、Core/HitTester）
+zig build run-tsfg-unit-tests       # tsfg VM + AOT 单元测试
+zig build run-feature-tests         # 端到端 GPU 特性截图与像素校验测试
+zig build precompile-shaders        # 离线预编译 Slang 着色器字节码
 
 # 无头 / 仅构建平台无关 Core（供外部游戏引擎或移动平台自定义 Backend 接入）
 zig build dong-core -Dbackend=none

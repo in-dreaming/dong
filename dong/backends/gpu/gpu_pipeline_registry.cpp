@@ -15,6 +15,10 @@
 #include <string>
 #include <vector>
 
+#ifdef DONG_GPU_PRECOMPILED_HEADER
+#include DONG_GPU_PRECOMPILED_HEADER
+#endif
+
 namespace dong::gpu_backend {
 
 #ifdef DONG_HAS_IN_DREAMING_GPU
@@ -142,6 +146,14 @@ bool tryLoadPrecompiledShader(GpuDevice device, const char* shader_name,
         return false;
     }
 
+    static const bool kDisablePrecompiled = []() {
+        const char* v = std::getenv("DONG_GPU_DISABLE_PRECOMPILED_SHADERS");
+        return v && v[0] == '1';
+    }();
+    if (kDisablePrecompiled) {
+        return false;
+    }
+
     // 1. Check embedded / caller-registered precompiled binaries first.
     {
         std::lock_guard<std::mutex> lock(g_precompiled_mutex);
@@ -159,37 +171,45 @@ bool tryLoadPrecompiledShader(GpuDevice device, const char* shader_name,
         }
     }
 
-    // 2. Check on-disk precompiled cache (<DONG_GPU_SHADER_CACHE_DIR> or <shader_dir>/precompiled).
-    const char* cache_env = std::getenv("DONG_GPU_SHADER_CACHE_DIR");
-    std::string base_dir;
-    if (cache_env && cache_env[0]) {
-        base_dir = cache_env;
-    } else if (shader_dir && shader_dir[0]) {
-        base_dir = std::string(shader_dir) + "/precompiled";
-    } else {
-        return false;
+    // 2. Check on-disk precompiled cache directories in priority order:
+    //    (a) $DONG_GPU_SHADER_CACHE_DIR
+    //    (b) DONG_GPU_PRECOMPILED_DIR (build-time offline output dir)
+    //    (c) <shader_dir>/precompiled
+    std::vector<std::string> candidate_dirs;
+    if (const char* cache_env = std::getenv("DONG_GPU_SHADER_CACHE_DIR"); cache_env && cache_env[0]) {
+        candidate_dirs.emplace_back(cache_env);
+    }
+#ifdef DONG_GPU_PRECOMPILED_DIR
+    if (DONG_GPU_PRECOMPILED_DIR[0] != '\0') {
+        candidate_dirs.emplace_back(DONG_GPU_PRECOMPILED_DIR);
+    }
+#endif
+    if (shader_dir && shader_dir[0]) {
+        candidate_dirs.push_back(std::string(shader_dir) + "/precompiled");
     }
 
-    const std::string target_dir = base_dir + "/" + targetSubdir(target);
     const std::string ext = targetExtension(target);
-    const std::string ir_path = target_dir + "/" + shader_name + ".slang-module";
-    const std::string vs_path = target_dir + "/" + shader_name + ".vs." + ext;
-    const std::string fs_path = target_dir + "/" + shader_name + ".fs." + ext;
+    for (const auto& base_dir : candidate_dirs) {
+        const std::string target_dir = base_dir + "/" + targetSubdir(target);
+        const std::string ir_path = target_dir + "/" + shader_name + ".slang-module";
+        const std::string vs_path = target_dir + "/" + shader_name + ".vs." + ext;
+        const std::string fs_path = target_dir + "/" + shader_name + ".fs." + ext;
 
-    std::vector<uint8_t> ir_bytes, vs_bytes, fs_bytes;
-    if (readFileBytes(ir_path, ir_bytes) &&
-        readFileBytes(vs_path, vs_bytes) &&
-        readFileBytes(fs_path, fs_bytes)) {
-        if (buildPrecompiledProgram(device, shader_name, vs_entry, fs_entry,
-                                    ir_bytes.data(), ir_bytes.size(),
-                                    vs_bytes.data(), vs_bytes.size(),
-                                    fs_bytes.data(), fs_bytes.size(), out_program)) {
-            DONG_LOG_INFO("PipelineRegistry: loaded precompiled shader '%s' from %s",
-                          shader_name, target_dir.c_str());
-            return true;
+        std::vector<uint8_t> ir_bytes, vs_bytes, fs_bytes;
+        if (readFileBytes(ir_path, ir_bytes) &&
+            readFileBytes(vs_path, vs_bytes) &&
+            readFileBytes(fs_path, fs_bytes)) {
+            if (buildPrecompiledProgram(device, shader_name, vs_entry, fs_entry,
+                                        ir_bytes.data(), ir_bytes.size(),
+                                        vs_bytes.data(), vs_bytes.size(),
+                                        fs_bytes.data(), fs_bytes.size(), out_program)) {
+                DONG_LOG_INFO("PipelineRegistry: loaded precompiled shader '%s' from %s",
+                              shader_name, target_dir.c_str());
+                return true;
+            }
+            DONG_LOG_WARN("PipelineRegistry: precompiled shader '%s' failed to load; falling back to Slang compile",
+                          shader_name);
         }
-        DONG_LOG_WARN("PipelineRegistry: precompiled shader '%s' failed to load; falling back to Slang compile",
-                      shader_name);
     }
 
     return false;
@@ -523,6 +543,11 @@ bool PipelineRegistry::initialize(GpuDevice device, GpuFormat color_format, cons
     device_ = device;
     shader_dir_ = shader_dir;
     shader_target_ = selectNativeShaderTarget(device_);
+
+#ifdef DONG_GPU_PRECOMPILED_HEADER
+    static std::once_flag s_embedded_once;
+    std::call_once(s_embedded_once, []() { registerEmbeddedPrecompiledShaders(); });
+#endif
 
     if (gpuCreateShaderCompiler(device_, &compiler_) != GPU_SUCCESS) {
         return false;

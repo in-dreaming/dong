@@ -26,32 +26,37 @@ Applications (dong_app / dong_appcore / 游戏引擎)
 
 ## 渲染管线
 
-1. **HTML 解析** — Lexbor → DOM 树
-2. **CSS 处理** — 选择器匹配、`var(--*)` / `@media` 解析、样式计算与过渡/关键帧动画覆盖
-3. **布局** — 持久化增量 Yoga Flexbox / Grid 引擎
-4. **Display List** — Painter 只读遍历生成平台无关 GPU IR 命令
-5. **GPU 执行** — `in-dreaming/gpu`（`slang-rhi`）+ Slang 着色器（SPIR-V / DXIL / MSL）
+1. **HTML 解析** — Lexbor → DOM 树（每文档独立 `DocumentContext`）
+2. **CSS 处理** — 112B 紧凑 `CSSRule` 声明列表与预编译从右到左 Selector AST、`var(--*)` / `@media` 解析、零分配 CoW `ComputedStyle`（1,400B + 惰性 `StyleRareData`）与非破坏性过渡/关键帧动画覆盖
+3. **布局** — 持久化增量 Yoga Flexbox / Grid 引擎（`YGMeasureFunc` 期间缓存段落整形结果供 Painter 复用）
+4. **紧凑 GPU IR / DrawList** — Painter 只读遍历生成 24B `GPUCommand` 头 + `FrameArena` 负载 + 驻留 `FontId`/`ImageId` 表（同时支持公开 C `DongDrawList` 输出）
+5. **GPU 执行** — `in-dreaming/gpu`（`slang-rhi`）+ Slang 着色器（构建期通过 `scripts/precompile_slang_shaders.py` 预编译为 SPIR-V / DXIL / MSL，缺失时自动回退运行时 `.slang` 编译）
 
 ## Core 模块
 
 | 目录 | 职责 |
 |------|------|
-| `src/core/` | EngineView、GlobalShared、热重载 |
-| `src/dom/` | DOM 树、HTML/CSS 解析、事件与焦点系统 |
-| `src/animation/` | 每 View 独立 `AnimationController`（transition / `@keyframes`） |
-| `src/layout/` | 持久化 Yoga 封装、Grid、sticky、aspect-ratio |
+| `src/core/` | 模块化核心：`engine_view`（生命周期/帧驱动）、`dong_context`（`dong_context_t`）、`hit_tester`、`input_controller`、`media_controller`、`live_reloader`、`global_shared` |
+| `src/dom/` | DOM 树、HTML/CSS 紧凑规则与预编译选择器、CoW `ComputedStyle`、事件与焦点系统 |
+| `src/animation/` | 每 View 独立 `AnimationController`（transition / `@keyframes`，非破坏性覆盖） |
+| `src/layout/` | 模块化持久化 Yoga 引擎：`layout_engine`、`layout_text_measure`（共享整形缓存）、`layout_yoga_sync`、`layout_style_map`、`layout_bfc_ifc`、`layout_positioned`、Grid、Table、sticky、aspect-ratio |
 | `src/script/` | `tsfg v1.0.0-rc.2` 静态 TypeScript 引擎（`ScriptEngine`、`ScriptHostBridge`、`TsfgModuleSlot`、`TsfgCmdDecoder`） |
 | `packages/dong-ui/` | `@dong/ui` 官方 TypeScript UI 标准包（`Signal`、DOM、SceneGraph、零 GC DirectDraw） |
-| `src/render/` | Painter、DisplayList、GlyphAtlas、Slug、UI Graph、GTC、OverlayDraw |
-| `backends/gpu/` | `in-dreaming/gpu` GPU 驱动、Slang 着色器（`shaders/*.slang`）、输入/窗口平台 |
-| `include/` | 公开 C API |
+| `src/render/` | `FrameArena`、24B `GPUCommand` IR、Painter、`DrawListEmitter`、GlyphAtlas、Slug、UI Graph、GTC、OverlayDraw |
+| `backends/gpu/` | `in-dreaming/gpu` GPU 驱动、Slang 着色器（`shaders/*.slang`）与离线预编译管线、输入/窗口平台 |
+| `include/` | 公开 C API（`dong.h`、`dong_drawlist.h`、`dong_global_shared.h`、`dong_ui_graph.h`、`dong_gtc.h`） |
+| `tests/` | 无头 C++ 核心单元测试（`css_anim_unit_tests`、`layout_render_unit_tests`、`core_hit_test_unit_tests`） |
 
 ## 公开 C API
 
-**引擎生命周期**（`dong.h`）：
+**显式上下文与引擎生命周期**（`dong.h`）：
 
 ```c
-dong_engine_create(desc, &engine);
+dong_context_create(&ctx_desc, &ctx);     // 可选；desc.context = NULL 时使用进程默认上下文
+dong_context_get_stats(ctx, &stats);
+
+desc.context = ctx;
+dong_engine_create(&desc, &engine);
 dong_engine_load_html(engine, html);
 dong_engine_load_tsfg_module(engine, "app.tbc");
 dong_engine_tick(engine);
@@ -59,6 +64,16 @@ dong_engine_resize(engine, w, h);
 dong_engine_send_mouse_move(engine, x, y);
 dong_engine_call_tsfg(engine, "onAction", args, argc, &result);
 dong_engine_destroy(engine);
+dong_context_destroy(ctx);
+```
+
+**DrawList C ABI**（`dong_drawlist.h`，适用于自定义渲染器 / 游戏引擎）：
+
+```c
+dong_engine_get_drawlist(engine, &drawlist);
+dong_engine_get_drawlist_texture_info(engine, image_id, &tex_info);
+const dong_draw_glyph_t* glyphs = dong_draw_cmd_get_glyphs(cmd, &glyph_count);
+const dong_draw_gradient_stop_t* stops = dong_draw_cmd_get_gradient_stops(cmd, &stop_count);
 ```
 
 **AppCore**（`dong_app.h`）：
@@ -79,9 +94,9 @@ dong_scene3d_update(scene, dt);
 dong_scene3d_render(scene);
 ```
 
-## GlobalShared
+## 多 View 上下文与 GlobalShared
 
-同进程多 View 共享 GlyphAtlas，避免每 View 独立字图集。`GlobalShared` 由 `dong.dll` 唯一拥有并导出 `DONG_API`。C API：`dong_global_shared.h`。
+同进程多 View 通过显式 **`dong_context_t`**（`dong_context_create/destroy/get_stats`）共享 MSDF `GlyphAtlas` 与 `SlugFontCache`，避免每 View 独立创建图集；`dong_app`、`dong_scene3d`、`dong_overlay`、`dong_dock` 已内置上下文共享。`GlobalShared` 单例继续作为进程默认共享层由 `dong.dll` 唯一拥有并导出 `DONG_API`（`dong_global_shared.h`）。
 
 ## 使用场景
 

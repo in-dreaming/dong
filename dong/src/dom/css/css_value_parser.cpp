@@ -34,8 +34,7 @@ CSSValue CSSParser::parseValue(const std::string& value) {
             auto calc_expr = parseCalc(expr);
             if (calc_expr) {
                 CSSValue result;
-                result.unit = CSSValue::Unit::CALC;
-                result.calc_expr = calc_expr;
+                result.setCalcExpr(std::move(calc_expr));
                 return result;
             }
         }
@@ -49,8 +48,7 @@ CSSValue CSSParser::parseValue(const std::string& value) {
             auto expr = parseMinMaxClamp("min", args);
             if (expr) {
                 CSSValue result;
-                result.unit = CSSValue::Unit::CALC;
-                result.calc_expr = expr;
+                result.setCalcExpr(std::move(expr));
                 return result;
             }
         }
@@ -64,8 +62,7 @@ CSSValue CSSParser::parseValue(const std::string& value) {
             auto expr = parseMinMaxClamp("max", args);
             if (expr) {
                 CSSValue result;
-                result.unit = CSSValue::Unit::CALC;
-                result.calc_expr = expr;
+                result.setCalcExpr(std::move(expr));
                 return result;
             }
         }
@@ -79,8 +76,7 @@ CSSValue CSSParser::parseValue(const std::string& value) {
             auto expr = parseMinMaxClamp("clamp", args);
             if (expr) {
                 CSSValue result;
-                result.unit = CSSValue::Unit::CALC;
-                result.calc_expr = expr;
+                result.setCalcExpr(std::move(expr));
                 return result;
             }
         }
@@ -116,13 +112,11 @@ CSSValue CSSParser::parseValue(const std::string& value) {
 
             // Create ENV value
             CSSValue result;
-            result.unit = CSSValue::Unit::ENV;
-            result.env_name = env_name;
-
-            // Parse fallback value if provided
+            std::shared_ptr<CSSValue> fallback_ptr;
             if (!fallback_value.empty()) {
-                result.env_fallback = std::make_shared<CSSValue>(parseValue(fallback_value));
+                fallback_ptr = std::make_shared<CSSValue>(parseValue(fallback_value));
             }
+            result.setEnv(std::move(env_name), std::move(fallback_ptr));
 
             return result;
         }
@@ -216,8 +210,8 @@ std::shared_ptr<CSSCalcExpression> CSSParser::parseMinMaxClamp(const std::string
         CSSValue val = parseValue(part);
         
         auto child = std::make_shared<CSSCalcExpression>();
-        if (val.isCalc() && val.calc_expr) {
-            child = val.calc_expr;
+        if (val.isCalc() && val.calcExpr()) {
+            child = val.calcExpr();
         } else {
             child->op = CSSCalcExpression::Op::VALUE;
             child->value = val;
@@ -344,7 +338,6 @@ std::shared_ptr<CSSCalcExpression> CSSParser::parseCalcFactor(const std::string&
     if (!has_digit) return nullptr;
 
     // Parse unit
-    size_t unit_start = pos;
     while (pos < expr.size() && std::isalpha(static_cast<unsigned char>(expr[pos]))) ++pos;
     if (pos < expr.size() && expr[pos] == '%') ++pos;
 
@@ -581,11 +574,15 @@ CSSAnimation CSSParser::parseAnimation(const std::string& value) {
 
 
 void CSSParser::parseBoxShadow(const std::string& value, ComputedStyle& style) {
-    style.box_shadows.clear();
-    
     if (value == "none") {
+        if (style.hasRare()) {
+            style.mutRare().box_shadows.clear();
+        }
         return;
     }
+
+    auto& shadows = style.mutRare().box_shadows;
+    shadows.clear();
     
     std::vector<std::string> shadow_parts = css_parser_internal::splitTopLevel(value, ',');
     
@@ -638,17 +635,20 @@ void CSSParser::parseBoxShadow(const std::string& value, ComputedStyle& style) {
             shadow.color = parseColor(color);
         }
         
-        style.box_shadows.push_back(shadow);
+        shadows.push_back(shadow);
     }
 }
 
 
 void CSSParser::parseTextShadow(const std::string& value, ComputedStyle& style) {
     if (value == "none") {
-        style.text_shadow_offset_x = 0.0f;
-        style.text_shadow_offset_y = 0.0f;
-        style.text_shadow_blur = 0.0f;
-        style.text_shadow_color.clear();
+        if (style.hasRare()) {
+            auto& r = style.mutRare();
+            r.text_shadow_offset_x = 0.0f;
+            r.text_shadow_offset_y = 0.0f;
+            r.text_shadow_blur = 0.0f;
+            r.text_shadow_color.clear();
+        }
         return;
     }
     
@@ -668,15 +668,18 @@ void CSSParser::parseTextShadow(const std::string& value, ComputedStyle& style) 
         }
     }
     
-    if (lengths.size() >= 2) {
-        style.text_shadow_offset_x = lengths[0];
-        style.text_shadow_offset_y = lengths[1];
-        if (lengths.size() >= 3) {
-            style.text_shadow_blur = lengths[2];
+    if (lengths.size() >= 2 || !color.empty()) {
+        auto& r = style.mutRare();
+        if (lengths.size() >= 2) {
+            r.text_shadow_offset_x = lengths[0];
+            r.text_shadow_offset_y = lengths[1];
+            if (lengths.size() >= 3) {
+                r.text_shadow_blur = lengths[2];
+            }
         }
-    }
-    if (!color.empty()) {
-        style.text_shadow_color = parseColor(color);
+        if (!color.empty()) {
+            r.text_shadow_color = parseColor(color);
+        }
     }
 }
 

@@ -475,8 +475,8 @@ void Painter::paintChildrenAndOverlays(const dom::DOMNodePtr& node,
 
             // For each counter-reset in this child, if a previous sibling already
             // pushed that counter at this level, pop it first (replace semantics).
-            if (!child->getComputedStyle().counter_resets.empty()) {
-                for (const auto& r : child->getComputedStyle().counter_resets) {
+            if (!child->getComputedStyle().rare().counter_resets.empty()) {
+                for (const auto& r : child->getComputedStyle().rare().counter_resets) {
                     if (r.name.empty()) continue;
                     auto it = sibling_pushed.find(r.name);
                     if (it != sibling_pushed.end() && it->second > 0) {
@@ -485,7 +485,7 @@ void Painter::paintChildrenAndOverlays(const dom::DOMNodePtr& node,
                     }
                 }
                 pushCounterResetsOnly(child->getComputedStyle());
-                for (const auto& r : child->getComputedStyle().counter_resets) {
+                for (const auto& r : child->getComputedStyle().rare().counter_resets) {
                     if (!r.name.empty()) sibling_pushed[r.name]++;
                 }
             }

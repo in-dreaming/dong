@@ -498,8 +498,9 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
     AnimationUpdateResult scratch_result;
 
     // --- 1. Sync CSS @keyframes animations ---
+    const auto& new_animations = new_style.rare().animations;
     std::unordered_set<std::string> desired_names;
-    for (const auto& def : new_style.animations) {
+    for (const auto& def : new_animations) {
         if (!def.name.empty() && def.name != "none" && def.duration > 0.0f) {
             desired_names.insert(def.name);
         }
@@ -525,7 +526,7 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
         active_animations_.end());
 
     // Start new animations or sync play-state on existing ones
-    for (const auto& def : new_style.animations) {
+    for (const auto& def : new_animations) {
         if (def.name.empty() || def.name == "none" || def.duration <= 0.0f) continue;
 
         ActiveAnimation* existing = nullptr;
@@ -573,7 +574,8 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
     }
 
     // --- 2. Sync CSS transitions ---
-    if (!allow_transitions || new_style.transitions.empty()) {
+    const auto& new_transitions = new_style.rare().transitions;
+    if (!allow_transitions || new_transitions.empty()) {
         return;
     }
 
@@ -586,7 +588,7 @@ void AnimationController::syncNodeAnimations(const dong::dom::DOMNodePtr& node,
         return {p};
     };
 
-    for (const auto& trans : new_style.transitions) {
+    for (const auto& trans : new_transitions) {
         if (trans.duration <= 0.0f) continue;
 
         const auto props = expandTransitionProp(trans.property);

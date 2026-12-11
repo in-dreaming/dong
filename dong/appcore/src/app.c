@@ -2,6 +2,7 @@
 // High-level application framework on in-dreaming/gpu + dong_engine_* integration.
 
 #include "dong_app.h"
+#include "overlay_internal.h"
 #include "appcore_time.h"
 
 #include "dong.h"
@@ -50,6 +51,7 @@ typedef struct dong_app_impl_t {
     int32_t mouse_x;
     int32_t mouse_y;
 
+    dong_context_t* context;
     dong_engine_t* engine;
 
     dong_app_event_callback_t event_callback;
@@ -136,6 +138,7 @@ static int app_create_engine(dong_app_impl_t* app) {
     desc.html = NULL;
     desc.width = app->width;
     desc.height = app->height;
+    desc.context = app->context;
 
     if (dong_engine_create(&desc, &app->engine) != DONG_OK || !app->engine) {
         fprintf(stderr, "[DongApp] dong_engine_create failed\n");
@@ -210,8 +213,22 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
     app->width = app->gpu.width;
     app->height = app->gpu.height;
 
+    {
+        dong_context_desc_t ctx_desc;
+        memset(&ctx_desc, 0, sizeof(ctx_desc));
+        ctx_desc.api_version = DONG_API_VERSION;
+        ctx_desc.gpu_driver = app->gpu.driver;
+        if (dong_context_create(&ctx_desc, &app->context) != DONG_OK) {
+            app->context = NULL;
+        }
+    }
+
     if (app->enable_dong) {
         if (!app_create_engine(app)) {
+            if (app->context) {
+                dong_context_destroy(app->context);
+                app->context = NULL;
+            }
             dong_gpu_app_platform_shutdown(&app->gpu);
             free(app);
             return NULL;
@@ -253,8 +270,18 @@ DONG_APPCORE_API void dong_app_destroy(dong_app_t* app_handle) {
         app->engine = NULL;
     }
 
+    if (app->context) {
+        dong_context_destroy(app->context);
+        app->context = NULL;
+    }
+
     dong_gpu_app_platform_shutdown(&app->gpu);
     free(app);
+}
+
+dong_context_t* dong_app_get_context_internal(dong_app_t* app_handle) {
+    dong_app_impl_t* app = (dong_app_impl_t*)app_handle;
+    return app ? app->context : NULL;
 }
 
 DONG_APPCORE_API int dong_app_is_running(dong_app_t* app_handle) {

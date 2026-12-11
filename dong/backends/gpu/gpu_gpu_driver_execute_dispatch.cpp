@@ -3,7 +3,6 @@
 #include "gpu_shader_bindings.hpp"
 
 #include "../../src/core/log.h"
-#include "../../src/render/font_resolver.hpp"
 #include "../../src/render/glyph_atlas.hpp"
 #include "../../src/render/text_renderer_mode.hpp"
 
@@ -248,7 +247,8 @@ static float effectiveAlpha(const GpuExecuteContext& ctx, float a) {
     return a * ctx.layer_opacity;
 }
 
-static void drawRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
+static void drawRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                     const dong::render::Rect& rect, const dong::render::Color& color) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
         return;
     }
@@ -258,11 +258,11 @@ static void drawRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const don
     }
 
     RectUniformData u{};
-    u.rect[0] = cmd.rect.x;
-    u.rect[1] = cmd.rect.y;
-    u.rect[2] = cmd.rect.width;
-    u.rect[3] = cmd.rect.height;
-    writeLinearColor(cmd.color, u.color);
+    u.rect[0] = rect.x;
+    u.rect[1] = rect.y;
+    u.rect[2] = rect.width;
+    u.rect[3] = rect.height;
+    writeLinearColor(color, u.color);
     u.color[3] = effectiveAlpha(ctx, u.color[3]);
     ctx.writeViewport(u.viewport);
     writeTransform(u.transform, ctx.currentTransform());
@@ -274,7 +274,7 @@ static void drawRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const don
     gpuCmdDraw(ctx.pass, 4, 1, 0, 0);
 }
 
-static void drawRoundedRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
+static void drawRoundedRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::QuadPayload& quad) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
         return;
     }
@@ -284,17 +284,17 @@ static void drawRoundedRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, co
     }
 
     RoundRectUniformData u{};
-    u.rect[0] = cmd.rect.x;
-    u.rect[1] = cmd.rect.y;
-    u.rect[2] = cmd.rect.width;
-    u.rect[3] = cmd.rect.height;
-    u.radius[0] = cmd.radius;
-    u.radius[1] = cmd.stroke_width;
+    u.rect[0] = quad.rect.x;
+    u.rect[1] = quad.rect.y;
+    u.rect[2] = quad.rect.width;
+    u.rect[3] = quad.rect.height;
+    u.radius[0] = quad.radius;
+    u.radius[1] = quad.stroke_width;
     u.radius[2] = 0.0f;
     u.radius[3] = 0.0f;
     ctx.writeViewport(u.viewport);
     writeTransform(u.transform, ctx.currentTransform());
-    writeLinearColor(cmd.color, u.color);
+    writeLinearColor(quad.color, u.color);
     u.color[3] = effectiveAlpha(ctx, u.color[3]);
     ctx.fillClipUniform(u.clip_rects, u.clip_radii, u.clip_meta);
 
@@ -304,7 +304,7 @@ static void drawRoundedRect(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, co
     gpuCmdDraw(ctx.pass, 4, 1, 0, 0);
 }
 
-static void drawShadow(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
+static void drawShadow(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::QuadPayload& quad) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
         return;
     }
@@ -314,17 +314,17 @@ static void drawShadow(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const d
     }
 
     ShadowUniformData u{};
-    u.rect[0] = cmd.rect.x;
-    u.rect[1] = cmd.rect.y;
-    u.rect[2] = cmd.rect.width;
-    u.rect[3] = cmd.rect.height;
-    u.radius[0] = cmd.radius;
-    u.radius[1] = cmd.blur;
+    u.rect[0] = quad.rect.x;
+    u.rect[1] = quad.rect.y;
+    u.rect[2] = quad.rect.width;
+    u.rect[3] = quad.rect.height;
+    u.radius[0] = quad.radius;
+    u.radius[1] = quad.blur;
     u.radius[2] = 0.0f;
     u.radius[3] = 0.0f;
     ctx.writeViewport(u.viewport);
     writeTransform(u.transform, ctx.currentTransform());
-    writeLinearColor(cmd.color, u.color);
+    writeLinearColor(quad.color, u.color);
     u.color[3] = effectiveAlpha(ctx, u.color[3]);
     ctx.fillClipUniform(u.clip_rects, u.clip_radii, u.clip_meta);
 
@@ -334,18 +334,23 @@ static void drawShadow(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const d
     gpuCmdDraw(ctx.pass, 4, 1, 0, 0);
 }
 
-static void writeGradientStops(const dong::render::GPUCommand& cmd, float stop_colors[8][4],
-                               float stop_positions[2][4], float opacity_scale) {
-    for (int i = 0; i < cmd.gradient_stop_count && i < 8; ++i) {
-        writeLinearColor(cmd.gradient_stops[i].color, stop_colors[i]);
+static void writeGradientStops(const dong::render::GradientColorStop* stops, uint32_t stop_count,
+                               float stop_colors[8][4], float stop_positions[2][4], float opacity_scale) {
+    if (!stops) {
+        return;
+    }
+    const uint32_t clamped_count = std::min<uint32_t>(stop_count, 8u);
+    for (uint32_t i = 0; i < clamped_count; ++i) {
+        writeLinearColor(stops[i].color, stop_colors[i]);
         stop_colors[i][3] *= opacity_scale;
-        const int vec_idx = i / 4;
-        const int comp_idx = i % 4;
-        stop_positions[vec_idx][comp_idx] = cmd.gradient_stops[i].position;
+        const uint32_t vec_idx = i / 4u;
+        const uint32_t comp_idx = i % 4u;
+        stop_positions[vec_idx][comp_idx] = stops[i].position;
     }
 }
 
-static void drawGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
+static void drawGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                         const dong::render::GPUCommandList& list, const dong::render::GradientPayload& grad) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
         return;
     }
@@ -361,15 +366,15 @@ static void drawGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const
     const bool fold = !isIdentity2D(current_transform) && pure_translation;
 
     GradientUniformData u{};
-    float rect_x = cmd.rect.x;
-    float rect_y = cmd.rect.y;
+    float rect_x = grad.rect.x;
+    float rect_y = grad.rect.y;
     if (fold) {
         transformPoint2D(current_transform, rect_x, rect_y, rect_x, rect_y);
     }
     u.rect[0] = rect_x;
     u.rect[1] = rect_y;
-    u.rect[2] = cmd.rect.width;
-    u.rect[3] = cmd.rect.height;
+    u.rect[2] = grad.rect.width;
+    u.rect[3] = grad.rect.height;
 
     ctx.writeViewport(u.viewport);
     if (fold) {
@@ -379,11 +384,11 @@ static void drawGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const
         writeTransform(u.transform, current_transform);
     }
 
-    u.gradient_params[0] = cmd.gradient_angle_deg * 3.14159265358979f / 180.0f;
-    u.gradient_params[1] = static_cast<float>(cmd.gradient_stop_count);
-    u.gradient_params[2] = cmd.radius;
+    u.gradient_params[0] = grad.angle_deg * 3.14159265358979f / 180.0f;
+    u.gradient_params[1] = static_cast<float>(grad.stop_count);
+    u.gradient_params[2] = grad.radius;
     u.gradient_params[3] = 0.0f;
-    writeGradientStops(cmd, u.stop_colors, u.stop_positions, ctx.layer_opacity);
+    writeGradientStops(list.gradientStops(grad), grad.stop_count, u.stop_colors, u.stop_positions, ctx.layer_opacity);
     ctx.fillClipUniform(u.clip_rects, u.clip_radii, u.clip_meta);
 
     gpuCmdBindRenderPipeline(ctx.pass, pipe);
@@ -392,7 +397,8 @@ static void drawGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const
     gpuCmdDraw(ctx.pass, 4, 1, 0, 0);
 }
 
-static void drawConicGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd,
+static void drawConicGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                              const dong::render::GPUCommandList& list, const dong::render::GradientPayload& grad,
                               bool mask_apply) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
         return;
@@ -410,15 +416,15 @@ static void drawConicGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, 
     const bool fold = !isIdentity2D(current_transform) && pure_translation;
 
     ConicGradientUniformData u{};
-    float rect_x = cmd.rect.x;
-    float rect_y = cmd.rect.y;
+    float rect_x = grad.rect.x;
+    float rect_y = grad.rect.y;
     if (fold) {
         transformPoint2D(current_transform, rect_x, rect_y, rect_x, rect_y);
     }
     u.rect[0] = rect_x;
     u.rect[1] = rect_y;
-    u.rect[2] = cmd.rect.width;
-    u.rect[3] = cmd.rect.height;
+    u.rect[2] = grad.rect.width;
+    u.rect[3] = grad.rect.height;
 
     ctx.writeViewport(u.viewport);
     if (fold) {
@@ -428,13 +434,13 @@ static void drawConicGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, 
         writeTransform(u.transform, current_transform);
     }
 
-    u.conic_meta[0] = cmd.conic_from_angle_deg * 3.14159265358979f / 180.0f;
-    u.conic_meta[1] = static_cast<float>(cmd.gradient_stop_count);
-    u.conic_meta[2] = cmd.radius;
-    u.conic_meta[3] = cmd.conic_repeating;
+    u.conic_meta[0] = grad.angle_deg * 3.14159265358979f / 180.0f;
+    u.conic_meta[1] = static_cast<float>(grad.stop_count);
+    u.conic_meta[2] = grad.radius;
+    u.conic_meta[3] = grad.repeating;
 
-    float center_x = cmd.conic_center_x_px;
-    float center_y = cmd.conic_center_y_px;
+    float center_x = grad.center_x_px;
+    float center_y = grad.center_y_px;
     if (fold) {
         transformPoint2D(current_transform, center_x, center_y, center_x, center_y);
     }
@@ -442,7 +448,8 @@ static void drawConicGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, 
     u.conic_center_period[1] = center_y;
     u.conic_center_period[2] = 0.0f;
     u.conic_center_period[3] = 0.0f;
-    writeGradientStops(cmd, u.stop_colors, u.stop_positions, mask_apply ? 1.0f : ctx.layer_opacity);
+    writeGradientStops(list.gradientStops(grad), grad.stop_count, u.stop_colors, u.stop_positions,
+                       mask_apply ? 1.0f : ctx.layer_opacity);
     ctx.fillClipUniform(u.clip_rects, u.clip_radii, u.clip_meta);
 
     gpuCmdBindRenderPipeline(ctx.pass, pipe);
@@ -451,8 +458,14 @@ static void drawConicGradient(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, 
     gpuCmdDraw(ctx.pass, 4, 1, 0, 0);
 }
 
-static void drawImage(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
+static void drawImage(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                      const dong::render::GPUCommandList& list, const dong::render::ImagePayload& img) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
+        return;
+    }
+
+    const ResolvedFrameImage* resolved = driver.resolveFrameImage(list, img.image_id);
+    if (!resolved) {
         return;
     }
 
@@ -460,8 +473,8 @@ static void drawImage(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const do
     DongGPUTexture src_texture = nullptr;
     const ExternalImageGpu* yuv_ext = nullptr;
 
-    if (cmd.image_src.rfind("video://", 0) == 0) {
-        auto* ext = driver.findExternalImage(cmd.image_src);
+    if (resolved->is_external) {
+        const auto* ext = resolved->external;
         if (!ext) {
             return;
         }
@@ -477,10 +490,8 @@ static void drawImage(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const do
             src_texture = ext->texture;
         }
     } else {
-        if (!driver.ensureImageInAtlas(cmd.image_src, entry)) {
-            return;
-        }
-        src_texture = static_cast<DongGPUTexture>(dong_atlas_get_texture(driver.imageAtlas(), entry.entry.atlas_page));
+        entry = resolved->atlas_entry;
+        src_texture = resolved->atlas_texture;
     }
 
     if (!yuv_ext && !src_texture) {
@@ -488,27 +499,27 @@ static void drawImage(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const do
     }
 
     ImageUniformData u{};
-    float draw_x = cmd.rect.x;
-    float draw_y = cmd.rect.y;
-    float draw_w = cmd.rect.width;
-    float draw_h = cmd.rect.height;
+    float draw_x = img.rect.x;
+    float draw_y = img.rect.y;
+    float draw_w = img.rect.width;
+    float draw_h = img.rect.height;
     const float img_w = static_cast<float>(entry.width);
     const float img_h = static_cast<float>(entry.height);
     if (img_w > 0 && img_h > 0 && draw_w > 0 && draw_h > 0) {
         const float scale_x = draw_w / img_w;
         const float scale_y = draw_h / img_h;
-        if (cmd.image_fit == dong::render::ImageFitMode::Contain) {
+        if (img.fit == dong::render::ImageFitMode::Contain) {
             const float scale = std::min(scale_x, scale_y);
             draw_w = img_w * scale;
             draw_h = img_h * scale;
-            draw_x = cmd.rect.x + (cmd.rect.width - draw_w) * cmd.image_position_x;
-            draw_y = cmd.rect.y + (cmd.rect.height - draw_h) * cmd.image_position_y;
-        } else if (cmd.image_fit == dong::render::ImageFitMode::Cover) {
+            draw_x = img.rect.x + (img.rect.width - draw_w) * img.position_x;
+            draw_y = img.rect.y + (img.rect.height - draw_h) * img.position_y;
+        } else if (img.fit == dong::render::ImageFitMode::Cover) {
             const float scale = std::max(scale_x, scale_y);
             draw_w = img_w * scale;
             draw_h = img_h * scale;
-            draw_x = cmd.rect.x + (cmd.rect.width - draw_w) * cmd.image_position_x;
-            draw_y = cmd.rect.y + (cmd.rect.height - draw_h) * cmd.image_position_y;
+            draw_x = img.rect.x + (img.rect.width - draw_w) * img.position_x;
+            draw_y = img.rect.y + (img.rect.height - draw_h) * img.position_y;
         }
     }
 
@@ -522,13 +533,13 @@ static void drawImage(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const do
     u.uv_rect[3] = entry.entry.v1;
     ctx.writeViewport(u.viewport);
     writeTransform(u.transform, ctx.currentTransform());
-    u.tint[0] = cmd.color.r;
-    u.tint[1] = cmd.color.g;
-    u.tint[2] = cmd.color.b;
-    u.tint[3] = effectiveAlpha(ctx, cmd.opacity * cmd.color.a);
+    u.tint[0] = img.color.r;
+    u.tint[1] = img.color.g;
+    u.tint[2] = img.color.b;
+    u.tint[3] = effectiveAlpha(ctx, img.opacity * img.color.a);
     ctx.fillClipUniform(u.clip_rects, u.clip_radii, u.clip_meta);
 
-    auto sampler = cmd.image_sampling == dong::render::ImageSampling::Nearest
+    auto sampler = img.sampling == dong::render::ImageSampling::Nearest
         ? driver.pipelines().nearestSampler()
         : driver.pipelines().linearSampler();
 
@@ -606,7 +617,8 @@ static void drawCompositeIsolatedLayer(GpuGPUDriverImpl& driver, GpuExecuteConte
     gpuCmdDraw(ctx.pass, 4, 1, 0, 0);
 }
 
-static void drawNineSlice(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
+static void drawNineSlice(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                          const dong::render::GPUCommandList& list, const dong::render::NineSlicePayload& ns) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
         return;
     }
@@ -615,10 +627,15 @@ static void drawNineSlice(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, cons
         return;
     }
 
+    const ResolvedFrameImage* resolved = driver.resolveFrameImage(list, ns.image_id);
+    if (!resolved) {
+        return;
+    }
+
     ImageAtlasEntryGpu entry{};
     DongGPUTexture src_texture = nullptr;
-    if (cmd.image_src.rfind("video://", 0) == 0) {
-        auto* ext = driver.findExternalImage(cmd.image_src);
+    if (resolved->is_external) {
+        const auto* ext = resolved->external;
         if (!ext || !ext->texture) {
             return;
         }
@@ -630,61 +647,65 @@ static void drawNineSlice(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, cons
         entry.entry.u1 = 1;
         entry.entry.v1 = 1;
     } else {
-        if (!driver.ensureImageInAtlas(cmd.image_src, entry)) {
-            return;
-        }
-        src_texture = static_cast<DongGPUTexture>(dong_atlas_get_texture(driver.imageAtlas(), entry.entry.atlas_page));
+        entry = resolved->atlas_entry;
+        src_texture = resolved->atlas_texture;
     }
     if (!src_texture) {
         return;
     }
 
     NineSliceUniformData u{};
-    u.base.rect[0] = cmd.rect.x;
-    u.base.rect[1] = cmd.rect.y;
-    u.base.rect[2] = cmd.rect.width;
-    u.base.rect[3] = cmd.rect.height;
+    u.base.rect[0] = ns.rect.x;
+    u.base.rect[1] = ns.rect.y;
+    u.base.rect[2] = ns.rect.width;
+    u.base.rect[3] = ns.rect.height;
     u.base.uv_rect[0] = entry.entry.u0;
     u.base.uv_rect[1] = entry.entry.v0;
     u.base.uv_rect[2] = entry.entry.u1;
     u.base.uv_rect[3] = entry.entry.v1;
     ctx.writeViewport(u.base.viewport);
     writeTransform(u.base.transform, ctx.currentTransform());
-    u.base.tint[0] = cmd.color.r;
-    u.base.tint[1] = cmd.color.g;
-    u.base.tint[2] = cmd.color.b;
-    u.base.tint[3] = effectiveAlpha(ctx, cmd.opacity * cmd.color.a);
+    u.base.tint[0] = ns.color.r;
+    u.base.tint[1] = ns.color.g;
+    u.base.tint[2] = ns.color.b;
+    u.base.tint[3] = effectiveAlpha(ctx, ns.opacity * ns.color.a);
     ctx.fillClipUniform(u.base.clip_rects, u.base.clip_radii, u.base.clip_meta);
 
-    u.nine_slice[0] = cmd.nine_slice_top;
-    u.nine_slice[1] = cmd.nine_slice_right;
-    u.nine_slice[2] = cmd.nine_slice_bottom;
-    u.nine_slice[3] = cmd.nine_slice_left;
-    u.nine_width[0] = cmd.nine_width_top;
-    u.nine_width[1] = cmd.nine_width_right;
-    u.nine_width[2] = cmd.nine_width_bottom;
-    u.nine_width[3] = cmd.nine_width_left;
+    u.nine_slice[0] = ns.slice_top;
+    u.nine_slice[1] = ns.slice_right;
+    u.nine_slice[2] = ns.slice_bottom;
+    u.nine_slice[3] = ns.slice_left;
+    u.nine_width[0] = ns.width_top;
+    u.nine_width[1] = ns.width_right;
+    u.nine_width[2] = ns.width_bottom;
+    u.nine_width[3] = ns.width_left;
+
+    auto sampler = ns.sampling == dong::render::ImageSampling::Nearest
+        ? driver.pipelines().nearestSampler()
+        : driver.pipelines().linearSampler();
 
     gpuCmdBindRenderPipeline(ctx.pass, pipe);
     gpuPassSetCbuffer(ctx.pass, "ImageUniforms", &u, sizeof(u));
     auto tex_handle = driver.resources().gpuTextureHandle(src_texture);
     gpuPassBindTexture(ctx.device, ctx.pass, "imageTexture", tex_handle);
-    gpuPassBindSampler(ctx.device, ctx.pass, "imageSampler", driver.pipelines().linearSampler());
+    gpuPassBindSampler(ctx.device, ctx.pass, "imageSampler", sampler);
     ctx.commitRenderState();
     gpuCmdDraw(ctx.pass, 4, 1, 0, 0);
 }
 
-static void drawText(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
-    if (!ctx.pass || ctx.skip_draw_depth > 0 || cmd.glyphs.empty() || ctx.activeScissor().empty()) {
+static void drawText(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                     const dong::render::GPUCommandList& list, const dong::render::TextPayload& text) {
+    const auto* glyphs = list.glyphs(text);
+    if (!ctx.pass || ctx.skip_draw_depth > 0 || !glyphs || text.glyph_count == 0 || ctx.activeScissor().empty()) {
         return;
     }
 
-    const auto selection = driver.textRendererSelector().resolve(cmd.text_renderer_mode);
+    const auto selection = driver.textRendererSelector().resolve(text.text_renderer_mode);
     if (selection.resolved == dong::render::TextRendererMode::Slug &&
         driver.pipelines().pipeline(GpuPipelineKind::Slug)) {
-        driver.drawTextSlug(ctx, cmd);
+        driver.drawTextSlug(ctx, list, text);
     } else {
-        drawTextMsdf(driver, ctx, cmd);
+        drawTextMsdf(driver, ctx, list, text, glyphs, text.glyph_count);
     }
 
     if (selection.fallback_used) {
@@ -695,8 +716,12 @@ static void drawText(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const don
     }
 }
 
-void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
-    if (!ctx.pass || ctx.skip_draw_depth > 0 || cmd.glyphs.empty() || ctx.activeScissor().empty()) {
+void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
+                  const dong::render::GPUCommandList& list,
+                  const dong::render::TextPayload& text,
+                  const dong::render::GlyphInstance* glyphs,
+                  uint32_t glyph_count) {
+    if (!ctx.pass || ctx.skip_draw_depth > 0 || !glyphs || glyph_count == 0 || ctx.activeScissor().empty()) {
         return;
     }
     auto pipe = driver.pipelines().pipeline(GpuPipelineKind::Text);
@@ -704,20 +729,9 @@ void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::
         return;
     }
 
-    const float font_size = cmd.font_size > 0 ? cmd.font_size : 16.0f;
+    const float font_size = text.font_size > 0.0f ? text.font_size : 16.0f;
     render::GlyphAtlas* glyph_atlas = driver.glyphAtlasForFontSize(font_size);
     if (!glyph_atlas) {
-        return;
-    }
-
-    std::string default_font = cmd.font_path;
-    if (default_font.empty() && !cmd.font_paths.empty()) {
-        default_font = cmd.font_paths[0];
-    }
-    if (default_font.empty()) {
-        default_font = render::resolveFontPath(cmd.font_family, cmd.font_weight, cmd.font_style);
-    }
-    if (default_font.empty()) {
         return;
     }
 
@@ -733,21 +747,22 @@ void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::
     };
     std::vector<PreparedGlyph> prepared;
     std::vector<PreparedGlyph> prepared_shadow;
-    prepared.reserve(cmd.glyphs.size());
-    if (cmd.has_text_shadow) {
-        prepared_shadow.reserve(cmd.glyphs.size());
+    prepared.reserve(glyph_count);
+    if (text.has_text_shadow) {
+        prepared_shadow.reserve(glyph_count);
     }
 
-    const float pixel_scale = cmd.scale_to_pixels;
+    const float pixel_scale = text.scale_to_pixels;
     const float atlas_range = glyph_atlas->getGlyphDistanceRange();
 
-    for (const auto& glyph : cmd.glyphs) {
+    for (uint32_t g = 0; g < glyph_count; ++g) {
+        const auto& glyph = glyphs[g];
         if (glyph.glyph_id == 0) {
             continue;
         }
-        std::string glyph_font = default_font;
-        if (!cmd.font_paths.empty() && glyph.font_path_index < cmd.font_paths.size()) {
-            glyph_font = cmd.font_paths[glyph.font_path_index];
+        const std::string& glyph_font = list.resolveGlyphFont(text, glyph.font_path_index);
+        if (glyph_font.empty()) {
+            continue;
         }
 
         const render::AtlasEntry* entry = glyph_atlas->addColorGlyph(glyph.glyph_id, glyph_font);
@@ -759,13 +774,13 @@ void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::
         }
 
         float glyph_pixel_scale = pixel_scale;
-        if (glyph.units_per_em > 0 && glyph.units_per_em != cmd.units_per_em) {
+        if (glyph.units_per_em > 0 && glyph.units_per_em != text.units_per_em) {
             glyph_pixel_scale = font_size / static_cast<float>(glyph.units_per_em);
         }
         const float msdf_scale = entry->metrics.msdf_scale > 0 ? entry->metrics.msdf_scale : 1.0f;
         const float msdf_size = static_cast<float>(glyph_atlas->getGlyphBitmapSize());
-        const float pen_x_px = glyph.pen_x_units * cmd.scale_to_pixels + cmd.baseline_x;
-        const float pen_y_px = glyph.pen_y_units * cmd.scale_to_pixels + cmd.baseline_y;
+        const float pen_x_px = glyph.pen_x_units * text.scale_to_pixels + text.baseline_x;
+        const float pen_y_px = glyph.pen_y_units * text.scale_to_pixels + text.baseline_y;
 
         float glyph_w, glyph_h, glyph_x, glyph_y, px_range_screen, unit_range;
         if (entry->is_color_bitmap) {
@@ -788,13 +803,13 @@ void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::
             continue;
         }
 
-        if (cmd.has_text_shadow && !entry->is_color_bitmap) {
-            const float blur = cmd.text_shadow_blur;
-            const float base_off_x = cmd.text_shadow_offset_x;
-            const float base_off_y = cmd.text_shadow_offset_y;
+        if (text.has_text_shadow && !entry->is_color_bitmap) {
+            const float blur = text.text_shadow_blur;
+            const float base_off_x = text.text_shadow_offset_x;
+            const float base_off_y = text.text_shadow_offset_y;
 
             auto push_shadow = [&](float off_x, float off_y, float alpha_scale, float shadow_px_range) {
-                const float sa = effectiveAlpha(ctx, cmd.text_shadow_color.a * alpha_scale);
+                const float sa = effectiveAlpha(ctx, text.text_shadow_color.a * alpha_scale);
                 if (sa <= 0.001f) {
                     return;
                 }
@@ -807,9 +822,9 @@ void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::
                 shadow_inst.uv_rect[1] = entry->v0;
                 shadow_inst.uv_rect[2] = entry->u1;
                 shadow_inst.uv_rect[3] = entry->v1;
-                shadow_inst.color[0] = cmd.text_shadow_color.r;
-                shadow_inst.color[1] = cmd.text_shadow_color.g;
-                shadow_inst.color[2] = cmd.text_shadow_color.b;
+                shadow_inst.color[0] = text.text_shadow_color.r;
+                shadow_inst.color[1] = text.text_shadow_color.g;
+                shadow_inst.color[2] = text.text_shadow_color.b;
                 shadow_inst.color[3] = std::clamp(sa, 0.0f, 1.0f);
                 shadow_inst.params[0] = shadow_px_range;
                 shadow_inst.params[1] = unit_range;
@@ -860,9 +875,9 @@ void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::
         inst.uv_rect[3] = entry->v1;
         if (entry->is_color_bitmap) {
             inst.color[0] = inst.color[1] = inst.color[2] = 1.0f;
-            inst.color[3] = effectiveAlpha(ctx, cmd.color.a);
+            inst.color[3] = effectiveAlpha(ctx, text.color.a);
         } else {
-            writeLinearColor(cmd.color, inst.color);
+            writeLinearColor(text.color, inst.color);
             inst.color[3] = effectiveAlpha(ctx, inst.color[3]);
         }
         inst.params[0] = px_range_screen;
@@ -921,46 +936,38 @@ void drawTextMsdf(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::
     }
 }
 
-static void drawHostView(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd) {
+static void drawHostView(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::HostViewPayload& hv) {
     if (!ctx.pass || ctx.skip_draw_depth > 0 || ctx.activeScissor().empty()) {
         return;
     }
-    if (cmd.rect.width <= 0.0f || cmd.rect.height <= 0.0f) {
+    if (hv.rect.width <= 0.0f || hv.rect.height <= 0.0f) {
         return;
     }
-    const float a = std::clamp(effectiveAlpha(ctx, cmd.opacity), 0.0f, 1.0f);
+    const float a = std::clamp(hv.opacity, 0.0f, 1.0f);
     const float border = 2.0f;
 
-    dong::render::GPUCommand fill = cmd;
-    fill.type = dong::render::GPUCommandType::DrawInstancedQuads;
-    fill.color = dong::render::Color{34.0f / 255.0f, 34.0f / 255.0f, 34.0f / 255.0f, a};
-    drawRect(driver, ctx, fill);
+    drawRect(driver, ctx, hv.rect, dong::render::Color{34.0f / 255.0f, 34.0f / 255.0f, 34.0f / 255.0f, a});
 
     const dong::render::Color border_color{85.0f / 255.0f, 85.0f / 255.0f, 85.0f / 255.0f, a};
-    dong::render::GPUCommand side = cmd;
-    side.type = dong::render::GPUCommandType::DrawInstancedQuads;
-    side.color = border_color;
-
-    side.rect = {cmd.rect.x, cmd.rect.y, cmd.rect.width, border};
-    drawRect(driver, ctx, side);
-    side.rect = {cmd.rect.x, cmd.rect.y + std::max(0.0f, cmd.rect.height - border), cmd.rect.width, border};
-    drawRect(driver, ctx, side);
-    side.rect = {cmd.rect.x, cmd.rect.y, border, cmd.rect.height};
-    drawRect(driver, ctx, side);
-    side.rect = {cmd.rect.x + std::max(0.0f, cmd.rect.width - border), cmd.rect.y, border, cmd.rect.height};
-    drawRect(driver, ctx, side);
+    drawRect(driver, ctx, {hv.rect.x, hv.rect.y, hv.rect.width, border}, border_color);
+    drawRect(driver, ctx, {hv.rect.x, hv.rect.y + std::max(0.0f, hv.rect.height - border), hv.rect.width, border},
+             border_color);
+    drawRect(driver, ctx, {hv.rect.x, hv.rect.y, border, hv.rect.height}, border_color);
+    drawRect(driver, ctx, {hv.rect.x + std::max(0.0f, hv.rect.width - border), hv.rect.y, border, hv.rect.height},
+             border_color);
 }
 
 static void drawUberBatch(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, const dong::render::GPUCommand& cmd,
                           const dong::render::GPUCommandList& list) {
-    if (!ctx.pass || ctx.skip_draw_depth > 0 || cmd.uber_instance_count == 0 || ctx.activeScissor().empty()) {
+    const uint32_t uber_offset = cmd.uberOffset();
+    const uint32_t uber_count = cmd.uberCount();
+    if (!ctx.pass || ctx.skip_draw_depth > 0 || uber_count == 0 || ctx.activeScissor().empty()) {
         return;
     }
-    const uint64_t end = static_cast<uint64_t>(cmd.uber_instance_offset) +
-                         static_cast<uint64_t>(cmd.uber_instance_count);
+    const uint64_t end = static_cast<uint64_t>(uber_offset) + static_cast<uint64_t>(uber_count);
     if (end > list.uber_instance_pool.size()) {
         DONG_LOG_ERROR("GpuExecute: uber batch invalid range offset=%u count=%u pool=%zu",
-                       cmd.uber_instance_offset, cmd.uber_instance_count, list.uber_instance_pool.size());
+                       uber_offset, uber_count, list.uber_instance_pool.size());
         return;
     }
 
@@ -978,34 +985,31 @@ static void drawUberBatch(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx, cons
         }
 
         const uint64_t byte_offset =
-            static_cast<uint64_t>(cmd.uber_instance_offset) * sizeof(dong::render::UberQuadInstance);
+            static_cast<uint64_t>(uber_offset) * sizeof(dong::render::UberQuadInstance);
         gpuCmdBindRenderPipeline(ctx.pass, uber_pipe);
         gpuPassSetCbuffer(ctx.pass, "UberQuadBatchUniforms", &u, sizeof(u));
         ctx.commitRenderState(driver.resources().gpuBufferHandle(instance_buf), byte_offset);
-        gpuCmdDraw(ctx.pass, 4, cmd.uber_instance_count, 0, 0);
+        gpuCmdDraw(ctx.pass, 4, uber_count, 0, 0);
         return;
     }
 
     // Fallback if instanced pipeline was unavailable.
-    const dong::render::UberQuadInstance* base = list.uber_instance_pool.data() + cmd.uber_instance_offset;
-    for (uint32_t i = 0; i < cmd.uber_instance_count; ++i) {
+    const dong::render::UberQuadInstance* base = list.uber_instance_pool.data() + uber_offset;
+    for (uint32_t i = 0; i < uber_count; ++i) {
         const dong::render::UberQuadInstance& inst = base[i];
-        dong::render::GPUCommand synthetic{};
-        synthetic.rect = dong::render::Rect{inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3]};
-        synthetic.color = dong::render::Color{inst.color[0], inst.color[1], inst.color[2], inst.color[3]};
-        synthetic.radius = inst.params[1];
-        synthetic.stroke_width = inst.params[2];
-        synthetic.blur = inst.params[3];
+        dong::render::QuadPayload quad{};
+        quad.rect = dong::render::Rect{inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3]};
+        quad.color = dong::render::Color{inst.color[0], inst.color[1], inst.color[2], inst.color[3]};
+        quad.radius = inst.params[1];
+        quad.stroke_width = inst.params[2];
+        quad.blur = inst.params[3];
         const float material = inst.params[0];
         if (material == dong::render::UberQuadMaterial::kSolid) {
-            synthetic.type = dong::render::GPUCommandType::DrawInstancedQuads;
-            drawRect(driver, ctx, synthetic);
+            drawRect(driver, ctx, quad.rect, quad.color);
         } else if (material == dong::render::UberQuadMaterial::kRounded) {
-            synthetic.type = dong::render::GPUCommandType::DrawRoundedRectQuad;
-            drawRoundedRect(driver, ctx, synthetic);
+            drawRoundedRect(driver, ctx, quad);
         } else if (material == dong::render::UberQuadMaterial::kShadow) {
-            synthetic.type = dong::render::GPUCommandType::DrawShadowQuad;
-            drawShadow(driver, ctx, synthetic);
+            drawShadow(driver, ctx, quad);
         }
     }
 }
@@ -1018,6 +1022,7 @@ void ExecuteDispatcher::dispatch(GpuGPUDriverImpl& driver, GpuExecuteContext& ct
 void ExecuteDispatcher::dispatchRange(GpuGPUDriverImpl& driver, GpuExecuteContext& ctx,
                                       const dong::render::GPUCommandList& list,
                                       size_t start_idx, size_t end_idx) {
+    using dong::render::FrameArena;
     using dong::render::GPUCommandType;
     const size_t clamped_end = std::min(end_idx, list.commands.size());
     ctx.commitRenderState();
@@ -1036,11 +1041,15 @@ void ExecuteDispatcher::dispatchRange(GpuGPUDriverImpl& driver, GpuExecuteContex
             ctx.in_pass = false;
             break;
         case GPUCommandType::PushClipRect: {
+            if (cmd.payload_offset == FrameArena::kInvalidOffset) {
+                break;
+            }
+            const auto& clip = list.payload<dong::render::ClipPayload>(cmd);
             const float* t = ctx.currentTransform();
-            float x0 = cmd.rect.x;
-            float y0 = cmd.rect.y;
-            float x1 = cmd.rect.x + cmd.rect.width;
-            float y1 = cmd.rect.y + cmd.rect.height;
+            const float x0 = clip.rect.x;
+            const float y0 = clip.rect.y;
+            const float x1 = clip.rect.x + clip.rect.width;
+            const float y1 = clip.rect.y + clip.rect.height;
 
             float cx[4], cy[4];
             transformPoint2D(t, x0, y0, cx[0], cy[0]);
@@ -1066,13 +1075,13 @@ void ExecuteDispatcher::dispatchRange(GpuGPUDriverImpl& driver, GpuExecuteContex
 
             GpuExecuteContext::ClipEntry entry{};
             entry.scissor = next;
-            if (cmd.radius > 0.0f) {
+            if (clip.radius > 0.0f) {
                 entry.has_shader_clip = true;
                 entry.shader_clip_rect = dong::render::Rect{min_xf, min_yf, max_xf - min_xf, max_yf - min_yf};
                 // Scale corner radius if uniform scale is active in currentTransform().
                 const float scale_x = std::hypot(t[0], t[3]);
                 const float scale_y = std::hypot(t[1], t[4]);
-                entry.shader_clip_radius = cmd.radius * std::min(scale_x, scale_y);
+                entry.shader_clip_radius = clip.radius * std::min(scale_x, scale_y);
             }
             ctx.clip_stack.push_back(entry);
             ctx.commitRenderState();
@@ -1095,11 +1104,17 @@ void ExecuteDispatcher::dispatchRange(GpuGPUDriverImpl& driver, GpuExecuteContex
                 }
             }
             // Fallback for degenerate-bounds layers or direct dispatch without offscreen plans:
-            // apply transform + opacity stack inline and NEVER drop draws when !cmd.layer_dirty
+            // apply transform + opacity stack inline and NEVER drop draws when !layer_dirty
             // without a valid cached layer texture.
             ctx.layer_opacity_stack.push_back(ctx.layer_opacity);
-            ctx.layer_opacity *= cmd.layer_opacity;
-            ctx.pushTransform(cmd.layer_transform);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                const auto& layer = list.payload<dong::render::LayerPayload>(cmd);
+                ctx.layer_opacity *= layer.opacity;
+                ctx.pushTransform(layer.transform);
+            } else {
+                static constexpr float kIdentity[6] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+                ctx.pushTransform(kIdentity);
+            }
             break;
         }
         case GPUCommandType::EndIsolatedLayer:
@@ -1110,34 +1125,55 @@ void ExecuteDispatcher::dispatchRange(GpuGPUDriverImpl& driver, GpuExecuteContex
             ctx.popTransform();
             break;
         case GPUCommandType::DrawInstancedQuads:
-            drawRect(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                const auto& quad = list.payload<dong::render::QuadPayload>(cmd);
+                drawRect(driver, ctx, quad.rect, quad.color);
+            }
             break;
         case GPUCommandType::DrawImageQuad:
-            drawImage(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawImage(driver, ctx, list, list.payload<dong::render::ImagePayload>(cmd));
+            }
             break;
         case GPUCommandType::DrawNineSliceQuad:
-            drawNineSlice(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawNineSlice(driver, ctx, list, list.payload<dong::render::NineSlicePayload>(cmd));
+            }
             break;
         case GPUCommandType::DrawRoundedRectQuad:
-            drawRoundedRect(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawRoundedRect(driver, ctx, list.payload<dong::render::QuadPayload>(cmd));
+            }
             break;
         case GPUCommandType::DrawShadowQuad:
-            drawShadow(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawShadow(driver, ctx, list.payload<dong::render::QuadPayload>(cmd));
+            }
             break;
         case GPUCommandType::DrawText:
-            drawText(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawText(driver, ctx, list, list.payload<dong::render::TextPayload>(cmd));
+            }
             break;
         case GPUCommandType::DrawGradientQuad:
-            drawGradient(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawGradient(driver, ctx, list, list.payload<dong::render::GradientPayload>(cmd));
+            }
             break;
         case GPUCommandType::DrawConicGradientQuad:
-            drawConicGradient(driver, ctx, cmd, false);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawConicGradient(driver, ctx, list, list.payload<dong::render::GradientPayload>(cmd), false);
+            }
             break;
         case GPUCommandType::ApplyMaskConicGradient:
-            drawConicGradient(driver, ctx, cmd, true);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawConicGradient(driver, ctx, list, list.payload<dong::render::GradientPayload>(cmd), true);
+            }
             break;
         case GPUCommandType::DrawHostView:
-            drawHostView(driver, ctx, cmd);
+            if (cmd.payload_offset != FrameArena::kInvalidOffset) {
+                drawHostView(driver, ctx, list.payload<dong::render::HostViewPayload>(cmd));
+            }
             break;
         case GPUCommandType::UberQuadBatch:
             drawUberBatch(driver, ctx, cmd, list);

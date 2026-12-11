@@ -34,6 +34,9 @@ extern "C" {
 #define DONG_API_VERSION 3u
 
 typedef struct dong_engine_t dong_engine_t;
+typedef struct dong_context_t dong_context_t;
+struct DongGPUDriver;
+typedef struct DongGPUDriver DongGPUDriver;
 
 typedef enum dong_result_t {
     DONG_OK = 0,
@@ -47,6 +50,18 @@ typedef enum dong_result_t {
 // Plugin API is a separate C ABI header.
 #include "dong_plugin_api.h"
 
+typedef struct dong_context_desc_t {
+    uint32_t api_version;        // must be DONG_API_VERSION
+    DongGPUDriver* gpu_driver;   // optional: GPU driver for shared GlyphAtlas initialization (NULL = headless/lazy)
+} dong_context_desc_t;
+
+typedef struct dong_context_stats_t {
+    uint32_t view_count;                 // live EngineViews bound to this context
+    uint32_t glyph_atlas_tier_count;     // initialized shared GlyphAtlas tiers
+    uint64_t glyph_atlas_memory_bytes;   // estimated GPU memory used by shared GlyphAtlas tiers
+    uint64_t total_memory_bytes;         // total shared context cache/atlas memory bytes
+} dong_context_stats_t;
+
 typedef struct dong_engine_desc_t {
     uint32_t api_version;        // must be DONG_API_VERSION
     uint32_t plugin_api_version; // must be DONG_PLUGIN_API_VERSION
@@ -55,11 +70,18 @@ typedef struct dong_engine_desc_t {
     const char* html;            // optional: initial HTML content to load
     uint32_t width;              // window width (0 = default 960)
     uint32_t height;             // window height (0 = default 540)
+    dong_context_t* context;     // optional: shared engine context (NULL = process-default context)
 } dong_engine_desc_t;
 
 
 // ABI version query
 DONG_API uint32_t dong_get_api_version(void);
+
+// Explicit shared engine context lifecycle (per-context GlyphAtlas, SlugFontCache, font caches).
+// Passing NULL in dong_engine_desc_t::context uses the process-default context automatically.
+DONG_API dong_result_t dong_context_create(const dong_context_desc_t* desc, dong_context_t** out_context);
+DONG_API void dong_context_destroy(dong_context_t* context);
+DONG_API dong_result_t dong_context_get_stats(const dong_context_t* context, dong_context_stats_t* out_stats);
 
 // Engine lifecycle
 // NOTE: In current codebase this is a thin wrapper. Full pluginized behavior will

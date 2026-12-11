@@ -10,10 +10,18 @@ namespace dong::dom {
 
 // Forward declaration
 struct CSSCalcExpression;
+struct CSSValue;
 
-// CSS style value - can be pixel, percent, auto, or calc expression
+// Rare out-of-line storage for calc()/env() values so CSSValue stays compact (24 bytes, 0 allocs for lengths).
+struct CSSValueComplex {
+    std::shared_ptr<CSSCalcExpression> calc_expr;
+    std::string env_name;
+    std::shared_ptr<CSSValue> env_fallback;
+};
+
+// CSS style value - compact 24-byte representation (pixel, percent, auto, or complex calc/env)
 struct CSSValue {
-    enum class Unit {
+    enum class Unit : uint8_t {
         UNSET,  // Property not explicitly set (default)
         PIXEL,
         PERCENT,
@@ -26,16 +34,14 @@ struct CSSValue {
         VMIN,
         VMAX,
         CH,
-        CALC,  // Value is a calc() expression
-        ENV,   // Value is an env() function call
-        CONTENT  // Value is the 'content' keyword (e.g., for flex-basis)
+        CALC,   // Value is a calc() expression
+        ENV,    // Value is an env() function call
+        CONTENT // Value is the 'content' keyword (e.g., for flex-basis)
     };
 
     float value = 0.0f;
     Unit unit = Unit::UNSET;
-    std::shared_ptr<CSSCalcExpression> calc_expr;  // For calc() values
-    std::string env_name;                          // For ENV values: environment variable name
-    std::shared_ptr<CSSValue> env_fallback;         // For ENV values: fallback value if env not found
+    std::shared_ptr<const CSSValueComplex> complex_; // null for all plain lengths/auto/unset
 
     CSSValue() = default;
     CSSValue(float v, Unit u) : value(v), unit(u) {}
@@ -44,10 +50,39 @@ struct CSSValue {
     bool isAuto() const { return unit == Unit::AUTO; }
     bool isPercent() const { return unit == Unit::PERCENT; }
     bool isPixel() const { return unit == Unit::PIXEL; }
-    bool isCalc() const { return unit == Unit::CALC && calc_expr != nullptr; }
+    bool isCalc() const { return unit == Unit::CALC && complex_ != nullptr && complex_->calc_expr != nullptr; }
     bool isEnv() const { return unit == Unit::ENV; }
     bool isSet() const { return unit != Unit::UNSET; }
     bool isContent() const { return unit == Unit::CONTENT; }
+
+    const std::shared_ptr<CSSCalcExpression>& calcExpr() const {
+        static const std::shared_ptr<CSSCalcExpression> kNull;
+        return complex_ ? complex_->calc_expr : kNull;
+    }
+
+    const std::string& envName() const {
+        static const std::string kEmpty;
+        return complex_ ? complex_->env_name : kEmpty;
+    }
+
+    const CSSValue* envFallback() const {
+        return (complex_ && complex_->env_fallback) ? complex_->env_fallback.get() : nullptr;
+    }
+
+    void setCalcExpr(std::shared_ptr<CSSCalcExpression> expr) {
+        auto c = std::make_shared<CSSValueComplex>();
+        c->calc_expr = std::move(expr);
+        complex_ = std::move(c);
+        unit = Unit::CALC;
+    }
+
+    void setEnv(std::string name, std::shared_ptr<CSSValue> fallback = nullptr) {
+        auto c = std::make_shared<CSSValueComplex>();
+        c->env_name = std::move(name);
+        c->env_fallback = std::move(fallback);
+        complex_ = std::move(c);
+        unit = Unit::ENV;
+    }
 
     // Resolve to pixels given context
     float resolvePixels(float parent_size, float root_font_size, float viewport_width, float viewport_height) const;

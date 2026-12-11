@@ -372,7 +372,8 @@ void Engine::layoutSingleGrid(const dom::DOMNodePtr& grid_container) {
     float row_gap = style.row_gap;
 
     // Parse and resolve column tracks
-    std::vector<GridTrack> col_tracks = parseGridTemplate(style.grid_template_columns, content_width);
+    const auto& grid_rare = style.rare();
+    std::vector<GridTrack> col_tracks = parseGridTemplate(grid_rare.grid_template_columns, content_width);
     resolveGridFrUnits(col_tracks, content_width, column_gap);
 
     // Collect grid children (elements only, skip text nodes)
@@ -410,23 +411,23 @@ void Engine::layoutSingleGrid(const dom::DOMNodePtr& grid_container) {
     int cursor_col = 0;
 
     for (size_t i = 0; i < children.size(); i++) {
-        const auto& child_style = children[i]->getComputedStyle();
+        const auto& child_rare = children[i]->getComputedStyle().rare();
 
         // Parse column placement
         GridPlacement col_place = parsePlacementProperty(
-            child_style.grid_column_start, child_style.grid_column_end,
-            child_style.grid_column, num_cols);
+            child_rare.grid_column_start, child_rare.grid_column_end,
+            child_rare.grid_column, num_cols);
 
         // Parse row placement (for explicit placement)
         int max_rows = (int)children.size(); // Upper bound
         GridPlacement row_place = parsePlacementProperty(
-            child_style.grid_row_start, child_style.grid_row_end,
-            child_style.grid_row, max_rows);
+            child_rare.grid_row_start, child_rare.grid_row_end,
+            child_rare.grid_row, max_rows);
 
-        bool has_explicit_col = !child_style.grid_column_start.empty() ||
-                                !child_style.grid_column.empty();
-        bool has_explicit_row = !child_style.grid_row_start.empty() ||
-                                !child_style.grid_row.empty();
+        bool has_explicit_col = !child_rare.grid_column_start.empty() ||
+                                !child_rare.grid_column.empty();
+        bool has_explicit_row = !child_rare.grid_row_start.empty() ||
+                                !child_rare.grid_row.empty();
 
         if (has_explicit_col && col_place.row_start >= 0) {
             placements[i].col_start = std::min(col_place.row_start, num_cols - 1);
@@ -479,7 +480,7 @@ void Engine::layoutSingleGrid(const dom::DOMNodePtr& grid_container) {
     if (num_rows <= 0) num_rows = 1;
 
     // Parse and resolve row tracks
-    std::vector<GridTrack> row_tracks = parseGridTemplate(style.grid_template_rows, content_height);
+    std::vector<GridTrack> row_tracks = parseGridTemplate(grid_rare.grid_template_rows, content_height);
 
     // Ensure we have enough row tracks (auto-generate if needed)
     while ((int)row_tracks.size() < num_rows) {

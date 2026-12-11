@@ -60,12 +60,6 @@ void cubicToQuadraticsRecursive(Point2D p0, Point2D c0, Point2D c1, Point2D p1,
     out.push_back(q2);
 }
 
-void cubicToQuadratics(Point2D p0, Point2D c0, Point2D c1, Point2D p1,
-                       float scale,
-                       std::vector<QuadraticBezier>& out) {
-    cubicToQuadraticsRecursive(p0, c0, c1, p1, scale, 0, out);
-}
-
 // Process a single contour from the outline.
 void processContour(const FT_Outline& outline,
                     int contour_idx,
@@ -202,6 +196,12 @@ std::vector<QuadraticBezier> loadGlyphOutline(FT_Face face, uint32_t glyph_id) {
     }
 
     return curves;
+}
+
+void cubicToQuadratics(Point2D p0, Point2D c0, Point2D c1, Point2D p1,
+                       float scale,
+                       std::vector<QuadraticBezier>& out) {
+    cubicToQuadraticsRecursive(p0, c0, c1, p1, scale, 0, out);
 }
 
 } // namespace dong::render::slug

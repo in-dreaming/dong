@@ -16,7 +16,7 @@ using DOMNodePtr = std::shared_ptr<DOMNode>;
 // CSS stylesheet
 class Stylesheet {
 public:
-    void addRule(const std::string& selector, const ComputedStyle& style, 
+    void addRule(const std::string& selector, std::vector<CSSPropertyDecl> declarations,
                  int specificity, int order);
     const std::vector<CSSRule>& getRules() const { return rules_; }
     std::vector<CSSRule>& getRulesMutable() { return rules_; }
@@ -150,8 +150,8 @@ private:
     // Apply matching rules to node
     void applyMatchingRules(DOMNodePtr node);
     
-    // Collect matching rules using rule index (sorted in cascade order)
-    void collectMatchingRulesIndexed(DOMNodePtr node, std::vector<CSSRule>& out_rules);
+    // Collect matching rules using rule index (pointers into all_rules_, sorted in cascade order)
+    void collectMatchingRulesIndexed(DOMNodePtr node, std::vector<const CSSRule*>& out_rules);
 
     // 优化策略3：使用索引快速查找匹配规则
     void applyMatchingRulesIndexed(DOMNodePtr node);
@@ -168,7 +168,7 @@ private:
     void processGlobalKeywords(DOMNodePtr node, DOMNodePtr parent);
 
     // Copy a single property value from parent to child
-    void copyPropertyFromParent(const std::string& prop,
+    void copyPropertyFromParent(CSSPropertyId prop,
                                 ComputedStyle& child_style,
                                 const ComputedStyle& parent_style);
 
@@ -195,7 +195,7 @@ private:
 
     // Layer cascade methods
     void processLayerRules(const std::vector<LayerRule>& layer_rules);
-    void sortRulesWithLayerPriority(std::vector<CSSRule>& rules);
+    void sortRulesWithLayerPriority(std::vector<const CSSRule*>& rules, bool important_pass = false);
     int getLayerPriority(const std::string& layer_name) const;
     
     // Specificity calculation
@@ -207,8 +207,7 @@ private:
     // CSS parsing helpers
     std::string trimWhitespace(const std::string& str);
     std::vector<std::string> splitDeclarations(const std::string& css);
-    std::pair<std::string, ComputedStyle> parseRule(const std::string& rule_str);
-    void applyStyleProperty(const std::string& property, const std::string& value, 
+    void applyStyleProperty(const std::string& property, const std::string& value,
                             ComputedStyle& style);
     
     // Selector parsing

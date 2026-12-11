@@ -124,8 +124,6 @@ inline void buildGlyphQuad(const SlugGlyphParams& params,
     const float jac11 = inv_scale;
 
     // Band scale and offset
-    const float bbox_w = gd.bbox.width();
-    const float bbox_h = gd.bbox.height();
     const float band_scale_x = gd.band_scale_x;
     const float band_scale_y = gd.band_scale_y;
     const float band_offset_x = -gd.bbox.min_x * band_scale_x;

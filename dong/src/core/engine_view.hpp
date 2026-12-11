@@ -20,16 +20,20 @@ class WorldOverlayManager;
 
 namespace dong {
 
+class DongContext;
+
 // Platform-agnostic "View" used by dong_engine_*.
 // This is the single source of truth for DOM/Layout/Script + command generation.
 class EngineView {
 public:
-    EngineView(uint32_t width, uint32_t height);
+    EngineView(uint32_t width, uint32_t height,
+               std::shared_ptr<DongContext> shared_context = nullptr);
 
     // Create a view that shares another view's ScriptEngine (multi-view shared script).
     // The shared_script_engine must outlive this view.
     EngineView(uint32_t width, uint32_t height,
-               dong::script::ScriptEngine* shared_script_engine);
+               dong::script::ScriptEngine* shared_script_engine,
+               std::shared_ptr<DongContext> shared_context = nullptr);
 
     ~EngineView();
 
@@ -95,7 +99,11 @@ public:
     // Rendering
     const void* getCommandList() const;
     const dong_draw_cmd_t* getDrawListCommands(uint32_t* out_count);
+    bool getDrawListTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const;
     void invalidateCommands();
+
+    // Shared context bound to this view
+    std::shared_ptr<DongContext> getContext() const;
 
     // Per-engine world-space managers (owned by EngineView::Impl; shared_ptr for safe C-handle weak refs)
     std::shared_ptr<world::WorldTextManager> getWorldTextManager() const;

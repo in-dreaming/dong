@@ -233,11 +233,9 @@ void ScriptHostBridge::endStyleBatch() {
 
 void ScriptHostBridge::queueStyleUpdate(const dom::DOMNodePtr& node, bool subtree, bool layout_dirty) {
     if (!node) return;
-    if (subtree) {
-        node->markStyleSubtreeDirty();
-    } else {
-        node->markStyleDirty();
-    }
+    // markStyleDirty() sets style_dirty_ on `node` (triggering full subtree recomputation in
+    // computeStylesIncremental) AND propagates style_subtree_dirty_ up to ancestors.
+    node->markStyleDirty();
     node->markPaintDirty();
     pending_paint_invalidation_ = true;
     if (layout_dirty) {

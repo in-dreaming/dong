@@ -490,6 +490,10 @@ pub fn build(b: *std.Build) void {
         b.fmt("-DTSFG_SDK_PATH={s}", .{tsfg_sdk_dir}),
     ) catch unreachable;
 
+    if (options.python_exe orelse config.python_exe) |py_exe| {
+        dong_cmake_args.append(b.fmt("-DPython3_EXECUTABLE={s}", .{py_exe})) catch unreachable;
+    }
+
     const cmake_config = b.addSystemCommand(dong_cmake_args.items);
     if (tsfg_sdk_step) |step| {
         cmake_config.step.dependOn(step);
@@ -657,6 +661,24 @@ pub fn build(b: *std.Build) void {
     const gpu_backend_step = b.step("gpu-backend", "Build GPU backend (in-dreaming/gpu via CMake)");
     gpu_backend_step.dependOn(&cmake_build.step);
 
+    // Offline Slang shader precompiler convenience target (backends/gpu/shaders/*.slang)
+    const precompile_shaders_cmd = addPythonScriptCommand(
+        b,
+        host_is_windows,
+        options.python_exe,
+        config.python_exe,
+        &.{
+            "scripts/precompile_slang_shaders.py",
+            "--shader-dir",
+            "backends/gpu/shaders",
+            "--out-dir",
+            b.fmt("{s}/dong_shaders_precompiled", .{cmake_build_dir}),
+            "--allow-missing-slangc",
+        },
+    );
+    const precompile_shaders_step = b.step("precompile-shaders", "Precompile Dong .slang shaders to backend bytecode");
+    precompile_shaders_step.dependOn(&precompile_shaders_cmd.step);
+
     // ==========================================================================
     // Run shortcuts (in-dreaming/gpu backend + examples)
     // ==========================================================================
@@ -743,6 +765,44 @@ pub fn build(b: *std.Build) void {
     }
     const run_tsfg_unit_tests_step = b.step("run-tsfg-unit-tests", "Run standalone tsfg C++ unit tests");
     run_tsfg_unit_tests_step.dependOn(&run_tsfg_unit_tests.step);
+
+    // Standalone core C++ unit tests (CSS/Animation, Layout/Render, Core/HitTester)
+    const run_css_anim_tests = b.addSystemCommand(&.{
+        b.fmt("{s}/css_anim_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    run_css_anim_tests.step.dependOn(&cmake_install.step);
+    const run_css_anim_tests_step = b.step("run-css-anim-unit-tests", "Run CSS & Animation C++ unit tests");
+    run_css_anim_tests_step.dependOn(&run_css_anim_tests.step);
+
+    const run_layout_render_tests = b.addSystemCommand(&.{
+        b.fmt("{s}/layout_render_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    run_layout_render_tests.step.dependOn(&cmake_install.step);
+    const run_layout_render_tests_step = b.step("run-layout-render-unit-tests", "Run Layout & Render IR C++ unit tests");
+    run_layout_render_tests_step.dependOn(&run_layout_render_tests.step);
+
+    const run_core_hit_tests = b.addSystemCommand(&.{
+        b.fmt("{s}/core_hit_test_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    run_core_hit_tests.step.dependOn(&cmake_install.step);
+    const run_core_hit_tests_step = b.step("run-core-hit-test-unit-tests", "Run Core & HitTester C++ unit tests");
+    run_core_hit_tests_step.dependOn(&run_core_hit_tests.step);
+
+    // Chained aggregated step so output stays clean and non-interleaved
+    const core_unit_1 = b.addSystemCommand(&.{
+        b.fmt("{s}/css_anim_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    core_unit_1.step.dependOn(&cmake_install.step);
+    const core_unit_2 = b.addSystemCommand(&.{
+        b.fmt("{s}/layout_render_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    core_unit_2.step.dependOn(&core_unit_1.step);
+    const core_unit_3 = b.addSystemCommand(&.{
+        b.fmt("{s}/core_hit_test_unit_tests{s}", .{ bin_dir, exe_ext }),
+    });
+    core_unit_3.step.dependOn(&core_unit_2.step);
+    const run_core_unit_tests_step = b.step("run-core-unit-tests", "Run all core C++ unit test suites (CSS/Anim, Layout/Render, Core/HitTester)");
+    run_core_unit_tests_step.dependOn(&core_unit_3.step);
 }
 
 // =============================================================================
@@ -1388,7 +1448,12 @@ fn buildDongCore(
             "src/vector/vector_api.cpp",
             // Core & GlobalShared
             "src/core/context.cpp",
+            "src/core/dong_context.cpp",
             "src/core/engine_view.cpp",
+            "src/core/hit_tester.cpp",
+            "src/core/input_controller.cpp",
+            "src/core/media_controller.cpp",
+            "src/core/live_reloader.cpp",
             "src/core/profiler.cpp",
             "src/core/global_shared.cpp",
             "src/core/global_shared_c_api.cpp",
@@ -1432,6 +1497,11 @@ fn buildDongCore(
             "src/animation/animation_controller.cpp",
             // Layout
             "src/layout/layout_engine.cpp",
+            "src/layout/layout_text_measure.cpp",
+            "src/layout/layout_yoga_sync.cpp",
+            "src/layout/layout_style_map.cpp",
+            "src/layout/layout_bfc_ifc.cpp",
+            "src/layout/layout_positioned.cpp",
             "src/layout/aspect_ratio_resolver.cpp",
             "src/layout/display_contents.cpp",
             "src/layout/sticky_positioning.cpp",

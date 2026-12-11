@@ -157,6 +157,7 @@ static dong_engine_t* create_screen_engine(dong_scene3d_t* scene, uint32_t w, ui
     desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
     desc.width = w;
     desc.height = h;
+    desc.context = dong_app_get_context_internal(scene->app);
     dong_engine_t* engine = NULL;
     if (dong_engine_create(&desc, &engine) != DONG_OK || !engine) return NULL;
     if (dong_engine_set_gpu(engine, scene->device, dong_app_get_window(scene->app)) != DONG_OK) {

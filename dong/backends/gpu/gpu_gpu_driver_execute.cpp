@@ -2,11 +2,11 @@
 #include "gpu_gpu_driver_ui_graph.hpp"
 #include "gpu_shader_bindings.hpp"
 
+#include "../../src/core/dong_context.hpp"
 #include "../../src/core/global_shared.hpp"
 #include "../../src/core/log.h"
 #include "../../src/render/gpu_ir.hpp"
 #include "../../src/render/glyph_atlas.hpp"
-#include "../../src/render/font_resolver.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -96,8 +96,17 @@ const ExternalImageGpu* GpuGPUDriverImpl::findExternalImage(const std::string& k
 }
 
 render::GlyphAtlas* GpuGPUDriverImpl::glyphAtlasForFontSize(float font_size) {
-    // G6: Prefer process-wide GlobalShared GlyphAtlas whenever initialized (covers both
-    // pre-init and post-init registration orders in multi-view 3D scenes).
+    // Wave 2: Prefer explicit per-context DongContext shared GlyphAtlas when attached to this driver.
+    if (auto ctx = dong::DongContext::findForDriver(&api_driver_); ctx && ctx->isGlyphAtlasInitialized()) {
+        if (!glyph_atlas_tiers_.empty()) {
+            glyph_atlas_tiers_.clear();
+        }
+        if (auto* tier = ctx->getGlyphAtlasTierForFontSize(font_size)) {
+            return tier->atlas.get();
+        }
+    }
+
+    // G6 fallback: Prefer process-wide GlobalShared GlyphAtlas whenever initialized.
     if (dong::GlobalShared::isInitialized()) {
         auto* global_shared = dong::GlobalShared::instance();
         if (global_shared) {
@@ -113,7 +122,7 @@ render::GlyphAtlas* GpuGPUDriverImpl::glyphAtlasForFontSize(float font_size) {
         }
     }
 
-    // Lazily create only the needed local tier on first use when GlobalShared is inactive.
+    // Lazily create only the needed local tier on first use when no shared atlas is active.
     static const uint32_t kGlyphTiers[] = {32, 48, 64, 96, 128};
     uint32_t best_tier = 64;
     float best_diff = 1e9f;
@@ -138,6 +147,42 @@ render::GlyphAtlas* GpuGPUDriverImpl::glyphAtlasForFontSize(float font_size) {
         return ptr;
     }
     return glyph_atlas_tiers_.empty() ? nullptr : glyph_atlas_tiers_.front().get();
+}
+
+render::slug::SlugFontCache* GpuGPUDriverImpl::activeSlugFontCache() {
+    if (auto ctx = dong::DongContext::findForDriver(&api_driver_)) {
+        if (auto* shared_cache = ctx->slugFontCache()) {
+            return shared_cache;
+        }
+    }
+    return slug_font_cache_.get();
+}
+
+void GpuGPUDriverImpl::reapRetiredGpuResources() {
+    constexpr uint64_t kRetireDelayFrames = 8;
+    auto reapBuffers = [&](std::vector<RetiredBuffer>& list) {
+        auto it = list.begin();
+        while (it != list.end()) {
+            if (execute_counter_ >= it->retired_at_execute + kRetireDelayFrames) {
+                resources_.destroyBuffer(it->buffer);
+                it = list.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    reapBuffers(retired_uber_instance_buffers_);
+    reapBuffers(retired_slug_vertex_buffers_);
+
+    auto it = retired_slug_textures_.begin();
+    while (it != retired_slug_textures_.end()) {
+        if (execute_counter_ >= it->retired_at_execute + kRetireDelayFrames) {
+            resources_.destroyTexture(it->texture);
+            it = retired_slug_textures_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool GpuGPUDriverImpl::ensureImageInAtlas(const std::string& src, ImageAtlasEntryGpu& out_entry) {
@@ -223,6 +268,38 @@ bool GpuGPUDriverImpl::ensureImageInAtlas(const std::string& src, ImageAtlasEntr
     return true;
 }
 
+const ResolvedFrameImage* GpuGPUDriverImpl::resolveFrameImage(const render::GPUCommandList& list,
+                                                              render::ImageId image_id) {
+    if (image_id == render::kInvalidImageId || image_id >= list.image_table.size()) {
+        return nullptr;
+    }
+    if (prepared_command_list_ != &list || frame_images_.size() != list.image_table.size()) {
+        frame_images_.assign(list.image_table.size(), ResolvedFrameImage{});
+        prepared_command_list_ = &list;
+    }
+
+    ResolvedFrameImage& slot = frame_images_[image_id];
+    if (!slot.resolved) {
+        slot.resolved = true;
+        const std::string& src = list.image_table[image_id];
+        if (!src.empty()) {
+            if (src.rfind("video://", 0) == 0) {
+                slot.is_external = true;
+                slot.external = findExternalImage(src);
+                slot.ready = (slot.external != nullptr);
+            } else {
+                slot.is_external = false;
+                if (ensureImageInAtlas(src, slot.atlas_entry)) {
+                    slot.atlas_texture = static_cast<DongGPUTexture>(
+                        dong_atlas_get_texture(image_atlas_, slot.atlas_entry.entry.atlas_page));
+                    slot.ready = (slot.atlas_texture != nullptr);
+                }
+            }
+        }
+    }
+    return slot.ready ? &slot : nullptr;
+}
+
 bool GpuGPUDriverImpl::updateExternalImageRGBA(const std::string& key, const uint8_t* rgba, uint32_t width,
                                                uint32_t height, uint32_t stride_bytes) {
     if (!rgba || width == 0 || height == 0) {
@@ -301,21 +378,6 @@ bool GpuGPUDriverImpl::updateExternalImageYUV420P(const std::string& key, const 
 }
 
 bool GpuGPUDriverImpl::uploadUberInstancePool(const render::GPUCommandList& list) {
-    // Free grown-out instance buffers once enough frames have elapsed that no in-flight
-    // submission can still reference them.
-    constexpr uint64_t kRetireDelayFrames = 8;
-    if (!retired_uber_instance_buffers_.empty()) {
-        auto it = retired_uber_instance_buffers_.begin();
-        while (it != retired_uber_instance_buffers_.end()) {
-            if (execute_counter_ >= it->retired_at_execute + kRetireDelayFrames) {
-                resources_.destroyBuffer(it->buffer);
-                it = retired_uber_instance_buffers_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
     if (list.uber_instance_pool.empty()) {
         return true;
     }
@@ -474,11 +536,14 @@ void GpuGPUDriverImpl::registerIsolatedLayerPasses(GpuGraph graph, const render:
             plan.begin_cmd_idx = i;
             plan.end_cmd_idx = i;
             plan.parent_index = open_stack.empty() ? -1 : static_cast<int>(open_stack.back());
-            plan.bounds = cmd.rect;
-            plan.opacity = cmd.layer_opacity;
-            std::memcpy(plan.transform, cmd.layer_transform, sizeof(plan.transform));
-            plan.layer_id = cmd.layer_id;
-            plan.dirty = cmd.layer_dirty;
+            if (cmd.payload_offset != render::FrameArena::kInvalidOffset) {
+                const auto& layer = list.payload<render::LayerPayload>(cmd);
+                plan.bounds = layer.bounds;
+                plan.opacity = layer.opacity;
+                std::memcpy(plan.transform, layer.transform, sizeof(plan.transform));
+                plan.layer_id = layer.layer_id;
+                plan.dirty = (layer.layer_dirty != 0);
+            }
 
             const size_t idx = active_frame_layers_.size();
             active_frame_layers_.push_back(std::move(plan));
@@ -887,53 +952,78 @@ void GpuGPUDriverImpl::prepareResourcesImpl(const void* command_list) {
 
     // G4: Prepare Slug glyphs FIRST so the MSDF loop below skips redundant MSDF rasterization
     // for every glyph that Slug already handles.
-    const bool slug_ready = (slug_font_cache_ != nullptr) && (pipelines().pipeline(GpuPipelineKind::Slug) != nullptr);
+    render::slug::SlugFontCache* slug_cache = activeSlugFontCache();
+    const bool slug_ready = (slug_cache != nullptr) && (pipelines().pipeline(GpuPipelineKind::Slug) != nullptr);
     if (slug_ready) {
         prepareSlugResources(*list);
     }
 
+    struct GlyphPrepKey {
+        render::FontId font_id;
+        uint32_t glyph_id;
+        uint32_t tier;
+        bool operator==(const GlyphPrepKey& o) const noexcept {
+            return font_id == o.font_id && glyph_id == o.glyph_id && tier == o.tier;
+        }
+    };
+    struct GlyphPrepKeyHash {
+        size_t operator()(const GlyphPrepKey& k) const noexcept {
+            uint64_t h = (static_cast<uint64_t>(k.font_id) << 32) ^ static_cast<uint64_t>(k.glyph_id);
+            h ^= static_cast<uint64_t>(k.tier) * 0x9e3779b97f4a7c15ULL;
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+            return static_cast<size_t>(h);
+        }
+    };
+
     std::unordered_map<render::GlyphAtlas*, std::vector<render::GlyphAtlas::GlyphRequest>> atlas_requests;
-    std::unordered_set<std::string> seen;
+    std::unordered_set<GlyphPrepKey, GlyphPrepKeyHash> seen;
 
     for (const auto& cmd : list->commands) {
-        if (cmd.type != render::GPUCommandType::DrawText || cmd.glyphs.empty()) {
+        if (cmd.type != render::GPUCommandType::DrawText ||
+            cmd.payload_offset == render::FrameArena::kInvalidOffset) {
             continue;
         }
-        const auto selection = text_renderer_selector_.resolve(cmd.text_renderer_mode);
+        const auto& text = list->payload<render::TextPayload>(cmd);
+        const auto* glyphs = list->glyphs(text);
+        if (!glyphs || text.glyph_count == 0) {
+            continue;
+        }
+        const auto selection = text_renderer_selector_.resolve(text.text_renderer_mode);
         const bool cmd_uses_slug = slug_ready && (selection.resolved == render::TextRendererMode::Slug);
 
-        std::string font_path = cmd.font_path;
-        if (font_path.empty() && !cmd.font_paths.empty()) {
-            font_path = cmd.font_paths[0];
-        }
-        if (font_path.empty()) {
-            font_path = render::resolveFontPath(cmd.font_family, cmd.font_weight, cmd.font_style);
-        }
-        if (font_path.empty()) {
-            continue;
-        }
-        render::GlyphAtlas* atlas = glyphAtlasForFontSize(cmd.font_size > 0 ? cmd.font_size : 16.0f);
+        render::GlyphAtlas* atlas = glyphAtlasForFontSize(text.font_size > 0.0f ? text.font_size : 16.0f);
         if (!atlas) {
             continue;
         }
         const uint32_t tier = atlas->getGlyphBitmapSize();
-        for (const auto& glyph : cmd.glyphs) {
+        const render::FontId* font_ids = list->fontIds(text);
+        for (uint32_t g = 0; g < text.glyph_count; ++g) {
+            const auto& glyph = glyphs[g];
             if (glyph.glyph_id == 0) {
                 continue;
             }
-            std::string glyph_font = font_path;
-            if (!cmd.font_paths.empty() && glyph.font_path_index < cmd.font_paths.size()) {
-                glyph_font = cmd.font_paths[glyph.font_path_index];
+            render::FontId glyph_font_id = text.primary_font_id;
+            if (font_ids && glyph.font_path_index < text.font_id_count &&
+                font_ids[glyph.font_path_index] != render::kInvalidFontId) {
+                glyph_font_id = font_ids[glyph.font_path_index];
+            }
+            if (glyph_font_id == render::kInvalidFontId) {
+                continue;
+            }
+            const std::string& glyph_font = list->getFontPath(glyph_font_id);
+            if (glyph_font.empty()) {
+                continue;
             }
             // G4: Skip redundant MSDF rasterization when Slug handles this glyph (or color bitmap already cached).
-            if (cmd_uses_slug && slug_font_cache_->getGlyph(glyph_font, glyph.glyph_id) != nullptr) {
+            if (cmd_uses_slug && slug_cache->getGlyph(glyph_font, glyph.glyph_id) != nullptr) {
                 continue;
             }
             if (atlas->getGlyph(glyph.glyph_id, glyph_font) != nullptr) {
                 continue;
             }
-            const std::string key = glyph_font + "#" + std::to_string(glyph.glyph_id) + "#" + std::to_string(tier);
-            if (!seen.insert(key).second) {
+            if (!seen.insert(GlyphPrepKey{glyph_font_id, glyph.glyph_id, tier}).second) {
                 continue;
             }
             render::GlyphAtlas::GlyphRequest req{};
@@ -949,12 +1039,11 @@ void GpuGPUDriverImpl::prepareResourcesImpl(const void* command_list) {
         }
     }
 
-    for (const auto& cmd : list->commands) {
-        if (cmd.type == render::GPUCommandType::DrawImageQuad && !cmd.image_src.empty() &&
-            cmd.image_src.rfind("video://", 0) != 0) {
-            ImageAtlasEntryGpu tmp{};
-            ensureImageInAtlas(cmd.image_src, tmp);
-        }
+    // Resolve each unique interned image once per frame into O(1) ImageId-indexed frame_images_.
+    frame_images_.assign(list->image_table.size(), ResolvedFrameImage{});
+    prepared_command_list_ = list;
+    for (render::ImageId id = 0; id < static_cast<render::ImageId>(list->image_table.size()); ++id) {
+        resolveFrameImage(*list, id);
     }
 }
 #endif
@@ -995,6 +1084,7 @@ int GpuGPUDriverImpl::execute(const void* command_list) {
 
     slug_vertex_write_offset_ = 0;
     ++execute_counter_;
+    reapRetiredGpuResources();
 
     dong_ui_graph_prepare(&ui_graph_, command_list);
     prepareResources(command_list);

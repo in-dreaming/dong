@@ -108,14 +108,13 @@ public:
     // 为了兼容旧代码，此接口返回第 0 页的纹理；
     // 新代码应优先使用 getAtlasTextureForPage/ getPageCount 组合。
     // Note: Returns opaque DongGPUTexture. Use dong_gpu_get_native_texture_handle()
-    // to obtain the backend-specific native handle (e.g., SDL_GPUTexture*).
+    // to obtain the backend-specific native handle (e.g., in-dreaming/gpu texture handle).
     GPUTextureHandle getAtlasTexture() const;
 
     // 按页获取 Atlas 纹理；若页索引越界或纹理不存在则返回空 handle。
     GPUTextureHandle getAtlasTextureForPage(uint32_t page_index) const;
 
     // Get the native texture handle for a specific page (backend-specific).
-    // For SDL backend, this returns SDL_GPUTexture*.
     void* getNativeTextureHandleForPage(uint32_t page_index) const;
 
     // 当前已分配的页数

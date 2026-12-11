@@ -3,6 +3,7 @@
 #include "../../include/dong_drawlist.h"
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -34,18 +35,31 @@ public:
 
     void clear();
 
+    /// Clear registered texture metadata (called when reloading HTML document).
+    void resetTextures();
+
     const dong_draw_cmd_t* getCommands(uint32_t* out_count) const;
 
     /// Resolve a stable non-zero image_id for `image_src` (0 if empty).
     uint32_t getOrRegisterImageId(const std::string& image_src);
 
+    /// Query texture metadata associated with a registered non-zero `image_id`.
+    bool getTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const;
+
 private:
+    struct TextureRecord {
+        std::string source_path;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        void* native_handle = nullptr;
+    };
+
     std::vector<dong_draw_cmd_t> commands_;
     std::vector<dong_draw_glyph_t> glyph_storage_;
     std::vector<dong_draw_gradient_stop_t> gradient_stop_storage_;
     std::vector<std::string> decal_texture_paths_;
     std::unordered_map<std::string, uint32_t> image_ids_;
-    uint32_t next_image_id_ = 1;
+    std::deque<TextureRecord> texture_records_;
 };
 
 } // namespace dong::render

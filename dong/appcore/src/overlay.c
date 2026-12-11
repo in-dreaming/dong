@@ -171,6 +171,7 @@ DONG_APPCORE_API dong_overlay_t* dong_overlay_create(dong_app_t* app, uint32_t w
     desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
     desc.width = width;
     desc.height = height;
+    desc.context = dong_app_get_context_internal(app);
 
     if (dong_engine_create(&desc, &overlay->engine) != DONG_OK || !overlay->engine) {
         free(overlay);
