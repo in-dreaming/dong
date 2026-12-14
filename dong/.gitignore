@@ -37,6 +37,9 @@ third_party/dxc/
 third_party/tsfg_sdk/
 third_party/tsfg_sdk.tmp.*/
 third_party/tsfg_sdk.old.*/
+third_party/tsfg-aot-toolchain-*/
+third_party/tsfg-aot-toolchain-*.tmp.*/
+third_party/tsfg-aot-toolchain-*.old.*/
 .tsfg-cache/
 packages/dong-ui/.tsfg-cache/
 __pycache__/
@@ -45,5 +48,11 @@ __pycache__/
 *.backup.*
 *.working
 *.fixed
+
+# Godot GDExtension build outputs and local godot-cpp checkout
+integrations/godot/godot-cpp/
+integrations/godot/build*/
+integrations/godot/demo_project/.godot/
+integrations/godot/demo_project/addons/dong_ui/bin/
 
 

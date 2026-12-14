@@ -135,14 +135,28 @@ let gCmdLen: u32 = 0;
 let gCmdInitialized: bool = false;
 
 function growCmdBufTo(target: u32): void {
-  while (target >= 16 && toU32(gCmdBuf.length) <= target - 16) {
-    gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0);
-    gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0);
-    gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0);
-    gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0); gCmdBuf.push(0);
+  if (toU32(gCmdBuf.length) >= target) {
+    return;
+  }
+  if (gCmdBuf.length === 0) {
+    gCmdBuf = [0, 0, 0, 0, 0, 0, 0, 0];
   }
   while (toU32(gCmdBuf.length) < target) {
-    gCmdBuf.push(0);
+    const cur: u32 = toU32(gCmdBuf.length);
+    if (cur <= (target >>> 1)) {
+      gCmdBuf = gCmdBuf.concat(gCmdBuf);
+    } else {
+      const need: u32 = target - cur;
+      if (need >= cur) {
+        gCmdBuf = gCmdBuf.concat(gCmdBuf);
+      } else {
+        const pad: u8[] = gCmdBuf.slice(0, toI32(need));
+        for (let i: u32 = 0; i < need; i = i + 1) {
+          pad[i] = 0;
+        }
+        gCmdBuf = gCmdBuf.concat(pad);
+      }
+    }
   }
 }
 

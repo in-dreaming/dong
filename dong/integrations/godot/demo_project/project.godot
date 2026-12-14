@@ -1,0 +1,21 @@
+; Engine configuration file.
+; Generated for Dong UI Godot 4.3+ GDExtension Demo.
+
+config_version=5
+
+[application]
+
+config/name="Dong UI Godot 4 Demo"
+config/description="2D HUD (DongViewControl) and 3D Interactive Terminal (DongScreen3D) powered by Dong Core + tsfg"
+run/main_scene="res://scenes/hud_2d.tscn"
+config/features=PackedStringArray("4.3", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+
+[rendering]
+
+renderer/rendering_method="forward_plus"

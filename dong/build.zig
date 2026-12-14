@@ -408,7 +408,7 @@ pub fn build(b: *std.Build) void {
             "sh",
             "-c",
             b.fmt(
-                "set -euo pipefail; " ++
+                "set -eu; " ++
                     "pkg='{s}'; " ++
                     "rm -rf \"$pkg\"; mkdir -p \"$pkg\"; " ++
                     "cp -R '{s}/include' \"$pkg/include\"; " ++
@@ -443,7 +443,7 @@ pub fn build(b: *std.Build) void {
             "sh",
             "-c",
             b.fmt(
-                "set -euo pipefail; " ++
+                "set -eu; " ++
                     "pkg='{s}'; dist='{s}'; name='{s}'; " ++
                     "mkdir -p \"$dist\"; " ++
                     "rm -f \"$dist/$name.zip\"; " ++
@@ -588,7 +588,7 @@ pub fn build(b: *std.Build) void {
         "sh",
         "-c",
         b.fmt(
-            "set -euo pipefail; " ++
+            "set -eu; " ++
                 "dist='{s}'; pkg='{s}'; " ++
                 "rm -rf \"$pkg\"; mkdir -p \"$pkg\"; " ++
                 "cp -R '{s}/include' \"$pkg/include\"; " ++
@@ -624,7 +624,7 @@ pub fn build(b: *std.Build) void {
         "sh",
         "-c",
         b.fmt(
-            "set -euo pipefail; " ++
+            "set -eu; " ++
                 "pkg='{s}'; dist='{s}'; name='{s}'; " ++
                 "mkdir -p \"$dist\"; " ++
                 "rm -f \"$dist/$name.zip\"; " ++
@@ -893,6 +893,9 @@ fn buildLexbor(
         "lexbor/engine",
         "lexbor/html",
         "lexbor/html/interfaces",
+        "lexbor/html/tokenizer",
+        "lexbor/html/tree",
+        "lexbor/html/tree/insertion_mode",
         "lexbor/ns",
         "lexbor/punycode",
         "lexbor/selectors",
@@ -1129,7 +1132,7 @@ fn buildFreeType(
         "sh",
         "-c",
         b.fmt(
-            "set -euo pipefail; src='{s}'; dst='{s}'; mkdir -p \"$dst\"; cp -R \"$src\"/* \"$dst\"",
+            "set -eu; src='{s}'; dst='{s}'; mkdir -p \"$dst\"; cp -R \"$src\"/* \"$dst\"",
             .{ ft_include, ft_dst },
         ),
     });
@@ -1271,7 +1274,6 @@ fn buildHarfBuzz(
 
     harfbuzz.root_module.addIncludePath(b.path(hb_src));
     harfbuzz.root_module.addIncludePath(b.path("third_party/freetype/include"));
-    harfbuzz.root_module.addSystemIncludePath(b.path("third_party/freetype/include"));
     linkLibCpp(harfbuzz);
     harfbuzz.step.dependOn(&freetype_artifact.step);
 
@@ -1296,7 +1298,7 @@ fn buildHarfBuzz(
         "sh",
         "-c",
         b.fmt(
-            "set -euo pipefail; src='{s}'; dst='{s}'; mkdir -p \"$dst\"; cp -R \"$src\"/* \"$dst\"",
+            "set -eu; src='{s}'; dst='{s}'; mkdir -p \"$dst\"; cp -R \"$src\"/* \"$dst\"",
             .{ hb_src, hb_dst },
         ),
     });
@@ -1647,7 +1649,8 @@ fn buildDongCore(
 
     linkLibCpp(dong_core);
     linkLibC(dong_core);
-    linkSystemLib(dong_core, "tsfg_runtime");
+    // Do not link tsfg_runtime into static libdong_core.a; final executables/plugins link
+    // static libtsfg_runtime.a (or tsfg_runtime.lib) alongside libdong_core.a.
 
     if (platform.is_windows) {
         dong_core.root_module.addCMacro("_CRT_SECURE_NO_WARNINGS", "");
@@ -1924,12 +1927,19 @@ fn makeTsfgBindgenCmd(
         "cpp",
         "--input",
         "packages/dong-ui/src/host.ts",
+        "--input",
+        "packages/dong-ui/src/events.ts",
         "--output",
         "src/script/tsfg_host_bindings_gen.hpp",
         "--namespace",
         "dong::script::gen",
         "--class",
         "DongHostBindings",
+        "--exports",
+        "--exports-class",
+        "DongScriptExports",
+        "--exports-prefix",
+        "__dong_",
     });
     if (tsfg_sdk_step) |step| {
         cmd.step.dependOn(step);

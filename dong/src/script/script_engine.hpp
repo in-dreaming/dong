@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -104,6 +104,9 @@ public:
 
     // Cumulative GenGc object allocation counter (`tsfg_rt_gc_alloc_count`) for zero-GC verification.
     uint64_t gcAllocCount() const;
+
+    // Snapshot of tsfg runtime heap, arena, allocation, and fuel statistics (`tsfg_engine_get_stats`).
+    bool getRuntimeStats(TsfgEngineStats& out_stats) const;
 
     // Export Chrome Trace JSON captured by the tsfg runtime profiler (`DONG_PROFILER=1`).
     std::string exportProfileJson() const;

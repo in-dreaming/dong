@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dong.h"
+#include "tsfg_host_bindings_gen.hpp"
 #include "tsfg_runtime.h"
 #include "tsfg_val_helpers.h"
 
@@ -30,7 +31,7 @@ void captureTsfgTrapInfo(TsfgEngineHandle eng,
                          const char* fallback_fn,
                          dong_tsfg_trap_info_t& out_info);
 
-// Unified wrapper around a tsfg v1.0.0-rc.3 `TsfgModuleHandle`
+// Unified wrapper around a tsfg `TsfgModuleHandle`
 // (covers BOTH `.tbc` persistent VM modules and AOT `hot-dll`/`.so` shared-host modules).
 class TsfgModuleSlot {
 public:
@@ -40,7 +41,7 @@ public:
     TsfgModuleSlot(const TsfgModuleSlot&) = delete;
     TsfgModuleSlot& operator=(const TsfgModuleSlot&) = delete;
 
-    // Load a `.tbc` bytecode module from memory and auto-run `$moduleInit` via RC3 runtime.
+    // Load a `.tbc` bytecode module from memory and auto-run `$moduleInit`.
     bool loadBytecode(TsfgEngineHandle engine,
                       const std::string& module_name,
                       const uint8_t* bytes,
@@ -59,6 +60,13 @@ public:
     const std::string& sourcePath() const { return source_path_; }
 
     bool hasExport(const std::string& export_name) const;
+
+    // Strongly-typed generated `__dong_*` script export invoker (`tsfgc bindgen --exports`).
+    gen::DongScriptExports& exports() { return exports_; }
+    const gen::DongScriptExports& exports() const { return exports_; }
+
+    // Record trap/exception/status diagnostics after calling a generated method on `exports()`.
+    bool finishTypedCall(const char* export_name, int32_t rc);
 
     // Unified export invocation for BOTH VM `.tbc` and AOT `hot-dll`/`.so` via `tsfg_module_call`.
     // Engine-configured default budget & reentrant nested budget are managed by tsfg runtime.
@@ -81,6 +89,7 @@ private:
     TsfgEngineHandle engine_ = nullptr;
     TsfgModuleHandle module_ = nullptr;
     TsfgModuleTier tier_ = TsfgModuleTier::None;
+    gen::DongScriptExports exports_{};
     std::string name_;
     std::string source_path_;
 

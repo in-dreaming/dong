@@ -684,6 +684,15 @@ bool EngineView::Impl::tick() {
     DONG_PROFILE_SCOPE_CAT("EngineView::tick", "frame");
     const auto frame_t0 = std::chrono::steady_clock::now();
     const uint64_t gc_before = getGcAllocCount();
+    uint64_t fuel_before = 0u;
+    bool has_fuel_before = false;
+    if (script_engine && script_engine->isValid()) {
+        TsfgEngineStats st_before{};
+        if (script_engine->getRuntimeStats(st_before)) {
+            fuel_before = st_before.total_fuel_consumed;
+            has_fuel_before = true;
+        }
+    }
     uint32_t dirty_before_layout = 0u;
 
     const double current_time = tickUpdateWallTimeSec();
@@ -739,10 +748,16 @@ bool EngineView::Impl::tick() {
     const uint64_t gc_delta_u64 = (gc_after >= gc_before) ? (gc_after - gc_before) : 0u;
     uint64_t fuel_used = 0u;
     if (script_engine && script_engine->isValid() && script_engine->loadedModuleCount() > 0) {
-        const uint64_t budget = script_engine->fuelBudget();
-        const uint64_t rem = tsfg_rt_get_fuel(script_engine->rawEngine());
-        if (rem <= budget) {
-            fuel_used = budget - rem;
+        TsfgEngineStats st_after{};
+        if (has_fuel_before && script_engine->getRuntimeStats(st_after) &&
+            st_after.total_fuel_consumed >= fuel_before) {
+            fuel_used = st_after.total_fuel_consumed - fuel_before;
+        } else {
+            const uint64_t budget = script_engine->fuelBudget();
+            const uint64_t rem = tsfg_rt_get_fuel(script_engine->rawEngine());
+            if (rem <= budget) {
+                fuel_used = budget - rem;
+            }
         }
     }
 

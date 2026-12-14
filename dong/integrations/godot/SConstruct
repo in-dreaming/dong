@@ -1,0 +1,80 @@
+#!/usr/bin/env python
+# SPDX-License-Identifier: MIT
+# SCons build script for Dong Godot 4.3+ GDExtension (`libdong_godot`).
+import os
+import sys
+
+godot_cpp_dir = ARGUMENTS.get("godot_cpp_dir", "godot-cpp")
+dong_root = os.path.abspath(ARGUMENTS.get("dong_root", os.path.join("..", "..")))
+dong_lib_dir = os.path.abspath(ARGUMENTS.get("dong_lib_dir", os.path.join(dong_root, "zig-out", "lib")))
+tsfg_sdk_dir = os.path.abspath(ARGUMENTS.get("tsfg_sdk_dir", os.path.join(dong_root, "third_party", "tsfg_sdk")))
+
+env = SConscript(os.path.join(godot_cpp_dir, "SConstruct"))
+
+env.Append(CPPPATH=[
+    "gdextension",
+    os.path.join(dong_root, "include"),
+])
+env.Append(CPPDEFINES=["DONG_STATIC"])
+
+if env["platform"] == "windows":
+    env.Append(CXXFLAGS=["/std:c++20"])
+    env.Append(LIBS=[
+        os.path.join(dong_lib_dir, "dong_core.lib"),
+        os.path.join(dong_lib_dir, "yogacore.lib"),
+        os.path.join(dong_lib_dir, "lexbor_static.lib"),
+        os.path.join(dong_lib_dir, "harfbuzz.lib"),
+        os.path.join(dong_lib_dir, "freetype.lib"),
+        os.path.join(dong_lib_dir, "msdfgen.lib"),
+        os.path.join(tsfg_sdk_dir, "lib", "tsfg_runtime.lib"),
+        "bcrypt",
+        "ntdll",
+        "winhttp",
+    ])
+elif env["platform"] == "macos":
+    env.Append(CXXFLAGS=["-std=c++20"])
+    env.Append(LIBS=[
+        os.path.join(dong_lib_dir, "libdong_core.a"),
+        os.path.join(dong_lib_dir, "libyogacore.a"),
+        os.path.join(dong_lib_dir, "liblexbor_static.a"),
+        os.path.join(dong_lib_dir, "libharfbuzz.a"),
+        os.path.join(dong_lib_dir, "libfreetype.a"),
+        os.path.join(dong_lib_dir, "libmsdfgen.a"),
+        os.path.join(tsfg_sdk_dir, "lib", "libtsfg_runtime.a"),
+    ])
+    env.Append(LINKFLAGS=["-framework", "CoreFoundation", "-framework", "CoreText"])
+else:
+    env.Append(CXXFLAGS=["-std=c++20", "-fPIC"])
+    env.Append(LINKFLAGS=[
+        "-Wl,--start-group",
+        os.path.join(dong_lib_dir, "libdong_core.a"),
+        os.path.join(dong_lib_dir, "libyogacore.a"),
+        os.path.join(dong_lib_dir, "liblexbor_static.a"),
+        os.path.join(dong_lib_dir, "libharfbuzz.a"),
+        os.path.join(dong_lib_dir, "libfreetype.a"),
+        os.path.join(dong_lib_dir, "libmsdfgen.a"),
+        os.path.join(tsfg_sdk_dir, "lib", "libtsfg_runtime.a"),
+        "-Wl,--end-group",
+        "-ldl",
+        "-lpthread",
+        "-lm",
+    ])
+
+sources = [
+    "gdextension/register_types.cpp",
+    "gdextension/dong_context_singleton.cpp",
+    "gdextension/dong_filesystem_bridge.cpp",
+    "gdextension/dong_drawlist_renderer.cpp",
+    "gdextension/dong_view_control.cpp",
+    "gdextension/dong_screen_3d.cpp",
+]
+
+out_name = "demo_project/addons/dong_ui/bin/libdong_godot.{}.{}.{}{}".format(
+    env["platform"],
+    env["target"],
+    env["arch"],
+    env["SHLIBSUFFIX"],
+)
+
+library = env.SharedLibrary(target=out_name, source=sources)
+Default(library)

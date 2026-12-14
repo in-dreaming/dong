@@ -71,7 +71,17 @@ void captureTsfgTrapInfo(TsfgEngineHandle eng,
         if (raw.message[0]) {
             copyCString(out_info.message, sizeof(out_info.message), raw.message);
         } else {
-            const std::string fallback_msg = std::string("trap:") + out_info.trap_name;
+            std::string fallback_msg = std::string("trap:") + out_info.trap_name;
+            if (raw.file && raw.file[0] && raw.line > 0u) {
+                fallback_msg += " at ";
+                fallback_msg += raw.file;
+                fallback_msg += ":";
+                fallback_msg += std::to_string(raw.line);
+                if (raw.column > 0u) {
+                    fallback_msg += ":";
+                    fallback_msg += std::to_string(raw.column);
+                }
+            }
             copyCString(out_info.message, sizeof(out_info.message), fallback_msg.c_str());
         }
         return;
@@ -90,6 +100,7 @@ TsfgModuleSlot::~TsfgModuleSlot() {
 }
 
 void TsfgModuleSlot::unload() {
+    exports_.reset();
     if (module_ && engine_) {
         tsfg_engine_unload_module(engine_, module_);
         module_ = nullptr;
@@ -120,11 +131,13 @@ void TsfgModuleSlot::recordLoadFailureDiagnostics(TsfgEngineHandle engine, const
         has_last_trap_info_ = true;
         captureTsfgTrapInfo(engine, trap, "$moduleInit", last_trap_info_);
         last_error_ = last_trap_info_.message;
-        DONG_LOG_ERROR("[tsfg] %s module '%s' load/$moduleInit trapped: code=%d (%s) fn='%s' pc=%u (%s)",
+        DONG_LOG_ERROR("[tsfg] %s module '%s' load/$moduleInit trapped: code=%d (%s) fn='%s' line=%u:%u pc=%u (%s)",
                        tier_tag, name_.c_str(),
                        last_trap_info_.trap_code,
                        last_trap_info_.trap_name,
                        last_trap_info_.function_name,
+                       last_trap_info_.line,
+                       last_trap_info_.column,
                        last_trap_info_.pc,
                        last_trap_info_.message);
         return;
@@ -167,8 +180,10 @@ bool TsfgModuleSlot::loadBytecode(TsfgEngineHandle engine,
     engine_ = engine;
     module_ = mh;
     tier_ = TsfgModuleTier::BytecodeVm;
+    (void)exports_.bind(engine_, module_);
 
-    DONG_LOG_INFO("[tsfg] Loaded VM bytecode module '%s' (%zu bytes)", name_.c_str(), len);
+    DONG_LOG_INFO("[tsfg] Loaded VM bytecode module '%s' (%zu bytes, %u/%u typed __dong_* exports)",
+                  name_.c_str(), len, exports_.bound_count, gen::DongScriptExports::kExportCount);
     return true;
 }
 
@@ -196,9 +211,10 @@ bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
     engine_ = engine;
     module_ = mh;
     tier_ = TsfgModuleTier::AotSharedHost;
+    (void)exports_.bind(engine_, module_);
 
-    DONG_LOG_INFO("[tsfg] Loaded AOT shared-host module '%s' from '%s'",
-                  name_.c_str(), dll_path.c_str());
+    DONG_LOG_INFO("[tsfg] Loaded AOT shared-host module '%s' from '%s' (%u/%u typed __dong_* exports)",
+                  name_.c_str(), dll_path.c_str(), exports_.bound_count, gen::DongScriptExports::kExportCount);
     return true;
 }
 
@@ -206,6 +222,57 @@ bool TsfgModuleSlot::hasExport(const std::string& export_name) const {
     if (!module_ || tier_ == TsfgModuleTier::None) return false;
     uint32_t fn_idx = 0;
     return tsfg_module_find_export(module_, export_name.c_str(), &fn_idx) == 0;
+}
+
+bool TsfgModuleSlot::finishTypedCall(const char* export_name, int32_t rc) {
+    last_trap_code_ = TSFG_TRAP_NONE;
+    last_had_exception_ = false;
+    has_last_trap_info_ = false;
+    last_trap_info_ = {};
+    last_error_.clear();
+
+    if (!engine_ || !module_ || tier_ == TsfgModuleTier::None) {
+        return false;
+    }
+
+    const char* tier_tag = (tier_ == TsfgModuleTier::BytecodeVm) ? "VM" : "AOT";
+    const char* fn_label = (export_name && export_name[0]) ? export_name : "<export>";
+
+    const int32_t trap = tsfg_rt_get_trap(engine_);
+    if (trap != TSFG_TRAP_NONE) {
+        last_trap_code_ = trap;
+        has_last_trap_info_ = true;
+        captureTsfgTrapInfo(engine_, trap, fn_label, last_trap_info_);
+        last_error_ = last_trap_info_.message;
+        DONG_LOG_ERROR("[tsfg] Runtime trap code=%d (%s) fn='%s' line=%u:%u pc=%u during %s '%s::%s': %s (rc=%d)",
+                       last_trap_info_.trap_code,
+                       last_trap_info_.trap_name,
+                       last_trap_info_.function_name,
+                       last_trap_info_.line,
+                       last_trap_info_.column,
+                       last_trap_info_.pc,
+                       tier_tag, name_.c_str(), fn_label,
+                       last_trap_info_.message, rc);
+        return false;
+    }
+
+    if (tsfg_rt_has_exc(engine_)) {
+        last_had_exception_ = true;
+        TsfgVal exc = tsfg_rt_take_exc(engine_);
+        last_error_ = tsfgFormatExceptionUtf8(engine_, exc);
+        DONG_LOG_ERROR("[tsfg] Uncaught managed exception during %s '%s::%s': %s",
+                       tier_tag, name_.c_str(), fn_label, last_error_.c_str());
+        return false;
+    }
+
+    if (rc != 0) {
+        last_error_ = (tier_ == TsfgModuleTier::BytecodeVm) ? "vm-call-failed" : "aot-call-failed";
+        DONG_LOG_ERROR("[tsfg] %s '%s::%s' returned error rc=%d",
+                       tier_tag, name_.c_str(), fn_label, rc);
+        return false;
+    }
+
+    return true;
 }
 
 bool TsfgModuleSlot::callExport(const std::string& export_name,
@@ -236,36 +303,7 @@ bool TsfgModuleSlot::callExport(const std::string& export_name,
 
     TsfgVal ret = tsfg_val_undef();
     const int32_t rc = tsfg_module_call(module_, export_name.c_str(), args, argc, &ret);
-
-    const int32_t trap = tsfg_rt_get_trap(engine_);
-    if (trap != TSFG_TRAP_NONE) {
-        last_trap_code_ = trap;
-        has_last_trap_info_ = true;
-        captureTsfgTrapInfo(engine_, trap, export_name.c_str(), last_trap_info_);
-        last_error_ = last_trap_info_.message;
-        DONG_LOG_ERROR("[tsfg] Runtime trap code=%d (%s) fn='%s' pc=%u during %s '%s::%s': %s (rc=%d)",
-                       last_trap_info_.trap_code,
-                       last_trap_info_.trap_name,
-                       last_trap_info_.function_name,
-                       last_trap_info_.pc,
-                       tier_tag, name_.c_str(), export_name.c_str(),
-                       last_trap_info_.message, rc);
-        return false;
-    }
-
-    if (tsfg_rt_has_exc(engine_)) {
-        last_had_exception_ = true;
-        TsfgVal exc = tsfg_rt_take_exc(engine_);
-        last_error_ = tsfgFormatExceptionUtf8(engine_, exc);
-        DONG_LOG_ERROR("[tsfg] Uncaught managed exception during %s '%s::%s': %s",
-                       tier_tag, name_.c_str(), export_name.c_str(), last_error_.c_str());
-        return false;
-    }
-
-    if (rc != 0) {
-        last_error_ = (tier_ == TsfgModuleTier::BytecodeVm) ? "vm-call-failed" : "aot-call-failed";
-        DONG_LOG_ERROR("[tsfg] %s '%s::%s' returned error rc=%d",
-                       tier_tag, name_.c_str(), export_name.c_str(), rc);
+    if (!finishTypedCall(export_name.c_str(), rc)) {
         return false;
     }
 

@@ -214,9 +214,8 @@ static void testFuelAndBoundsTraps(const char* mode, const fs::path& test_dir) {
                      " trapName=" + std::string(fuel_info.trap_name));
         return;
     }
-    const bool fuel_vm_loc_ok =
-        (std::strcmp(mode, "VM") != 0) ||
-        (fuel_info.function_name[0] != '\0' || fuel_info.pc > 0);
+    const bool fuel_loc_ok =
+        (fuel_info.function_name[0] != '\0' && fuel_info.line > 0u && fuel_info.column > 0u);
 
     int64_t rec1 = 0;
     dong_result_t rec1_rc = dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec1);
@@ -240,9 +239,8 @@ static void testFuelAndBoundsTraps(const char* mode, const fs::path& test_dir) {
                      " trapName=" + std::string(bounds_info.trap_name));
         return;
     }
-    const bool bounds_vm_loc_ok =
-        (std::strcmp(mode, "VM") != 0) ||
-        (bounds_info.function_name[0] != '\0' || bounds_info.pc > 0);
+    const bool bounds_loc_ok =
+        (bounds_info.function_name[0] != '\0' && bounds_info.line > 0u && bounds_info.column > 0u);
 
     int64_t rec2 = 0;
     dong_result_t rec2_rc = dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec2);
@@ -254,15 +252,19 @@ static void testFuelAndBoundsTraps(const char* mode, const fs::path& test_dir) {
     const bool ok = (fuel_trap == kTsfgTrapFuel &&
                      bounds_trap == kTsfgTrapBounds &&
                      fuel_trap != bounds_trap &&
-                     fuel_vm_loc_ok && bounds_vm_loc_ok &&
+                     fuel_loc_ok && bounds_loc_ok &&
                      rec1_rc == DONG_OK && rec1 == 1 && rec1_trap == kTsfgTrapNone && rec1_has_info == 0 &&
                      rec2_rc == DONG_OK && rec2 == 2 && rec2_trap == kTsfgTrapNone && rec2_has_info == 0 &&
                      tick_rc == DONG_OK);
     reportResult(mode, "fuel_and_bounds_trap_distinction", ok,
                  "fuelTrap=" + std::string(fuel_info.trap_name) +
-                 "(fn=" + std::string(fuel_info.function_name) + ",pc=" + std::to_string(fuel_info.pc) + ")" +
+                 "(fn=" + std::string(fuel_info.function_name) +
+                 ",loc=" + std::to_string(fuel_info.line) + ":" + std::to_string(fuel_info.column) +
+                 ",pc=" + std::to_string(fuel_info.pc) + ")" +
                  " boundsTrap=" + std::string(bounds_info.trap_name) +
-                 "(fn=" + std::string(bounds_info.function_name) + ",pc=" + std::to_string(bounds_info.pc) + ")" +
+                 "(fn=" + std::string(bounds_info.function_name) +
+                 ",loc=" + std::to_string(bounds_info.line) + ":" + std::to_string(bounds_info.column) +
+                 ",pc=" + std::to_string(bounds_info.pc) + ")" +
                  " rec1=" + std::to_string((long long)rec1) +
                  " rec2=" + std::to_string((long long)rec2));
 }

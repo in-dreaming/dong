@@ -107,12 +107,7 @@ struct DongHostBindings {
         std::string heap_buf;
         std::string_view view;
 
-        void decode(const TsfgVal* args, uint32_t argc, uint32_t idx) {
-            if (idx >= argc || args[idx].tag != TSFG_TAG_STRING || args[idx].payload == 0) {
-                view = std::string_view();
-                return;
-            }
-            void* s = tsfg_val_as_ptr(args[idx]);
+        void decodeObj(void* s) {
             if (!s) {
                 view = std::string_view();
                 return;
@@ -128,6 +123,14 @@ struct DongHostBindings {
                 view = std::string_view(heap_buf.data(), need);
             }
         }
+
+        void decode(const TsfgVal* args, uint32_t argc, uint32_t idx) {
+            if (args == nullptr || idx >= argc || args[idx].tag != TSFG_TAG_STRING || args[idx].payload == 0) {
+                view = std::string_view();
+                return;
+            }
+            decodeObj(tsfg_val_as_ptr(args[idx]));
+        }
     };
 
     struct ByteArrayArg {
@@ -137,7 +140,7 @@ struct DongHostBindings {
 
         void decode(const TsfgVal* args, uint32_t argc, uint32_t idx) {
             slice = ByteSlice{nullptr, 0u};
-            if (idx >= argc || (args[idx].tag != TSFG_TAG_ARRAY && args[idx].tag != TSFG_TAG_SPAN) || args[idx].payload == 0) {
+            if (args == nullptr || idx >= argc || (args[idx].tag != TSFG_TAG_ARRAY && args[idx].tag != TSFG_TAG_SPAN) || args[idx].payload == 0) {
                 return;
             }
             void* arr = tsfg_val_as_ptr(args[idx]);
@@ -161,7 +164,7 @@ struct DongHostBindings {
     };
 
     static ByteSlice decodeScratchSpan(TsfgEngineHandle eng, const TsfgVal* args, uint32_t argc, uint32_t idx) {
-        if (idx >= argc || args[idx].tag != TSFG_TAG_SCRATCH_SPAN) {
+        if (args == nullptr || idx >= argc || args[idx].tag != TSFG_TAG_SCRATCH_SPAN) {
             return ByteSlice{nullptr, 0u};
         }
         uint32_t len = 0u;
@@ -209,7 +212,7 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
         StringArg p1_buf;
         p1_buf.decode(args, argc, 1u);
         const uint64_t ret = host->dong_host_get_by_id(p0, p1_buf.view);
@@ -232,8 +235,8 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
         StringArg p2_buf;
         p2_buf.decode(args, argc, 2u);
         const uint64_t ret = host->dong_host_query_selector(p0, p1, p2_buf.view);
@@ -256,11 +259,11 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
         StringArg p2_buf;
         p2_buf.decode(args, argc, 2u);
-        void* p3 = (argc > 3u && (args[3].tag == TSFG_TAG_ARRAY || args[3].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[3]) : nullptr;
+        void* p3 = (args != nullptr && argc > 3u && (args[3].tag == TSFG_TAG_ARRAY || args[3].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[3]) : nullptr;
         const uint32_t ret = host->dong_host_query_selector_all(p0, p1, p2_buf.view, p3);
         if (out_val) *out_val = tsfg_val_u32(ret);
         return tsfg_rt_get_trap(eng);
@@ -281,7 +284,7 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
         StringArg p1_buf;
         p1_buf.decode(args, argc, 1u);
         const uint64_t ret = host->dong_host_create_element(p0, p1_buf.view);
@@ -304,7 +307,7 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
         StringArg p1_buf;
         p1_buf.decode(args, argc, 1u);
         const uint64_t ret = host->dong_host_create_text(p0, p1_buf.view);
@@ -327,9 +330,9 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
-        const bool p2 = (argc > 2u) ? tsfg_val_as_bool(args[2]) : false;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const bool p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_bool(args[2]) : false;
         const uint64_t ret = host->dong_host_clone_node(p0, p1, p2);
         if (out_val) *out_val = tsfg_val_u64(ret);
         return tsfg_rt_get_trap(eng);
@@ -350,9 +353,9 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
-        const uint32_t p2 = (argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const uint32_t p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
         StringArg p3_buf;
         p3_buf.decode(args, argc, 3u);
         const std::string ret = host->dong_host_get_str_prop(p0, p1, p2, p3_buf.view);
@@ -379,9 +382,9 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
-        const uint32_t p2 = (argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const uint32_t p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
         StringArg p3_buf;
         p3_buf.decode(args, argc, 3u);
         const bool ret = host->dong_host_get_bool_prop(p0, p1, p2, p3_buf.view);
@@ -404,9 +407,9 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
-        const uint32_t p2 = (argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const uint32_t p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
         const double ret = host->dong_host_get_metric(p0, p1, p2);
         if (out_val) *out_val = tsfg_val_f64(ret);
         return tsfg_rt_get_trap(eng);
@@ -427,11 +430,11 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
         StringArg p1_buf;
         p1_buf.decode(args, argc, 1u);
-        const float p2 = (argc > 2u) ? tsfg_val_as_f32(args[2]) : 0.0f;
-        const float p3 = (argc > 3u) ? tsfg_val_as_f32(args[3]) : 0.0f;
+        const float p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_f32(args[2]) : 0.0f;
+        const float p3 = (args != nullptr && argc > 3u) ? tsfg_val_as_f32(args[3]) : 0.0f;
         const Vec2f ret = host->dong_host_measure_text(p0, p1_buf.view, p2, p3);
         if (out_val) *out_val = tsfg_val_vec2f(ret.x, ret.y);
         return tsfg_rt_get_trap(eng);
@@ -452,9 +455,9 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint32_t p1 = (argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
-        const uint32_t p2 = (argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
+        const uint32_t p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
         StringArg p3_buf;
         p3_buf.decode(args, argc, 3u);
         const uint32_t ret = host->dong_host_scene_add(p0, p1, p2, p3_buf.view);
@@ -477,8 +480,8 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint32_t p1 = (argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
         StringArg p2_buf;
         p2_buf.decode(args, argc, 2u);
         host->dong_host_fetch_start(p0, p1, p2_buf.view);
@@ -501,11 +504,11 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
         StringArg p2_buf;
         p2_buf.decode(args, argc, 2u);
-        const uint32_t p3 = (argc > 3u) ? tsfg_val_as_u32(args[3]) : 0u;
+        const uint32_t p3 = (args != nullptr && argc > 3u) ? tsfg_val_as_u32(args[3]) : 0u;
         host->dong_host_listen(p0, p1, p2_buf.view, p3);
         if (out_val) *out_val = tsfg_val_undef();
         return tsfg_rt_get_trap(eng);
@@ -526,11 +529,11 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint64_t p1 = (argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint64_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u64(args[1]) : 0u;
         StringArg p2_buf;
         p2_buf.decode(args, argc, 2u);
-        const uint32_t p3 = (argc > 3u) ? tsfg_val_as_u32(args[3]) : 0u;
+        const uint32_t p3 = (args != nullptr && argc > 3u) ? tsfg_val_as_u32(args[3]) : 0u;
         host->dong_host_unlisten(p0, p1, p2_buf.view, p3);
         if (out_val) *out_val = tsfg_val_undef();
         return tsfg_rt_get_trap(eng);
@@ -551,10 +554,10 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint32_t p1 = (argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
-        const double p2 = (argc > 2u) ? tsfg_val_as_f64(args[2]) : 0.0;
-        const bool p3 = (argc > 3u) ? tsfg_val_as_bool(args[3]) : false;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
+        const double p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_f64(args[2]) : 0.0;
+        const bool p3 = (args != nullptr && argc > 3u) ? tsfg_val_as_bool(args[3]) : false;
         host->dong_host_timer_set(p0, p1, p2, p3);
         if (out_val) *out_val = tsfg_val_undef();
         return tsfg_rt_get_trap(eng);
@@ -575,8 +578,8 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint32_t p1 = (argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
         host->dong_host_timer_clear(p0, p1);
         if (out_val) *out_val = tsfg_val_undef();
         return tsfg_rt_get_trap(eng);
@@ -597,8 +600,8 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
-        const uint32_t p1 = (argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p1 = (args != nullptr && argc > 1u) ? tsfg_val_as_u32(args[1]) : 0u;
         host->dong_host_raf_request(p0, p1);
         if (out_val) *out_val = tsfg_val_undef();
         return tsfg_rt_get_trap(eng);
@@ -619,10 +622,10 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
         ByteArrayArg p1_buf;
         p1_buf.decode(args, argc, 1u);
-        const uint32_t p2 = (argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
+        const uint32_t p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
         const uint32_t ret = host->dong_host_flush_cmds(p0, p1_buf.slice, p2);
         if (out_val) *out_val = tsfg_val_u32(ret);
         return tsfg_rt_get_trap(eng);
@@ -643,9 +646,9 @@ struct DongHostBindings {
             tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
             return TSFG_TRAP_INVALID_HANDLE;
         }
-        const uint32_t p0 = (argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
         const ByteSlice p1 = decodeScratchSpan(eng, args, argc, 1u);
-        const uint32_t p2 = (argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
+        const uint32_t p2 = (args != nullptr && argc > 2u) ? tsfg_val_as_u32(args[2]) : 0u;
         if (tsfg_rt_get_trap(eng) != TSFG_TRAP_NONE) {
             if (out_val) *out_val = tsfg_val_undef();
             return tsfg_rt_get_trap(eng);
@@ -678,6 +681,229 @@ struct DongHostBindings {
         if (tsfg_rt_register_host_fn(eng, "dong_host_flush_cmds", &trampoline_dong_host_flush_cmds) != 0) return false;
         if (tsfg_rt_register_host_fn(eng, "dong_host_flush_scratch", &trampoline_dong_host_flush_scratch) != 0) return false;
         return true;
+    }
+};
+
+struct DongScriptExports {
+    static constexpr uint32_t kExportCount = 9u;
+    static constexpr uint32_t kInvalidFn = 0xFFFFFFFFu;
+
+    TsfgEngineHandle eng = nullptr;
+    TsfgModuleHandle mod = nullptr;
+    uint32_t bound_count = 0u;
+    int32_t last_status = 0;
+    uint32_t fn___dong_init = kInvalidFn;
+    uint32_t fn___dong_flush_cmds = kInvalidFn;
+    uint32_t fn___dong_clear_cmds = kInvalidFn;
+    uint32_t fn___dong_set_event_info = kInvalidFn;
+    uint32_t fn___dong_on_event = kInvalidFn;
+    uint32_t fn___dong_on_timer = kInvalidFn;
+    uint32_t fn___dong_on_raf = kInvalidFn;
+    uint32_t fn___dong_on_frame = kInvalidFn;
+    uint32_t fn___dong_on_fetch = kInvalidFn;
+
+    bool bind(TsfgEngineHandle e, TsfgModuleHandle m) noexcept {
+        eng = e;
+        mod = m;
+        bound_count = 0u;
+        last_status = 0;
+        fn___dong_init = kInvalidFn;
+        fn___dong_flush_cmds = kInvalidFn;
+        fn___dong_clear_cmds = kInvalidFn;
+        fn___dong_set_event_info = kInvalidFn;
+        fn___dong_on_event = kInvalidFn;
+        fn___dong_on_timer = kInvalidFn;
+        fn___dong_on_raf = kInvalidFn;
+        fn___dong_on_frame = kInvalidFn;
+        fn___dong_on_fetch = kInvalidFn;
+        if (!e || !m) return false;
+        uint32_t idx = 0u;
+        if (tsfg_module_find_export(m, "__dong_init", &idx) == 0) { fn___dong_init = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_flush_cmds", &idx) == 0) { fn___dong_flush_cmds = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_clear_cmds", &idx) == 0) { fn___dong_clear_cmds = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_set_event_info", &idx) == 0) { fn___dong_set_event_info = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_event", &idx) == 0) { fn___dong_on_event = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_timer", &idx) == 0) { fn___dong_on_timer = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_raf", &idx) == 0) { fn___dong_on_raf = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_frame", &idx) == 0) { fn___dong_on_frame = idx; ++bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_fetch", &idx) == 0) { fn___dong_on_fetch = idx; ++bound_count; }
+        return kExportCount == 0u || bound_count > 0u;
+    }
+
+    bool bindAll(TsfgEngineHandle e, TsfgModuleHandle m) noexcept {
+        return bind(e, m) && bound_count == kExportCount;
+    }
+
+    void reset() noexcept {
+        (void)bind(nullptr, nullptr);
+    }
+
+    bool has___dong_init() const noexcept { return fn___dong_init != kInvalidFn; }
+    bool has___dong_flush_cmds() const noexcept { return fn___dong_flush_cmds != kInvalidFn; }
+    bool has___dong_clear_cmds() const noexcept { return fn___dong_clear_cmds != kInvalidFn; }
+    bool has___dong_set_event_info() const noexcept { return fn___dong_set_event_info != kInvalidFn; }
+    bool has___dong_on_event() const noexcept { return fn___dong_on_event != kInvalidFn; }
+    bool has___dong_on_timer() const noexcept { return fn___dong_on_timer != kInvalidFn; }
+    bool has___dong_on_raf() const noexcept { return fn___dong_on_raf != kInvalidFn; }
+    bool has___dong_on_frame() const noexcept { return fn___dong_on_frame != kInvalidFn; }
+    bool has___dong_on_fetch() const noexcept { return fn___dong_on_fetch != kInvalidFn; }
+
+    int32_t __dong_init(uint32_t defaultViewId) {
+        if (!eng || !mod || fn___dong_init == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        alignas(8) TsfgVal tsfg_args[1] = {};
+        tsfg_args[0] = tsfg_val_u32(defaultViewId);
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_init", tsfg_args, 1u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_flush_cmds() {
+        if (!eng || !mod || fn___dong_flush_cmds == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_flush_cmds", nullptr, 0u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_clear_cmds() {
+        if (!eng || !mod || fn___dong_clear_cmds == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_clear_cmds", nullptr, 0u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_set_event_info(uint64_t targetId, uint64_t currentTargetId, uint64_t relatedId, std::string_view evType, int32_t x, int32_t y, int32_t offsetX, int32_t offsetY, int32_t button, float deltaX, float deltaY, uint32_t keyCode, std::string_view key, std::string_view code, uint32_t modifiers, std::string_view inputType, std::string_view data) {
+        if (!eng || !mod || fn___dong_set_event_info == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        alignas(8) TsfgVal tsfg_args[17] = {};
+        const int32_t trap_before = tsfg_rt_get_trap(eng);
+        ::tsfg::ScopedShadowFrame sf(eng, tsfg_args, 17u);
+        tsfg_args[0] = tsfg_val_u64(targetId);
+        tsfg_args[1] = tsfg_val_u64(currentTargetId);
+        tsfg_args[2] = tsfg_val_u64(relatedId);
+        tsfg_args[3] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
+            eng, reinterpret_cast<const uint8_t*>(evType.data() ? evType.data() : ""), static_cast<uint32_t>(evType.size())));
+        tsfg_args[4] = tsfg_val_i32(x);
+        tsfg_args[5] = tsfg_val_i32(y);
+        tsfg_args[6] = tsfg_val_i32(offsetX);
+        tsfg_args[7] = tsfg_val_i32(offsetY);
+        tsfg_args[8] = tsfg_val_i32(button);
+        tsfg_args[9] = tsfg_val_f32(deltaX);
+        tsfg_args[10] = tsfg_val_f32(deltaY);
+        tsfg_args[11] = tsfg_val_u32(keyCode);
+        tsfg_args[12] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
+            eng, reinterpret_cast<const uint8_t*>(key.data() ? key.data() : ""), static_cast<uint32_t>(key.size())));
+        tsfg_args[13] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
+            eng, reinterpret_cast<const uint8_t*>(code.data() ? code.data() : ""), static_cast<uint32_t>(code.size())));
+        tsfg_args[14] = tsfg_val_u32(modifiers);
+        tsfg_args[15] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
+            eng, reinterpret_cast<const uint8_t*>(inputType.data() ? inputType.data() : ""), static_cast<uint32_t>(inputType.size())));
+        tsfg_args[16] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
+            eng, reinterpret_cast<const uint8_t*>(data.data() ? data.data() : ""), static_cast<uint32_t>(data.size())));
+        const int32_t trap_after = tsfg_rt_get_trap(eng);
+        if (trap_after != TSFG_TRAP_NONE && trap_after != trap_before) {
+            last_status = trap_after;
+            return 0;
+        }
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_set_event_info", tsfg_args, 17u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_on_event(int32_t _viewId, int32_t listenerId) {
+        if (!eng || !mod || fn___dong_on_event == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        alignas(8) TsfgVal tsfg_args[2] = {};
+        tsfg_args[0] = tsfg_val_i32(_viewId);
+        tsfg_args[1] = tsfg_val_i32(listenerId);
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_on_event", tsfg_args, 2u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_on_timer(int32_t _viewId, int32_t timerId) {
+        if (!eng || !mod || fn___dong_on_timer == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        alignas(8) TsfgVal tsfg_args[2] = {};
+        tsfg_args[0] = tsfg_val_i32(_viewId);
+        tsfg_args[1] = tsfg_val_i32(timerId);
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_on_timer", tsfg_args, 2u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_on_raf(int32_t rafId, double timestampMs) {
+        if (!eng || !mod || fn___dong_on_raf == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        alignas(8) TsfgVal tsfg_args[2] = {};
+        tsfg_args[0] = tsfg_val_i32(rafId);
+        tsfg_args[1] = tsfg_val_f64(timestampMs);
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_on_raf", tsfg_args, 2u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_on_frame(int32_t viewId, float dtMs) {
+        if (!eng || !mod || fn___dong_on_frame == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        alignas(8) TsfgVal tsfg_args[2] = {};
+        tsfg_args[0] = tsfg_val_i32(viewId);
+        tsfg_args[1] = tsfg_val_f32(dtMs);
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_on_frame", tsfg_args, 2u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
+    }
+
+    int32_t __dong_on_fetch(uint32_t reqId, int32_t status, bool ok, std::string_view body, std::string_view err) {
+        if (!eng || !mod || fn___dong_on_fetch == kInvalidFn) {
+            last_status = -1;
+            return 0;
+        }
+        alignas(8) TsfgVal tsfg_args[5] = {};
+        const int32_t trap_before = tsfg_rt_get_trap(eng);
+        ::tsfg::ScopedShadowFrame sf(eng, tsfg_args, 5u);
+        tsfg_args[0] = tsfg_val_u32(reqId);
+        tsfg_args[1] = tsfg_val_i32(status);
+        tsfg_args[2] = tsfg_val_bool(ok);
+        tsfg_args[3] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
+            eng, reinterpret_cast<const uint8_t*>(body.data() ? body.data() : ""), static_cast<uint32_t>(body.size())));
+        tsfg_args[4] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
+            eng, reinterpret_cast<const uint8_t*>(err.data() ? err.data() : ""), static_cast<uint32_t>(err.size())));
+        const int32_t trap_after = tsfg_rt_get_trap(eng);
+        if (trap_after != TSFG_TRAP_NONE && trap_after != trap_before) {
+            last_status = trap_after;
+            return 0;
+        }
+        TsfgVal ret = tsfg_val_undef();
+        last_status = tsfg_module_call(mod, "__dong_on_fetch", tsfg_args, 5u, &ret);
+        if (last_status != 0) return 0;
+        return tsfg_val_as_i32(ret);
     }
 };
 
