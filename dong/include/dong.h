@@ -355,6 +355,60 @@ DONG_API dong_result_t dong_engine_send_gamepad_button(dong_engine_t* engine,
                                                        dong_gamepad_button_t button,
                                                        int pressed);
 
+// =============================================================================
+// DevTools Diagnostics & Live Inspector (Priority 1.2)
+// =============================================================================
+
+typedef struct dong_devtools_frame_stats_t {
+    float    frame_ms;
+    float    layout_ms;
+    float    paint_ms;
+    float    script_ms;
+    uint32_t dom_node_count;
+    uint32_t layout_dirty_nodes;
+    uint32_t gpu_draw_calls;
+    uint32_t gpu_uber_instances;
+    uint32_t atlas_pages;
+    float    atlas_occupancy;
+    uint64_t tsfg_gc_alloc_total;
+    uint32_t tsfg_gc_alloc_frame_delta;
+    uint64_t tsfg_fuel_used_frame;
+    int32_t  tsfg_last_trap_code;
+} dong_devtools_frame_stats_t;
+
+// Query latest per-frame timing, DOM/layout/GPU command list, atlas, and tsfg script stats.
+DONG_API dong_result_t dong_engine_get_devtools_stats(
+    const dong_engine_t* engine,
+    dong_devtools_frame_stats_t* out_stats);
+
+// Hit-test the DOM tree at viewport coordinates (x, y) and return the topmost hit element's node_id.
+// Sets *out_node_id = 0 if no element is hit.
+DONG_API dong_result_t dong_engine_hit_test_node(
+    dong_engine_t* engine,
+    int32_t x,
+    int32_t y,
+    uint64_t* out_node_id);
+
+// Inspect a DOM node by node_id (0 = document body / root) and serialize a UTF-8 JSON snapshot
+// containing tag, id, classes, attributes, box model, computedStyle, inlineStyle, and children.
+// Writes the full byte length (excluding NUL) to *out_len when non-NULL.
+// If out_buf is NULL or out_cap is 0, performs a size query only (requires out_len != NULL).
+DONG_API dong_result_t dong_engine_inspect_node_json(
+    dong_engine_t* engine,
+    uint64_t node_id,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
+
+// Override a single inline style property on a live DOM node (kebab-case or camelCase),
+// immediately triggering incremental style recomputation, layout (when needed), and repaint.
+// Passing NULL or empty string "" removes the inline style property.
+DONG_API dong_result_t dong_engine_devtools_set_inline_style(
+    dong_engine_t* engine,
+    uint64_t node_id,
+    const char* prop,
+    const char* value);
+
 #ifdef __cplusplus
 }
 #endif

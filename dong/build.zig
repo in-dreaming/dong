@@ -727,6 +727,22 @@ pub fn build(b: *std.Build) void {
     const run_3d_simple_step = b.step("run-3d-simple", "Run 3D screens simple demo");
     run_3d_simple_step.dependOn(&run_3d_simple.step);
 
+    const run_rpg_hud = b.addSystemCommand(&.{
+        b.fmt("{s}/dong_app{s}", .{ bin_dir, exe_ext }),
+        "--html",
+        b.fmt("{s}/data/tsfg-rpg-hud/index.html", .{bin_dir}),
+    });
+    run_rpg_hud.step.dependOn(&cmake_install.step);
+    run_rpg_hud.step.dependOn(tsfg_ui_step);
+    const run_rpg_hud_step = b.step("run-rpg-hud", "Run flagship tsfg-rpg-hud demo in dong_app");
+    run_rpg_hud_step.dependOn(&run_rpg_hud.step);
+
+    const tsfg_devtools_step = b.step("tsfg-devtools", "Build DevTools Overlay tsfg package (via tsfg-ui)");
+    tsfg_devtools_step.dependOn(tsfg_ui_step);
+
+    const tsfg_rpg_hud_step = b.step("tsfg-rpg-hud", "Build flagship tsfg-rpg-hud example (via tsfg-ui)");
+    tsfg_rpg_hud_step.dependOn(tsfg_ui_step);
+
     const run_feature_tests = b.addSystemCommand(&.{
         b.fmt("{s}/run_feature_tests{s}", .{ bin_dir, exe_ext }),
     });
@@ -1474,6 +1490,7 @@ fn buildDongCore(
             "src/vector/vector_api.cpp",
             // Core & GlobalShared
             "src/core/context.cpp",
+            "src/core/devtools_inspector.cpp",
             "src/core/dong_context.cpp",
             "src/core/engine_view.cpp",
             "src/core/hit_tester.cpp",

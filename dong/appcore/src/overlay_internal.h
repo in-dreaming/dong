@@ -36,6 +36,9 @@ int dong_overlay_get_draw_desc(dong_overlay_t* overlay, DongOverlayDrawDesc* out
 // Returns 1 if overlay was redrawn during the most recent dong_overlay_update().
 int dong_overlay_consume_updated(dong_overlay_t* overlay);
 
+// Internal helper: resize an existing overlay and its underlying dong_engine_t.
+void dong_overlay_resize_internal(dong_overlay_t* overlay, uint32_t width, uint32_t height);
+
 #ifdef __cplusplus
 }
 #endif

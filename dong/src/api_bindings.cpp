@@ -452,6 +452,74 @@ dong_result_t dong_engine_send_gamepad_button(dong_engine_t* engine,
     return DONG_OK;
 }
 
+// ============================================================================
+// DevTools Diagnostics & Live Inspector API (Priority 1.2)
+// ============================================================================
+
+dong_result_t dong_engine_get_devtools_stats(const dong_engine_t* engine,
+                                             dong_devtools_frame_stats_t* out_stats) {
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view || !out_stats) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    e->view->getDevtoolsStats(*out_stats);
+    return DONG_OK;
+}
+
+dong_result_t dong_engine_hit_test_node(dong_engine_t* engine,
+                                        int32_t x,
+                                        int32_t y,
+                                        uint64_t* out_node_id) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view || !out_node_id) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    *out_node_id = e->view->hitTestNodeId(x, y);
+    return DONG_OK;
+}
+
+dong_result_t dong_engine_inspect_node_json(dong_engine_t* engine,
+                                            uint64_t node_id,
+                                            char* out_buf,
+                                            size_t out_cap,
+                                            size_t* out_len) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    if ((!out_buf || out_cap == 0) && !out_len) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    std::string json;
+    if (!e->view->inspectNodeJson(node_id, json)) {
+        if (out_len) *out_len = 0;
+        if (out_buf && out_cap > 0) out_buf[0] = '\0';
+        return DONG_ERR_INVALID_ARG;
+    }
+    if (out_len) {
+        *out_len = json.size();
+    }
+    if (out_buf && out_cap > 0) {
+        const size_t copy_len = std::min(json.size(), out_cap - 1u);
+        if (copy_len > 0) {
+            std::memcpy(out_buf, json.data(), copy_len);
+        }
+        out_buf[copy_len] = '\0';
+    }
+    return DONG_OK;
+}
+
+dong_result_t dong_engine_devtools_set_inline_style(dong_engine_t* engine,
+                                                    uint64_t node_id,
+                                                    const char* prop,
+                                                    const char* value) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view || node_id == 0 || !prop || !prop[0]) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->devtoolsSetInlineStyle(node_id, prop, value) ? DONG_OK : DONG_ERR_INVALID_ARG;
+}
+
 dong_result_t dong_engine_create_shared_script(
     const dong_engine_desc_t* desc,
     dong_engine_t* script_source,

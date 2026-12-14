@@ -193,10 +193,42 @@ DevTools 内置一个 Perf HUD overlay：实时显示 FPS / draw / atlas usage /
 
 ---
 
-## 8. 决策记录与变更（Change Log）
+## 8. Priority 1 实测基线（`tsfg-rpg-hud` + `VirtualList` + `dong-devtools`）
+
+> 测量日期：2026-12-11，环境：Windows x64 Release（`clang-cl` + `tsfg v1.0.0-rc.3`），复现命令：
+> `zig build run-tsfg-unit-tests -Dtsfg-aot=true`（26/26 PASS，VM `.tbc` + AOT `hot-dll` 双模实测）。
+
+### 8.1 旗舰 RPG HUD（`dong/examples/tsfg-rpg-hud/`：10,000 项背包 + 变高战斗日志 + 208 实体 0-GC Direct Draw）
+
+| 指标 | VM (`.tbc`) 实测 | AOT (`hot-dll`) 实测 | 验收门禁 | 状态 |
+|---|---|---|---|---|
+| 背包商品总量 | 10,000 | 10,000 | 10,000 | PASS |
+| 背包 `VirtualList` DOM 池大小 | **15** 槽位 | **15** 槽位 | `<= 40` | PASS |
+| 变高战斗日志 `VirtualList` DOM 池大小 | **14** 槽位 | **14** 槽位 | `<= 40` | PASS |
+| 整页常驻 DOM 节点数（10,000 项列表下） | **521** | **521** | O(viewport) | PASS |
+| 连续 1,000 帧战斗 HUD Direct Draw 命令字节数 | **5,709,000 B**（5,709 B/帧） | **5,709,000 B**（5,709 B/帧） | VM === AOT | PASS |
+| 连续 1,000 帧战斗 HUD GenGc 分配增量（`gcDelta`） | **0** | **0** | `== 0` | PASS |
+| 208 实体 0-GC Direct Draw 编码耗时（P50 / P99） | **0.524 ms / 0.605 ms** | **0.178 ms / 0.202 ms**（2.94× 提速） | `<= 2.0 ms` | PASS |
+| 1080p（1920×1080）稳态 Headless Tick 总耗时（P50 / P99） | **0.623 ms / 0.653 ms** | **0.273 ms / 0.305 ms** | `<= 4.0 ms` | PASS |
+| 1080p 稳态 Script 阶段耗时（P50 / P99） | **0.536 ms / 0.559 ms** | **0.189 ms / 0.214 ms** | `<= 2.0 ms` | PASS |
+| 1080p 稳态 Layout 阶段耗时（P50 / P99，增量零脏跳过） | **0.000 ms / 0.000 ms** | **0.000 ms / 0.000 ms** | `<= 1.0 ms` | PASS |
+| 800×600 离线渲染一致性（`html_render_test` VM vs AOT） | `max_rgb_diff = 0`, `diff_pixels = 0`（1,440,054 B 逐字节一致） | 同左 | `max_rgb_diff == 0` | PASS |
+
+### 8.2 自举 DevTools Overlay（`dong/packages/dong-devtools/` + C Inspector API）
+
+| 指标 | VM (`.tbc`) 实测 | AOT (`hot-dll`) 实测 | 验收门禁 | 状态 |
+|---|---|---|---|---|
+| 120 帧滚动折线图 Direct Draw 字节数（`runZeroGcSparklineFrames(120)`） | **1,462,800 B** | **1,462,800 B** | VM === AOT | PASS |
+| 120 帧滚动折线图 GenGc 分配增量（`gcDelta`） | **0** | **0** | `== 0` | PASS |
+| `dong_engine_inspect_node_json` 快照（`test_dom_mutation` 命中节点） | 1,301 B 有效 JSON，在线样式覆盖即刻生效 | 同左 | 0 崩溃 | PASS |
+
+---
+
+## 9. 决策记录与变更（Change Log）
 
 | 日期 | 变更 | 说明 |
 |---|---|---|
 | 2026-04-17 | v1 创建 | 基线指标主要来自 `docs/reference/features-index.md` § GPU 性能优化、`docs/developer/optimization/20260331.md`、`docs/architecture/render-pipeline.md`、`docs/developer/arch/text-rendering-spec.md`。S5 / S6 等 Phase 2/1 场景的指标为路线图目标，待实测后回填。 |
+| 2026-12-11 | 回填 Priority 1 实测基线 | 新增 § 8，记录 `tsfg-rpg-hud`（10,000 项 `VirtualList` 15 槽位 DOM 池 + 208 实体 1,000 帧 `gcDelta == 0` + 1080p P50/P99 耗时）与自举 `dong-devtools`（120 帧 0-GC 折线图）在 VM `.tbc` / AOT `hot-dll` 双模下的实测数据。 |
 
 后续 Phase 完成后回填"当前实测"列；预算调整必须在此处留痕。

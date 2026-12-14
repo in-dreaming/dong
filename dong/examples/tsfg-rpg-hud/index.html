@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dong + tsfg Flagship RPG HUD</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+    }
+    body {
+      background-color: #080d18;
+      font-family: 'Segoe UI', Arial, sans-serif;
+      color: #e2e8f0;
+      position: relative;
+      overflow: hidden;
+    }
+    body.theme-amber {
+      background-color: #16100a;
+    }
+    body.theme-amber .panel,
+    body.theme-amber .top-bar,
+    body.theme-amber .hotbar,
+    body.theme-amber .minimap-box {
+      background-color: rgba(34, 24, 15, 0.92);
+      border-color: #5c4024;
+    }
+
+    .top-bar {
+      position: absolute;
+      top: 8px;
+      left: 10px;
+      right: 10px;
+      height: 46px;
+      background-color: rgba(14, 24, 42, 0.94);
+      border: 1px solid #233b60;
+      border-radius: 8px;
+      padding: 6px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .hero-block {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .hero-badge {
+      padding: 4px 8px;
+      background-color: #192d4d;
+      border: 1px solid #38bdf8;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: bold;
+      color: #7dd3fc;
+    }
+    .vitals-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      width: 138px;
+    }
+    .vital-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .vital-label {
+      width: 18px;
+      font-size: 9px;
+      font-weight: bold;
+      color: #94a3b8;
+    }
+    .vital-track {
+      flex: 1;
+      height: 8px;
+      background-color: #16243a;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .vital-fill {
+      height: 100%;
+      border-radius: 4px;
+    }
+    #hp-fill { width: 88%; background-color: #22c55e; }
+    #mp-fill { width: 72%; background-color: #3b82f6; }
+    .vital-val {
+      width: 44px;
+      font-size: 9px;
+      color: #cbd5e1;
+      text-align: right;
+    }
+
+    .banner-mid {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+    }
+    .banner-title {
+      font-size: 12px;
+      font-weight: bold;
+      color: #f8fafc;
+      letter-spacing: 1px;
+    }
+    #hud-telemetry {
+      font-size: 10px;
+      color: #38bdf8;
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #gold-value {
+      font-size: 12px;
+      font-weight: bold;
+      color: #facc15;
+      margin-right: 4px;
+    }
+    .top-btn {
+      padding: 5px 9px;
+      font-size: 10px;
+      font-weight: bold;
+      color: #e2e8f0;
+      background-color: #1b2f4f;
+      border: 1px solid #314f7c;
+      border-radius: 5px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .top-btn.active {
+      background-color: #2563eb;
+      border-color: #60a5fa;
+      color: #ffffff;
+    }
+
+    .panel {
+      background-color: rgba(13, 23, 40, 0.94);
+      border: 1px solid #22395c;
+      border-radius: 8px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .panel-title {
+      font-size: 11px;
+      font-weight: bold;
+      color: #93c5fd;
+      letter-spacing: 1px;
+    }
+    .panel-meta {
+      display: flex;
+      gap: 4px;
+    }
+    .badge {
+      padding: 2px 5px;
+      font-size: 9px;
+      font-weight: bold;
+      border-radius: 4px;
+      background-color: #162844;
+      color: #7dd3fc;
+      border: 1px solid #26426d;
+    }
+
+    /* Left Panel: 10,000-Item Virtualized RPG Inventory */
+    .inv-panel {
+      position: absolute;
+      top: 62px;
+      left: 10px;
+      width: 276px;
+      height: 460px;
+    }
+    #inv-search {
+      width: 100%;
+      height: 26px;
+      padding: 4px 8px;
+      font-size: 11px;
+      color: #f1f5f9;
+      background-color: #0b1424;
+      border: 1px solid #274066;
+      border-radius: 5px;
+    }
+    .filter-pills {
+      display: flex;
+      gap: 3px;
+    }
+    .pill-btn {
+      flex: 1;
+      height: 22px;
+      font-size: 10px;
+      font-weight: bold;
+      color: #94a3b8;
+      background-color: #122038;
+      border: 1px solid #223859;
+      border-radius: 4px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .pill-btn.active {
+      background-color: #1d4ed8;
+      border-color: #60a5fa;
+      color: #ffffff;
+    }
+    .pill-common.active { background-color: #475569; border-color: #94a3b8; }
+    .pill-rare.active { background-color: #1d4ed8; border-color: #60a5fa; }
+    .pill-epic.active { background-color: #7e22ce; border-color: #c084fc; }
+    .pill-legendary.active { background-color: #b45309; border-color: #fbbf24; }
+
+    #inv-viewport {
+      position: relative;
+      width: 258px;
+      height: 264px;
+      overflow: hidden;
+      background-color: #0a1220;
+      border: 1px solid #1d3354;
+      border-radius: 6px;
+    }
+    .inv-row {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 256px;
+      height: 30px;
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #14233b;
+      background-color: #0e1a2e;
+      cursor: pointer;
+    }
+    .inv-row.selected {
+      background-color: #1c355c;
+      border-left: 3px solid #38bdf8;
+    }
+    .inv-row-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow: hidden;
+    }
+    .rarity-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 4px;
+      flex-shrink: 0;
+      background-color: #94a3b8;
+    }
+    .inv-name {
+      font-size: 11px;
+      font-weight: bold;
+      color: #e2e8f0;
+    }
+    .inv-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .inv-ilvl {
+      font-size: 9px;
+      color: #94a3b8;
+    }
+    .inv-pwr {
+      font-size: 10px;
+      font-weight: bold;
+      color: #38bdf8;
+    }
+
+    #inv-detail {
+      height: 92px;
+      background-color: #0b1424;
+      border: 1px solid #22395c;
+      border-radius: 6px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    #detail-name {
+      font-size: 12px;
+      font-weight: bold;
+      color: #fbbf24;
+    }
+    #detail-meta {
+      font-size: 10px;
+      color: #94a3b8;
+    }
+    #detail-stats {
+      font-size: 10px;
+      font-weight: bold;
+      color: #4ade80;
+    }
+    #detail-desc {
+      font-size: 9px;
+      color: #cbd5e1;
+    }
+
+    /* Center Combat Arena Frame (transparent interior for 0-GC Direct Draw) */
+    .arena-frame {
+      position: absolute;
+      top: 62px;
+      left: 294px;
+      width: 274px;
+      height: 460px;
+      border: 1px solid #1c3152;
+      border-radius: 8px;
+      background-color: rgba(8, 15, 28, 0.42);
+    }
+    .arena-header {
+      padding: 6px 10px;
+      border-bottom: 1px solid #182c4a;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .arena-title {
+      font-size: 10px;
+      font-weight: bold;
+      color: #f87171;
+      letter-spacing: 1px;
+    }
+    #arena-entities {
+      font-size: 9px;
+      color: #94a3b8;
+    }
+
+    /* Right Panel: Variable-Height Combat Log */
+    .log-panel {
+      position: absolute;
+      top: 62px;
+      right: 10px;
+      width: 214px;
+      height: 374px;
+    }
+    .log-tabs {
+      display: flex;
+      gap: 4px;
+    }
+    .log-tab {
+      flex: 1;
+      height: 20px;
+      font-size: 9px;
+      font-weight: bold;
+      color: #94a3b8;
+      background-color: #122038;
+      border: 1px solid #223859;
+      border-radius: 4px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .log-tab.active {
+      background-color: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+    #log-viewport {
+      position: relative;
+      width: 196px;
+      height: 306px;
+      overflow: hidden;
+      background-color: #0a1220;
+      border: 1px solid #1d3354;
+      border-radius: 6px;
+    }
+    .log-row {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 194px;
+      padding: 4px 6px;
+      border-bottom: 1px solid #14233b;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .log-row-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 9px;
+      font-weight: bold;
+      color: #64748b;
+    }
+    .log-row-body {
+      font-size: 10px;
+      color: #cbd5e1;
+      line-height: 13px;
+    }
+
+    /* Bottom-Right Minimap Radar */
+    .minimap-box {
+      position: absolute;
+      bottom: 10px;
+      right: 10px;
+      width: 214px;
+      height: 146px;
+      background-color: rgba(10, 20, 36, 0.94);
+      border: 1px solid #25436e;
+      border-radius: 8px;
+      padding: 6px 8px;
+    }
+    .minimap-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 9px;
+      font-weight: bold;
+      color: #7dd3fc;
+      letter-spacing: 1px;
+    }
+
+    /* Bottom Skill Hotbar (1-6 + Quick Combat Actions) */
+    .hotbar {
+      position: absolute;
+      bottom: 10px;
+      left: 10px;
+      width: 558px;
+      height: 60px;
+      background-color: rgba(14, 24, 42, 0.94);
+      border: 1px solid #233b60;
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .skill-slot {
+      width: 68px;
+      height: 44px;
+      background-color: #13233d;
+      border: 1px solid #2a4875;
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      cursor: pointer;
+    }
+    .skill-slot.active {
+      border-color: #facc15;
+      background-color: #1f375e;
+    }
+    .skill-key {
+      font-size: 9px;
+      font-weight: bold;
+      color: #7dd3fc;
+    }
+    .skill-name {
+      font-size: 10px;
+      font-weight: bold;
+      color: #f1f5f9;
+    }
+    .hotbar-sep {
+      width: 1px;
+      height: 36px;
+      background-color: #233b60;
+      margin-left: 2px;
+      margin-right: 2px;
+    }
+    .action-btn {
+      flex: 1;
+      height: 40px;
+      border: none;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: bold;
+      color: #ffffff;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #btn-burst { background-color: #dc2626; }
+    #btn-heal { background-color: #16a34a; }
+
+    /* Settings Drawer */
+    #settings-drawer {
+      position: absolute;
+      top: 62px;
+      right: 232px;
+      width: 210px;
+      background-color: rgba(15, 27, 48, 0.98);
+      border: 1px solid #38bdf8;
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #settings-drawer.hidden {
+      display: none;
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+    .toggle-pill {
+      padding: 3px 8px;
+      font-size: 10px;
+      font-weight: bold;
+      border-radius: 4px;
+      border: 1px solid #38bdf8;
+      background-color: #0369a1;
+      color: #ffffff;
+      cursor: pointer;
+    }
+    .toggle-pill.off {
+      background-color: #1e293b;
+      border-color: #475569;
+      color: #94a3b8;
+    }
+  </style>
+  <script type="application/tsfg" src="rpg_hud.tbc" data-aot="rpg_hud.dll"></script>
+</head>
+<body>
+  <div class="top-bar">
+    <div class="hero-block">
+      <div class="hero-badge">LV.60 VALKYRIE</div>
+      <div class="vitals-group">
+        <div class="vital-row">
+          <span class="vital-label">HP</span>
+          <div class="vital-track"><div id="hp-fill" class="vital-fill"></div></div>
+          <span id="hp-text" class="vital-val">880/1000</span>
+        </div>
+        <div class="vital-row">
+          <span class="vital-label">MP</span>
+          <div class="vital-track"><div id="mp-fill" class="vital-fill"></div></div>
+          <span id="mp-text" class="vital-val">360/500</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="banner-mid">
+      <div class="banner-title">CITADEL RPG HUD</div>
+      <div id="hud-telemetry">10000 Items | 0-GC Ready</div>
+    </div>
+
+    <div class="top-actions">
+      <div id="gold-value">48920 G</div>
+      <button id="btn-theme" class="top-btn">Theme</button>
+      <button id="btn-settings" class="top-btn">Settings</button>
+    </div>
+  </div>
+
+  <div class="panel inv-panel">
+    <div class="panel-header">
+      <span class="panel-title">INVENTORY</span>
+      <div class="panel-meta">
+        <span id="inv-count" class="badge">10000</span>
+        <span id="inv-pool" class="badge">Pool: 0</span>
+      </div>
+    </div>
+    <input id="inv-search" type="text" placeholder="Search 10,000 items..." />
+    <div class="filter-pills">
+      <button id="filter-all" class="pill-btn active">All</button>
+      <button id="filter-common" class="pill-btn pill-common">Com</button>
+      <button id="filter-rare" class="pill-btn pill-rare">Rare</button>
+      <button id="filter-epic" class="pill-btn pill-epic">Epic</button>
+      <button id="filter-legendary" class="pill-btn pill-legendary">Leg</button>
+    </div>
+    <div id="inv-viewport"></div>
+    <div id="inv-detail">
+      <div id="detail-name">Astral Blade #1</div>
+      <div id="detail-meta">Legendary • Weapon • iLv 90</div>
+      <div id="detail-stats">ATK +320 | CRIT +14% | SPD +12</div>
+      <div id="detail-desc">VirtualList O(viewport) DOM pool. Click any slot.</div>
+    </div>
+  </div>
+
+  <div class="arena-frame">
+    <div class="arena-header">
+      <span class="arena-title">COMBAT ARENA</span>
+      <span id="arena-entities">208 Dmg | 16 Units | 32 Radar</span>
+    </div>
+  </div>
+
+  <div class="panel log-panel">
+    <div class="panel-header">
+      <span class="panel-title">COMBAT LOG</span>
+      <span id="log-pool" class="badge">Pool: 0</span>
+    </div>
+    <div class="log-tabs">
+      <button id="log-all" class="log-tab active">All</button>
+      <button id="log-combat" class="log-tab">Combat</button>
+      <button id="log-loot" class="log-tab">Loot</button>
+    </div>
+    <div id="log-viewport"></div>
+  </div>
+
+  <div class="hotbar">
+    <div id="skill-1" class="skill-slot active"><div class="skill-key">1</div><div class="skill-name">SLASH</div></div>
+    <div id="skill-2" class="skill-slot"><div class="skill-key">2</div><div class="skill-name">NOVA</div></div>
+    <div id="skill-3" class="skill-slot"><div class="skill-key">3</div><div class="skill-name">AEGIS</div></div>
+    <div id="skill-4" class="skill-slot"><div class="skill-key">4</div><div class="skill-name">BLINK</div></div>
+    <div id="skill-5" class="skill-slot"><div class="skill-key">5</div><div class="skill-name">SMITE</div></div>
+    <div id="skill-6" class="skill-slot"><div class="skill-key">6</div><div class="skill-name">ULT</div></div>
+    <div class="hotbar-sep"></div>
+    <button id="btn-burst" class="action-btn">BURST</button>
+    <button id="btn-heal" class="action-btn">HEAL</button>
+  </div>
+
+  <div class="minimap-box">
+    <div class="minimap-header">
+      <span>RADAR</span>
+      <span>32 UNITS</span>
+    </div>
+  </div>
+
+  <div id="settings-drawer" class="hidden">
+    <div class="panel-header">
+      <span class="panel-title">HUD SETTINGS</span>
+      <button id="btn-close-settings" class="top-btn">X</button>
+    </div>
+    <div class="setting-row">
+      <span>0-GC Combat Overlay</span>
+      <button id="toggle-overlay" class="toggle-pill">ON</button>
+    </div>
+    <div class="setting-row">
+      <span>Amber Theme</span>
+      <button id="toggle-theme" class="toggle-pill off">OFF</button>
+    </div>
+    <div class="setting-row">
+      <span>Show Radar Dots</span>
+      <button id="toggle-radar" class="toggle-pill">ON</button>
+    </div>
+  </div>
+</body>
+</html>

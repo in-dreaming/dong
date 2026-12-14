@@ -141,3 +141,8 @@ export {
   getDirectDraw,
   packRgba,
 } from "./direct_draw";
+
+export {
+  VirtualList,
+  VirtualListConfig,
+} from "./virtual_list";

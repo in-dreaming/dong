@@ -130,6 +130,7 @@ typedef struct dong_app_config_t {
     int fullscreen;             // Non-zero for fullscreen mode
     int enable_hdr;             // Non-zero to request HDR mode (HDR Extended Linear)
     float hdr_max_luminance;    // Max luminance in nits (0 = default 1000)
+    int enable_devtools;        // Non-zero to enable built-in DevTools Overlay (also DONG_DEVTOOLS=1; F12 toggles)
 } dong_app_config_t;
 
 // =============================================================================
@@ -237,6 +238,16 @@ DONG_APPCORE_API void dong_app_enable_text_input(dong_app_t* app, int enable);
 // Set event callback for input handling.
 // This allows external code (e.g., 3D scene) to receive AppCore input events.
 DONG_APPCORE_API void dong_app_set_event_callback(dong_app_t* app, dong_app_event_callback_t callback, void* user_data);
+
+// =============================================================================
+// DevTools Overlay (Priority 1.2)
+// =============================================================================
+
+// Toggle the built-in DevTools Overlay visibility (F12 also triggers this when enabled).
+DONG_APPCORE_API void dong_app_toggle_devtools(dong_app_t* app);
+
+// Returns non-zero if the DevTools Overlay is currently mounted and visible.
+DONG_APPCORE_API int dong_app_is_devtools_visible(dong_app_t* app);
 
 #ifdef __cplusplus
 }

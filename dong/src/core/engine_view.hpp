@@ -129,6 +129,12 @@ public:
     void setTextRendererMode(render::TextRendererMode mode);
     render::TextRendererMode getTextRendererMode() const;
 
+    // DevTools Diagnostics & Live Inspector (Priority 1.2)
+    void getDevtoolsStats(dong_devtools_frame_stats_t& out_stats) const;
+    uint64_t hitTestNodeId(int32_t x, int32_t y);
+    bool inspectNodeJson(uint64_t node_id, std::string& out_json);
+    bool devtoolsSetInlineStyle(uint64_t node_id, const char* prop, const char* value);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

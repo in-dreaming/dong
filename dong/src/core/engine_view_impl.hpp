@@ -2,6 +2,7 @@
 
 #include "engine_view.hpp"
 #include "context.hpp"
+#include "devtools_inspector.hpp"
 #include "dong_context.hpp"
 
 #include "../dom/dom_manager.hpp"
@@ -130,6 +131,7 @@ struct EngineView::Impl {
 
     // P1-3: DevTools overlay
     devtools::DevToolsOverlay devtools_overlay;
+    devtools::FrameTimingSnapshot last_devtools_timing_{};
 
     const dong_plugin_vtable_t* plugin = nullptr;
     void* plugin_user = nullptr;
@@ -311,6 +313,13 @@ struct EngineView::Impl {
     void tickGenerateCommandsIfNeeded(bool force_headless_emit = false);
     void tickExecuteGPUCommandsIfReady();
     bool tick();
+
+    // ---- DevTools diagnostics & live inspector (engine_view.cpp + devtools_inspector.cpp) ----
+    void ensureDomReadyForInspection();
+    void getDevtoolsStats(dong_devtools_frame_stats_t& out_stats) const;
+    uint64_t hitTestNodeId(int32_t x, int32_t y);
+    bool inspectNodeJson(uint64_t node_id, std::string& out_json);
+    bool devtoolsSetInlineStyle(uint64_t node_id, const char* prop, const char* value);
 
     // ---- Media / video controller (media_controller.cpp) ----
     void setPlugin(const dong_plugin_vtable_t* new_plugin, void* new_plugin_user);

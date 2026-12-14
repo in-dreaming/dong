@@ -262,6 +262,7 @@ bool EngineView::Impl::loadHTML(const char* html_content) {
     animation_controller.clear();
     drawlist_emitter_.clear();
     drawlist_emitter_.resetTextures();
+    last_devtools_timing_ = {};
     top_layer.clear();
     has_dialog_elements_ = false;
     dialog_scan_needed_ = true;
@@ -681,12 +682,22 @@ void EngineView::Impl::tickExecuteGPUCommandsIfReady() {
 
 bool EngineView::Impl::tick() {
     DONG_PROFILE_SCOPE_CAT("EngineView::tick", "frame");
+    const auto frame_t0 = std::chrono::steady_clock::now();
+    const uint64_t gc_before = getGcAllocCount();
+    uint32_t dirty_before_layout = 0u;
+
     const double current_time = tickUpdateWallTimeSec();
     tickUpdateCaretBlink(current_time);
     { DONG_PROFILE_SCOPE_CAT("SmoothScroll", "tick"); tickAdvanceSmoothScroll(current_time); }
     { DONG_PROFILE_SCOPE_CAT("SyncVideos", "tick"); tickSyncVideos(current_time); }
     { DONG_PROFILE_SCOPE_CAT("UploadVideoFrames", "tick"); tickUploadVideoFramesIfNeeded(); }
-    { DONG_PROFILE_SCOPE_CAT("ScriptTasks", "tick"); tickProcessScriptTasks(); }
+    double script_ms = 0.0;
+    {
+        DONG_PROFILE_SCOPE_CAT("ScriptTasks", "tick");
+        auto t0 = std::chrono::steady_clock::now();
+        tickProcessScriptTasks();
+        script_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
     double style_ms = 0.0;
     {
         DONG_PROFILE_SCOPE_CAT("ComputeStyles", "tick");
@@ -698,6 +709,11 @@ bool EngineView::Impl::tick() {
     double layout_ms = 0.0;
     {
         DONG_PROFILE_SCOPE_CAT("ComputeLayout", "tick");
+        if (dom_manager) {
+            if (auto root = dom_manager->getRoot(); root && root->isLayoutDirty()) {
+                dirty_before_layout = devtools::countLayoutDirtyNodes(root);
+            }
+        }
         auto t0 = std::chrono::steady_clock::now();
         tickComputeLayoutIfNeeded();
         layout_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -716,6 +732,114 @@ bool EngineView::Impl::tick() {
                       style_ms, layout_ms, paint_ms, style_ms + layout_ms + paint_ms);
     }
     { DONG_PROFILE_SCOPE_CAT("ExecuteGPU", "tick"); tickExecuteGPUCommandsIfReady(); }
+
+    const double frame_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - frame_t0).count();
+    const uint64_t gc_after = getGcAllocCount();
+    const uint64_t gc_delta_u64 = (gc_after >= gc_before) ? (gc_after - gc_before) : 0u;
+    uint64_t fuel_used = 0u;
+    if (script_engine && script_engine->isValid() && script_engine->loadedModuleCount() > 0) {
+        const uint64_t budget = script_engine->fuelBudget();
+        const uint64_t rem = tsfg_rt_get_fuel(script_engine->rawEngine());
+        if (rem <= budget) {
+            fuel_used = budget - rem;
+        }
+    }
+
+    last_devtools_timing_.frame_ms = static_cast<float>(frame_ms);
+    last_devtools_timing_.layout_ms = static_cast<float>(layout_ms);
+    last_devtools_timing_.paint_ms = static_cast<float>(paint_ms);
+    last_devtools_timing_.script_ms = static_cast<float>(script_ms);
+    last_devtools_timing_.layout_dirty_nodes = dirty_before_layout;
+    last_devtools_timing_.gc_alloc_frame_delta =
+        static_cast<uint32_t>(std::min<uint64_t>(gc_delta_u64, UINT32_MAX));
+    last_devtools_timing_.fuel_used_frame = fuel_used;
+    return true;
+}
+
+void EngineView::Impl::ensureDomReadyForInspection() {
+    if (!dom_manager) return;
+    if (script_bridge) {
+        script_bridge->flushPendingStyles();
+    }
+    auto root = dom_manager->getRoot();
+    if (!root) return;
+    if (root->isStyleDirty() || root->isStyleSubtreeDirty()) {
+        if (auto* se = dom_manager->getStyleEngine()) {
+            se->computeStylesIncremental(root);
+        }
+        root->clearStyleDirtyRecursive();
+    }
+    if (layout_engine && root->isLayoutDirty()) {
+        layout_engine->calculateLayout(root, static_cast<float>(width), static_cast<float>(height));
+        root->clearLayoutDirtyRecursive();
+    }
+}
+
+void EngineView::Impl::getDevtoolsStats(dong_devtools_frame_stats_t& out_stats) const {
+    devtools::collectFrameStats(
+        last_devtools_timing_,
+        dom_manager.get(),
+        cached_cmd_list.get(),
+        shared_context,
+        script_engine,
+        out_stats);
+}
+
+uint64_t EngineView::Impl::hitTestNodeId(int32_t x, int32_t y) {
+    if (!dom_manager || !layout_engine || !script_bridge) {
+        return 0u;
+    }
+    ensureDomReadyForInspection();
+    auto hit = hitTestElementAt(dom_manager.get(), layout_engine.get(), x, y);
+    if (!hit) {
+        return 0u;
+    }
+    ensureScriptBridgeInitialized();
+    return script_bridge->getNodeIdFor(hit);
+}
+
+bool EngineView::Impl::inspectNodeJson(uint64_t node_id, std::string& out_json) {
+    out_json.clear();
+    if (!dom_manager || !script_bridge) {
+        return false;
+    }
+    ensureDomReadyForInspection();
+    ensureScriptBridgeInitialized();
+
+    DOMNodePtr target;
+    if (node_id == 0u) {
+        auto bodies = dom_manager->getElementsByTagName("body");
+        target = !bodies.empty() ? bodies[0] : dom_manager->getRoot();
+    } else {
+        target = script_bridge->findNodeById(node_id);
+    }
+    if (!target) {
+        return false;
+    }
+    return devtools::serializeNodeInspectJson(
+        target,
+        dom_manager.get(),
+        layout_engine.get(),
+        script_bridge.get(),
+        static_cast<float>(width),
+        static_cast<float>(height),
+        out_json);
+}
+
+bool EngineView::Impl::devtoolsSetInlineStyle(uint64_t node_id, const char* prop, const char* value) {
+    if (!dom_manager || !script_bridge || node_id == 0u || !prop || !prop[0]) {
+        return false;
+    }
+    ensureScriptBridgeInitialized();
+    const auto node = script_bridge->findNodeById(node_id);
+    if (!node) {
+        return false;
+    }
+    const std::string val_str = value ? std::string(value) : std::string();
+    script_bridge->styleSet(node_id, prop, val_str);
+    flushStyleLayoutAfterScripts();
+    ensureDomReadyForInspection();
     return true;
 }
 
@@ -827,5 +951,29 @@ dom::FocusManager* EngineView::getFocusManager() const { return impl_ ? impl_->f
 script::ScriptHostBridge* EngineView::getScriptHostBridge() const { return impl_ ? impl_->script_bridge.get() : nullptr; }
 void EngineView::setTextRendererMode(render::TextRendererMode mode) { if (impl_) impl_->text_renderer_mode = mode; }
 render::TextRendererMode EngineView::getTextRendererMode() const { return impl_ ? impl_->text_renderer_mode : render::TextRendererMode::Auto; }
+
+void EngineView::getDevtoolsStats(dong_devtools_frame_stats_t& out_stats) const {
+    if (!impl_) {
+        out_stats = {};
+        return;
+    }
+    impl_->getDevtoolsStats(out_stats);
+}
+
+uint64_t EngineView::hitTestNodeId(int32_t x, int32_t y) {
+    return impl_ ? impl_->hitTestNodeId(x, y) : 0u;
+}
+
+bool EngineView::inspectNodeJson(uint64_t node_id, std::string& out_json) {
+    if (!impl_) {
+        out_json.clear();
+        return false;
+    }
+    return impl_->inspectNodeJson(node_id, out_json);
+}
+
+bool EngineView::devtoolsSetInlineStyle(uint64_t node_id, const char* prop, const char* value) {
+    return impl_ ? impl_->devtoolsSetInlineStyle(node_id, prop, value) : false;
+}
 
 } // namespace dong

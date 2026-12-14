@@ -437,3 +437,14 @@ int dong_overlay_consume_updated(dong_overlay_t* overlay) {
     overlay->just_updated = 0;
     return v;
 }
+
+void dong_overlay_resize_internal(dong_overlay_t* overlay, uint32_t width, uint32_t height) {
+    if (!overlay || width == 0 || height == 0) return;
+    if (overlay->width == width && overlay->height == height) return;
+    overlay->width = width;
+    overlay->height = height;
+    if (overlay->engine) {
+        (void)dong_engine_resize(overlay->engine, width, height);
+    }
+    overlay->dirty = 1;
+}

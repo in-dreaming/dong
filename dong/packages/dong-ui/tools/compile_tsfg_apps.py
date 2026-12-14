@@ -259,6 +259,18 @@ def main() -> int:
             [(dong_root / "examples" / "tsfg-game-hud" / "index.html", bin_data / "tsfg-game-hud" / "index.html")],
         ),
         (
+            "dong_devtools",
+            dong_root / "packages" / "dong-devtools",
+            bin_data / "devtools",
+            [(dong_root / "packages" / "dong-devtools" / "index.html", bin_data / "devtools" / "index.html")],
+        ),
+        (
+            "rpg_hud",
+            dong_root / "examples" / "tsfg-rpg-hud",
+            bin_data / "tsfg-rpg-hud",
+            [(dong_root / "examples" / "tsfg-rpg-hud" / "index.html", bin_data / "tsfg-rpg-hud" / "index.html")],
+        ),
+        (
             "hud",
             dong_root / "examples" / "data" / "hud_tsfg",
             bin_data,

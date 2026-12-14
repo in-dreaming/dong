@@ -171,6 +171,7 @@ add_library(dong SHARED
     src/vector/vector_api.cpp
     # Core & GlobalShared (sole owner across all DLLs)
     src/core/context.cpp
+    src/core/devtools_inspector.cpp
     src/core/dong_context.cpp
     src/core/engine_view.cpp
     src/core/hit_tester.cpp

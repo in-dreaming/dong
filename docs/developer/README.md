@@ -19,6 +19,7 @@
 | [arch/text-rendering-spec.md](./arch/text-rendering-spec.md) | MSDF/Slug 实现细节 |
 | [arch/libraries-and-legacy.md](./arch/libraries-and-legacy.md) | 库分层与 legacy API |
 | [design/tsfg-script-engine-refactor.md](./design/tsfg-script-engine-refactor.md) | 脚本引擎全面切换至 tsfg 重构设计 |
+| [design/dong-tsfg-roadmap-p1-p3.md](./design/dong-tsfg-roadmap-p1-p3.md) | Dong × tsfg P1/P2/P3 演进方案（DevTools、tsfg v1.0.0、Godot 4 集成） |
 | [design/](./design/) | RT-free DrawList、HDR 等方向设计 |
 
 ## 工程与测试

@@ -5,6 +5,8 @@
  * Exit code: 0 on full pass across both VM and AOT modes, non-zero on any failure.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -35,6 +37,8 @@ static int g_passed = 0;
 static int g_failed = 0;
 static int64_t g_vm_layout_text_probe = 0;
 static int64_t g_vm_stateless_scratch_bytes = 0;
+static int64_t g_vm_rpg_hud_bytes = 0;
+static int64_t g_vm_devtools_sparkline_bytes = 0;
 
 static std::string queryLastTsfgError(dong_engine_t* engine) {
     size_t len = 0;
@@ -123,9 +127,29 @@ struct ScopedEngine {
     ScopedEngine& operator=(const ScopedEngine&) = delete;
 };
 
+static fs::path resolveDataSubdir(const fs::path& test_dir, const char* subdir_name, const char* probe_file) {
+    std::error_code ec;
+    const fs::path exe_dir = getExecutableDir();
+    const std::vector<fs::path> candidates = {
+        test_dir / ".." / ".." / subdir_name,
+        exe_dir / "data" / subdir_name,
+        fs::path("data") / subdir_name,
+        fs::path("zig-out") / "bin" / "data" / subdir_name,
+        exe_dir / ".." / "bin" / "data" / subdir_name,
+    };
+    for (const auto& c : candidates) {
+        if (fs::exists(c / probe_file, ec)) {
+            return fs::weakly_canonical(c, ec);
+        }
+    }
+    return {};
+}
+
 static bool createHeadlessEngine(const fs::path& resource_root,
                                  const fs::path& html_path,
-                                 ScopedEngine& out) {
+                                 ScopedEngine& out,
+                                 uint32_t width = 800,
+                                 uint32_t height = 600) {
     const std::string html = readTextFile(html_path);
     if (html.empty()) {
         fprintf(stderr, "  [FAIL] Cannot read HTML file: %s\n", html_path.string().c_str());
@@ -135,8 +159,8 @@ static bool createHeadlessEngine(const fs::path& resource_root,
     dong_engine_desc_t desc{};
     desc.api_version = DONG_API_VERSION;
     desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
-    desc.width = 800;
-    desc.height = 600;
+    desc.width = width;
+    desc.height = height;
 
     if (dong_engine_create(&desc, &out.handle) != DONG_OK || !out.handle) {
         fprintf(stderr, "  [FAIL] dong_engine_create failed\n");
@@ -660,6 +684,351 @@ static void testRc3AutoInitParity(const char* mode, const fs::path& test_dir) {
                  "autoInitCheck=" + std::to_string((long long)init_val) + "/1337");
 }
 
+// ---------------------------------------------------------------------------
+// 11. Priority 1.2: DevTools Frame Stats, Hit-Test, Node Inspector JSON & Live Style
+// ---------------------------------------------------------------------------
+static void testP1DevtoolsStatsAndInspector(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
+        reportResult(mode, "p1_devtools_stats_and_inspector", false, "engine init failed");
+        return;
+    }
+
+    dong_result_t tick_rc = dong_engine_tick(eng.handle);
+
+    dong_devtools_frame_stats_t stats{};
+    dong_result_t stats_rc = dong_engine_get_devtools_stats(eng.handle, &stats);
+    const bool stats_ok = (stats_rc == DONG_OK &&
+                           stats.dom_node_count >= 5 &&
+                           stats.frame_ms >= 0.0f &&
+                           stats.layout_ms >= 0.0f &&
+                           stats.paint_ms >= 0.0f &&
+                           stats.tsfg_last_trap_code == kTsfgTrapNone);
+
+    // Hit-test inside #target-box region (x=100, y=80)
+    uint64_t hit_id = 0;
+    dong_result_t hit_rc = dong_engine_hit_test_node(eng.handle, 100, 80, &hit_id);
+
+    // Inspect body (node_id == 0) and hit node
+    size_t body_len = 0;
+    dong_result_t body_sz_rc = dong_engine_inspect_node_json(eng.handle, 0, nullptr, 0, &body_len);
+    std::string body_json(body_len, '\0');
+    size_t body_out = 0;
+    dong_result_t body_rd_rc = (body_sz_rc == DONG_OK && body_len > 2)
+        ? dong_engine_inspect_node_json(eng.handle, 0, body_json.data(), body_json.size() + 1, &body_out)
+        : DONG_ERR_INTERNAL;
+
+    const uint64_t inspect_target = (hit_id != 0) ? hit_id : 0;
+    size_t node_len = 0;
+    dong_result_t node_sz_rc = dong_engine_inspect_node_json(eng.handle, inspect_target, nullptr, 0, &node_len);
+    std::string node_json(node_len, '\0');
+    size_t node_out = 0;
+    dong_result_t node_rd_rc = (node_sz_rc == DONG_OK && node_len > 2)
+        ? dong_engine_inspect_node_json(eng.handle, inspect_target, node_json.data(), node_json.size() + 1, &node_out)
+        : DONG_ERR_INTERNAL;
+
+    const bool json_ok = (body_rd_rc == DONG_OK && body_out == body_len &&
+                          body_json.find("\"tag\"") != std::string::npos &&
+                          node_rd_rc == DONG_OK && node_out == node_len &&
+                          node_json.find("\"nodeId\"") != std::string::npos &&
+                          node_json.find("\"box\"") != std::string::npos &&
+                          node_json.find("\"computedStyle\"") != std::string::npos &&
+                          node_json.find("\"inlineStyle\"") != std::string::npos);
+
+    // Live inline style override (kebab-case + camelCase) and clear
+    dong_result_t set1_rc = dong_engine_devtools_set_inline_style(eng.handle, inspect_target, "background-color", "#112233");
+    dong_result_t set2_rc = dong_engine_devtools_set_inline_style(eng.handle, inspect_target, "borderRadius", "14px");
+
+    size_t after_len = 0;
+    dong_result_t after_sz_rc = dong_engine_inspect_node_json(eng.handle, inspect_target, nullptr, 0, &after_len);
+    std::string after_json(after_len, '\0');
+    size_t after_out = 0;
+    dong_result_t after_rd_rc = (after_sz_rc == DONG_OK && after_len > 2)
+        ? dong_engine_inspect_node_json(eng.handle, inspect_target, after_json.data(), after_json.size() + 1, &after_out)
+        : DONG_ERR_INTERNAL;
+
+    const bool style_applied_ok =
+        (set1_rc == DONG_OK && set2_rc == DONG_OK && after_rd_rc == DONG_OK &&
+         (after_json.find("14px") != std::string::npos || after_json.find("border-radius") != std::string::npos));
+
+    dong_result_t clr_rc = dong_engine_devtools_set_inline_style(eng.handle, inspect_target, "borderRadius", "");
+    dong_result_t tick2_rc = dong_engine_tick(eng.handle);
+
+    const bool ok = (tick_rc == DONG_OK && stats_ok && hit_rc == DONG_OK && hit_id != 0 &&
+                     json_ok && style_applied_ok && clr_rc == DONG_OK && tick2_rc == DONG_OK);
+    reportResult(mode, "p1_devtools_stats_and_inspector", ok,
+                 "domNodes=" + std::to_string(stats.dom_node_count) +
+                 " hitId=" + std::to_string((unsigned long long)hit_id) +
+                 " jsonBytes=" + std::to_string((unsigned long long)node_out) +
+                 " styleOk=" + std::to_string(style_applied_ok ? 1 : 0));
+}
+
+// ---------------------------------------------------------------------------
+// 12. Priority 1.3 + 1.4: tsfg-rpg-hud VirtualList (10,000 items, pool <= 40)
+//     & 1,000-frame 0-GC Combat HUD Direct Draw (gcDelta == 0) in VM & AOT
+// ---------------------------------------------------------------------------
+static void testP1RpgHudVirtlistAndZeroGc(const char* mode, const fs::path& test_dir) {
+    const fs::path rpg_dir = resolveDataSubdir(test_dir, "tsfg-rpg-hud", "index.html");
+    if (rpg_dir.empty()) {
+        reportResult(mode, "p1_rpg_hud_virtlist_and_zero_gc_1000_frames", false,
+                     "cannot locate data/tsfg-rpg-hud/index.html");
+        return;
+    }
+
+    ScopedEngine eng;
+    if (!createHeadlessEngine(rpg_dir, rpg_dir / "index.html", eng, 800, 600)) {
+        reportResult(mode, "p1_rpg_hud_virtlist_and_zero_gc_1000_frames", false, "engine init failed");
+        return;
+    }
+
+    dong_result_t tick0_rc = dong_engine_tick(eng.handle);
+
+    int64_t inv_count = 0;
+    int64_t inv_pool = 0;
+    int64_t log_pool = 0;
+    dong_result_t rc_cnt = dong_engine_call_tsfg(eng.handle, "getInventoryCount", nullptr, 0, &inv_count);
+    dong_result_t rc_pool = dong_engine_call_tsfg(eng.handle, "getInventoryPoolSize", nullptr, 0, &inv_pool);
+    dong_result_t rc_lpool = dong_engine_call_tsfg(eng.handle, "getCombatLogPoolSize", nullptr, 0, &log_pool);
+
+    // Scroll accuracy across full 10,000-item range
+    dong_script_arg_t idx_arg{};
+    idx_arg.kind = DONG_SCRIPT_ARG_I32;
+
+    int64_t id_first = 0, id_mid = 0, id_last = 0;
+    idx_arg.i32_val = 0;
+    dong_result_t rc_s0 = dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &id_first);
+    idx_arg.i32_val = 4999;
+    dong_result_t rc_s1 = dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &id_mid);
+    idx_arg.i32_val = 9999;
+    dong_result_t rc_s2 = dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &id_last);
+
+    int64_t pool_after_scroll = 0;
+    (void)dong_engine_call_tsfg(eng.handle, "getInventoryPoolSize", nullptr, 0, &pool_after_scroll);
+
+    // Rarity filter accuracy: 4=Legendary(500), 3=Epic(1500), 2=Rare(3000), 1=Common(5000), 0=All(10000)
+    dong_script_arg_t rar_arg{};
+    rar_arg.kind = DONG_SCRIPT_ARG_I32;
+    int64_t cnt_leg = 0, cnt_epic = 0, cnt_rare = 0, cnt_com = 0, cnt_all = 0;
+    int64_t leg_last_id = 0;
+
+    rar_arg.i32_val = 4;
+    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_leg);
+    idx_arg.i32_val = 499;
+    (void)dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &leg_last_id);
+
+    rar_arg.i32_val = 3;
+    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_epic);
+    rar_arg.i32_val = 2;
+    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_rare);
+    rar_arg.i32_val = 1;
+    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_com);
+    rar_arg.i32_val = 0;
+    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_all);
+
+    const bool virtlist_ok =
+        (tick0_rc == DONG_OK &&
+         rc_cnt == DONG_OK && inv_count == 10000 &&
+         rc_pool == DONG_OK && inv_pool > 0 && inv_pool <= 40 &&
+         pool_after_scroll == inv_pool &&
+         rc_lpool == DONG_OK && log_pool > 0 && log_pool <= 40 &&
+         rc_s0 == DONG_OK && id_first == 1 &&
+         rc_s1 == DONG_OK && id_mid == 5000 &&
+         rc_s2 == DONG_OK && id_last == 10000 &&
+         cnt_leg == 500 && leg_last_id == 9981 &&
+         cnt_epic == 1500 && cnt_rare == 3000 && cnt_com == 5000 && cnt_all == 10000);
+
+    // Warmup combat overlay
+    dong_script_arg_t warm_arg{};
+    warm_arg.kind = DONG_SCRIPT_ARG_I32;
+    warm_arg.i32_val = 1;
+    int64_t warm_bytes = 0;
+    dong_result_t warm_rc = dong_engine_call_tsfg(eng.handle, "tickCombatFrames", &warm_arg, 1, &warm_bytes);
+
+    // 1,000 combat HUD frames (single call or batched within semantic fuel budget) — assert gcDelta == 0
+    const uint64_t gc_before = dong_engine_get_gc_alloc_count(eng.handle);
+    int64_t total_bytes = 0;
+    bool frames_ok = (warm_rc == DONG_OK && warm_bytes > 0);
+    std::vector<double> frame_times_ms;
+    frame_times_ms.reserve(100);
+
+    dong_script_arg_t batch_arg{};
+    batch_arg.kind = DONG_SCRIPT_ARG_I32;
+    batch_arg.i32_val = 10;
+    for (int b = 0; b < 100 && frames_ok; ++b) {
+        int64_t batch_bytes = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        dong_result_t brc = dong_engine_call_tsfg(eng.handle, "tickCombatFrames", &batch_arg, 1, &batch_bytes);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (brc != DONG_OK || batch_bytes <= 0) {
+            frames_ok = false;
+            break;
+        }
+        total_bytes += batch_bytes;
+        const double batch_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        frame_times_ms.push_back(batch_ms / 10.0);
+    }
+    const uint64_t gc_after = dong_engine_get_gc_alloc_count(eng.handle);
+    const uint64_t gc_delta = gc_after - gc_before;
+
+    bool cross_mode_match = true;
+    if (std::strcmp(mode, "VM") == 0) {
+        g_vm_rpg_hud_bytes = total_bytes;
+    } else if (g_vm_rpg_hud_bytes > 0) {
+        cross_mode_match = (total_bytes == g_vm_rpg_hud_bytes);
+    }
+
+    double p50_ms = 0.0, p99_ms = 0.0;
+    if (!frame_times_ms.empty()) {
+        std::sort(frame_times_ms.begin(), frame_times_ms.end());
+        p50_ms = frame_times_ms[frame_times_ms.size() / 2];
+        p99_ms = frame_times_ms[(frame_times_ms.size() * 99) / 100];
+    }
+
+    // 1080p full-tick DevTools telemetry baseline (60 steady-state frames)
+    (void)dong_engine_resize(eng.handle, 1920, 1080);
+    (void)dong_engine_tick(eng.handle); // warmup 1080p layout
+    std::vector<float> f1080_frame, f1080_layout, f1080_paint, f1080_script;
+    f1080_frame.reserve(60);
+    f1080_layout.reserve(60);
+    f1080_paint.reserve(60);
+    f1080_script.reserve(60);
+    dong_devtools_frame_stats_t last_stats{};
+    for (int f = 0; f < 60; ++f) {
+        if (dong_engine_tick(eng.handle) == DONG_OK &&
+            dong_engine_get_devtools_stats(eng.handle, &last_stats) == DONG_OK) {
+            f1080_frame.push_back(last_stats.frame_ms);
+            f1080_layout.push_back(last_stats.layout_ms);
+            f1080_paint.push_back(last_stats.paint_ms);
+            f1080_script.push_back(last_stats.script_ms);
+        }
+    }
+    auto pct = [](std::vector<float>& v, double q) -> float {
+        if (v.empty()) return 0.0f;
+        std::sort(v.begin(), v.end());
+        size_t idx = static_cast<size_t>(q * static_cast<double>(v.size() - 1));
+        return v[idx];
+    };
+    const float fr_p50 = pct(f1080_frame, 0.50), fr_p99 = pct(f1080_frame, 0.99);
+    const float ly_p50 = pct(f1080_layout, 0.50), ly_p99 = pct(f1080_layout, 0.99);
+    const float pt_p50 = pct(f1080_paint, 0.50), pt_p99 = pct(f1080_paint, 0.99);
+    const float sc_p50 = pct(f1080_script, 0.50), sc_p99 = pct(f1080_script, 0.99);
+
+    const bool ok = (virtlist_ok && frames_ok && total_bytes > 3000000 && gc_delta == 0 && cross_mode_match);
+    char timing_buf[256];
+    snprintf(timing_buf, sizeof(timing_buf),
+             "ddP50=%.3fms ddP99=%.3fms | 1080p(ms) frame=%.3f/%.3f layout=%.3f/%.3f paint=%.3f/%.3f script=%.3f/%.3f dom=%u draws=%u uber=%u",
+             p50_ms, p99_ms,
+             fr_p50, fr_p99, ly_p50, ly_p99, pt_p50, pt_p99, sc_p50, sc_p99,
+             last_stats.dom_node_count, last_stats.gpu_draw_calls, last_stats.gpu_uber_instances);
+    reportResult(mode, "p1_rpg_hud_virtlist_and_zero_gc_1000_frames", ok,
+                 "inv=" + std::to_string((long long)inv_count) +
+                 " pool=" + std::to_string((long long)inv_pool) +
+                 " logPool=" + std::to_string((long long)log_pool) +
+                 " bytes=" + std::to_string((long long)total_bytes) +
+                 " gcDelta=" + std::to_string((unsigned long long)gc_delta) +
+                 " " + std::string(timing_buf));
+}
+
+// ---------------------------------------------------------------------------
+// 13. Priority 1.2: Self-Hosted DevTools Overlay Module Smoke & 0-GC Sparkline
+// ---------------------------------------------------------------------------
+static void testP1DevtoolsOverlayModuleSmoke(const char* mode, const fs::path& test_dir) {
+    const fs::path dt_dir = resolveDataSubdir(test_dir, "devtools", "index.html");
+    if (dt_dir.empty()) {
+        reportResult(mode, "p1_devtools_overlay_module_smoke", false,
+                     "cannot locate data/devtools/index.html");
+        return;
+    }
+
+    ScopedEngine eng;
+    if (!createHeadlessEngine(dt_dir, dt_dir / "index.html", eng, 800, 600)) {
+        reportResult(mode, "p1_devtools_overlay_module_smoke", false, "engine init failed");
+        return;
+    }
+
+    dong_result_t tick0_rc = dong_engine_tick(eng.handle);
+
+    // Switch to Perf & GPU tab (1)
+    dong_script_arg_t tab_arg{};
+    tab_arg.kind = DONG_SCRIPT_ARG_I32;
+    tab_arg.i32_val = 1;
+    dong_result_t tab_rc = dong_engine_call_tsfg(eng.handle, "setActiveTab", &tab_arg, 1, nullptr);
+    int64_t active_tab = -1;
+    dong_result_t get_tab_rc = dong_engine_call_tsfg(eng.handle, "getActiveTab", nullptr, 0, &active_tab);
+
+    // Push realistic frame stats via updateDevtoolsStats (14 args)
+    dong_script_arg_t sargs[14]{};
+    sargs[0].kind = DONG_SCRIPT_ARG_F64; sargs[0].f64_val = 16.4;
+    sargs[1].kind = DONG_SCRIPT_ARG_F64; sargs[1].f64_val = 1.1;
+    sargs[2].kind = DONG_SCRIPT_ARG_F64; sargs[2].f64_val = 2.2;
+    sargs[3].kind = DONG_SCRIPT_ARG_F64; sargs[3].f64_val = 0.35;
+    sargs[4].kind = DONG_SCRIPT_ARG_I32; sargs[4].i32_val = 142;
+    sargs[5].kind = DONG_SCRIPT_ARG_I32; sargs[5].i32_val = 3;
+    sargs[6].kind = DONG_SCRIPT_ARG_I32; sargs[6].i32_val = 14;
+    sargs[7].kind = DONG_SCRIPT_ARG_I32; sargs[7].i32_val = 280;
+    sargs[8].kind = DONG_SCRIPT_ARG_I32; sargs[8].i32_val = 2;
+    sargs[9].kind = DONG_SCRIPT_ARG_F64; sargs[9].f64_val = 0.38;
+    sargs[10].kind = DONG_SCRIPT_ARG_I64; sargs[10].i64_val = 4096;
+    sargs[11].kind = DONG_SCRIPT_ARG_I32; sargs[11].i32_val = 0;
+    sargs[12].kind = DONG_SCRIPT_ARG_I64; sargs[12].i64_val = 18400;
+    sargs[13].kind = DONG_SCRIPT_ARG_I32; sargs[13].i32_val = 0;
+    dong_result_t stats_rc = dong_engine_call_tsfg(eng.handle, "updateDevtoolsStats", sargs, 14, nullptr);
+
+    // Push inspected node JSON
+    dong_script_arg_t node_arg{};
+    node_arg.kind = DONG_SCRIPT_ARG_UTF8;
+    node_arg.utf8_str =
+        "{\"nodeId\":7,\"tag\":\"div\",\"id\":\"inv-panel\",\"className\":\"panel\","
+        "\"textPreview\":\"INVENTORY\",\"childCount\":4,"
+        "\"box\":{\"x\":10,\"y\":62,\"width\":276,\"height\":460,"
+        "\"padding\":{\"top\":8,\"right\":8,\"bottom\":8,\"left\":8},"
+        "\"border\":{\"top\":1,\"right\":1,\"bottom\":1,\"left\":1},"
+        "\"margin\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}},"
+        "\"computedStyle\":{\"display\":\"flex\",\"position\":\"absolute\"}}";
+    dong_result_t insp_rc = dong_engine_call_tsfg(eng.handle, "updateInspectedNode", &node_arg, 1, nullptr);
+
+    // Warmup & verify 0-GC 120-frame rolling sparkline DirectDraw
+    dong_script_arg_t warm_arg{};
+    warm_arg.kind = DONG_SCRIPT_ARG_I32;
+    warm_arg.i32_val = 1;
+    int64_t warm_bytes = 0;
+    dong_result_t warm_rc = dong_engine_call_tsfg(eng.handle, "runZeroGcSparklineFrames", &warm_arg, 1, &warm_bytes);
+
+    const uint64_t gc_before = dong_engine_get_gc_alloc_count(eng.handle);
+    dong_script_arg_t spark_arg{};
+    spark_arg.kind = DONG_SCRIPT_ARG_I32;
+    spark_arg.i32_val = 120;
+    int64_t spark_bytes = 0;
+    dong_result_t spark_rc = dong_engine_call_tsfg(eng.handle, "runZeroGcSparklineFrames", &spark_arg, 1, &spark_bytes);
+    const uint64_t gc_after = dong_engine_get_gc_alloc_count(eng.handle);
+    const uint64_t gc_delta = gc_after - gc_before;
+
+    int64_t sample_count = 0;
+    dong_result_t cnt_rc = dong_engine_call_tsfg(eng.handle, "getSparklineSampleCount", nullptr, 0, &sample_count);
+    dong_result_t tick1_rc = dong_engine_tick(eng.handle);
+
+    bool cross_mode_match = true;
+    if (std::strcmp(mode, "VM") == 0) {
+        g_vm_devtools_sparkline_bytes = spark_bytes;
+    } else if (g_vm_devtools_sparkline_bytes > 0) {
+        cross_mode_match = (spark_bytes == g_vm_devtools_sparkline_bytes);
+    }
+
+    const bool ok = (tick0_rc == DONG_OK && tab_rc == DONG_OK &&
+                     get_tab_rc == DONG_OK && active_tab == 1 &&
+                     stats_rc == DONG_OK && insp_rc == DONG_OK &&
+                     warm_rc == DONG_OK && warm_bytes > 0 &&
+                     spark_rc == DONG_OK && spark_bytes > 100000 &&
+                     gc_delta == 0 && cross_mode_match &&
+                     cnt_rc == DONG_OK && sample_count == 120 &&
+                     tick1_rc == DONG_OK);
+    reportResult(mode, "p1_devtools_overlay_module_smoke", ok,
+                 "tab=" + std::to_string((long long)active_tab) +
+                 " samples=" + std::to_string((long long)sample_count) +
+                 " sparkBytes=" + std::to_string((long long)spark_bytes) +
+                 " gcDelta=" + std::to_string((unsigned long long)gc_delta));
+}
+
 static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, const fs::path& test_dir) {
     printf("\n=== Running tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
     setEnvVar("DONG_TSFG_PREFER_AOT", prefer_aot_val);
@@ -674,6 +1043,9 @@ static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, 
     testProfilerChromeTraceExport(mode_label, test_dir);
     testRc3ScratchWriteAndReset(mode_label, test_dir);
     testRc3AutoInitParity(mode_label, test_dir);
+    testP1DevtoolsStatsAndInspector(mode_label, test_dir);
+    testP1RpgHudVirtlistAndZeroGc(mode_label, test_dir);
+    testP1DevtoolsOverlayModuleSmoke(mode_label, test_dir);
 }
 
 } // namespace

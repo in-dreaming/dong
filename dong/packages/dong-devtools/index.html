@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dong DevTools Overlay</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+    }
+    body {
+      background-color: rgba(11, 17, 28, 0.94);
+      font-family: 'Segoe UI', Arial, sans-serif;
+      color: #e2e8f0;
+      position: relative;
+      overflow: hidden;
+    }
+    .dt-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      border: 1px solid #1e324d;
+    }
+    .dt-header {
+      height: 40px;
+      background-color: #0f1b2d;
+      border-bottom: 1px solid #1f3654;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+    }
+    .dt-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dt-title {
+      font-size: 13px;
+      font-weight: bold;
+      color: #38bdf8;
+    }
+    .dt-badge {
+      font-size: 10px;
+      font-weight: bold;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background-color: #16324f;
+      color: #7dd3fc;
+      border: 1px solid #26517c;
+    }
+    .dt-tabs {
+      display: flex;
+      gap: 6px;
+    }
+    .dt-tab {
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: bold;
+      color: #94a3b8;
+      background-color: #132338;
+      border: 1px solid #223b5a;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .dt-tab.active {
+      color: #f8fafc;
+      background-color: #1d4ed8;
+      border-color: #60a5fa;
+    }
+    .dt-header-stat {
+      font-size: 11px;
+      color: #4ade80;
+      font-weight: bold;
+    }
+    .dt-body {
+      flex: 1;
+      position: relative;
+      padding: 12px;
+      overflow: hidden;
+    }
+    .dt-panel {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      gap: 10px;
+    }
+    .dt-panel.hidden {
+      display: none;
+    }
+    .dt-split {
+      display: flex;
+      flex: 1;
+      gap: 12px;
+    }
+    .dt-card {
+      background-color: #101d30;
+      border: 1px solid #1e3554;
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .dt-col-left {
+      width: 390px;
+    }
+    .dt-col-right {
+      flex: 1;
+    }
+    .dt-section-title {
+      font-size: 11px;
+      font-weight: bold;
+      color: #7dd3fc;
+      letter-spacing: 0.6px;
+    }
+    .dt-kv-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      padding: 3px 0;
+      border-bottom: 1px solid #172a42;
+    }
+    .dt-k {
+      color: #94a3b8;
+    }
+    .dt-v {
+      color: #f1f5f9;
+      font-weight: bold;
+    }
+    .dt-box-visual {
+      margin-top: 4px;
+      height: 148px;
+      background-color: #0b1524;
+      border: 1px dashed #2a466b;
+      border-radius: 6px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .dt-box-caption {
+      font-size: 10px;
+      color: #94a3b8;
+    }
+    .dt-box-dims {
+      font-size: 11px;
+      color: #fbbf24;
+      font-weight: bold;
+    }
+    .dt-style-list {
+      background-color: #0b1524;
+      border: 1px solid #1a2f4a;
+      border-radius: 6px;
+      padding: 8px;
+      font-size: 11px;
+      color: #cbd5e1;
+      min-height: 92px;
+    }
+    .dt-override-form {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .dt-input-row {
+      display: flex;
+      gap: 6px;
+    }
+    .dt-input {
+      flex: 1;
+      height: 28px;
+      padding: 4px 8px;
+      background-color: #0b1524;
+      border: 1px solid #2b476b;
+      border-radius: 4px;
+      color: #f8fafc;
+      font-size: 12px;
+    }
+    .dt-btn {
+      padding: 5px 12px;
+      background-color: #0284c7;
+      border: 1px solid #38bdf8;
+      border-radius: 5px;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .dt-status-line {
+      font-size: 11px;
+      color: #4ade80;
+    }
+    .dt-metrics-grid {
+      display: flex;
+      gap: 8px;
+    }
+    .dt-metric-box {
+      flex: 1;
+      background-color: #101d30;
+      border: 1px solid #1e3554;
+      border-radius: 7px;
+      padding: 8px 10px;
+    }
+    .dt-metric-label {
+      font-size: 10px;
+      color: #94a3b8;
+    }
+    .dt-metric-val {
+      font-size: 18px;
+      font-weight: bold;
+      color: #f8fafc;
+      margin-top: 2px;
+    }
+    .val-cyan { color: #38bdf8; }
+    .val-amber { color: #fbbf24; }
+    .val-green { color: #4ade80; }
+    .val-violet { color: #c084fc; }
+    .dt-sparkline-frame {
+      background-color: #0a1423;
+      border: 1px solid #1f3959;
+      border-radius: 8px;
+      height: 260px;
+      padding: 8px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .dt-sparkline-legend {
+      display: flex;
+      gap: 14px;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+    .dt-script-grid {
+      display: flex;
+      gap: 10px;
+    }
+    .dt-script-card {
+      flex: 1;
+      background-color: #101d30;
+      border: 1px solid #1e3554;
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .dt-trap-banner {
+      background-color: #101d30;
+      border: 1px solid #1e3554;
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .dt-trap-ok { color: #4ade80; font-weight: bold; font-size: 13px; }
+    .dt-trap-err { color: #f87171; font-weight: bold; font-size: 13px; }
+  </style>
+  <script type="application/tsfg" src="dong_devtools.tbc" data-aot="dong_devtools.dll"></script>
+</head>
+<body>
+  <div class="dt-shell">
+    <div class="dt-header">
+      <div class="dt-brand">
+        <span class="dt-title">DONG DEVTOOLS</span>
+        <span id="dt-runtime-badge" class="dt-badge">tsfg v1.0</span>
+      </div>
+      <div class="dt-tabs">
+        <button id="tab-elements" class="dt-tab active">Elements</button>
+        <button id="tab-perf" class="dt-tab">Perf &amp; GPU</button>
+        <button id="tab-script" class="dt-tab">tsfg Script</button>
+      </div>
+      <div id="dt-header-fps" class="dt-header-stat">16.6 ms | 60 FPS</div>
+    </div>
+
+    <div class="dt-body">
+      <!-- Tab 0: Elements -->
+      <div id="panel-elements" class="dt-panel">
+        <div class="dt-split">
+          <div class="dt-card dt-col-left">
+            <div class="dt-section-title">INSPECTED NODE</div>
+            <div class="dt-kv-row"><span class="dt-k">Tag / NodeId</span><span id="el-node-tag" class="dt-v">&lt;body&gt; #1</span></div>
+            <div class="dt-kv-row"><span class="dt-k">Element ID</span><span id="el-node-id" class="dt-v">(none)</span></div>
+            <div class="dt-kv-row"><span class="dt-k">Class</span><span id="el-node-class" class="dt-v">(none)</span></div>
+            <div class="dt-kv-row"><span class="dt-k">Text</span><span id="el-node-text" class="dt-v">Ready</span></div>
+            <div class="dt-kv-row"><span class="dt-k">Children</span><span id="el-node-children" class="dt-v">0</span></div>
+            <div class="dt-box-visual">
+              <div class="dt-box-caption">BOX MODEL (DirectDraw Overlay)</div>
+              <div id="el-box-rect" class="dt-box-dims">0 x 0 @ (0, 0)</div>
+              <div id="el-box-edges" class="dt-box-caption">pad: 0/0/0/0 | border: 0/0/0/0 | margin: 0/0/0/0</div>
+            </div>
+          </div>
+
+          <div class="dt-card dt-col-right">
+            <div class="dt-section-title">COMPUTED &amp; INLINE STYLE</div>
+            <div id="el-computed-summary" class="dt-style-list">display: flex; position: relative;</div>
+            <div class="dt-section-title">INLINE STYLE OVERRIDE</div>
+            <div class="dt-override-form">
+              <div class="dt-input-row">
+                <input id="style-prop-input" class="dt-input" value="background-color" />
+                <input id="style-val-input" class="dt-input" value="#1e293b" />
+              </div>
+              <div class="dt-input-row">
+                <button id="btn-apply-style" class="dt-btn">Apply Style</button>
+                <button id="btn-clear-style" class="dt-btn">Clear</button>
+              </div>
+              <div id="style-apply-status" class="dt-status-line">Inline override ready</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 1: Perf & GPU -->
+      <div id="panel-perf" class="dt-panel hidden">
+        <div class="dt-metrics-grid">
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">FRAME</div>
+            <div id="perf-frame-ms" class="dt-metric-val val-cyan">16.6 ms</div>
+          </div>
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">LAYOUT</div>
+            <div id="perf-layout-ms" class="dt-metric-val val-amber">1.2 ms</div>
+          </div>
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">PAINT</div>
+            <div id="perf-paint-ms" class="dt-metric-val val-green">2.4 ms</div>
+          </div>
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">SCRIPT</div>
+            <div id="perf-script-ms" class="dt-metric-val val-violet">0.5 ms</div>
+          </div>
+        </div>
+
+        <div class="dt-metrics-grid">
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">DOM / DIRTY</div>
+            <div id="perf-dom-nodes" class="dt-metric-val">42 / 0</div>
+          </div>
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">GPU DRAWS</div>
+            <div id="perf-draw-calls" class="dt-metric-val">6</div>
+          </div>
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">UBER INST</div>
+            <div id="perf-uber-inst" class="dt-metric-val">128</div>
+          </div>
+          <div class="dt-metric-box">
+            <div class="dt-metric-label">ATLAS OCC</div>
+            <div id="perf-atlas" class="dt-metric-val">1p 18%</div>
+          </div>
+        </div>
+
+        <div class="dt-sparkline-frame">
+          <div class="dt-sparkline-legend">
+            <span class="val-cyan">Frame ms (120f)</span>
+            <span class="val-amber">Layout ms</span>
+            <span class="val-green">Paint ms</span>
+            <span class="val-violet">Script ms</span>
+          </div>
+          <div id="perf-sparkline-footer" class="dt-box-caption">Zero-GC ScratchByteWriter Sparkline (target 16.67ms / 60fps)</div>
+        </div>
+      </div>
+
+      <!-- Tab 2: tsfg Script -->
+      <div id="panel-script" class="dt-panel hidden">
+        <div class="dt-script-grid">
+          <div class="dt-script-card">
+            <div class="dt-section-title">RUNTIME &amp; GC</div>
+            <div class="dt-kv-row"><span class="dt-k">Engine Mode</span><span id="script-mode" class="dt-v">tsfg VM / AOT</span></div>
+            <div class="dt-kv-row"><span class="dt-k">GC Alloc Total</span><span id="script-gc-total" class="dt-v">0</span></div>
+            <div class="dt-kv-row"><span class="dt-k">GC Frame Delta</span><span id="script-gc-delta" class="dt-v val-green">0 (0-GC)</span></div>
+          </div>
+          <div class="dt-script-card">
+            <div class="dt-section-title">EXECUTION BUDGET</div>
+            <div class="dt-kv-row"><span class="dt-k">Fuel Used / Frame</span><span id="script-fuel-used" class="dt-v">0</span></div>
+            <div class="dt-kv-row"><span class="dt-k">Last Trap Code</span><span id="script-trap-code" class="dt-v">0</span></div>
+            <div class="dt-kv-row"><span class="dt-k">Trap Status</span><span id="script-trap-name" class="dt-v val-green">NONE</span></div>
+          </div>
+        </div>
+        <div class="dt-trap-banner">
+          <div>
+            <div class="dt-section-title">SCRIPT DIAGNOSTICS</div>
+            <div id="script-status" class="dt-trap-ok">Healthy — 0 traps recorded</div>
+          </div>
+          <span class="dt-badge">F12 Toggle</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

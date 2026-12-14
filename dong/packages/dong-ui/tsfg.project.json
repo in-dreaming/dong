@@ -8,6 +8,7 @@
     "src/dom.ts",
     "src/scene.ts",
     "src/direct_draw.ts",
+    "src/virtual_list.ts",
     "src/index.ts"
   ],
   "entryFile": "src/index.ts",
