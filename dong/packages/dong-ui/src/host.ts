@@ -121,6 +121,7 @@ declare function dong_host_raf_request(viewId: u32, rafId: u32): void;
 
 declare function dong_host_flush_cmds(viewId: u32, buf: u8[], byteLen: u32): u32;
 declare function dong_host_flush_scratch(viewId: u32, buf: ReadScratchSpan<u8>, byteLen: u32): u32;
+declare function dong_host_emit_event(viewId: u32, eventName: string, payload: string): void;
 
 // ============================================================================
 // Pre-Allocated Binary Command Buffer (Channel 2 Batch Writes)
@@ -302,6 +303,14 @@ export function hostDefaultViewId(): u32 {
 
 export function hostCmdByteLen(): u32 {
   return gCmdLen;
+}
+
+/**
+ * Emit a custom event directly to the host embedding engine (e.g. Godot `tsfg_event` signal
+ * or native C callback registered via `dong_engine_set_host_event_callback`).
+ */
+export function emitHostEvent(eventName: string, payload: string): void {
+  dong_host_emit_event(gDefaultViewId, eventName, payload);
 }
 
 // ============================================================================

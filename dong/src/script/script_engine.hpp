@@ -146,6 +146,7 @@ public:
     void dong_host_raf_request(uint32_t view_id, uint32_t raf_id);
     uint32_t dong_host_flush_cmds(uint32_t view_id, gen::ByteSlice buf, uint32_t byte_len);
     uint32_t dong_host_flush_scratch(uint32_t view_id, gen::ByteSlice buf, uint32_t byte_len);
+    void dong_host_emit_event(uint32_t view_id, std::string_view event_name, std::string_view payload);
 
 private:
     struct LoadedModule {

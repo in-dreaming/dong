@@ -326,6 +326,32 @@ void DrawListEmitter::clear() {
 void DrawListEmitter::resetTextures() {
     image_ids_.clear();
     texture_records_.clear();
+    font_ids_.clear();
+    font_paths_.clear();
+}
+
+uint16_t DrawListEmitter::getOrRegisterFontId(const std::string& font_path) {
+    if (font_path.empty()) {
+        return 0u;
+    }
+    auto it = font_ids_.find(font_path);
+    if (it != font_ids_.end()) {
+        return it->second;
+    }
+    if (font_paths_.size() >= 65534u) {
+        return 0u;
+    }
+    font_paths_.push_back(font_path);
+    const uint16_t id = static_cast<uint16_t>(font_paths_.size());
+    font_ids_.emplace(font_path, id);
+    return id;
+}
+
+const char* DrawListEmitter::getFontPath(uint32_t font_id) const {
+    if (font_id == 0u || font_id > font_paths_.size()) {
+        return nullptr;
+    }
+    return font_paths_[font_id - 1u].c_str();
 }
 
 uint32_t DrawListEmitter::getOrRegisterImageId(const std::string& image_src) {
@@ -568,6 +594,9 @@ void DrawListEmitter::emit(const GPUCommandList& gpu_cmds,
                 out.type = DONG_DRAW_CMD_TEXT;
                 out.rect = {p.rect.x, p.rect.y, p.rect.width, p.rect.height};
                 out.color = {p.color.r, p.color.g, p.color.b, p.color.a};
+                out.text_font_size = p.font_size;
+                out.text_baseline_x = p.baseline_x;
+                out.text_baseline_y = p.baseline_y;
                 out.glyph_count = src_glyphs ? p.glyph_count : 0u;
                 const size_t cmd_idx = commands_.size();
                 if (src_glyphs && p.glyph_count > 0) {
@@ -579,7 +608,8 @@ void DrawListEmitter::emit(const GPUCommandList& gpu_cmds,
                         g.glyph_id = src.glyph_id;
                         g.pen_x_units = src.pen_x_units;
                         g.pen_y_units = src.pen_y_units;
-                        g.font_path_index = src.font_path_index;
+                        g.font_path_index = getOrRegisterFontId(
+                            gpu_cmds.resolveGlyphFont(p, src.font_path_index));
                         g._pad = 0;
                         g.units_per_em = src.units_per_em;
                         glyph_storage_.push_back(g);

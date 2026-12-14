@@ -51,19 +51,21 @@ godot::String DongFileSystemBridge::normalize_godot_path(const char* raw_path) {
     for (char& c : p) {
         if (c == '\\') c = '/';
     }
-    // Collapse redundant slashes after scheme prefix (e.g. `res:///foo` -> `res://foo`).
-    const auto collapse_scheme = [&](const char* scheme) {
-        const size_t slen = std::strlen(scheme);
-        if (p.size() > slen && p.compare(0, slen, scheme) == 0) {
+    // Repair accidental prefix + collapsed single-slash URI schemes (e.g. `.../res:/foo` -> `res://foo`).
+    const auto repair_scheme = [&](const char* single_slash, const char* double_slash) {
+        const size_t pos = p.find(single_slash);
+        if (pos != std::string::npos) {
+            if (pos > 0) {
+                p.erase(0, pos);
+            }
+            const size_t slen = std::strlen(single_slash);
             size_t i = slen;
             while (i < p.size() && p[i] == '/') ++i;
-            if (i > slen) {
-                p.erase(slen, i - slen);
-            }
+            p.replace(0, i, double_slash);
         }
     };
-    collapse_scheme("res://");
-    collapse_scheme("user://");
+    repair_scheme("res:/", "res://");
+    repair_scheme("user:/", "user://");
 
     godot::String gp = godot::String::utf8(p.c_str(), static_cast<int64_t>(p.size()));
     if (gp.begins_with("res://") || gp.begins_with("user://")) {

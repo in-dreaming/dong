@@ -11,7 +11,23 @@ bool isHttpUrl(const std::string& url) {
     return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
 }
 
+static bool hasUriScheme(const std::string& p) {
+    const size_t pos = p.find("://");
+    if (pos == std::string::npos || pos == 0) {
+        return p.rfind("data:", 0) == 0;
+    }
+    for (size_t i = 0; i < pos; ++i) {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
+        if (!(std::isalnum(c) || c == '+' || c == '-' || c == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool isAbsolutePath(const std::string& p) {
+    if (hasUriScheme(p))
+        return true;
     if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':')
         return true;
     if (!p.empty() && (p[0] == '/' || p[0] == '\\'))
@@ -25,11 +41,26 @@ static ResourceLoadResult loadFromFileSystem(const std::string& path,
 
     std::string resolved = path;
     if (!resource_root.empty() && !isAbsolutePath(path)) {
-        try {
-            namespace fs = std::filesystem;
-            resolved = (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
-        } catch (...) {
-            resolved = path;
+        const size_t scheme_pos = resource_root.find("://");
+        if (scheme_pos != std::string::npos && hasUriScheme(resource_root)) {
+            const std::string scheme = resource_root.substr(0, scheme_pos + 3);
+            const std::string tail = resource_root.substr(scheme_pos + 3);
+            try {
+                namespace fs = std::filesystem;
+                std::string norm = (fs::path(tail) / fs::path(path)).lexically_normal().generic_string();
+                while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
+                if (norm == ".") norm.clear();
+                resolved = scheme + norm;
+            } catch (...) {
+                resolved = resource_root + (resource_root.back() == '/' ? "" : "/") + path;
+            }
+        } else {
+            try {
+                namespace fs = std::filesystem;
+                resolved = (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
+            } catch (...) {
+                resolved = path;
+            }
         }
     }
 

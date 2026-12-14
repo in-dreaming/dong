@@ -105,7 +105,7 @@ typedef struct dong_rect_t {
     float height;  /**< Height (non-negative) */
 } dong_rect_t;
 
-/** RGBA color with pre-multiplied alpha, each component in [0.0, 1.0]. */
+/** RGBA color with straight (non-premultiplied) alpha, each component in [0.0, 1.0]. */
 typedef struct dong_color_t {
     float r;  /**< Red */
     float g;  /**< Green */
@@ -118,7 +118,7 @@ typedef struct dong_draw_glyph_t {
     uint32_t glyph_id;        /**< Font glyph index */
     float pen_x_units;        /**< Horizontal pen offset in font design units */
     float pen_y_units;        /**< Vertical pen offset in font design units */
-    uint16_t font_path_index; /**< Index into the run's font fallback list */
+    uint16_t font_path_index; /**< 1-based font ID queryable via dong_engine_get_drawlist_font_path (0 = default) */
     uint16_t _pad;            /**< Reserved padding (0) */
     uint32_t units_per_em;    /**< Font units-per-em for design-unit scaling */
 } dong_draw_glyph_t;
@@ -126,7 +126,7 @@ typedef struct dong_draw_glyph_t {
 /** Single gradient color stop referenced by GRADIENT / CONIC_GRADIENT::stop_data. */
 typedef struct dong_draw_gradient_stop_t {
     float position;           /**< Normalized stop position in [0.0, 1.0] */
-    dong_color_t color;       /**< Stop color (pre-multiplied RGBA) */
+    dong_color_t color;       /**< Stop color (straight RGBA) */
 } dong_draw_gradient_stop_t;
 
 /** Texture metadata returned for an image_id emitted by DONG_DRAW_CMD_IMAGE. */
@@ -168,7 +168,7 @@ typedef struct dong_draw_cmd_t {
 
     /** Corner radius in pixels.
      *  Used by: ROUNDED_RECT (corner rounding), SHADOW (source box radius),
-     *           CLIP_PUSH (rounded clip) */
+     *           GRADIENT / CONIC_GRADIENT, CLIP_PUSH (rounded clip) */
     float radius;
 
     /** Stroke width in pixels. 0 means filled.
@@ -179,8 +179,8 @@ typedef struct dong_draw_cmd_t {
      *  Used by: SHADOW */
     float blur;
 
-    /** Layer opacity [0.0, 1.0].
-     *  Used by: LAYER_PUSH */
+    /** Layer or image opacity [0.0, 1.0].
+     *  Used by: LAYER_PUSH, IMAGE, HOST_VIEW */
     float opacity;
 
     /** Opaque image handle (engine-managed texture ID).
@@ -200,8 +200,8 @@ typedef struct dong_draw_cmd_t {
      *  Used by: TEXT. Pointer is valid until the next dong_engine_tick() call. */
     const void* glyph_data;
 
-    /** Gradient angle in degrees (0 = right, 90 = down).
-     *  Used by: GRADIENT */
+    /** CSS gradient angle in degrees (0 = up/to top, 90 = right/to right, 180 = down/to bottom).
+     *  Used by: GRADIENT, CONIC_GRADIENT */
     float gradient_angle;
 
     /** Number of color stops in the gradient.
@@ -228,8 +228,17 @@ typedef struct dong_draw_cmd_t {
         const char* texture_path; /**< Texture path (NULL = solid color) */
     } decal;
 
+    /** Text run font size in viewport pixels (TEXT commands only; 0 otherwise). */
+    float text_font_size;
+
+    /** Text run baseline origin X in viewport pixels (TEXT commands only; 0 otherwise). */
+    float text_baseline_x;
+
+    /** Text run baseline origin Y in viewport pixels (TEXT commands only; 0 otherwise). */
+    float text_baseline_y;
+
     /** Reserved for future ABI-compatible extensions. Must be zero. */
-    uint32_t reserved[4];
+    uint32_t reserved;
 
 } dong_draw_cmd_t;
 
@@ -283,6 +292,16 @@ DONG_API dong_draw_cmd_type_t dong_draw_cmd_get_type(const dong_draw_cmd_t* cmd)
 DONG_API int dong_engine_get_drawlist_texture_info(dong_engine_t* engine,
                                                    uint32_t image_id,
                                                    dong_drawlist_texture_info_t* out_info);
+
+/**
+ * Query the resolved font file path for a 1-based `font_id` stored in
+ * `dong_draw_glyph_t::font_path_index`.
+ *
+ * Returned pointer is owned by the engine and valid until engine reload/destroy.
+ * Returns NULL if `font_id` is 0 or unknown.
+ */
+DONG_API const char* dong_engine_get_drawlist_font_path(dong_engine_t* engine,
+                                                        uint32_t font_id);
 
 /**
  * Typed helper: inspect shaped glyph run from a DONG_DRAW_CMD_TEXT command.

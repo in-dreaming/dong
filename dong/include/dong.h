@@ -257,6 +257,18 @@ DONG_API dong_result_t dong_engine_export_tsfg_profile_json(
     size_t out_cap,
     size_t* out_len);
 
+// Callback invoked when a tsfg script calls `@dong/ui`'s `emitHostEvent(eventName, payload)`.
+typedef void (*dong_host_event_callback_t)(
+    const char* event_name,
+    const char* payload_utf8,
+    void* user_data);
+
+// Register (or clear with callback == NULL) a host event callback for this view.
+DONG_API dong_result_t dong_engine_set_host_event_callback(
+    dong_engine_t* engine,
+    dong_host_event_callback_t callback,
+    void* user_data);
+
 // =============================================================================
 // Multi-View Shared Script Engine
 // =============================================================================
@@ -268,7 +280,8 @@ DONG_API dong_result_t dong_engine_export_tsfg_profile_json(
 // In TypeScript, the default view targets script_source's DOM.
 // The new view is accessible via `getView(view_name)`.
 //
-// script_source must outlive the returned engine.
+// The underlying ScriptEngine is reference-counted across sharing views, so
+// views may be destroyed in any order.
 DONG_API dong_result_t dong_engine_create_shared_script(
     const dong_engine_desc_t* desc,
     dong_engine_t* script_source,

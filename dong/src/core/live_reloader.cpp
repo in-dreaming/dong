@@ -30,15 +30,7 @@ std::string resolveScriptPath(const std::string& path, const std::string& resour
     if (path.empty()) {
         return {};
     }
-    if (!resource_root.empty() && !isAbsolutePath(path)) {
-        try {
-            namespace fs = std::filesystem;
-            return (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
-        } catch (...) {
-            return path;
-        }
-    }
-    return path;
+    return joinResourcePath(resource_root, path);
 }
 
 bool isNativeScriptLibraryPath(const std::string& path) {

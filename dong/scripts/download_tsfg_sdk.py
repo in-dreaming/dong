@@ -454,16 +454,17 @@ def normalize_top_level(staging_dir: Path) -> None:
 
 
 def restore_posix_permissions(sdk_dir: Path, plat: str) -> None:
-    """Ensure bin/* binaries are executable on Linux/POSIX."""
+    """Ensure bin/* and companion toolchain binaries are executable on Linux/POSIX."""
     if plat.startswith("windows") or os.name == "nt":
         return
-    bin_dir = sdk_dir / "bin"
-    if not bin_dir.is_dir():
-        return
-    for item in bin_dir.iterdir():
-        if item.is_file():
-            current = item.stat().st_mode
-            item.chmod(current | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | 0o755)
+    for rel_dir in ("bin", "toolchain/llvm/bin", "toolchain/zig"):
+        d = sdk_dir / rel_dir
+        if not d.is_dir():
+            continue
+        for item in d.iterdir():
+            if item.is_file():
+                current = item.stat().st_mode
+                item.chmod(current | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | 0o755)
 
 
 def extract_manifest_entries(manifest_data: object) -> List[Tuple[str, str]]:
@@ -735,6 +736,64 @@ def main() -> int:
     expected_manifest_sha = spec["manifest_sha256"]
     asset_name = spec["asset"] or ""
     aot_asset_name = spec.get("aot_asset") or f"tsfg-aot-toolchain-{plat}{spec['archive_ext']}"
+    local_zip = args.local_zip or os.environ.get("TSFG_SDK_LOCAL_ZIP", "").strip() or None
+
+    # Populate expected checksums from SHA256SUMS.txt before Mode 1/2 checks.
+    if not expected_archive_sha and sums_map:
+        if local_zip and Path(local_zip).name in sums_map:
+            expected_archive_sha = sums_map[Path(local_zip).name]
+        elif asset_name in sums_map:
+            expected_archive_sha = sums_map[asset_name]
+
+    want_aot = bool(args.with_aot_toolchain or args.local_aot_toolchain)
+    aot_out_dir = output_dir.parent / f"tsfg-aot-toolchain-{plat}"
+    expected_aot_sha: Optional[str] = None
+    if sums_map:
+        if args.local_aot_toolchain and Path(args.local_aot_toolchain).name in sums_map:
+            expected_aot_sha = sums_map[Path(args.local_aot_toolchain).name]
+        elif aot_asset_name in sums_map:
+            expected_aot_sha = sums_map[aot_asset_name]
+
+    def check_aot_stamp(aot_dir: Path) -> bool:
+        stamp_path = aot_dir / STAMP_FILENAME
+        if not stamp_path.is_file() or not (aot_dir / MANIFEST_FILENAME).is_file():
+            return False
+        try:
+            st = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if st.get("version") != args.version or st.get("platform") != plat:
+            return False
+        if expected_aot_sha and st.get("archive_sha256") != strip_sha256_prefix(expected_aot_sha):
+            return False
+        return True
+
+    def verify_aot_tree(aot_dir: Path) -> Tuple[bool, str, Optional[str]]:
+        manifest_path = aot_dir / MANIFEST_FILENAME
+        if not manifest_path.is_file():
+            return False, f"Missing {MANIFEST_FILENAME} in AOT toolchain", None
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return False, f"Failed to parse AOT {MANIFEST_FILENAME}: {e}", None
+        actual_manifest_sha = canonical_json_sha256(manifest_data)
+        for rel_path, expected_hex in extract_manifest_entries(manifest_data):
+            norm_rel = _normalize_manifest_relpath(rel_path)
+            if not norm_rel or _has_unsafe_path_syntax(norm_rel):
+                return False, f"Unsafe path in AOT {MANIFEST_FILENAME}: {rel_path}", actual_manifest_sha
+            if norm_rel == MANIFEST_FILENAME:
+                continue
+            full = aot_dir / norm_rel
+            if not _is_within_dir(aot_dir, full) or not full.is_file():
+                return False, f"File listed in AOT {MANIFEST_FILENAME} is missing: {norm_rel}", actual_manifest_sha
+            actual_hex = sha256_file(full)
+            if actual_hex != expected_hex:
+                return (
+                    False,
+                    f"AOT SHA-256 mismatch for {norm_rel}: expected {expected_hex}, got {actual_hex}",
+                    actual_manifest_sha,
+                )
+        return True, "", actual_manifest_sha
 
     # Mode 1: --verify-only performs full tree + manifest + stamp integrity check.
     if args.verify_only:
@@ -756,18 +815,28 @@ def main() -> int:
         if not ok:
             print(f"[tsfg-sdk] ERROR: {err}", file=sys.stderr)
             return 1
+        if want_aot:
+            if not aot_out_dir.is_dir() or not check_aot_stamp(aot_out_dir):
+                print(
+                    f"[tsfg-sdk] ERROR: AOT toolchain stamp missing or mismatched at {aot_out_dir}",
+                    file=sys.stderr,
+                )
+                return 1
+            aot_ok, aot_err, _ = verify_aot_tree(aot_out_dir)
+            if not aot_ok:
+                print(f"[tsfg-sdk] ERROR: {aot_err}", file=sys.stderr)
+                return 1
         print(f"[tsfg-sdk] OK: verified {args.version} ({plat}) at {output_dir}")
         return 0
 
-    want_aot = bool(args.with_aot_toolchain or args.local_aot_toolchain)
-    aot_out_dir = output_dir.parent / f"tsfg-aot-toolchain-{plat}"
+    sdk_up_to_date = (
+        not args.force
+        and check_fast_stamp(output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha)
+    )
+    aot_up_to_date = (not want_aot) or (not args.force and check_aot_stamp(aot_out_dir))
 
     # Mode 2: Fast idempotent check (<10 ms) unless --force.
-    if (
-        not args.force
-        and (not want_aot or aot_out_dir.is_dir())
-        and check_fast_stamp(output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha)
-    ):
+    if sdk_up_to_date and aot_up_to_date:
         print(f"[tsfg-sdk] Up to date: {args.version} ({plat}) at {output_dir}")
         return 0
 
@@ -777,71 +846,69 @@ def main() -> int:
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
 
-    local_zip = args.local_zip or os.environ.get("TSFG_SDK_LOCAL_ZIP", "").strip() or None
     tmp_download_dir: Optional[str] = None
     try:
-        if local_zip:
-            archive_path = Path(local_zip)
-            if not archive_path.is_file():
-                print(f"[tsfg-sdk] ERROR: Local archive not found: {archive_path}", file=sys.stderr)
-                return 1
-            print(f"[tsfg-sdk] Using local archive: {archive_path}")
-            actual_archive_sha = sha256_file(archive_path)
-            if not expected_archive_sha and archive_path.name in sums_map:
-                expected_archive_sha = sums_map[archive_path.name]
-        else:
-            tmp_download_dir = tempfile.mkdtemp(prefix="tsfg_sdk_dl_")
-            archive_path = Path(tmp_download_dir) / asset_name
-            url, is_github = build_download_url(args.version, asset_name)
-            actual_archive_sha = download_and_hash(
-                url, archive_path, is_github, args.version, asset_name
-            )
-            if not expected_archive_sha and asset_name in sums_map:
-                expected_archive_sha = sums_map[asset_name]
-
-        if expected_archive_sha:
-            exp_archive_sha = strip_sha256_prefix(expected_archive_sha)
-            if actual_archive_sha != exp_archive_sha:
-                if tmp_download_dir and archive_path.exists():
-                    archive_path.unlink(missing_ok=True)
-                print(
-                    f"[tsfg-sdk] ERROR: Archive SHA-256 mismatch!\n"
-                    f"  expected: {exp_archive_sha}\n"
-                    f"  actual:   {actual_archive_sha}",
-                    file=sys.stderr,
+        if not sdk_up_to_date:
+            if local_zip:
+                archive_path = Path(local_zip)
+                if not archive_path.is_file():
+                    print(f"[tsfg-sdk] ERROR: Local archive not found: {archive_path}", file=sys.stderr)
+                    return 1
+                print(f"[tsfg-sdk] Using local archive: {archive_path}")
+                actual_archive_sha = sha256_file(archive_path)
+            else:
+                tmp_download_dir = tempfile.mkdtemp(prefix="tsfg_sdk_dl_")
+                archive_path = Path(tmp_download_dir) / asset_name
+                url, is_github = build_download_url(args.version, asset_name)
+                actual_archive_sha = download_and_hash(
+                    url, archive_path, is_github, args.version, asset_name
                 )
+
+            if expected_archive_sha:
+                exp_archive_sha = strip_sha256_prefix(expected_archive_sha)
+                if actual_archive_sha != exp_archive_sha:
+                    if tmp_download_dir and archive_path.exists():
+                        archive_path.unlink(missing_ok=True)
+                    print(
+                        f"[tsfg-sdk] ERROR: Archive SHA-256 mismatch!\n"
+                        f"  expected: {exp_archive_sha}\n"
+                        f"  actual:   {actual_archive_sha}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(f"[tsfg-sdk] Archive SHA-256 verified: {actual_archive_sha}")
+            else:
+                print(f"[tsfg-sdk] Archive SHA-256 computed (unpinned): {actual_archive_sha}")
+
+            # Extract into same-volume staging directory and normalize top-level layout.
+            extract_archive(archive_path, staging_dir)
+            normalize_top_level(staging_dir)
+            restore_posix_permissions(staging_dir, plat)
+
+            # Verify manifest + unpacked binaries before atomic activation.
+            ok, err, actual_manifest_sha = verify_sdk_tree(
+                staging_dir, plat, expected_manifest_sha, verify_manifest_files=True
+            )
+            if not ok:
+                print(f"[tsfg-sdk] ERROR: Unpacked SDK verification failed: {err}", file=sys.stderr)
                 return 1
-            print(f"[tsfg-sdk] Archive SHA-256 verified: {actual_archive_sha}")
+
+            # Atomically activate output_dir and write .installed.stamp last.
+            atomic_activate(staging_dir, output_dir)
+            write_stamp(
+                output_dir=output_dir,
+                version=args.version,
+                plat=plat,
+                asset=asset_name,
+                archive_sha256=actual_archive_sha,
+                manifest_sha256=actual_manifest_sha,
+            )
+            print(f"[tsfg-sdk] Installed {args.version} ({plat}) to {output_dir}")
         else:
-            print(f"[tsfg-sdk] Archive SHA-256 computed (unpinned): {actual_archive_sha}")
-
-        # Extract into same-volume staging directory and normalize top-level layout.
-        extract_archive(archive_path, staging_dir)
-        normalize_top_level(staging_dir)
-        restore_posix_permissions(staging_dir, plat)
-
-        # Verify manifest + unpacked binaries before atomic activation.
-        ok, err, actual_manifest_sha = verify_sdk_tree(
-            staging_dir, plat, expected_manifest_sha, verify_manifest_files=True
-        )
-        if not ok:
-            print(f"[tsfg-sdk] ERROR: Unpacked SDK verification failed: {err}", file=sys.stderr)
-            return 1
-
-        # Atomically activate output_dir and write .installed.stamp last.
-        atomic_activate(staging_dir, output_dir)
-        write_stamp(
-            output_dir=output_dir,
-            version=args.version,
-            plat=plat,
-            asset=asset_name,
-            archive_sha256=actual_archive_sha,
-            manifest_sha256=actual_manifest_sha,
-        )
-        print(f"[tsfg-sdk] Installed {args.version} ({plat}) to {output_dir}")
+            print(f"[tsfg-sdk] Base SDK up to date at {output_dir}; installing companion AOT toolchain...")
 
         # Optional companion AOT toolchain (`tsfg-aot-toolchain-<platform>`, auto-discovered by `tsfgc`).
-        if want_aot:
+        if want_aot and not aot_up_to_date:
             aot_staging = output_dir.parent / f"tsfg-aot-toolchain-{plat}.tmp.{os.getpid()}"
             if aot_staging.exists():
                 shutil.rmtree(aot_staging)
@@ -853,7 +920,6 @@ def main() -> int:
                         return 1
                     print(f"[tsfg-sdk] Using local AOT toolchain archive: {aot_archive}")
                     actual_aot_sha = sha256_file(aot_archive)
-                    exp_aot_sha = sums_map.get(aot_archive.name)
                 else:
                     if not tmp_download_dir:
                         tmp_download_dir = tempfile.mkdtemp(prefix="tsfg_sdk_dl_")
@@ -862,23 +928,35 @@ def main() -> int:
                     actual_aot_sha = download_and_hash(
                         aot_url, aot_archive, aot_is_gh, args.version, aot_asset_name
                     )
-                    exp_aot_sha = sums_map.get(aot_asset_name)
 
-                if exp_aot_sha and actual_aot_sha != exp_aot_sha:
-                    print(
-                        f"[tsfg-sdk] ERROR: AOT toolchain SHA-256 mismatch!\n"
-                        f"  expected: {exp_aot_sha}\n"
-                        f"  actual:   {actual_aot_sha}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                if exp_aot_sha:
+                if expected_aot_sha:
+                    exp_aot_norm = strip_sha256_prefix(expected_aot_sha)
+                    if actual_aot_sha != exp_aot_norm:
+                        print(
+                            f"[tsfg-sdk] ERROR: AOT toolchain SHA-256 mismatch!\n"
+                            f"  expected: {exp_aot_norm}\n"
+                            f"  actual:   {actual_aot_sha}",
+                            file=sys.stderr,
+                        )
+                        return 1
                     print(f"[tsfg-sdk] AOT toolchain SHA-256 verified: {actual_aot_sha}")
 
                 extract_archive(aot_archive, aot_staging)
                 normalize_top_level(aot_staging)
                 restore_posix_permissions(aot_staging, plat)
+                aot_ok, aot_err, actual_aot_manifest_sha = verify_aot_tree(aot_staging)
+                if not aot_ok:
+                    print(f"[tsfg-sdk] ERROR: Unpacked AOT toolchain verification failed: {aot_err}", file=sys.stderr)
+                    return 1
                 atomic_activate(aot_staging, aot_out_dir)
+                write_stamp(
+                    output_dir=aot_out_dir,
+                    version=args.version,
+                    plat=plat,
+                    asset=aot_asset_name,
+                    archive_sha256=actual_aot_sha,
+                    manifest_sha256=actual_aot_manifest_sha,
+                )
                 print(f"[tsfg-sdk] Installed companion AOT toolchain ({plat}) to {aot_out_dir}")
             finally:
                 if aot_staging.exists():

@@ -52,6 +52,12 @@ public:
     /// Query texture metadata associated with a registered non-zero `image_id`.
     bool getTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const;
 
+    /// Resolve a stable 1-based font ID for `font_path` (0 if empty).
+    uint16_t getOrRegisterFontId(const std::string& font_path);
+
+    /// Query the resolved font path for a 1-based `font_id` (nullptr if 0 or unknown).
+    const char* getFontPath(uint32_t font_id) const;
+
 private:
     struct TextureRecord {
         std::string source_path;
@@ -66,6 +72,8 @@ private:
     std::vector<std::string> decal_texture_paths_;
     std::unordered_map<std::string, uint32_t> image_ids_;
     std::deque<TextureRecord> texture_records_;
+    std::unordered_map<std::string, uint16_t> font_ids_;
+    std::deque<std::string> font_paths_;
 };
 
 } // namespace dong::render

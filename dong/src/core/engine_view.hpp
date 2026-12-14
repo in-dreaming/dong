@@ -37,9 +37,15 @@ public:
                std::shared_ptr<DongContext> shared_context = nullptr);
 
     // Create a view that shares another view's ScriptEngine (multi-view shared script).
-    // The shared_script_engine must outlive this view.
+    // Raw-pointer overload requires caller to ensure shared_script_engine outlives this view.
     EngineView(uint32_t width, uint32_t height,
                dong::script::ScriptEngine* shared_script_engine,
+               std::shared_ptr<DongContext> shared_context = nullptr);
+
+    // Preferred overload: shares reference-counted ownership of ScriptEngine so views
+    // may be destroyed in any order without UAF.
+    EngineView(uint32_t width, uint32_t height,
+               std::shared_ptr<dong::script::ScriptEngine> shared_script_engine,
                std::shared_ptr<DongContext> shared_context = nullptr);
 
     ~EngineView();
@@ -98,12 +104,14 @@ public:
     bool getLastTsfgTrapInfo(dong_tsfg_trap_info_t& out_info) const;
     std::string getLastTsfgError() const;
     std::string exportTsfgProfileJson() const;
+    void setHostEventCallback(dong_host_event_callback_t callback, void* user_data);
 
     // Set a name for this view (used by getView(name) in TypeScript).
     void setViewName(const char* name);
 
-    // Get the raw ScriptEngine pointer (for sharing with other views).
+    // Get the raw or shared ScriptEngine pointer (for sharing with other views).
     dong::script::ScriptEngine* getScriptEngine() const;
+    std::shared_ptr<dong::script::ScriptEngine> getSharedScriptEngine() const;
 
     // Internal C++ subsystem accessors (used by unit tests and Core integrations).
     dong::dom::Manager* getDOMManager() const;
@@ -115,6 +123,7 @@ public:
     const void* getCommandList() const;
     const dong_draw_cmd_t* getDrawListCommands(uint32_t* out_count);
     bool getDrawListTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const;
+    const char* getDrawListFontPath(uint32_t font_id) const;
     void invalidateCommands();
 
     // Shared context bound to this view

@@ -60,7 +60,24 @@ inline std::string toPx(float v) {
     return std::to_string(iv) + "px";
 }
 
+inline bool hasUriSchemePrefix(const std::string& p) {
+    const size_t pos = p.find("://");
+    if (pos == std::string::npos || pos == 0) {
+        return p.rfind("data:", 0) == 0;
+    }
+    for (size_t i = 0; i < pos; ++i) {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
+        if (!(std::isalnum(c) || c == '+' || c == '-' || c == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool isAbsolutePath(const std::string& p) {
+    if (hasUriSchemePrefix(p)) {
+        return true;
+    }
     if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
         return true;
     }
@@ -68,6 +85,36 @@ inline bool isAbsolutePath(const std::string& p) {
         return true;
     }
     return false;
+}
+
+inline std::string joinResourcePath(const std::string& root, const std::string& rel) {
+    if (rel.empty() || root.empty() || isAbsolutePath(rel)) {
+        return rel;
+    }
+    // Preserve `<scheme>://` prefix (e.g. Godot `res://` or `user://`) so `std::filesystem::path::lexically_normal()`
+    // never collapses `res://ui` into `res:/ui`.
+    const size_t scheme_pos = root.find("://");
+    if (scheme_pos != std::string::npos && hasUriSchemePrefix(root)) {
+        const std::string scheme = root.substr(0, scheme_pos + 3);
+        const std::string tail = root.substr(scheme_pos + 3);
+        try {
+            namespace fs = std::filesystem;
+            std::string norm = (fs::path(tail) / fs::path(rel)).lexically_normal().generic_string();
+            while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
+            if (norm == ".") norm.clear();
+            return scheme + norm;
+        } catch (...) {
+            std::string out = root;
+            if (!out.empty() && out.back() != '/') out += '/';
+            return out + rel;
+        }
+    }
+    try {
+        namespace fs = std::filesystem;
+        return (fs::path(root) / fs::path(rel)).lexically_normal().string();
+    } catch (...) {
+        return rel;
+    }
 }
 
 // --- P0-6 S1: Invalidation tracking ---
@@ -106,7 +153,7 @@ struct EngineView::Impl {
     std::unique_ptr<dom::EventDispatcher> event_dispatcher;
     std::unique_ptr<dom::FocusManager> focus_manager;
     std::unique_ptr<drag::DragManager> drag_manager;
-    std::unique_ptr<script::ScriptEngine> owned_script_engine;  // null when sharing
+    std::shared_ptr<script::ScriptEngine> owned_script_engine;  // shared across sharing views
     script::ScriptEngine* script_engine = nullptr;              // always valid
     render::SceneGraph scene_graph_;
     std::unique_ptr<script::ScriptHostBridge> script_bridge;
@@ -284,7 +331,8 @@ struct EngineView::Impl {
 
     // ---- Core lifecycle, invalidation & tick (engine_view.cpp) ----
     Impl(uint32_t w, uint32_t h,
-         script::ScriptEngine* shared_se,
+         std::shared_ptr<script::ScriptEngine> shared_se_owner,
+         script::ScriptEngine* shared_se_raw,
          std::shared_ptr<DongContext> ctx_in);
     ~Impl();
 

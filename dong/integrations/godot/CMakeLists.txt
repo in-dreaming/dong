@@ -46,11 +46,17 @@ if(WIN32)
         "${DONG_LIB_DIR}/lexbor_static.lib"
         "${DONG_LIB_DIR}/harfbuzz.lib"
         "${DONG_LIB_DIR}/freetype.lib"
-        "${DONG_LIB_DIR}/msdfgen.lib"
+        "${DONG_LIB_DIR}/msdfgen-core.lib"
+        "${DONG_LIB_DIR}/msdfgen-ext.lib"
         "${TSFG_SDK_DIR}/lib/tsfg_runtime.lib"
         bcrypt
         ntdll
         winhttp
+        user32
+        gdi32
+        ole32
+        shell32
+        advapi32
     )
 elseif(APPLE)
     set(DONG_CORE_LIBS
@@ -112,7 +118,15 @@ endif()
 set(DONG_GODOT_OUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/demo_project/addons/dong_ui/bin")
 set_target_properties(dong_godot PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${DONG_GODOT_OUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${DONG_GODOT_OUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${DONG_GODOT_OUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${DONG_GODOT_OUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL "${DONG_GODOT_OUT_DIR}"
     RUNTIME_OUTPUT_DIRECTORY "${DONG_GODOT_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${DONG_GODOT_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${DONG_GODOT_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${DONG_GODOT_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${DONG_GODOT_OUT_DIR}"
     PREFIX "lib"
     OUTPUT_NAME "dong_godot.${DONG_GODOT_PLATFORM}.${DONG_GODOT_TARGET}.${DONG_GODOT_ARCH}"
     UNITY_BUILD OFF

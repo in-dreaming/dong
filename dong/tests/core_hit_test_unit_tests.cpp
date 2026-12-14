@@ -10,6 +10,7 @@
 #include "dong_drawlist.h"
 #include "dong_decal.h"
 #include "dong_gpu_driver.h"
+#include "dong_platform.h"
 #include "dong_world_text.h"
 
 #include "core/dong_context.hpp"
@@ -35,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -1294,6 +1296,138 @@ void testDrawListEmitterNineSliceMaskAndTextureDimensions() {
     CHECK(gif_info.height == 18u);
 }
 
+void testDrawListTextMetricsFontPathAndUriJoin() {
+    // 1. DrawListEmitter text metrics (font_size, baseline) & 1-based font path lookup table.
+    {
+        dong::render::GPUCommandList gpu_list;
+        gpu_list.reset();
+
+        const dong::render::FontId fid = gpu_list.internFont("/usr/share/fonts/test_ui.ttf");
+        dong::render::GlyphInstance g{};
+        g.glyph_id = 42u;
+        g.pen_x_units = 120.0f;
+        g.pen_y_units = 0.0f;
+        g.units_per_em = 1000u;
+        g.font_path_index = 0u;
+
+        dong::render::TextPayload tp{};
+        tp.rect = {10.0f, 10.0f, 120.0f, 28.0f};
+        tp.baseline_x = 12.0f;
+        tp.baseline_y = 34.0f;
+        tp.font_size = 24.0f;
+        tp.color = {1.0f, 1.0f, 1.0f, 1.0f};
+        tp.primary_font_id = fid;
+        tp.glyphs_offset = gpu_list.arena.pushSpan(&g, 1u);
+        tp.glyph_count = 1u;
+
+        dong::render::GPUCommand cmd{};
+        cmd.type = dong::render::GPUCommandType::DrawText;
+        cmd.payload_offset = gpu_list.arena.emplace(tp);
+        cmd.payload_count = 1u;
+        cmd.resource_id = fid;
+        gpu_list.commands.push_back(cmd);
+
+        dong::render::DrawListEmitter emitter;
+        emitter.emit(gpu_list);
+
+        uint32_t count = 0u;
+        const dong_draw_cmd_t* cmds = emitter.getCommands(&count);
+        CHECK(cmds != nullptr && count == 1u);
+        CHECK(cmds[0].type == DONG_DRAW_CMD_TEXT);
+        CHECK_NEAR(cmds[0].text_font_size, 24.0f, 0.01f);
+        CHECK_NEAR(cmds[0].text_baseline_x, 12.0f, 0.01f);
+        CHECK_NEAR(cmds[0].text_baseline_y, 34.0f, 0.01f);
+
+        uint32_t glyph_count = 0u;
+        const dong_draw_glyph_t* out_glyphs = dong_draw_cmd_get_glyphs(&cmds[0], &glyph_count);
+        CHECK(out_glyphs != nullptr && glyph_count == 1u);
+        CHECK(out_glyphs[0].glyph_id == 42u);
+        CHECK(out_glyphs[0].font_path_index > 0u);
+        const char* resolved_font = emitter.getFontPath(out_glyphs[0].font_path_index);
+        CHECK(resolved_font != nullptr);
+        CHECK_EQ_STR(resolved_font, "/usr/share/fonts/test_ui.ttf");
+        CHECK(emitter.getFontPath(0u) == nullptr);
+        CHECK(emitter.getFontPath(9999u) == nullptr);
+    }
+
+    // 2. Public C API dong_engine_get_drawlist_font_path + res:// URI scheme preservation.
+    {
+        struct MockResFs {
+            DongFileSystem fs{};
+            DongFileSystemVTable vtable{};
+            std::vector<std::string> requested_paths;
+            MockResFs() {
+                vtable.exists = [](DongFileSystem* f, const char* p) -> int {
+                    auto* self = static_cast<MockResFs*>(f->user_data);
+                    if (self && p) self->requested_paths.emplace_back(p);
+                    return (p && std::strcmp(p, "res://ui/theme.css") == 0) ? 1 : 0;
+                };
+                vtable.read_all = [](DongFileSystem* f, const char* p, DongFileData* out) -> DongFileSystemResult {
+                    auto* self = static_cast<MockResFs*>(f->user_data);
+                    if (self && p) self->requested_paths.emplace_back(p);
+                    if (!p || std::strcmp(p, "res://ui/theme.css") != 0 || !out) {
+                        return DONG_FS_ERR_NOT_FOUND;
+                    }
+                    static const char kCss[] = "#panel { width: 123px; height: 45px; }";
+                    void* buf = std::malloc(sizeof(kCss) - 1u);
+                    if (!buf) return DONG_FS_ERR_IO;
+                    std::memcpy(buf, kCss, sizeof(kCss) - 1u);
+                    out->data = buf;
+                    out->size = sizeof(kCss) - 1u;
+                    return DONG_FS_OK;
+                };
+                vtable.free_data = [](DongFileSystem*, DongFileData* d) {
+                    if (d && d->data) {
+                        std::free(d->data);
+                        d->data = nullptr;
+                        d->size = 0;
+                    }
+                };
+                fs.vtable = &vtable;
+                fs.user_data = this;
+            }
+        };
+
+        MockResFs mock_fs;
+        DongPlatform* plat = dong_platform_get();
+        DongFileSystem* prev_fs = plat ? dong_platform_get_file_system(plat) : nullptr;
+        if (plat) dong_platform_set_file_system(plat, &mock_fs.fs);
+
+        dong_engine_desc_t desc{};
+        desc.api_version = DONG_API_VERSION;
+        desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
+        desc.width = 400;
+        desc.height = 300;
+        dong_engine_t* e = nullptr;
+        CHECK(dong_engine_create(&desc, &e) == DONG_OK && e != nullptr);
+        CHECK(dong_engine_set_resource_root(e, "res://ui") == DONG_OK);
+        CHECK(dong_engine_load_html(e,
+            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"theme.css\"></head>"
+            "<body><div id=\"panel\">Hello</div></body></html>") == DONG_OK);
+        CHECK(dong_engine_tick(e) == DONG_OK);
+
+        // Verify double-slash res://ui/theme.css was preserved (never collapsed to res:/ui/theme.css).
+        bool saw_preserved_uri = false;
+        bool saw_collapsed_uri = false;
+        for (const auto& rp : mock_fs.requested_paths) {
+            if (rp == "res://ui/theme.css") saw_preserved_uri = true;
+            if (rp.find("res:/ui/") != std::string::npos && rp.find("res://ui/") == std::string::npos) {
+                saw_collapsed_uri = true;
+            }
+        }
+        CHECK(saw_preserved_uri);
+        CHECK(!saw_collapsed_uri);
+
+        // Null/out-of-range font_id checks on C API.
+        CHECK(dong_engine_get_drawlist_font_path(e, 0u) == nullptr);
+        CHECK(dong_engine_get_drawlist_font_path(e, 99999u) == nullptr);
+        CHECK(dong_engine_get_drawlist_font_path(nullptr, 1u) == nullptr);
+
+        dong_engine_destroy(e);
+        if (plat) dong_platform_set_file_system(plat, prev_fs);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1317,6 +1451,7 @@ int main() {
     runTest("shift_tab_reverse_focus", testShiftTabReverseFocus);
     runTest("context_menu_mouse_dispatch", testContextMenuMouseDispatch);
     runTest("drawlist_emitter_nineslice_mask_and_texture_dimensions", testDrawListEmitterNineSliceMaskAndTextureDimensions);
+    runTest("drawlist_text_metrics_font_path_and_uri_join", testDrawListTextMetricsFontPathAndUriJoin);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

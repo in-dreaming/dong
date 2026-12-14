@@ -11,6 +11,7 @@
     background: transparent;
     font-family: sans-serif;
     color: #e6eef8;
+    pointer-events: none;
   }
   .hud-root {
     width: 100%;
@@ -19,11 +20,13 @@
     flex-direction: column;
     justify-content: space-between;
     padding: 20px;
+    pointer-events: none;
   }
   .top-row {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
+    pointer-events: none;
   }
   .card {
     background: rgba(15, 23, 42, 0.88);
@@ -31,6 +34,7 @@
     border-radius: 12px;
     padding: 14px 18px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    pointer-events: auto;
   }
   .title {
     font-size: 16px;
@@ -66,6 +70,7 @@
     display: flex;
     justify-content: center;
     gap: 12px;
+    pointer-events: none;
   }
   .action-btn {
     background: linear-gradient(180deg, #1e293b, #0f172a);
@@ -75,6 +80,7 @@
     color: #f8fafc;
     font-size: 13px;
     cursor: pointer;
+    pointer-events: auto;
   }
   .action-btn:hover {
     border-color: #38bdf8;

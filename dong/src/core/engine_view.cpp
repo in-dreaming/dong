@@ -38,26 +38,17 @@ bool force_full_repaint_enabled() {
 }
 
 bool hasUriScheme(const std::string& p) {
-    return p.rfind("http://", 0) == 0 ||
-           p.rfind("https://", 0) == 0 ||
-           p.rfind("video://", 0) == 0 ||
-           p.rfind("data:", 0) == 0 ||
-           p.rfind("file://", 0) == 0 ||
-           p.rfind("external://", 0) == 0;
+    return hasUriSchemePrefix(p);
 }
 
 void resolveImagePathsInCommandList(render::GPUCommandList& cmd_list,
                                     const std::string& resource_root) {
     if (resource_root.empty()) return;
-    namespace fs = std::filesystem;
     for (auto& src : cmd_list.image_table) {
         if (src.empty() || isAbsolutePath(src) || hasUriScheme(src)) {
             continue;
         }
-        try {
-            src = (fs::path(resource_root) / fs::path(src)).lexically_normal().string();
-        } catch (...) {
-        }
+        src = joinResourcePath(resource_root, src);
     }
 }
 
@@ -76,7 +67,8 @@ void updateSmoothScrollRecursive(const DOMNodePtr& node,
 } // namespace
 
 EngineView::Impl::Impl(uint32_t w, uint32_t h,
-                       script::ScriptEngine* shared_se,
+                       std::shared_ptr<script::ScriptEngine> shared_se_owner,
+                       script::ScriptEngine* shared_se_raw,
                        std::shared_ptr<DongContext> ctx_in)
     : shared_context(std::move(ctx_in)),
       width(w), height(h),
@@ -87,8 +79,10 @@ EngineView::Impl::Impl(uint32_t w, uint32_t h,
       event_dispatcher(std::make_unique<dom::EventDispatcher>()),
       focus_manager(std::make_unique<dom::FocusManager>()),
       drag_manager(std::make_unique<drag::DragManager>()),
-      owned_script_engine(shared_se ? nullptr : std::make_unique<script::ScriptEngine>()),
-      script_engine(shared_se ? shared_se : owned_script_engine.get()),
+      owned_script_engine(shared_se_owner
+                              ? std::move(shared_se_owner)
+                              : (shared_se_raw ? nullptr : std::make_shared<script::ScriptEngine>())),
+      script_engine(shared_se_raw ? shared_se_raw : owned_script_engine.get()),
       script_bridge(std::make_unique<script::ScriptHostBridge>(
           script_engine,
           dom_manager.get(),
@@ -138,9 +132,9 @@ void EngineView::Impl::initCommon() {
 EngineView::Impl::~Impl() {
     clearVideoStates();
     animation_controller.clear();
-    if (script_engine && script_bridge) {
-        script_engine->unloadModulesForView(script_bridge->getViewId());
-    }
+    // Explicitly tear down script_bridge while DOM/SceneGraph are still alive; its destructor
+    // unregisters this view from ScriptEngine and only unloads modules when no sharing views remain.
+    script_bridge.reset();
     ctx.shutdown();
     if (shared_context) {
         shared_context->releaseViewRef();
@@ -864,12 +858,17 @@ bool EngineView::Impl::devtoolsSetInlineStyle(uint64_t node_id, const char* prop
 
 EngineView::EngineView(uint32_t width, uint32_t height,
                        std::shared_ptr<DongContext> shared_context)
-    : impl_(std::make_unique<Impl>(width, height, nullptr, std::move(shared_context))) {}
+    : impl_(std::make_unique<Impl>(width, height, nullptr, nullptr, std::move(shared_context))) {}
 
 EngineView::EngineView(uint32_t width, uint32_t height,
                        script::ScriptEngine* shared_script_engine,
                        std::shared_ptr<DongContext> shared_context)
-    : impl_(std::make_unique<Impl>(width, height, shared_script_engine, std::move(shared_context))) {}
+    : impl_(std::make_unique<Impl>(width, height, nullptr, shared_script_engine, std::move(shared_context))) {}
+
+EngineView::EngineView(uint32_t width, uint32_t height,
+                       std::shared_ptr<script::ScriptEngine> shared_script_engine,
+                       std::shared_ptr<DongContext> shared_context)
+    : impl_(std::make_unique<Impl>(width, height, std::move(shared_script_engine), nullptr, std::move(shared_context))) {}
 
 EngineView::~EngineView() = default;
 
@@ -917,6 +916,11 @@ bool EngineView::getLastTsfgTrapInfo(dong_tsfg_trap_info_t& out_info) const {
 }
 std::string EngineView::getLastTsfgError() const { return impl_ ? impl_->getLastTsfgError() : std::string{}; }
 std::string EngineView::exportTsfgProfileJson() const { return impl_ ? impl_->exportTsfgProfileJson() : std::string{}; }
+void EngineView::setHostEventCallback(dong_host_event_callback_t callback, void* user_data) {
+    if (impl_ && impl_->script_bridge) {
+        impl_->script_bridge->setHostEventCallback(callback, user_data);
+    }
+}
 
 const void* EngineView::getCommandList() const {
     return (impl_ && impl_->cached_cmd_list) ? impl_->cached_cmd_list.get() : nullptr;
@@ -946,6 +950,10 @@ bool EngineView::getDrawListTextureInfo(uint32_t image_id, dong_drawlist_texture
     return impl_ ? impl_->drawlist_emitter_.getTextureInfo(image_id, out_info) : false;
 }
 
+const char* EngineView::getDrawListFontPath(uint32_t font_id) const {
+    return impl_ ? impl_->drawlist_emitter_.getFontPath(font_id) : nullptr;
+}
+
 std::shared_ptr<DongContext> EngineView::getContext() const { return impl_ ? impl_->shared_context : nullptr; }
 std::shared_ptr<world::WorldTextManager> EngineView::getWorldTextManager() const { return impl_ ? impl_->world_text_mgr : nullptr; }
 std::shared_ptr<world::DecalManager> EngineView::getDecalManager() const { return impl_ ? impl_->decal_mgr : nullptr; }
@@ -960,6 +968,9 @@ void EngineView::setViewName(const char* name) {
 }
 
 script::ScriptEngine* EngineView::getScriptEngine() const { return impl_ ? impl_->script_engine : nullptr; }
+std::shared_ptr<script::ScriptEngine> EngineView::getSharedScriptEngine() const {
+    return impl_ ? impl_->owned_script_engine : nullptr;
+}
 dom::Manager* EngineView::getDOMManager() const { return impl_ ? impl_->dom_manager.get() : nullptr; }
 dom::EventDispatcher* EngineView::getEventDispatcher() const { return impl_ ? impl_->event_dispatcher.get() : nullptr; }
 dom::FocusManager* EngineView::getFocusManager() const { return impl_ ? impl_->focus_manager.get() : nullptr; }

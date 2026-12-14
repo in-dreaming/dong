@@ -204,11 +204,12 @@ int64_t DongScreen3D::call_tsfg(const godot::String& export_name, const godot::A
 
 bool DongScreen3D::share_script_from(DongViewControl* other, const godot::String& view_name) {
     ensure_scene_rig();
-    return view_control_ ? view_control_->share_script_from(other, view_name) : false;
+    if (!view_control_ || !other || other == view_control_) return false;
+    return view_control_->share_script_from(other, view_name);
 }
 
 bool DongScreen3D::share_script_from_screen(DongScreen3D* other_screen, const godot::String& view_name) {
-    if (!other_screen) return false;
+    if (!other_screen || other_screen == this) return false;
     other_screen->ensure_scene_rig();
     return share_script_from(other_screen->get_view_control(), view_name);
 }
@@ -250,11 +251,12 @@ void DongScreen3D::on_area_input_event(
             }
             return;
         }
-        int32_t dong_btn = -1;
-        if (btn == godot::MOUSE_BUTTON_LEFT) dong_btn = 0;
-        else if (btn == godot::MOUSE_BUTTON_MIDDLE) dong_btn = 1;
+        // Dong Core mouse button convention (1-based): 1 = LEFT, 2 = RIGHT, 3 = MIDDLE.
+        int32_t dong_btn = 0;
+        if (btn == godot::MOUSE_BUTTON_LEFT) dong_btn = 1;
         else if (btn == godot::MOUSE_BUTTON_RIGHT) dong_btn = 2;
-        if (dong_btn >= 0) {
+        else if (btn == godot::MOUSE_BUTTON_MIDDLE) dong_btn = 3;
+        if (dong_btn > 0) {
             view_control_->inject_mouse_button(dong_btn, mb->is_pressed(), px);
         }
     }

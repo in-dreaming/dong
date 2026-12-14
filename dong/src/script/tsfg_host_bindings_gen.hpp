@@ -100,7 +100,7 @@ struct ByteSlice {
 
 template <typename Host>
 struct DongHostBindings {
-    static constexpr uint32_t kFunctionCount = 20u;
+    static constexpr uint32_t kFunctionCount = 21u;
 
     struct StringArg {
         char stack_buf[256];
@@ -658,6 +658,31 @@ struct DongHostBindings {
         return tsfg_rt_get_trap(eng);
     }
 
+    static int32_t trampoline_dong_host_emit_event(
+        TsfgEngineHandle eng,
+        void* env_obj,
+        const TsfgVal* args,
+        uint32_t argc,
+        TsfgVal* out_val) {
+        (void)env_obj;
+        (void)args;
+        (void)argc;
+        Host* host = static_cast<Host*>(tsfg_engine_get_user_data(eng));
+        if (!host) {
+            if (out_val) *out_val = tsfg_val_undef();
+            tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
+            return TSFG_TRAP_INVALID_HANDLE;
+        }
+        const uint32_t p0 = (args != nullptr && argc > 0u) ? tsfg_val_as_u32(args[0]) : 0u;
+        StringArg p1_buf;
+        p1_buf.decode(args, argc, 1u);
+        StringArg p2_buf;
+        p2_buf.decode(args, argc, 2u);
+        host->dong_host_emit_event(p0, p1_buf.view, p2_buf.view);
+        if (out_val) *out_val = tsfg_val_undef();
+        return tsfg_rt_get_trap(eng);
+    }
+
     static bool registerAll(TsfgEngineHandle eng) {
         if (!eng) return false;
         if (tsfg_rt_register_host_fn(eng, "dong_host_get_view", &trampoline_dong_host_get_view) != 0) return false;
@@ -680,6 +705,7 @@ struct DongHostBindings {
         if (tsfg_rt_register_host_fn(eng, "dong_host_raf_request", &trampoline_dong_host_raf_request) != 0) return false;
         if (tsfg_rt_register_host_fn(eng, "dong_host_flush_cmds", &trampoline_dong_host_flush_cmds) != 0) return false;
         if (tsfg_rt_register_host_fn(eng, "dong_host_flush_scratch", &trampoline_dong_host_flush_scratch) != 0) return false;
+        if (tsfg_rt_register_host_fn(eng, "dong_host_emit_event", &trampoline_dong_host_emit_event) != 0) return false;
         return true;
     }
 };
@@ -703,207 +729,237 @@ struct DongScriptExports {
     uint32_t fn___dong_on_fetch = kInvalidFn;
 
     bool bind(TsfgEngineHandle e, TsfgModuleHandle m) noexcept {
-        eng = e;
-        mod = m;
-        bound_count = 0u;
-        last_status = 0;
-        fn___dong_init = kInvalidFn;
-        fn___dong_flush_cmds = kInvalidFn;
-        fn___dong_clear_cmds = kInvalidFn;
-        fn___dong_set_event_info = kInvalidFn;
-        fn___dong_on_event = kInvalidFn;
-        fn___dong_on_timer = kInvalidFn;
-        fn___dong_on_raf = kInvalidFn;
-        fn___dong_on_frame = kInvalidFn;
-        fn___dong_on_fetch = kInvalidFn;
+        this->eng = e;
+        this->mod = m;
+        this->bound_count = 0u;
+        this->last_status = 0;
+        this->fn___dong_init = kInvalidFn;
+        this->fn___dong_flush_cmds = kInvalidFn;
+        this->fn___dong_clear_cmds = kInvalidFn;
+        this->fn___dong_set_event_info = kInvalidFn;
+        this->fn___dong_on_event = kInvalidFn;
+        this->fn___dong_on_timer = kInvalidFn;
+        this->fn___dong_on_raf = kInvalidFn;
+        this->fn___dong_on_frame = kInvalidFn;
+        this->fn___dong_on_fetch = kInvalidFn;
         if (!e || !m) return false;
         uint32_t idx = 0u;
-        if (tsfg_module_find_export(m, "__dong_init", &idx) == 0) { fn___dong_init = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_flush_cmds", &idx) == 0) { fn___dong_flush_cmds = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_clear_cmds", &idx) == 0) { fn___dong_clear_cmds = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_set_event_info", &idx) == 0) { fn___dong_set_event_info = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_on_event", &idx) == 0) { fn___dong_on_event = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_on_timer", &idx) == 0) { fn___dong_on_timer = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_on_raf", &idx) == 0) { fn___dong_on_raf = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_on_frame", &idx) == 0) { fn___dong_on_frame = idx; ++bound_count; }
-        if (tsfg_module_find_export(m, "__dong_on_fetch", &idx) == 0) { fn___dong_on_fetch = idx; ++bound_count; }
-        return kExportCount == 0u || bound_count > 0u;
+        if (tsfg_module_find_export(m, "__dong_init", &idx) == 0) { this->fn___dong_init = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_flush_cmds", &idx) == 0) { this->fn___dong_flush_cmds = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_clear_cmds", &idx) == 0) { this->fn___dong_clear_cmds = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_set_event_info", &idx) == 0) { this->fn___dong_set_event_info = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_event", &idx) == 0) { this->fn___dong_on_event = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_timer", &idx) == 0) { this->fn___dong_on_timer = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_raf", &idx) == 0) { this->fn___dong_on_raf = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_frame", &idx) == 0) { this->fn___dong_on_frame = idx; ++this->bound_count; }
+        if (tsfg_module_find_export(m, "__dong_on_fetch", &idx) == 0) { this->fn___dong_on_fetch = idx; ++this->bound_count; }
+        return kExportCount == 0u || this->bound_count > 0u;
     }
 
     bool bindAll(TsfgEngineHandle e, TsfgModuleHandle m) noexcept {
-        return bind(e, m) && bound_count == kExportCount;
+        return bind(e, m) && this->bound_count == kExportCount;
     }
 
     void reset() noexcept {
         (void)bind(nullptr, nullptr);
     }
 
-    bool has___dong_init() const noexcept { return fn___dong_init != kInvalidFn; }
-    bool has___dong_flush_cmds() const noexcept { return fn___dong_flush_cmds != kInvalidFn; }
-    bool has___dong_clear_cmds() const noexcept { return fn___dong_clear_cmds != kInvalidFn; }
-    bool has___dong_set_event_info() const noexcept { return fn___dong_set_event_info != kInvalidFn; }
-    bool has___dong_on_event() const noexcept { return fn___dong_on_event != kInvalidFn; }
-    bool has___dong_on_timer() const noexcept { return fn___dong_on_timer != kInvalidFn; }
-    bool has___dong_on_raf() const noexcept { return fn___dong_on_raf != kInvalidFn; }
-    bool has___dong_on_frame() const noexcept { return fn___dong_on_frame != kInvalidFn; }
-    bool has___dong_on_fetch() const noexcept { return fn___dong_on_fetch != kInvalidFn; }
+    bool has___dong_init() const noexcept { return this->fn___dong_init != kInvalidFn; }
+    bool has___dong_flush_cmds() const noexcept { return this->fn___dong_flush_cmds != kInvalidFn; }
+    bool has___dong_clear_cmds() const noexcept { return this->fn___dong_clear_cmds != kInvalidFn; }
+    bool has___dong_set_event_info() const noexcept { return this->fn___dong_set_event_info != kInvalidFn; }
+    bool has___dong_on_event() const noexcept { return this->fn___dong_on_event != kInvalidFn; }
+    bool has___dong_on_timer() const noexcept { return this->fn___dong_on_timer != kInvalidFn; }
+    bool has___dong_on_raf() const noexcept { return this->fn___dong_on_raf != kInvalidFn; }
+    bool has___dong_on_frame() const noexcept { return this->fn___dong_on_frame != kInvalidFn; }
+    bool has___dong_on_fetch() const noexcept { return this->fn___dong_on_fetch != kInvalidFn; }
 
     int32_t __dong_init(uint32_t defaultViewId) {
-        if (!eng || !mod || fn___dong_init == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_init == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        alignas(8) TsfgVal tsfg_args[1] = {};
-        tsfg_args[0] = tsfg_val_u32(defaultViewId);
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_init", tsfg_args, 1u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        alignas(8) TsfgVal tsfg__args[1] = {};
+        tsfg__args[0] = tsfg_val_u32(defaultViewId);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_init", tsfg__args, 1u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_flush_cmds() {
-        if (!eng || !mod || fn___dong_flush_cmds == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_flush_cmds == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_flush_cmds", nullptr, 0u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_flush_cmds", nullptr, 0u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_clear_cmds() {
-        if (!eng || !mod || fn___dong_clear_cmds == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_clear_cmds == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_clear_cmds", nullptr, 0u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_clear_cmds", nullptr, 0u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_set_event_info(uint64_t targetId, uint64_t currentTargetId, uint64_t relatedId, std::string_view evType, int32_t x, int32_t y, int32_t offsetX, int32_t offsetY, int32_t button, float deltaX, float deltaY, uint32_t keyCode, std::string_view key, std::string_view code, uint32_t modifiers, std::string_view inputType, std::string_view data) {
-        if (!eng || !mod || fn___dong_set_event_info == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_set_event_info == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        alignas(8) TsfgVal tsfg_args[17] = {};
-        const int32_t trap_before = tsfg_rt_get_trap(eng);
-        ::tsfg::ScopedShadowFrame sf(eng, tsfg_args, 17u);
-        tsfg_args[0] = tsfg_val_u64(targetId);
-        tsfg_args[1] = tsfg_val_u64(currentTargetId);
-        tsfg_args[2] = tsfg_val_u64(relatedId);
-        tsfg_args[3] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
-            eng, reinterpret_cast<const uint8_t*>(evType.data() ? evType.data() : ""), static_cast<uint32_t>(evType.size())));
-        tsfg_args[4] = tsfg_val_i32(x);
-        tsfg_args[5] = tsfg_val_i32(y);
-        tsfg_args[6] = tsfg_val_i32(offsetX);
-        tsfg_args[7] = tsfg_val_i32(offsetY);
-        tsfg_args[8] = tsfg_val_i32(button);
-        tsfg_args[9] = tsfg_val_f32(deltaX);
-        tsfg_args[10] = tsfg_val_f32(deltaY);
-        tsfg_args[11] = tsfg_val_u32(keyCode);
-        tsfg_args[12] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
-            eng, reinterpret_cast<const uint8_t*>(key.data() ? key.data() : ""), static_cast<uint32_t>(key.size())));
-        tsfg_args[13] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
-            eng, reinterpret_cast<const uint8_t*>(code.data() ? code.data() : ""), static_cast<uint32_t>(code.size())));
-        tsfg_args[14] = tsfg_val_u32(modifiers);
-        tsfg_args[15] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
-            eng, reinterpret_cast<const uint8_t*>(inputType.data() ? inputType.data() : ""), static_cast<uint32_t>(inputType.size())));
-        tsfg_args[16] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
-            eng, reinterpret_cast<const uint8_t*>(data.data() ? data.data() : ""), static_cast<uint32_t>(data.size())));
-        const int32_t trap_after = tsfg_rt_get_trap(eng);
-        if (trap_after != TSFG_TRAP_NONE && trap_after != trap_before) {
-            last_status = trap_after;
+        alignas(8) TsfgVal tsfg__args[17] = {};
+        tsfg_rt_clear_trap_if_idle(this->eng);
+        bool tsfg__alloc_err = false;
+        ::tsfg::ScopedShadowFrame tsfg__sf(this->eng, tsfg__args, 17u);
+        tsfg__args[0] = tsfg_val_u64(targetId);
+        tsfg__args[1] = tsfg_val_u64(currentTargetId);
+        tsfg__args[2] = tsfg_val_u64(relatedId);
+        {
+            void* tsfg__sobj = tsfg_rt_alloc_string_utf8(
+                this->eng, reinterpret_cast<const uint8_t*>(evType.data() ? evType.data() : ""), static_cast<uint32_t>(evType.size()));
+            if (!tsfg__sobj) tsfg__alloc_err = true;
+            tsfg__args[3] = tsfg_val_string(tsfg__sobj);
+        }
+        tsfg__args[4] = tsfg_val_i32(x);
+        tsfg__args[5] = tsfg_val_i32(y);
+        tsfg__args[6] = tsfg_val_i32(offsetX);
+        tsfg__args[7] = tsfg_val_i32(offsetY);
+        tsfg__args[8] = tsfg_val_i32(button);
+        tsfg__args[9] = tsfg_val_f32(deltaX);
+        tsfg__args[10] = tsfg_val_f32(deltaY);
+        tsfg__args[11] = tsfg_val_u32(keyCode);
+        {
+            void* tsfg__sobj = tsfg_rt_alloc_string_utf8(
+                this->eng, reinterpret_cast<const uint8_t*>(key.data() ? key.data() : ""), static_cast<uint32_t>(key.size()));
+            if (!tsfg__sobj) tsfg__alloc_err = true;
+            tsfg__args[12] = tsfg_val_string(tsfg__sobj);
+        }
+        {
+            void* tsfg__sobj = tsfg_rt_alloc_string_utf8(
+                this->eng, reinterpret_cast<const uint8_t*>(code.data() ? code.data() : ""), static_cast<uint32_t>(code.size()));
+            if (!tsfg__sobj) tsfg__alloc_err = true;
+            tsfg__args[13] = tsfg_val_string(tsfg__sobj);
+        }
+        tsfg__args[14] = tsfg_val_u32(modifiers);
+        {
+            void* tsfg__sobj = tsfg_rt_alloc_string_utf8(
+                this->eng, reinterpret_cast<const uint8_t*>(inputType.data() ? inputType.data() : ""), static_cast<uint32_t>(inputType.size()));
+            if (!tsfg__sobj) tsfg__alloc_err = true;
+            tsfg__args[15] = tsfg_val_string(tsfg__sobj);
+        }
+        {
+            void* tsfg__sobj = tsfg_rt_alloc_string_utf8(
+                this->eng, reinterpret_cast<const uint8_t*>(data.data() ? data.data() : ""), static_cast<uint32_t>(data.size()));
+            if (!tsfg__sobj) tsfg__alloc_err = true;
+            tsfg__args[16] = tsfg_val_string(tsfg__sobj);
+        }
+        const int32_t tsfg__trap_after = tsfg_rt_get_trap(this->eng);
+        if (tsfg__alloc_err || tsfg__trap_after != TSFG_TRAP_NONE) {
+            this->last_status = (tsfg__trap_after == TSFG_TRAP_OOM) ? 3 : 2;
             return 0;
         }
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_set_event_info", tsfg_args, 17u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_set_event_info", tsfg__args, 17u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_on_event(int32_t _viewId, int32_t listenerId) {
-        if (!eng || !mod || fn___dong_on_event == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_on_event == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        alignas(8) TsfgVal tsfg_args[2] = {};
-        tsfg_args[0] = tsfg_val_i32(_viewId);
-        tsfg_args[1] = tsfg_val_i32(listenerId);
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_on_event", tsfg_args, 2u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        alignas(8) TsfgVal tsfg__args[2] = {};
+        tsfg__args[0] = tsfg_val_i32(_viewId);
+        tsfg__args[1] = tsfg_val_i32(listenerId);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_on_event", tsfg__args, 2u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_on_timer(int32_t _viewId, int32_t timerId) {
-        if (!eng || !mod || fn___dong_on_timer == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_on_timer == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        alignas(8) TsfgVal tsfg_args[2] = {};
-        tsfg_args[0] = tsfg_val_i32(_viewId);
-        tsfg_args[1] = tsfg_val_i32(timerId);
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_on_timer", tsfg_args, 2u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        alignas(8) TsfgVal tsfg__args[2] = {};
+        tsfg__args[0] = tsfg_val_i32(_viewId);
+        tsfg__args[1] = tsfg_val_i32(timerId);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_on_timer", tsfg__args, 2u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_on_raf(int32_t rafId, double timestampMs) {
-        if (!eng || !mod || fn___dong_on_raf == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_on_raf == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        alignas(8) TsfgVal tsfg_args[2] = {};
-        tsfg_args[0] = tsfg_val_i32(rafId);
-        tsfg_args[1] = tsfg_val_f64(timestampMs);
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_on_raf", tsfg_args, 2u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        alignas(8) TsfgVal tsfg__args[2] = {};
+        tsfg__args[0] = tsfg_val_i32(rafId);
+        tsfg__args[1] = tsfg_val_f64(timestampMs);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_on_raf", tsfg__args, 2u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_on_frame(int32_t viewId, float dtMs) {
-        if (!eng || !mod || fn___dong_on_frame == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_on_frame == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        alignas(8) TsfgVal tsfg_args[2] = {};
-        tsfg_args[0] = tsfg_val_i32(viewId);
-        tsfg_args[1] = tsfg_val_f32(dtMs);
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_on_frame", tsfg_args, 2u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        alignas(8) TsfgVal tsfg__args[2] = {};
+        tsfg__args[0] = tsfg_val_i32(viewId);
+        tsfg__args[1] = tsfg_val_f32(dtMs);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_on_frame", tsfg__args, 2u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 
     int32_t __dong_on_fetch(uint32_t reqId, int32_t status, bool ok, std::string_view body, std::string_view err) {
-        if (!eng || !mod || fn___dong_on_fetch == kInvalidFn) {
-            last_status = -1;
+        if (!this->eng || !this->mod || this->fn___dong_on_fetch == kInvalidFn) {
+            this->last_status = -1;
             return 0;
         }
-        alignas(8) TsfgVal tsfg_args[5] = {};
-        const int32_t trap_before = tsfg_rt_get_trap(eng);
-        ::tsfg::ScopedShadowFrame sf(eng, tsfg_args, 5u);
-        tsfg_args[0] = tsfg_val_u32(reqId);
-        tsfg_args[1] = tsfg_val_i32(status);
-        tsfg_args[2] = tsfg_val_bool(ok);
-        tsfg_args[3] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
-            eng, reinterpret_cast<const uint8_t*>(body.data() ? body.data() : ""), static_cast<uint32_t>(body.size())));
-        tsfg_args[4] = tsfg_val_string(tsfg_rt_alloc_string_utf8(
-            eng, reinterpret_cast<const uint8_t*>(err.data() ? err.data() : ""), static_cast<uint32_t>(err.size())));
-        const int32_t trap_after = tsfg_rt_get_trap(eng);
-        if (trap_after != TSFG_TRAP_NONE && trap_after != trap_before) {
-            last_status = trap_after;
+        alignas(8) TsfgVal tsfg__args[5] = {};
+        tsfg_rt_clear_trap_if_idle(this->eng);
+        bool tsfg__alloc_err = false;
+        ::tsfg::ScopedShadowFrame tsfg__sf(this->eng, tsfg__args, 5u);
+        tsfg__args[0] = tsfg_val_u32(reqId);
+        tsfg__args[1] = tsfg_val_i32(status);
+        tsfg__args[2] = tsfg_val_bool(ok);
+        {
+            void* tsfg__sobj = tsfg_rt_alloc_string_utf8(
+                this->eng, reinterpret_cast<const uint8_t*>(body.data() ? body.data() : ""), static_cast<uint32_t>(body.size()));
+            if (!tsfg__sobj) tsfg__alloc_err = true;
+            tsfg__args[3] = tsfg_val_string(tsfg__sobj);
+        }
+        {
+            void* tsfg__sobj = tsfg_rt_alloc_string_utf8(
+                this->eng, reinterpret_cast<const uint8_t*>(err.data() ? err.data() : ""), static_cast<uint32_t>(err.size()));
+            if (!tsfg__sobj) tsfg__alloc_err = true;
+            tsfg__args[4] = tsfg_val_string(tsfg__sobj);
+        }
+        const int32_t tsfg__trap_after = tsfg_rt_get_trap(this->eng);
+        if (tsfg__alloc_err || tsfg__trap_after != TSFG_TRAP_NONE) {
+            this->last_status = (tsfg__trap_after == TSFG_TRAP_OOM) ? 3 : 2;
             return 0;
         }
-        TsfgVal ret = tsfg_val_undef();
-        last_status = tsfg_module_call(mod, "__dong_on_fetch", tsfg_args, 5u, &ret);
-        if (last_status != 0) return 0;
-        return tsfg_val_as_i32(ret);
+        TsfgVal tsfg__ret = tsfg_val_undef();
+        this->last_status = tsfg_module_call(this->mod, "__dong_on_fetch", tsfg__args, 5u, &tsfg__ret);
+        if (this->last_status != 0) return 0;
+        return tsfg_val_as_i32(tsfg__ret);
     }
 };
 

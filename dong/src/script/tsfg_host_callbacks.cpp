@@ -10,6 +10,7 @@
 #include "../core/log.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -183,12 +184,20 @@ void ScriptEngine::dong_host_raf_request(uint32_t view_id, uint32_t raf_id) {
 uint32_t ScriptEngine::dong_host_flush_cmds(uint32_t view_id,
                                             gen::ByteSlice buf,
                                             uint32_t byte_len) {
-    // `ByteArrayArg` in the generated trampoline already copied the GC byte array into a
-    // stable host buffer for the duration of this call.
+    // Packed `Array<u8>` returns a direct pointer into the GenGc heap (`tsfg_rt_byte_array_data`),
+    // and `@dong/ui` resets `gCmdLen = 0` prior to invoking this host call. Reentrant DOM events
+    // (e.g. CMD_DOM_ACTION click/focus/blur) can both overwrite `gCmdBuf[0..]` in place and
+    // trigger moving minor GC relocation. Snapshot the payload into a local stack/heap buffer first.
     auto* br = getViewBridge(view_id);
     const uint32_t n = std::min(byte_len, buf.len);
     if (!br || !buf.data || n == 0u) return 0u;
-    return executeTsfgCommandBuffer(br, buf.data, n);
+    if (n <= 4096u) {
+        uint8_t stack_copy[4096];
+        std::memcpy(stack_copy, buf.data, n);
+        return executeTsfgCommandBuffer(br, stack_copy, n);
+    }
+    std::vector<uint8_t> heap_copy(buf.data, buf.data + n);
+    return executeTsfgCommandBuffer(br, heap_copy.data(), n);
 }
 
 uint32_t ScriptEngine::dong_host_flush_scratch(uint32_t view_id,
@@ -200,6 +209,14 @@ uint32_t ScriptEngine::dong_host_flush_scratch(uint32_t view_id,
     const uint32_t n = std::min(byte_len, buf.len);
     if (!br || !buf.data || n == 0u) return 0u;
     return executeTsfgCommandBuffer(br, buf.data, n);
+}
+
+void ScriptEngine::dong_host_emit_event(uint32_t view_id,
+                                        std::string_view event_name,
+                                        std::string_view payload) {
+    if (auto* br = getViewBridge(view_id)) {
+        br->emitHostEvent(event_name, payload);
+    }
 }
 
 bool registerDongHostCallbacks(TsfgEngineHandle eng) {

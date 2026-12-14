@@ -520,6 +520,18 @@ dong_result_t dong_engine_devtools_set_inline_style(dong_engine_t* engine,
     return e->view->devtoolsSetInlineStyle(node_id, prop, value) ? DONG_OK : DONG_ERR_INVALID_ARG;
 }
 
+dong_result_t dong_engine_set_host_event_callback(
+    dong_engine_t* engine,
+    dong_host_event_callback_t callback,
+    void* user_data) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    e->view->setHostEventCallback(callback, user_data);
+    return DONG_OK;
+}
+
 dong_result_t dong_engine_create_shared_script(
     const dong_engine_desc_t* desc,
     dong_engine_t* script_source,
@@ -548,8 +560,9 @@ dong_result_t dong_engine_create_shared_script(
         return DONG_ERR_INVALID_ARG;
     }
 
-    auto* shared_se = script_source->view->getScriptEngine();
-    if (!shared_se) {
+    auto shared_se_owner = script_source->view->getSharedScriptEngine();
+    auto* shared_se_raw = script_source->view->getScriptEngine();
+    if (!shared_se_owner && !shared_se_raw) {
         return DONG_ERR_INTERNAL;
     }
 
@@ -569,7 +582,13 @@ dong_result_t dong_engine_create_shared_script(
         if (!shared_ctx) {
             shared_ctx = dong::DongContext::defaultContext();
         }
-        engine->view = std::make_unique<dong::EngineView>(w, h, shared_se, std::move(shared_ctx));
+        if (shared_se_owner) {
+            engine->view = std::make_unique<dong::EngineView>(
+                w, h, std::move(shared_se_owner), std::move(shared_ctx));
+        } else {
+            engine->view = std::make_unique<dong::EngineView>(
+                w, h, shared_se_raw, std::move(shared_ctx));
+        }
         if (!engine->view || !engine->view->isInitialized()) {
             delete engine;
             return DONG_ERR_INTERNAL;
@@ -676,6 +695,14 @@ int dong_engine_get_drawlist_texture_info(dong_engine_t* engine,
         return 0;
     }
     return engine->view->getDrawListTextureInfo(image_id, out_info) ? 1 : 0;
+}
+
+const char* dong_engine_get_drawlist_font_path(dong_engine_t* engine,
+                                               uint32_t font_id) {
+    if (!engine || !engine->view || font_id == 0) {
+        return nullptr;
+    }
+    return engine->view->getDrawListFontPath(font_id);
 }
 
 const dong_draw_glyph_t* dong_draw_cmd_get_glyphs(const dong_draw_cmd_t* cmd,

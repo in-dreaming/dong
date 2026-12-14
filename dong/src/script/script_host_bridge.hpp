@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "dong.h"
 #include "../core/resource_loader.hpp"
 #include "../dom/dom/dom_node.hpp"
 #include "../dom/dom_manager.hpp"
@@ -114,6 +115,18 @@ public:
     void setViewId(uint32_t id) { view_id_ = id; }
 
     ScriptEngine* getEngine() const { return engine_; }
+
+    // Custom host event callback (invoked by tsfg `emitHostEvent` -> `dong_host_emit_event`)
+    void setHostEventCallback(dong_host_event_callback_t cb, void* user_data) {
+        host_event_cb_ = cb;
+        host_event_user_data_ = user_data;
+    }
+    void emitHostEvent(std::string_view event_name, std::string_view payload) const {
+        if (!host_event_cb_) return;
+        std::string ename(event_name);
+        std::string pl(payload);
+        host_event_cb_(ename.c_str(), pl.c_str(), host_event_user_data_);
+    }
 
     // Sub-services
     ScriptHostScene& scene() { return scene_; }
@@ -381,6 +394,10 @@ private:
     // Sub-services
     ScriptHostScene scene_;
     ScriptHostOverlay overlay_;
+
+    // Host custom event callback
+    dong_host_event_callback_t host_event_cb_ = nullptr;
+    void* host_event_user_data_ = nullptr;
 };
 
 using ScriptHostBridgePtr = std::unique_ptr<ScriptHostBridge>;

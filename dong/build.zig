@@ -260,6 +260,10 @@ pub fn build(b: *std.Build) void {
         io,
         "packages/dong-ui/src/host.ts",
         "src/script/tsfg_host_bindings_gen.hpp",
+    ) or isGeneratedFileStale(
+        io,
+        "packages/dong-ui/src/events.ts",
+        "src/script/tsfg_host_bindings_gen.hpp",
     ))
         &tsfg_bindgen_cmd.step
     else
@@ -1870,12 +1874,13 @@ fn ensureTsfgSdk(
         return null;
     }
 
-    const expected_plat: ?[]const u8 = if (platform.is_windows and platform.is_native)
-        "windows-x64"
-    else if (platform.is_linux and platform.is_native)
-        "linux-x64"
-    else
-        null;
+    const expected_plat: ?[]const u8 = if (platform.is_native) blk: {
+        if (platform.is_windows and builtin.cpu.arch == .x86_64) break :blk "windows-x64";
+        if (platform.is_linux and builtin.cpu.arch == .x86_64) break :blk "linux-x64";
+        if (platform.is_linux and builtin.cpu.arch == .aarch64) break :blk "linux-arm64";
+        if (platform.is_macos and builtin.cpu.arch == .aarch64) break :blk "macos-arm64";
+        break :blk null;
+    } else null;
 
     const stamp_path = b.fmt("{s}/.installed.stamp", .{sdk_dir});
     if (fileExists(io, header_path) and fileExists(io, lib_path) and
@@ -1885,8 +1890,8 @@ fn ensureTsfgSdk(
         return null;
     }
 
-    if (!(platform.is_windows or platform.is_linux) or !platform.is_native) {
-        std.debug.print("Note: cross/non-WinLinux target; ensure tsfg SDK is unpacked at {s}\n", .{sdk_dir});
+    if (expected_plat == null) {
+        std.debug.print("Note: cross or unsupported prebuilt SDK target ({s}); ensure tsfg SDK is unpacked at {s}\n", .{ platform.target_triple, sdk_dir });
         return null;
     }
 

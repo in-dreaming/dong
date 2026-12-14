@@ -31,6 +31,7 @@ public:
     void _process(double delta) override;
     void _draw() override;
     void _gui_input(const godot::Ref<godot::InputEvent>& event) override;
+    bool _has_point(const godot::Vector2& p_point) const override;
     void _notification(int p_what);
 
     // Inspector properties
@@ -84,6 +85,7 @@ private:
     void destroy_engine();
     void sync_viewport_size();
     float compute_dpi_scale() const;
+    static void on_host_event_trampoline(const char* event_name, const char* payload_utf8, void* user_data);
     static uint32_t map_godot_key(int64_t keycode);
     static godot::Control::CursorShape map_css_cursor(const char* cursor_name);
 
@@ -94,6 +96,8 @@ private:
     float current_dpi_scale_ = 1.0f;
 
     godot::String html_path_;
+    godot::String inline_html_;
+    godot::String inline_base_root_;
     godot::String tsfg_module_path_;
     godot::String resource_root_ = "res://";
     bool auto_load_ = true;

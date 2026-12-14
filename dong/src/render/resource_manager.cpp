@@ -48,6 +48,21 @@ static std::string trimString(const std::string& s) {
 }
 
 static bool isAbsolutePath(const std::string& p) {
+    if (p.rfind("data:", 0) == 0) {
+        return true;
+    }
+    const size_t scheme_pos = p.find("://");
+    if (scheme_pos != std::string::npos && scheme_pos > 0) {
+        bool valid_scheme = true;
+        for (size_t i = 0; i < scheme_pos; ++i) {
+            const unsigned char c = static_cast<unsigned char>(p[i]);
+            if (!(std::isalnum(c) || c == '+' || c == '-' || c == '.')) {
+                valid_scheme = false;
+                break;
+            }
+        }
+        if (valid_scheme) return true;
+    }
     if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
         return true; // Windows drive path
     }

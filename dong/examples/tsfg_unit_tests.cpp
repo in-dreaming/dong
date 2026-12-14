@@ -1031,6 +1031,85 @@ static void testP1DevtoolsOverlayModuleSmoke(const char* mode, const fs::path& t
                  " gcDelta=" + std::to_string((unsigned long long)gc_delta));
 }
 
+// ---------------------------------------------------------------------------
+// 14. Priority 3 Regression: Host Event Callback + Shared ScriptEngine
+//     Lifetime (destroying script_source BEFORE dependent view must not UAF)
+// ---------------------------------------------------------------------------
+static void testP3HostEventAndSharedScriptLifetime(const char* mode, const fs::path& test_dir) {
+    // Part A: emitHostEvent("open_3d_gallery", "ok") -> C host callback
+    struct HostEventCapture {
+        std::string name;
+        std::string payload;
+        int calls = 0;
+    };
+    HostEventCapture cap{};
+    auto cb = [](const char* ev_name, const char* payload, void* user_data) {
+        auto* c = static_cast<HostEventCapture*>(user_data);
+        if (!c) return;
+        c->name = ev_name ? ev_name : "";
+        c->payload = payload ? payload : "";
+        ++c->calls;
+    };
+
+    bool host_event_ok = false;
+    {
+        ScopedEngine eng;
+        if (createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng)) {
+            dong_result_t set_rc = dong_engine_set_host_event_callback(eng.handle, cb, &cap);
+            int64_t call_ret = 0;
+            dong_result_t call_rc = dong_engine_call_tsfg(eng.handle, "triggerHostEvent", nullptr, 0, &call_ret);
+            (void)dong_engine_set_host_event_callback(eng.handle, nullptr, nullptr);
+            host_event_ok = (set_rc == DONG_OK && call_rc == DONG_OK && call_ret == 1 &&
+                             cap.calls == 1 && cap.name == "open_3d_gallery" && cap.payload == "ok");
+        }
+    }
+
+    // Part B: Destroy script_source BEFORE dependent shared-script view
+    bool shared_lifetime_ok = false;
+    const std::string primary_html = readTextFile(test_dir / "test_multiview.html");
+    const std::string display_html = readTextFile(test_dir / "test_multiview_display.html");
+    if (!primary_html.empty() && !display_html.empty()) {
+        dong_engine_desc_t desc{};
+        desc.api_version = DONG_API_VERSION;
+        desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
+        desc.width = 400;
+        desc.height = 300;
+
+        dong_engine_t* eng_main = nullptr;
+        dong_engine_t* eng_display = nullptr;
+        if (dong_engine_create(&desc, &eng_main) == DONG_OK && eng_main != nullptr &&
+            dong_engine_create_shared_script(&desc, eng_main, "display", &eng_display) == DONG_OK &&
+            eng_display != nullptr) {
+            const std::string root_str = test_dir.string();
+            (void)dong_engine_set_resource_root(eng_main, root_str.c_str());
+            (void)dong_engine_set_resource_root(eng_display, root_str.c_str());
+            const bool loaded = (dong_engine_load_html(eng_display, display_html.c_str()) == DONG_OK &&
+                                 dong_engine_load_html(eng_main, primary_html.c_str()) == DONG_OK);
+            // Explicitly destroy script_source FIRST!
+            dong_engine_destroy(eng_main);
+            eng_main = nullptr;
+
+            // Dependent view must continue ticking and executing tsfg cleanly without UAF.
+            dong_result_t t1 = dong_engine_tick(eng_display);
+            dong_result_t t2 = dong_engine_tick(eng_display);
+            int64_t fc = 0;
+            dong_result_t fc_rc = dong_engine_call_tsfg(eng_display, "getFrameCounts", nullptr, 0, &fc);
+            dong_engine_destroy(eng_display);
+            eng_display = nullptr;
+
+            shared_lifetime_ok = (loaded && t1 == DONG_OK && t2 == DONG_OK && fc_rc == DONG_OK && fc == 2);
+        } else {
+            if (eng_display) dong_engine_destroy(eng_display);
+            if (eng_main) dong_engine_destroy(eng_main);
+        }
+    }
+
+    reportResult(mode, "p3_host_event_and_shared_script_lifetime", host_event_ok && shared_lifetime_ok,
+                 "hostEvent=" + std::to_string(host_event_ok ? 1 : 0) +
+                 "(" + cap.name + ":" + cap.payload + ")" +
+                 " sharedLifetime=" + std::to_string(shared_lifetime_ok ? 1 : 0));
+}
+
 static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, const fs::path& test_dir) {
     printf("\n=== Running tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
     setEnvVar("DONG_TSFG_PREFER_AOT", prefer_aot_val);
@@ -1048,6 +1127,7 @@ static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, 
     testP1DevtoolsStatsAndInspector(mode_label, test_dir);
     testP1RpgHudVirtlistAndZeroGc(mode_label, test_dir);
     testP1DevtoolsOverlayModuleSmoke(mode_label, test_dir);
+    testP3HostEventAndSharedScriptLifetime(mode_label, test_dir);
 }
 
 } // namespace

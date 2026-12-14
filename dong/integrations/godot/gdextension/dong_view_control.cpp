@@ -15,8 +15,10 @@
 #include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 namespace dong::godot_ext {
@@ -87,13 +89,21 @@ void DongViewControl::_bind_methods() {
 }
 
 float DongViewControl::compute_dpi_scale() const {
-    if (!dpi_scale_aware_) return 1.0f;
-    godot::Window* win = get_window();
-    if (win) {
-        const float factor = static_cast<float>(win->get_content_scale_factor());
-        if (factor > 0.25f) return factor;
-    }
+    // Godot Control coordinates are already CSS-equivalent logical pixels; Godot's Viewport
+    // and TextServer handle HiDPI physical pixel rasterization natively without shrinking CSS layout.
     return 1.0f;
+}
+
+void DongViewControl::on_host_event_trampoline(
+    const char* event_name,
+    const char* payload_utf8,
+    void* user_data
+) {
+    auto* self = static_cast<DongViewControl*>(user_data);
+    if (!self || !event_name || !event_name[0]) return;
+    self->emit_tsfg_event(
+        godot::String::utf8(event_name),
+        godot::String::utf8(payload_utf8 ? payload_utf8 : ""));
 }
 
 bool DongViewControl::ensure_engine() {
@@ -127,6 +137,7 @@ bool DongViewControl::ensure_engine() {
 
     last_width_ = desc.width;
     last_height_ = desc.height;
+    dong_engine_set_host_event_callback(engine_, &DongViewControl::on_host_event_trampoline, this);
     if (!resource_root_.is_empty()) {
         const godot::CharString root_utf8 = resource_root_.utf8();
         dong_engine_set_resource_root(engine_, root_utf8.get_data());
@@ -137,6 +148,7 @@ bool DongViewControl::ensure_engine() {
 void DongViewControl::destroy_engine() {
     renderer_.clear();
     if (engine_ != nullptr) {
+        dong_engine_set_host_event_callback(engine_, nullptr, nullptr);
         dong_engine_destroy(engine_);
         engine_ = nullptr;
     }
@@ -180,9 +192,31 @@ void DongViewControl::_ready() {
 
 void DongViewControl::_notification(int p_what) {
     switch (p_what) {
+        case NOTIFICATION_ENTER_TREE:
+            if (!godot::Engine::get_singleton()->is_editor_hint() && engine_ == nullptr && is_node_ready()) {
+                if (ensure_engine()) {
+                    sync_viewport_size();
+                    if (!html_path_.is_empty()) {
+                        load_html_file(html_path_);
+                    } else if (!inline_html_.is_empty()) {
+                        load_html(inline_html_, inline_base_root_);
+                    }
+                    if (!tsfg_module_path_.is_empty()) {
+                        load_tsfg_module(tsfg_module_path_);
+                    }
+                }
+            }
+            break;
         case NOTIFICATION_RESIZED:
             sync_viewport_size();
             queue_redraw();
+            break;
+        case NOTIFICATION_MOUSE_EXIT:
+            if (engine_) {
+                dong_engine_send_mouse_move(engine_, -1, -1);
+                set_default_cursor_shape(CURSOR_ARROW);
+                queue_redraw();
+            }
             break;
         case NOTIFICATION_EXIT_TREE:
             destroy_engine();
@@ -203,6 +237,17 @@ void DongViewControl::_draw() {
     if (!engine_) return;
     const float inv_scale = (current_dpi_scale_ > 0.01f) ? (1.0f / current_dpi_scale_) : 1.0f;
     renderer_.render(get_canvas_item(), engine_, inv_scale);
+}
+
+bool DongViewControl::_has_point(const godot::Vector2& p_point) const {
+    const godot::Rect2 bounds(godot::Vector2(0.0f, 0.0f), get_size());
+    if (!bounds.has_point(p_point)) {
+        return false;
+    }
+    if (transparent_passthrough_ && engine_ != nullptr) {
+        return hit_test_node(p_point) > 0;
+    }
+    return true;
 }
 
 void DongViewControl::set_html_path(const godot::String& path) { html_path_ = path; }
@@ -237,6 +282,8 @@ bool DongViewControl::load_html_file(const godot::String& path) {
         return false;
     }
     html_path_ = path;
+    inline_html_ = godot::String();
+    inline_base_root_ = godot::String();
     const godot::String base_dir = path.get_base_dir();
     if (!base_dir.is_empty()) {
         set_resource_root(base_dir);
@@ -253,6 +300,9 @@ bool DongViewControl::load_html_file(const godot::String& path) {
 
 bool DongViewControl::load_html(const godot::String& html, const godot::String& base_root) {
     if (!ensure_engine()) return false;
+    html_path_ = godot::String();
+    inline_html_ = html;
+    inline_base_root_ = base_root;
     if (!base_root.is_empty()) {
         set_resource_root(base_root);
     }
@@ -293,8 +343,14 @@ bool DongViewControl::load_tsfg_module(const godot::String& module_path) {
         return true;
     }
 
-    // Native AOT `.so` / `.dll` / `.dylib` module path
-    const godot::CharString path_utf8 = module_path.utf8();
+    // Native AOT `.so` / `.dll` / `.dylib` module path: resolve `res://` / `user://` to OS path.
+    godot::String resolved_path = module_path;
+    if (resolved_path.begins_with("res://") || resolved_path.begins_with("user://")) {
+        if (godot::ProjectSettings* ps = godot::ProjectSettings::get_singleton()) {
+            resolved_path = ps->globalize_path(resolved_path);
+        }
+    }
+    const godot::CharString path_utf8 = resolved_path.utf8();
     const dong_result_t rc = dong_engine_load_tsfg_module(engine_, path_utf8.get_data());
     if (rc != DONG_OK) {
         godot::UtilityFunctions::push_error("[DongGodot] dong_engine_load_tsfg_module failed: ", module_path);
@@ -368,7 +424,7 @@ int64_t DongViewControl::call_tsfg(const godot::String& export_name, const godot
 }
 
 bool DongViewControl::share_script_from(DongViewControl* other, const godot::String& view_name) {
-    if (!other || !other->ensure_engine()) {
+    if (!other || other == this || !other->ensure_engine()) {
         godot::UtilityFunctions::push_error("[DongGodot] share_script_from: invalid source DongViewControl");
         return false;
     }
@@ -404,9 +460,18 @@ bool DongViewControl::share_script_from(DongViewControl* other, const godot::Str
 
     last_width_ = desc.width;
     last_height_ = desc.height;
+    dong_engine_set_host_event_callback(engine_, &DongViewControl::on_host_event_trampoline, this);
     if (!resource_root_.is_empty()) {
         const godot::CharString root_utf8 = resource_root_.utf8();
         dong_engine_set_resource_root(engine_, root_utf8.get_data());
+    }
+    if (!html_path_.is_empty()) {
+        load_html_file(html_path_);
+    } else if (!inline_html_.is_empty()) {
+        load_html(inline_html_, inline_base_root_);
+    } else {
+        dong_engine_tick(engine_);
+        queue_redraw();
     }
     return true;
 }
@@ -539,6 +604,9 @@ void DongViewControl::_gui_input(const godot::Ref<godot::InputEvent>& event) {
         if (btn == godot::MOUSE_BUTTON_WHEEL_DOWN || btn == godot::MOUSE_BUTTON_WHEEL_UP ||
             btn == godot::MOUSE_BUTTON_WHEEL_LEFT || btn == godot::MOUSE_BUTTON_WHEEL_RIGHT) {
             if (mb->is_pressed()) {
+                if (transparent_passthrough_ && hit_test_node(pos) == 0) {
+                    return;
+                }
                 const float factor = std::max(1.0f, static_cast<float>(mb->get_factor()));
                 float dx = 0.0f;
                 float dy = 0.0f;
@@ -547,22 +615,21 @@ void DongViewControl::_gui_input(const godot::Ref<godot::InputEvent>& event) {
                 else if (btn == godot::MOUSE_BUTTON_WHEEL_RIGHT) dx = 40.0f * factor;
                 else if (btn == godot::MOUSE_BUTTON_WHEEL_LEFT) dx = -40.0f * factor;
                 inject_mouse_wheel(dx, dy);
-                if (!transparent_passthrough_ || hit_test_node(pos) > 0) {
-                    accept_event();
-                }
+                accept_event();
             }
             return;
         }
 
-        int32_t dong_btn = -1;
-        if (btn == godot::MOUSE_BUTTON_LEFT) dong_btn = 0;
-        else if (btn == godot::MOUSE_BUTTON_MIDDLE) dong_btn = 1;
+        // Dong Core mouse button convention (1-based): 1 = LEFT, 2 = RIGHT, 3 = MIDDLE.
+        int32_t dong_btn = 0;
+        if (btn == godot::MOUSE_BUTTON_LEFT) dong_btn = 1;
         else if (btn == godot::MOUSE_BUTTON_RIGHT) dong_btn = 2;
+        else if (btn == godot::MOUSE_BUTTON_MIDDLE) dong_btn = 3;
 
-        if (dong_btn >= 0) {
+        if (dong_btn > 0) {
             const int64_t hit_id = hit_test_node(pos);
             if (transparent_passthrough_ && hit_id == 0 && mb->is_pressed()) {
-                return; // Let transparent non-hit clicks pass through to underlying Godot scene/UI
+                return;
             }
             if (mb->is_pressed()) {
                 grab_focus();
@@ -576,7 +643,8 @@ void DongViewControl::_gui_input(const godot::Ref<godot::InputEvent>& event) {
     }
 
     if (const auto* ke = godot::Object::cast_to<godot::InputEventKey>(event.ptr())) {
-        const uint32_t dong_key = map_godot_key(static_cast<int64_t>(ke->get_keycode()));
+        const godot::Key keycode = ke->get_keycode();
+        const uint32_t dong_key = map_godot_key(static_cast<int64_t>(keycode));
         if (dong_key != DONG_KEY_UNKNOWN) {
             dong_engine_send_key(engine_, dong_key, ke->is_pressed() ? 1 : 0);
         }
@@ -589,7 +657,10 @@ void DongViewControl::_gui_input(const godot::Ref<godot::InputEvent>& event) {
             }
         }
         queue_redraw();
-        accept_event();
+        // Let scene-level hotkeys (F12 DevTools, Tab scene switch, Escape) propagate to _unhandled_input.
+        if (keycode != godot::KEY_F12 && keycode != godot::KEY_TAB && keycode != godot::KEY_ESCAPE) {
+            accept_event();
+        }
     }
 }
 

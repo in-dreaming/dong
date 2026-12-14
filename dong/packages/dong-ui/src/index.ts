@@ -78,6 +78,7 @@ export {
   __dong_clear_cmds,
   __dong_flush_cmds,
   __dong_init,
+  emitHostEvent,
   hostClearCmds,
   hostCmdByteLen,
   hostDefaultViewId,

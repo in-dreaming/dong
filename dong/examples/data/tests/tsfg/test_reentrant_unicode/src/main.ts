@@ -7,6 +7,7 @@ import {
   Document,
   Signal,
   UiEvent,
+  emitHostEvent,
   hostFlushCmds,
   registerApp,
 } from "@dong/ui";
@@ -203,4 +204,9 @@ export function testSubtreeRemoval(): i32 {
   host.setInnerHTML("");
   hostFlushCmds();
   return gSubtreeChildClicks === 0 ? 1 : -2;
+}
+
+export function triggerHostEvent(): i32 {
+  emitHostEvent("open_3d_gallery", "ok");
+  return 1;
 }

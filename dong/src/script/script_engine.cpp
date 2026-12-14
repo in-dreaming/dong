@@ -207,9 +207,19 @@ void ScriptEngine::unregisterView(uint32_t view_id) {
         }
     }
     views_.erase(it);
-    unloadModulesForView(view_id);
     if (default_view_id_ == view_id) {
         default_view_id_ = views_.empty() ? 0u : views_.begin()->first;
+    }
+    if (views_.empty()) {
+        unloadModulesForView(view_id);
+    } else {
+        // Surviving views share this ScriptEngine: keep shared modules alive and re-home ownership.
+        const uint32_t survivor_id = default_view_id_ ? default_view_id_ : views_.begin()->first;
+        for (auto& m : modules_) {
+            if (m.owner_view_id == view_id) {
+                m.owner_view_id = survivor_id;
+            }
+        }
     }
 }
 
