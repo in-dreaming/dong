@@ -1,14 +1,23 @@
-﻿#include "font_resolver.hpp"
+#include "font_resolver.hpp"
 #include "font_finder.hpp"
 #include "font_metrics.hpp"
+#include "embedded_fallback_font.hpp"
+#include "text_shaper.hpp"
 #include "../core/log.h"
-#include "../../third_party/freetype/include/freetype/freetype.h"
-#include "../../third_party/freetype/include/freetype/tttables.h"
+#include "../core/dong_threading.hpp"
+#include "../core/dong_parse_utils.hpp"
+#include "../core/dong_path_utils.hpp"
+#include "dong_platform.h"
+#include "dong_host_text.h"
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_TRUETYPE_TABLES_H
 
 #include <algorithm>
 #include <cctype>
+#if !defined(__wasm__)
 #include <filesystem>
-#include <mutex>
+#endif
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -17,6 +26,20 @@
 namespace dong::render {
 
 namespace {
+
+bool fontFileExists(const std::string& path) {
+    if (path.empty()) return false;
+    if (path == kEmbeddedFallbackFontPath || hasMemoryFontBytes(path)) {
+        return true;
+    }
+#if !defined(__wasm__)
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) && !ec) {
+        return true;
+    }
+#endif
+    return dong::path::existsViaPlatformFS(path);
+}
 
 // Forward declaration (defined later in this file)
 std::string findClosestWeightFont(const std::vector<std::string>& candidates, int requested_weight, bool want_italic);
@@ -267,9 +290,7 @@ int normalizeFontWeight(const std::string& css_weight) {
 
     // Numeric form, e.g. "500", "700"
     int value = 400;
-    try {
-        value = std::stoi(lower);
-    } catch (...) {
+    if (!dong::parse::tryParseInt(lower, value)) {
         return 400;
     }
     if (value < 100) value = 100;
@@ -437,8 +458,6 @@ std::string findExistingFont(const std::vector<std::string>& candidates,
         return {};
     }
 
-    namespace fs = std::filesystem;
-
     // Collect existing font files preserving candidate priority and deduplicating paths
     std::vector<std::string> existing_fonts;
     std::unordered_set<std::string> seen;
@@ -446,8 +465,7 @@ std::string findExistingFont(const std::vector<std::string>& candidates,
         if (path.empty() || !seen.insert(path).second) {
             continue;
         }
-        std::error_code ec;
-        if (fs::exists(path, ec) && !ec) {
+        if (fontFileExists(path)) {
             existing_fonts.push_back(path);
         }
     }
@@ -461,6 +479,129 @@ std::string findExistingFont(const std::vector<std::string>& candidates,
     }
 
     return findClosestWeightFont(existing_fonts, requested_weight, want_italic);
+}
+
+int base64DigitValue(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+bool decodeBase64All(std::string_view input, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve((input.size() * 3) / 4 + 4);
+    uint32_t accum = 0;
+    int bits = 0;
+    for (unsigned char ch : input) {
+        if (std::isspace(ch)) continue;
+        if (ch == '=') break;
+        const int v = base64DigitValue(ch);
+        if (v < 0) return false;
+        accum = (accum << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((accum >> bits) & 0xFFu));
+        }
+    }
+    return !out.empty();
+}
+
+std::vector<std::string> extractCssFontFaceUrls(const std::string& src_value) {
+    std::vector<std::string> urls;
+    size_t pos = 0;
+    while (pos < src_value.size()) {
+        // Case-insensitive search for "url("
+        size_t found = std::string::npos;
+        for (size_t i = pos; i + 3 < src_value.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(src_value[i])) == 'u' &&
+                std::tolower(static_cast<unsigned char>(src_value[i + 1])) == 'r' &&
+                std::tolower(static_cast<unsigned char>(src_value[i + 2])) == 'l' &&
+                src_value[i + 3] == '(') {
+                found = i;
+                break;
+            }
+        }
+        if (found == std::string::npos) break;
+        size_t start = found + 4;
+        while (start < src_value.size() && std::isspace(static_cast<unsigned char>(src_value[start]))) {
+            ++start;
+        }
+        if (start >= src_value.size()) break;
+
+        char quote = 0;
+        if (src_value[start] == '\'' || src_value[start] == '"') {
+            quote = src_value[start++];
+        }
+        size_t end = start;
+        if (quote != 0) {
+            while (end < src_value.size() && src_value[end] != quote) {
+                ++end;
+            }
+            std::string u = trimWhitespace(src_value.substr(start, end - start));
+            if (!u.empty()) urls.push_back(std::move(u));
+            size_t close = src_value.find(')', end);
+            pos = (close == std::string::npos) ? src_value.size() : (close + 1);
+        } else {
+            size_t close = src_value.find(')', start);
+            if (close == std::string::npos) break;
+            std::string u = trimWhitespace(src_value.substr(start, close - start));
+            if (!u.empty()) urls.push_back(std::move(u));
+            pos = close + 1;
+        }
+    }
+    return urls;
+}
+
+struct RegisteredMemoryFont {
+    std::string virtual_path;
+    std::string canonical_family;
+    int weight = 400;
+    bool italic = false;
+};
+
+dong::Mutex& getMemoryFontRegistryMutex() {
+    static dong::Mutex s_mtx;
+    return s_mtx;
+}
+
+std::unordered_map<std::string, std::vector<RegisteredMemoryFont>>& getMemoryFontRegistry() {
+    static std::unordered_map<std::string, std::vector<RegisteredMemoryFont>> s_reg;
+    return s_reg;
+}
+
+std::unordered_set<std::string>& getRequestedRemoteFonts() {
+    static std::unordered_set<std::string> s_requested;
+    return s_requested;
+}
+
+std::string findRegisteredMemoryFont(const std::string& canonical_family,
+                                     int requested_weight,
+                                     bool want_italic) {
+    dong::LockGuard<dong::Mutex> lock(getMemoryFontRegistryMutex());
+    auto& reg = getMemoryFontRegistry();
+    auto it = reg.find(canonical_family);
+    if (it == reg.end() || it->second.empty()) {
+        return {};
+    }
+    const auto& list = it->second;
+    const RegisteredMemoryFont* best = &list[0];
+    int best_style_penalty = (best->italic == want_italic) ? 0 : 1;
+    int best_dist = std::abs(best->weight - requested_weight);
+    for (size_t i = 1; i < list.size(); ++i) {
+        const auto& cand = list[i];
+        const int sp = (cand.italic == want_italic) ? 0 : 1;
+        const int dist = std::abs(cand.weight - requested_weight);
+        if (sp < best_style_penalty || (sp == best_style_penalty && dist < best_dist)) {
+            best = &cand;
+            best_style_penalty = sp;
+            best_dist = dist;
+        }
+    }
+    return best->virtual_path;
 }
 
 } // namespace
@@ -516,8 +657,46 @@ std::string canonicalFontFamily(const std::string& name) {
         return "-apple-system";
     }
 
-    // Common specific family names kept in lowercase, e.g. "arial", "helvetica", "times new roman", "segoe ui"
     return lower;
+}
+
+bool isHostVirtualFontPath(std::string_view path) {
+    return path.size() >= 7 && path.substr(0, 7) == "host://";
+}
+
+std::string makeHostVirtualFontPath(const std::string& family, int weight, bool italic) {
+    std::string fam = family.empty() ? "sans-serif" : family;
+    // Sanitize ':' inside family name so parsing stays unambiguous.
+    std::replace(fam.begin(), fam.end(), ':', ' ');
+    return "host://" + fam + ":" + std::to_string(weight) + ":" + (italic ? "1" : "0");
+}
+
+bool parseHostVirtualFontPath(std::string_view path,
+                              std::string& out_family,
+                              int& out_weight,
+                              bool& out_italic) {
+    if (!isHostVirtualFontPath(path)) {
+        return false;
+    }
+    std::string_view rest = path.substr(7);
+    const size_t last_colon = rest.rfind(':');
+    if (last_colon == std::string_view::npos || last_colon == 0) {
+        out_family = std::string(rest);
+        out_weight = 400;
+        out_italic = false;
+        return true;
+    }
+    const size_t prev_colon = rest.rfind(':', last_colon - 1);
+    if (prev_colon == std::string_view::npos) {
+        out_family = std::string(rest.substr(0, last_colon));
+        out_weight = dong::parse::parseIntOr(rest.substr(last_colon + 1), 400);
+        out_italic = false;
+        return true;
+    }
+    out_family = std::string(rest.substr(0, prev_colon));
+    out_weight = dong::parse::parseIntOr(rest.substr(prev_colon + 1, last_colon - prev_colon - 1), 400);
+    out_italic = (dong::parse::parseIntOr(rest.substr(last_colon + 1), 0) != 0);
+    return true;
 }
 
 namespace {
@@ -648,9 +827,13 @@ struct ResolveCacheKey {
     std::string family;
     int numeric_weight = 400;
     bool italic = false;
+    bool has_host_provider = false;
 
     bool operator==(const ResolveCacheKey& o) const {
-        return numeric_weight == o.numeric_weight && italic == o.italic && family == o.family;
+        return numeric_weight == o.numeric_weight &&
+               italic == o.italic &&
+               has_host_provider == o.has_host_provider &&
+               family == o.family;
     }
 };
 
@@ -659,12 +842,13 @@ struct ResolveCacheKeyHash {
         std::size_t h = std::hash<std::string>{}(k.family);
         h ^= std::hash<int>{}(k.numeric_weight) + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<bool>{}(k.italic) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<bool>{}(k.has_host_provider) + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
     }
 };
 
-std::mutex& getResolveCacheMutex() {
-    static std::mutex s_mtx;
+dong::Mutex& getResolveCacheMutex() {
+    static dong::Mutex s_mtx;
     return s_mtx;
 }
 
@@ -675,15 +859,136 @@ std::unordered_map<ResolveCacheKey, std::string, ResolveCacheKeyHash>& getResolv
 
 } // namespace
 
+void invalidateFontResolverCache() {
+    dong::LockGuard<dong::Mutex> lock(getResolveCacheMutex());
+    getResolveCache().clear();
+}
+
+bool registerMemoryFont(const std::string& family,
+                        int weight,
+                        bool italic,
+                        const uint8_t* data,
+                        size_t len) {
+    if (family.empty() || !data || len == 0) {
+        return false;
+    }
+    const std::string canonical = canonicalFontFamily(family);
+    if (canonical.empty()) {
+        return false;
+    }
+    int clamped_weight = weight <= 0 ? 400 : std::clamp(weight, 100, 900);
+    const std::string virtual_path =
+        "mem://" + canonical + ":" + std::to_string(clamped_weight) + ":" + (italic ? "1" : "0");
+
+    if (!registerMemoryFontBytes(virtual_path, data, len)) {
+        return false;
+    }
+
+    {
+        dong::LockGuard<dong::Mutex> lock(getMemoryFontRegistryMutex());
+        auto& list = getMemoryFontRegistry()[canonical];
+        bool replaced = false;
+        for (auto& entry : list) {
+            if (entry.virtual_path == virtual_path) {
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            list.push_back(RegisteredMemoryFont{virtual_path, canonical, clamped_weight, italic});
+        }
+    }
+
+    invalidateFontResolverCache();
+    TextShaper::clearAllCaches();
+    DONG_LOG_INFO("[FontResolver] Registered memory font '%s' (weight=%d, italic=%d, %zu bytes) -> '%s'",
+                  canonical.c_str(), clamped_weight, italic ? 1 : 0, len, virtual_path.c_str());
+    return true;
+}
+
+void registerCssFontFaceRule(const std::string& family,
+                             const std::string& src,
+                             const std::string& weight,
+                             const std::string& style,
+                             const std::string& resource_root) {
+    if (family.empty() || src.empty()) {
+        return;
+    }
+    const int numeric_weight = normalizeFontWeight(weight);
+    const bool italic = wantsItalicOrOblique(style);
+    const std::vector<std::string> urls = extractCssFontFaceUrls(src);
+
+    for (const auto& raw_url : urls) {
+        if (raw_url.empty()) continue;
+
+        // 1. Inline base64 data URI: data:font/ttf;base64,...
+        if (raw_url.rfind("data:", 0) == 0) {
+            const size_t comma = raw_url.find(',');
+            if (comma != std::string::npos) {
+                std::string_view header(raw_url.data() + 5, comma - 5);
+                if (header.find(";base64") != std::string_view::npos) {
+                    std::vector<uint8_t> bytes;
+                    if (decodeBase64All(std::string_view(raw_url).substr(comma + 1), bytes) &&
+                        registerMemoryFont(family, numeric_weight, italic, bytes.data(), bytes.size())) {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        const bool is_remote = (raw_url.rfind("http://", 0) == 0 || raw_url.rfind("https://", 0) == 0);
+        const std::string resolved = is_remote
+            ? raw_url
+            : dong::path::joinAndNormalize(resource_root, dong::path::stripFileUrlPrefix(raw_url));
+
+        // 2. Try local / DongFileSystem (virtual FS or .dpkg on Wasm, disk on native)
+        if (!is_remote) {
+            std::vector<uint8_t> bytes;
+            if (dong::path::readAllViaPlatformFS(resolved, bytes) && !bytes.empty()) {
+                if (registerMemoryFont(family, numeric_weight, italic, bytes.data(), bytes.size())) {
+                    return;
+                }
+            }
+        }
+
+        // 3. Notify host text provider to fetch/cache remotely (e.g. CDN -> IndexedDB -> dong_font_register_memory)
+        if (DongHostTextProvider* provider = DONG_HOST_TEXT()) {
+            const std::string dedup_key = canonicalFontFamily(family) + "|" + resolved;
+            bool should_notify = false;
+            {
+                dong::LockGuard<dong::Mutex> lock(getMemoryFontRegistryMutex());
+                should_notify = getRequestedRemoteFonts().insert(dedup_key).second;
+            }
+            if (should_notify) {
+                dong_host_text_request_font(provider, family.c_str(), resolved.c_str());
+            }
+        }
+    }
+}
+
+std::vector<std::string> getRegisteredMemoryFontPaths() {
+    std::vector<std::string> out;
+    dong::LockGuard<dong::Mutex> lock(getMemoryFontRegistryMutex());
+    for (const auto& [fam, entries] : getMemoryFontRegistry()) {
+        (void)fam;
+        for (const auto& e : entries) {
+            out.push_back(e.virtual_path);
+        }
+    }
+    return out;
+}
+
 std::string resolveFontPath(const std::string& requested_family,
                             const std::string& font_weight,
                             const std::string& font_style) {
     const int numeric_weight = normalizeFontWeight(font_weight);
     const bool italic_or_oblique = wantsItalicOrOblique(font_style);
-    const ResolveCacheKey cache_key{requested_family, numeric_weight, italic_or_oblique};
+    const bool has_host_provider = (DONG_HOST_TEXT() != nullptr);
+    const ResolveCacheKey cache_key{requested_family, numeric_weight, italic_or_oblique, has_host_provider};
 
     {
-        std::lock_guard<std::mutex> lock(getResolveCacheMutex());
+        dong::LockGuard<dong::Mutex> lock(getResolveCacheMutex());
         auto& cache = getResolveCache();
         auto it = cache.find(cache_key);
         if (it != cache.end()) {
@@ -698,67 +1003,82 @@ std::string resolveFontPath(const std::string& requested_family,
         families.push_back("sans-serif");
     }
 
-    DONG_LOG_DEBUG("[FontResolver] Resolving font: family='%s', weight=%d, italic=%d",
-                   requested_family.c_str(), numeric_weight, italic_or_oblique ? 1 : 0);
+    DONG_LOG_DEBUG("[FontResolver] Resolving font: family='%s', weight=%d, italic=%d, host_provider=%d",
+                   requested_family.c_str(), numeric_weight, italic_or_oblique ? 1 : 0, has_host_provider ? 1 : 0);
 
     std::string resolved;
 
-    // Resolve each family in CSS fallback order so an explicit earlier family (e.g. Arial)
-    // is never overridden by a later generic family (e.g. sans-serif / Inter).
+    // Tier 1: Registered in-memory / @font-face fonts (highest priority across all platforms).
     for (const auto& family : families) {
-        std::string canonical = canonicalFontFamily(family);
+        const std::string canonical = canonicalFontFamily(family);
+        std::string mem_path = findRegisteredMemoryFont(canonical, numeric_weight, italic_or_oblique);
+        if (!mem_path.empty()) {
+            resolved = std::move(mem_path);
+            break;
+        }
+    }
 
-        // 1. System font lookup API (when non-italic; system lookup does not currently filter italic)
-        if (!italic_or_oblique) {
-            std::vector<FontMatch> system_matches = findSystemFonts(canonical, numeric_weight);
-            if (!system_matches.empty()) {
-                const std::string& path = system_matches[0].path;
-                namespace fs = std::filesystem;
-                std::error_code ec;
-                if (!path.empty() && fs::exists(path, ec) && !ec) {
-                    resolved = path;
+    // Tier 2a (Web/Minigame 0-KB system fonts): when a DongHostTextProvider is explicitly injected
+    // and no Tier-1 custom @font-face matched, route to host system font stack ("host://...").
+    if (resolved.empty() && has_host_provider) {
+        const std::string primary_fam = requested_family.empty() ? "sans-serif" : requested_family;
+        resolved = makeHostVirtualFontPath(primary_fam, numeric_weight, italic_or_oblique);
+    }
+
+    // Tier 2b (Native OS fonts on disk): resolve each family in CSS fallback order.
+#if !defined(__wasm__)
+    if (resolved.empty()) {
+        for (const auto& family : families) {
+            std::string canonical = canonicalFontFamily(family);
+
+            if (!italic_or_oblique) {
+                std::vector<FontMatch> system_matches = findSystemFonts(canonical, numeric_weight);
+                if (!system_matches.empty()) {
+                    const std::string& path = system_matches[0].path;
+                    if (!path.empty() && fontFileExists(path)) {
+                        resolved = path;
+                        break;
+                    }
+                }
+            }
+
+            std::vector<std::string> candidate_paths;
+            candidate_paths.reserve(12);
+            appendCandidatesForFamilyWeightStyle(canonical, numeric_weight, italic_or_oblique, candidate_paths);
+
+            auto exact = kFontCandidates.find(toLowerAscii(family));
+            if (exact != kFontCandidates.end()) {
+                candidate_paths.insert(candidate_paths.end(), exact->second.begin(), exact->second.end());
+            }
+
+            if (!candidate_paths.empty()) {
+                std::string found = findExistingFont(candidate_paths, numeric_weight, italic_or_oblique);
+                if (!found.empty()) {
+                    resolved = std::move(found);
                     break;
                 }
             }
         }
-
-        // 2. Hardcoded candidate paths for this specific family
-        std::vector<std::string> candidate_paths;
-        candidate_paths.reserve(12);
-        appendCandidatesForFamilyWeightStyle(canonical, numeric_weight, italic_or_oblique, candidate_paths);
-
-        auto exact = kFontCandidates.find(toLowerAscii(family));
-        if (exact != kFontCandidates.end()) {
-            candidate_paths.insert(candidate_paths.end(), exact->second.begin(), exact->second.end());
-        }
-
-        if (!candidate_paths.empty()) {
-            std::string found = findExistingFont(candidate_paths, numeric_weight, italic_or_oblique);
-            if (!found.empty()) {
-                resolved = std::move(found);
-                break;
-            }
-        }
     }
 
-    // 3. Final fallback to sans-serif if no requested family matched on disk
     if (resolved.empty()) {
         std::vector<std::string> fallback_paths;
         fallback_paths.reserve(12);
         appendCandidatesForFamilyWeightStyle("sans-serif", numeric_weight, italic_or_oblique, fallback_paths);
         resolved = findExistingFont(fallback_paths, numeric_weight, italic_or_oblique);
     }
+#endif
 
+    // Tier 3: Built-in compact embedded ASCII/Latin fallback TTF (always available, zero disk I/O).
     if (resolved.empty()) {
-        DONG_LOG_ERROR("[FontResolver] Failed to find any font for '%s', weight=%d, italic=%d",
-                       requested_family.c_str(), numeric_weight, italic_or_oblique ? 1 : 0);
-    } else {
-        DONG_LOG_INFO("[FontResolver] Resolved family='%s' weight=%d italic=%d -> '%s'",
-                      requested_family.c_str(), numeric_weight, italic_or_oblique ? 1 : 0, resolved.c_str());
+        resolved = kEmbeddedFallbackFontPath;
     }
 
+    DONG_LOG_INFO("[FontResolver] Resolved family='%s' weight=%d italic=%d -> '%s'",
+                  requested_family.c_str(), numeric_weight, italic_or_oblique ? 1 : 0, resolved.c_str());
+
     {
-        std::lock_guard<std::mutex> lock(getResolveCacheMutex());
+        dong::LockGuard<dong::Mutex> lock(getResolveCacheMutex());
         getResolveCache()[cache_key] = resolved;
     }
     return resolved;
@@ -776,14 +1096,14 @@ std::string resolveFontPath(const std::string& requested_family) {
 const std::vector<std::string>& getCJKFallbackFonts() {
     static const std::vector<std::string> cached_result = []() {
         std::vector<std::string> result;
+#if !defined(__wasm__)
         result.reserve(kCJKFallbackFonts.size());
-        namespace fs = std::filesystem;
         for (const auto& path : kCJKFallbackFonts) {
-            std::error_code ec;
-            if (fs::exists(path, ec) && !ec) {
+            if (fontFileExists(path)) {
                 result.push_back(path);
             }
         }
+#endif
         return result;
     }();
     return cached_result;
@@ -792,13 +1112,13 @@ const std::vector<std::string>& getCJKFallbackFonts() {
 const std::vector<std::string>& getEmojiFallbackFonts() {
     static const std::vector<std::string> existing_emoji_fonts = []() {
         std::vector<std::string> result;
-        namespace fs = std::filesystem;
+#if !defined(__wasm__)
         for (const auto& font_path : kEmojiFallbackFonts) {
-            std::error_code ec;
-            if (fs::exists(font_path, ec) && !ec) {
+            if (fontFileExists(font_path)) {
                 result.push_back(font_path);
             }
         }
+#endif
         return result;
     }();
     return existing_emoji_fonts;
@@ -813,11 +1133,11 @@ struct FontFileProps {
 
 // Extract the actual weight (100-900) and italic flag from a font file using the shared FreeType library.
 FontFileProps getFontFileProps(const std::string& font_path) {
-    static std::mutex s_props_mutex;
+    static dong::Mutex s_props_mutex;
     static std::unordered_map<std::string, FontFileProps> s_props_cache;
 
     {
-        std::lock_guard<std::mutex> lock(s_props_mutex);
+        dong::LockGuard<dong::Mutex> lock(s_props_mutex);
         auto it = s_props_cache.find(font_path);
         if (it != s_props_cache.end()) {
             return it->second;
@@ -831,9 +1151,9 @@ FontFileProps getFontFileProps(const std::string& font_path) {
     }
 
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
         FT_Face face = nullptr;
-        if (FT_New_Face(library, font_path.c_str(), 0, &face) != 0 || !face) {
+        if (openFreeTypeFaceLocked(library, font_path, &face) != 0 || !face) {
             return props;
         }
 
@@ -898,7 +1218,7 @@ FontFileProps getFontFileProps(const std::string& font_path) {
     }
 
     {
-        std::lock_guard<std::mutex> lock(s_props_mutex);
+        dong::LockGuard<dong::Mutex> lock(s_props_mutex);
         s_props_cache[font_path] = props;
     }
     return props;
@@ -921,9 +1241,7 @@ std::string findClosestWeightFont(const std::vector<std::string>& candidates, in
     weighted_candidates.reserve(candidates.size());
 
     for (const auto& path : candidates) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        if (fs::exists(path, ec) && !ec) {
+        if (fontFileExists(path)) {
             FontFileProps props = getFontFileProps(path);
             int distance = std::abs(props.weight - requested_weight);
             weighted_candidates.push_back({path, props.weight, distance, props.is_italic});
@@ -934,7 +1252,6 @@ std::string findClosestWeightFont(const std::vector<std::string>& candidates, in
         return candidates[0];
     }
 
-    // Use stable_sort so earlier preferred candidates win ties cleanly.
     std::stable_sort(weighted_candidates.begin(), weighted_candidates.end(),
                      [requested_weight, want_italic](const WeightedCandidate& a, const WeightedCandidate& b) {
                          const bool a_style_match = (a.is_italic == want_italic);
@@ -954,48 +1271,57 @@ std::string findClosestWeightFont(const std::vector<std::string>& candidates, in
                          return a.actual_weight > b.actual_weight;
                      });
 
-    DONG_LOG_DEBUG("[FontResolver] Requested weight %d italic=%d -> selected '%s' (weight=%d italic=%d dist=%d)",
-                   requested_weight,
-                   want_italic ? 1 : 0,
-                   weighted_candidates[0].path.c_str(),
-                   weighted_candidates[0].actual_weight,
-                   weighted_candidates[0].is_italic ? 1 : 0,
-                   weighted_candidates[0].distance);
-
     return weighted_candidates[0].path;
 }
 
 // Check if font supports specified Unicode codepoint using the shared FreeType library.
-bool fontSupportsCodepoint(const ::std::string& font_path, uint32_t codepoint) {
-    FT_Face face = getOrCreateDesignUnitsFace(font_path);
-    if (!face) {
+bool fontSupportsCodepoint(const std::string& font_path, uint32_t codepoint) {
+    if (isHostVirtualFontPath(font_path)) {
+        DongHostTextProvider* provider = DONG_HOST_TEXT();
+        std::string fam;
+        int w = 400;
+        bool it = false;
+        parseHostVirtualFontPath(font_path, fam, w, it);
+        return provider && dong_host_text_can_handle(provider, codepoint, fam.c_str()) != 0;
+    }
+    ScopedFTFace scoped = acquireDesignUnitsFace(font_path);
+    if (!scoped) {
         return false;
     }
-    std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
-    return FT_Get_Char_Index(face, codepoint) != 0;
+    dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
+    return FT_Get_Char_Index(scoped.get(), codepoint) != 0;
 }
 
 } // namespace
 
-::std::string findFontForCodepoint(uint32_t codepoint, 
-                                  const ::std::string& primary_font) {
-    // First check primary font
+std::string findFontForCodepoint(uint32_t codepoint,
+                                 const std::string& primary_font) {
     if (!primary_font.empty() && fontSupportsCodepoint(primary_font, codepoint)) {
         return primary_font;
     }
-    
-    // Try CJK fallback fonts
-    for (const auto& fallback : kCJKFallbackFonts) {
-        namespace fs = ::std::filesystem;
-        ::std::error_code ec;
-        if (fs::exists(fallback, ec) && !ec) {
-            if (fontSupportsCodepoint(fallback, codepoint)) {
-                return fallback;
-            }
+
+    for (const auto& mem_path : getRegisteredMemoryFontPaths()) {
+        if (fontSupportsCodepoint(mem_path, codepoint)) {
+            return mem_path;
         }
     }
-    
-    // No font found supporting this character
+
+    for (const auto& fallback : getCJKFallbackFonts()) {
+        if (fontSupportsCodepoint(fallback, codepoint)) {
+            return fallback;
+        }
+    }
+
+    if (DongHostTextProvider* provider = DONG_HOST_TEXT()) {
+        if (dong_host_text_can_handle(provider, codepoint, "sans-serif") != 0) {
+            return makeHostVirtualFontPath("sans-serif", 400, false);
+        }
+    }
+
+    if (fontSupportsCodepoint(kEmbeddedFallbackFontPath, codepoint)) {
+        return kEmbeddedFallbackFontPath;
+    }
+
     return {};
 }
 

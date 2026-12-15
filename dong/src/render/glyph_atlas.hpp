@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cstdint>
 #include <string>
@@ -6,7 +6,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
-#include <mutex>
+
+#include "../core/dong_threading.hpp"
 
 // GPU Driver abstraction (platform-agnostic)
 #include "dong_gpu_driver.h"
@@ -120,31 +121,31 @@ public:
 
     // 当前已分配的页数
     uint32_t getPageCount() const {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
         return static_cast<uint32_t>(pages_.size());
     }
 
     // 获取 Atlas 页的逻辑尺寸（所有页共享相同尺寸）
     uint32_t getWidth() const {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
         return atlas_width_;
     }
     uint32_t getHeight() const {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
         return atlas_height_;
     }
 
     uint32_t getGlyphBitmapSize() const {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
         return glyph_bitmap_size_;
     }
     float getGlyphDistanceRange() const {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
         return glyph_distance_range_;
     }
 
 private:
-    mutable std::recursive_mutex mutex_;
+    mutable dong::RecursiveMutex mutex_;
     DongGPUDriver* driver_ = nullptr;  // Injected GPU driver (must outlive GlyphAtlas)
 
     struct AtlasPage {

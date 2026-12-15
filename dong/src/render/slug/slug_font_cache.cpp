@@ -38,10 +38,10 @@ FT_Face SlugFontCache::getOrOpenFace(const std::string& font_path) {
 
     FT_Face face = nullptr;
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
-        FT_Error err = FT_New_Face(lib, font_path.c_str(), 0, &face);
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
+        FT_Error err = openFreeTypeFaceLocked(lib, font_path, &face);
         if (err || !face) {
-            DONG_LOG_WARN("[SlugFontCache] FT_New_Face failed for '%s': %d",
+            DONG_LOG_WARN("[SlugFontCache] openFreeTypeFaceLocked failed for '%s': %d",
                           font_path.c_str(), err);
             return nullptr;
         }
@@ -215,7 +215,7 @@ const PreparedGlyph* SlugFontCache::prepareGlyphFromCurvesLocked(
 
 const PreparedGlyph* SlugFontCache::prepareGlyph(const std::string& font_path,
                                                    uint32_t glyph_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
 
     SlugCacheKey key{font_path, glyph_id};
     auto it = glyph_cache_.find(key);
@@ -231,7 +231,7 @@ const PreparedGlyph* SlugFontCache::prepareGlyph(const std::string& font_path,
 
     std::vector<QuadraticBezier> curves;
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
         curves = loadGlyphOutline(face, glyph_id);
     }
 
@@ -242,7 +242,7 @@ const PreparedGlyph* SlugFontCache::prepareGlyphFromCurves(
     const std::string& font_path,
     uint32_t glyph_id,
     const std::vector<QuadraticBezier>& curves) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
 
     SlugCacheKey key{font_path, glyph_id};
     auto it = glyph_cache_.find(key);
@@ -266,7 +266,7 @@ uint32_t SlugFontCache::prepareGlyphBatch(const std::string& font_path,
 }
 
 bool SlugFontCache::hasGlyph(const std::string& font_path, uint32_t glyph_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     SlugCacheKey key{font_path, glyph_id};
     auto it = glyph_cache_.find(key);
     return it != glyph_cache_.end() && it->second.glyph_data.valid;
@@ -274,7 +274,7 @@ bool SlugFontCache::hasGlyph(const std::string& font_path, uint32_t glyph_id) co
 
 const PreparedGlyph* SlugFontCache::getGlyph(const std::string& font_path,
                                                uint32_t glyph_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     SlugCacheKey key{font_path, glyph_id};
     auto it = glyph_cache_.find(key);
     if (it != glyph_cache_.end() && it->second.glyph_data.valid) {
@@ -284,53 +284,53 @@ const PreparedGlyph* SlugFontCache::getGlyph(const std::string& font_path,
 }
 
 std::vector<CurveTexel> SlugFontCache::getCurveTextureData() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return curve_texture_;
 }
 
 std::vector<BandTexel> SlugFontCache::getBandTextureData() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return band_texture_;
 }
 
 uint32_t SlugFontCache::getCurveTextureHeight() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return curve_write_y_ + (curve_write_x_ > 0 ? 1 : 0);
 }
 
 uint32_t SlugFontCache::getBandTextureHeight() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return band_write_y_ + (band_write_x_ > 0 ? 1 : 0);
 }
 
 bool SlugFontCache::isCurveTextureDirty() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return curve_dirty_;
 }
 
 bool SlugFontCache::isBandTextureDirty() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return band_dirty_;
 }
 
 void SlugFontCache::clearDirtyFlags() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     curve_dirty_ = false;
     band_dirty_ = false;
 }
 
 uint32_t SlugFontCache::getTotalCurveTexels() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return curve_write_x_ + curve_write_y_ * kMaxCurveTextureWidth;
 }
 
 uint32_t SlugFontCache::getTotalBandTexels() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     return band_write_x_ + band_write_y_ * kMaxBandTextureWidth;
 }
 
 uint32_t SlugFontCache::getCachedGlyphCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     uint32_t count = 0;
     for (const auto& [k, v] : glyph_cache_) {
         if (v.glyph_data.valid) count++;
@@ -339,7 +339,7 @@ uint32_t SlugFontCache::getCachedGlyphCount() const {
 }
 
 void SlugFontCache::clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     glyph_cache_.clear();
     curve_texture_.clear();
     curve_write_x_ = 0;
@@ -351,7 +351,7 @@ void SlugFontCache::clear() {
     band_dirty_ = false;
 
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
         for (auto& [path, face] : face_cache_) {
             if (face) FT_Done_Face(face);
         }

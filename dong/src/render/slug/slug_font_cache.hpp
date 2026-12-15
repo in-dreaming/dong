@@ -3,8 +3,8 @@
 #include "slug_types.hpp"
 #include "slug_curve_encoder.hpp"
 #include "slug_band_builder.hpp"
+#include "core/dong_threading.hpp"
 #include <unordered_map>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -97,7 +97,7 @@ private:
     void writeBandTexels(const BandBuildResult& bands,
                          uint32_t base_x, uint32_t base_y);
 
-    mutable std::mutex mutex_;
+    mutable dong::Mutex mutex_;
 
     // Glyph cache
     std::unordered_map<SlugCacheKey, PreparedGlyph, SlugCacheKeyHash> glyph_cache_;

@@ -1,7 +1,8 @@
 #include "vector_animation.hpp"
 #include "../render/display_list.hpp"
 #include "../core/log.h"
-#include <fstream>
+#include "../core/dong_parse_utils.hpp"
+#include "../core/dong_path_utils.hpp"
 #include <cstring>
 #include <algorithm>
 
@@ -28,7 +29,7 @@ bool LottieAnimation::load(const void* json_data, size_t len) {
         if (pos == std::string::npos) return 0.0f;
         pos++;
         while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
-        return std::stof(json.substr(pos, 20));
+        return dong::parse::parseFloatOr(std::string_view(json).substr(pos, 20), 0.0f);
     };
 
     width_ = extractNumber("w");
@@ -63,13 +64,11 @@ bool LottieAnimation::load(const void* json_data, size_t len) {
 }
 
 bool LottieAnimation::loadFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    size_t sz = static_cast<size_t>(f.tellg());
-    f.seekg(0);
-    std::vector<char> buf(sz);
-    f.read(buf.data(), sz);
-    return load(buf.data(), sz);
+    std::vector<uint8_t> buf;
+    if (!dong::path::readAllViaPlatformFS(path, buf) || buf.empty()) {
+        return false;
+    }
+    return load(buf.data(), buf.size());
 }
 
 void LottieAnimation::tick(float dt) {
@@ -118,13 +117,11 @@ bool RiveAnimation::load(const void* data, size_t len) {
 }
 
 bool RiveAnimation::loadFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    size_t sz = static_cast<size_t>(f.tellg());
-    f.seekg(0);
-    std::vector<char> buf(sz);
-    f.read(buf.data(), sz);
-    return load(buf.data(), sz);
+    std::vector<uint8_t> buf;
+    if (!dong::path::readAllViaPlatformFS(path, buf) || buf.empty()) {
+        return false;
+    }
+    return load(buf.data(), buf.size());
 }
 
 void RiveAnimation::tick(float dt) {

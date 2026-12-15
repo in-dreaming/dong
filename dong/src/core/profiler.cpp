@@ -6,10 +6,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <mutex>
-#include <thread>
 #include <vector>
 #include <unordered_map>
+#include "dong_threading.hpp"
 
 #if DONG_PROFILER_ENABLED
 
@@ -61,7 +60,7 @@ struct ProfilerState {
     std::chrono::high_resolution_clock::time_point start_time;
 
     // 线程缓冲区管理
-    std::mutex buffers_mutex;
+    dong::Mutex buffers_mutex;
     std::vector<ThreadBuffer*> all_buffers;
 
     // 线程局部缓冲区
@@ -85,7 +84,7 @@ struct ProfilerState {
             }
         }
         // 清理所有缓冲区
-        std::lock_guard<std::mutex> lock(buffers_mutex);
+        dong::LockGuard<dong::Mutex> lock(buffers_mutex);
         for (auto* buf : all_buffers) {
             delete buf;
         }
@@ -128,7 +127,7 @@ ThreadBuffer* getThreadBuffer() {
         auto* buf = new ThreadBuffer();
         buf->thread_id = getCurrentThreadId();
         
-        std::lock_guard<std::mutex> lock(state.buffers_mutex);
+        dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
         state.all_buffers.push_back(buf);
         ProfilerState::tls_buffer = buf;
     }
@@ -142,7 +141,7 @@ const char* internString(const char* s) {
     if (!s) return nullptr;
 
     struct Pool {
-        std::mutex m;
+        dong::Mutex m;
         std::unordered_map<std::string, const char*> map;
         std::vector<const char*> owned;
 
@@ -155,7 +154,7 @@ const char* internString(const char* s) {
 
     static Pool pool;
 
-    std::lock_guard<std::mutex> lock(pool.m);
+    dong::LockGuard<dong::Mutex> lock(pool.m);
     auto it = pool.map.find(s);
     if (it != pool.map.end()) {
         return it->second;
@@ -256,7 +255,7 @@ void dong_profiler_init(void) {
     state.frame_count.store(0, std::memory_order_relaxed);
 
     {
-        std::lock_guard<std::mutex> lock(state.buffers_mutex);
+        dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
         for (auto* buf : state.all_buffers) {
             buf->events.clear();
         }
@@ -278,7 +277,7 @@ void dong_profiler_shutdown(void) {
             state.initialized.store(false, std::memory_order_release);
         }
 
-        std::lock_guard<std::mutex> lock(state.buffers_mutex);
+        dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
         for (auto* buf : state.all_buffers) {
             delete buf;
         }
@@ -314,6 +313,10 @@ void dong_profiler_frame_end(void) {
 }
 
 int dong_profiler_dump(const char* filepath) {
+#if defined(__wasm__)
+    (void)filepath;
+    return -1;
+#else
     auto& state = getState();
     
     if (!state.initialized.load(std::memory_order_acquire)) {
@@ -331,7 +334,7 @@ int dong_profiler_dump(const char* filepath) {
     bool first = true;
     
     // 收集所有线程的事件
-    std::lock_guard<std::mutex> lock(state.buffers_mutex);
+    dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
     
     for (const auto* buf : state.all_buffers) {
         struct StackEntry {
@@ -416,12 +419,13 @@ int dong_profiler_dump(const char* filepath) {
     fclose(fp);
     
     return 0;
+#endif
 }
 
 void dong_profiler_clear(void) {
     auto& state = getState();
     
-    std::lock_guard<std::mutex> lock(state.buffers_mutex);
+    dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
     for (auto* buf : state.all_buffers) {
         buf->events.clear();
     }

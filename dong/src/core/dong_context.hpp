@@ -4,9 +4,9 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 
 #include "dong.h"
+#include "dong_threading.hpp"
 
 namespace dong::render {
 class GlyphAtlas;
@@ -74,7 +74,7 @@ private:
     static std::shared_ptr<DongContext> defaultContextIfCreated();
     void shutdownGlyphAtlasIfDriver(DongGPUDriver* driver);
 
-    mutable std::mutex mutex_;
+    mutable dong::Mutex mutex_;
     std::atomic<uint32_t> view_count_{0};
     std::atomic<bool> atlas_initialized_{false};
 

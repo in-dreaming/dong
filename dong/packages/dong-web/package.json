@@ -1,0 +1,22 @@
+{
+  "name": "@dong/web",
+  "version": "0.1.0",
+  "description": "Browser WebGL2 & Wasm host runtime for the Dong HTML/CSS/tsfg UI engine",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./wasi-shim": "./src/wasi-shim.mjs",
+    "./tsfg-host": "./src/tsfg-host.mjs",
+    "./dong-host": "./src/dong-host.mjs",
+    "./text-provider": "./src/text-provider.mjs",
+    "./webgl2-renderer": "./src/webgl2-renderer.mjs",
+    "./input-ime": "./src/input-ime.mjs",
+    "./hot-reload-ws": "./src/hot-reload-ws.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "sideEffects": false
+}

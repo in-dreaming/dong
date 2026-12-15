@@ -2,6 +2,7 @@
 #include "../core/log.h"
 #include "aspect_ratio_resolver.hpp"
 #include "display_contents.hpp"
+#include "core/dong_parse_utils.hpp"
 #include <yoga/YGNode.h>
 #include <yoga/Yoga.h>
 
@@ -415,22 +416,14 @@ void Engine::applyDOMStylesToYoga(dom::DOMNodePtr dom_node, YGNode* yoga_node, b
         // 解析 rows 属性（默认值 2）
         int rows = 2;
         if (dom_node->hasAttribute("rows")) {
-            try {
-                rows = std::stoi(dom_node->getAttribute("rows"));
-            } catch (...) {
-                // Invalid value, use default
-            }
+            rows = dong::parse::parseIntOr(dom_node->getAttribute("rows"), 2);
         }
         rows = std::max(1, rows); // Minimum 1 row
 
         // 解析 cols 属性（默认值 20）
         int cols = 20;
         if (dom_node->hasAttribute("cols")) {
-            try {
-                cols = std::stoi(dom_node->getAttribute("cols"));
-            } catch (...) {
-                // Invalid value, use default
-            }
+            cols = dong::parse::parseIntOr(dom_node->getAttribute("cols"), 20);
         }
         cols = std::max(1, cols); // Minimum 1 col
 

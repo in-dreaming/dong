@@ -4,11 +4,11 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <sstream>
 #include <string>
 
 #include "painter_style_utils.hpp"
+#include "core/dong_path_utils.hpp"
 
 
 namespace dong::render {
@@ -132,22 +132,18 @@ void Painter::paintMediaElements(const dom::DOMNodePtr& node,
 
         const auto mfi = extractMediaFitInfo(style);
 
-        // Check if the image file actually exists on disk.
-        // Data URLs are always treated as valid (they don't need file access).
+        // Check if the image source exists via platform FileSystem (or inline/remote URL).
         bool image_exists = false;
         if (!src.empty()) {
-            if (src.rfind("data:", 0) == 0) {
-                // data: URL – always exists
+            if (src.rfind("data:", 0) == 0 ||
+                src.rfind("http://", 0) == 0 ||
+                src.rfind("https://", 0) == 0 ||
+                src.rfind("blob:", 0) == 0) {
                 image_exists = true;
             } else {
-                // Resolve the path relative to the resource root if needed
-                namespace fs = std::filesystem;
-                fs::path p(src);
-                if (!p.is_absolute() && !resource_root_.empty()) {
-                    p = fs::path(resource_root_) / p;
-                }
-                std::error_code ec;
-                image_exists = fs::exists(p, ec);
+                const std::string resolved = dong::path::joinAndNormalize(
+                    resource_root_, dong::path::stripFileUrlPrefix(src));
+                image_exists = dong::path::existsViaPlatformFS(resolved);
             }
         }
 

@@ -6,8 +6,8 @@
 #include <list>
 #include <unordered_map>
 #include <functional>
-#include <mutex>
 #include <utility>
+#include "../core/dong_threading.hpp"
 
 namespace dong::render {
 
@@ -71,6 +71,7 @@ public:
     bool isBackgroundThreadRunning() const;
 
     void clearShapedCache();
+    static void clearAllCaches();
     size_t shapedCacheSize() const;
 
     // Safely compute font_size / units_per_em, guarding units_per_em == 0 (e.g. bitmap-only fonts)
@@ -138,7 +139,7 @@ public:
     
     // 查找缓存，如果命中返回 true 并填充 result（并更新 LRU 顺序）
     bool lookup(const TextMeasureCacheKey& key, TextMeasureResult& result) const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         auto it = cache_.find(key);
         if (it != cache_.end()) {
             lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
@@ -152,7 +153,7 @@ public:
     
     // 插入缓存（有界 O(1) LRU 淘汰，避免整表清空抖动）
     void insert(const TextMeasureCacheKey& key, const TextMeasureResult& result) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         if (max_entries_ == 0) {
             return;
         }
@@ -172,32 +173,32 @@ public:
     
     // 清空缓存
     void clear() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         cache_.clear();
         lru_list_.clear();
     }
     
     // 统计信息
     size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         return cache_.size();
     }
     size_t hitCount() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         return hit_count_;
     }
     size_t missCount() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         return miss_count_;
     }
     float hitRate() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         size_t total = hit_count_ + miss_count_;
         return total > 0 ? static_cast<float>(hit_count_) / total : 0.0f;
     }
     
     void setMaxEntries(size_t max) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         max_entries_ = max;
         while (cache_.size() > max_entries_ && !lru_list_.empty()) {
             cache_.erase(lru_list_.back().first);
@@ -211,7 +212,7 @@ private:
     using LruEntry = std::pair<TextMeasureCacheKey, TextMeasureResult>;
     using LruList = std::list<LruEntry>;
 
-    mutable std::mutex mutex_;
+    mutable dong::Mutex mutex_;
     mutable LruList lru_list_;
     std::unordered_map<TextMeasureCacheKey, LruList::iterator, TextMeasureCacheKeyHash> cache_;
     size_t max_entries_ = 10000;

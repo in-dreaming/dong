@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: MIT
+/**
+ * Real-Wasm End-to-End Integration & Parity Test Suite (`dong.aot.wasm`, `dong.vm.wasm`,
+ * and `dong.aot.wasm.br` inside strict `node:vm` sandbox).
+ *
+ * Verifies against the compiled `zig build web` / `zig build web -Dtsfg-aot=true` binaries:
+ * 1. VM `.tbc` === Static AOT `.o` parity on `test_mixed_tier_tpak` (0-ULP `detMath`,
+ *    `@interpreted`, signed Ed25519 `.tpak` live-patch `51 -> 507` + rollback `-> 51`,
+ *    and `hotReloadTbc` fail-closed + clean swap).
+ * 2. Flagship `tsfg-rpg-hud` 1,000-frame zero-GC parity (`gcDelta === 0n` DirectDraw on BOTH
+ *    `dong.aot.wasm` static AOT AND `dong.vm.wasm` `.tbc` VM).
+ * 3. Real-Wasm three-tier font pipeline:
+ *    (a) Tier 2 0-KB Canvas2D system CJK -> `host://` DrawList glyphs -> WebGL2 atlas upload.
+ *    (b) Headless no-Canvas2D -> frame-0 embedded 14 KB fallback TTF (`dong_engine_rasterize_glyph_bitmap`
+ *        returns lit pixels!) -> async CDN TTF fetch -> `dong_web_register_memory_font` -> hot reflow
+ *        & Tier 1 FreeType upgrade.
+ * 4. Strict Minigame `node:vm` sandbox (`codeGeneration: { strings: false, wasm: false }`)
+ *    on REAL `dong.aot.wasm.br` via BOTH `WXWebAssembly` (`wx`) AND `TTWebAssembly` (`tt`):
+ *    static `"subpkg/dong.wasm.br"` boot -> flagship `tsfg-rpg-hud` DrawList + WebGL2 draw calls
+ *    + 0-KB CJK host text rasterization + touch input + pure-data `.tpak` live-patch & rollback!
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+import {
+  DONG_WEB_ABI_VERSION,
+  createDongWebApp,
+} from "../../packages/dong-web/src/index.mjs";
+
+import {
+  createMockWebGL2Context,
+  createMockCanvas2D,
+} from "./test-mocks.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DONG_ROOT = path.resolve(__dirname, "../..");
+
+const WASM_AOT_PATH = path.join(DONG_ROOT, "zig-out/web/dong.aot.wasm");
+const WASM_AOT_BR_PATH = path.join(DONG_ROOT, "zig-out/web/dong.aot.wasm.br");
+const WASM_VM_PATH = path.join(DONG_ROOT, "zig-out/web/dong.vm.wasm");
+const WASM_DEFAULT_PATH = path.join(DONG_ROOT, "zig-out/web/dong.wasm");
+const DATA_DIR = path.join(DONG_ROOT, "zig-out/bin/data");
+const MINIGAME_SRC_PATH = path.join(DONG_ROOT, "packages/dong-minigame/src/index.mjs");
+
+const EXPECTED_DET_MATH = 0x0036108f6b75adffn;
+
+function makeWebCanvas(gl, canvas2d, w = 800, h = 600) {
+  return {
+    width: w * 2,
+    height: h * 2,
+    clientWidth: w,
+    clientHeight: h,
+    style: { cursor: "" },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: w, height: h }),
+    addEventListener() {},
+    removeEventListener() {},
+    getContext(kind) {
+      if (kind === "webgl2") return gl;
+      if (kind === "2d") return canvas2d ? canvas2d._ctx : null;
+      return null;
+    },
+  };
+}
+
+function loadMinigameStrictVm(extraGlobals = {}) {
+  const src = fs.readFileSync(MINIGAME_SRC_PATH, "utf8");
+  assert.ok(Buffer.byteLength(src, "utf8") < 20480, "dong-minigame must stay < 20,480 bytes");
+  assert.doesNotMatch(src, /^\s*import\s+/m, "dong-minigame must have 0 imports");
+
+  const exportedNames = [];
+  const transformed = src
+    .replace(/^export\s+const\s+([^;\n]+)/gm, (_, decl) => {
+      for (const m of decl.matchAll(/(?:^|,)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g)) exportedNames.push(m[1]);
+      return `const ${decl}`;
+    })
+    .replace(/^export\s+class\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm, (_, name) => {
+      exportedNames.push(name);
+      return `class ${name}`;
+    })
+    .replace(/^export\s+(async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm, (_, asyncKw, name) => {
+      exportedNames.push(name);
+      return `${asyncKw || ""}function ${name}`;
+    });
+
+  const wrapped = `(function(){\n"use strict";\n${transformed}\nreturn { ${exportedNames.join(", ")} };\n})()`;
+
+  // Strictly scrub ALL browser/Node/Wasm globals and forbid dynamic codegen (`strings: false, wasm: false`)!
+  const sandbox = {
+    Math,
+    Date,
+    Number,
+    String,
+    Boolean,
+    BigInt,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    Error,
+    TypeError,
+    RangeError,
+    RegExp,
+    ArrayBuffer,
+    DataView,
+    Uint8Array,
+    Uint32Array,
+    Int32Array,
+    Float32Array,
+    Uint8ClampedArray,
+    ...extraGlobals,
+  };
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+  return { mod: vm.runInContext(wrapped, ctx, { filename: "dong-minigame-strict-sandbox.mjs" }), sandbox };
+}
+
+test("Real Wasm E2E: VM (.tbc) === Static AOT (.o) parity on test_mixed_tier_tpak (0-ULP detMath, @interpreted, signed .tpak patch & rollback, hotReloadTbc)", async () => {
+  assert.ok(fs.existsSync(WASM_AOT_PATH), `missing ${WASM_AOT_PATH}`);
+  assert.ok(fs.existsSync(WASM_VM_PATH), `missing ${WASM_VM_PATH}`);
+
+  const tpakDir = path.join(DATA_DIR, "tests/tsfg");
+  const html = fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak.html"), "utf8");
+  const tbcBytes = new Uint8Array(fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak.tbc")));
+  const pubkeyBytes = new Uint8Array(fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak.pubkey")));
+  const tpakV2Bytes = new Uint8Array(fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak_v2.tpak")));
+
+  async function runTier(wasmPath, isAot) {
+    const gl = createMockWebGL2Context();
+    const canvas2d = createMockCanvas2D();
+    const app = await createDongWebApp({
+      wasm: new Uint8Array(fs.readFileSync(wasmPath)),
+      canvas: makeWebCanvas(gl, canvas2d, 640, 480),
+      gl,
+      width: 640,
+      height: 480,
+      dpr: 1,
+      bindInput: false,
+      files: isAot ? {} : { "test_mixed_tier_tpak.tbc": tbcBytes },
+      env: {
+        devicePixelRatio: 1,
+        OffscreenCanvas: function MockOffscreen(w, h) { canvas2d.width = w; canvas2d.height = h; return canvas2d; },
+      },
+    });
+    try {
+      assert.equal(app.drawListLayout.abiVersion, DONG_WEB_ABI_VERSION);
+      assert.equal(app.drawListLayout.cmdSize, 160);
+      assert.equal(app.loadHtml(html), 0);
+      assert.equal(app.tickAndRender().status, 0);
+
+      // 0-ULP deterministic math parity (bit-identical to Desktop x64!)
+      const det = app.callTsfg("computeDeterministicMathBits");
+      assert.equal(det.status, 0);
+      assert.equal(det.value, EXPECTED_DET_MATH, `expected 0-ULP 0x${EXPECTED_DET_MATH.toString(16)}, got 0x${det.value.toString(16)}`);
+
+      // @interpreted mixed-tier probe (x=12 -> "ecp:43#1" => 8113, second call -> "ecp:43#2" => 8213)
+      const m1 = app.callTsfg("computeMixedTierProbe", [12]);
+      const m2 = app.callTsfg("computeMixedTierProbe", [12]);
+      assert.equal(m1.status, 0);
+      assert.equal(m2.status, 0);
+      assert.equal(m1.value, 8113n);
+      assert.equal(m2.value, 8213n);
+
+      // Baseline patchable bonus before .tpak (v=5 -> 5*10+1 = 51)
+      const b0 = app.callTsfg("getPatchableBonus", [5]);
+      assert.equal(b0.status, 0);
+      assert.equal(b0.value, 51n);
+
+      // Mount signed Ed25519 .tpak v2 -> 51 becomes 507
+      assert.equal(app.setTpakPublicKey(pubkeyBytes), 0);
+      const mounted = app.mountTpak(tpakV2Bytes);
+      assert.equal(mounted.status, 0);
+      assert.equal(mounted.epoch, 1n);
+
+      const bPatched = app.callTsfg("getPatchableBonus", [5]);
+      assert.equal(bPatched.status, 0);
+      assert.equal(bPatched.value, 507n);
+
+      // Rollback signed .tpak -> 507 reverts cleanly back to 51
+      const rolled = app.rollbackTpak();
+      assert.equal(rolled.status, 0);
+      const bRolled = app.callTsfg("getPatchableBonus", [5]);
+      assert.equal(bRolled.status, 0);
+      assert.equal(bRolled.value, 51n);
+
+      if (!isAot) {
+        // Pure-VM fail-closed hotReloadTbc on corrupt bytes preserves live module,
+        // and clean swap on valid .tbc succeeds!
+        const badRc = app.hotReloadTbc("test_mixed_tier_tpak.tbc", new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
+        assert.notEqual(badRc, 0, "corrupt .tbc must fail closed");
+        assert.equal(app.callTsfg("computeDeterministicMathBits").value, EXPECTED_DET_MATH);
+
+        const goodRc = app.hotReloadTbc("test_mixed_tier_tpak.tbc", tbcBytes);
+        assert.equal(goodRc, 0, "valid .tbc hot-reload must succeed");
+        assert.equal(app.callTsfg("computeDeterministicMathBits").value, EXPECTED_DET_MATH);
+      }
+
+      return { det: det.value, m1: m1.value, m2: m2.value, b0: b0.value, bPatched: bPatched.value, bRolled: bRolled.value };
+    } finally {
+      app.destroy();
+    }
+  }
+
+  const aotRes = await runTier(WASM_AOT_PATH, true);
+  const vmRes = await runTier(WASM_VM_PATH, false);
+  assert.deepEqual(aotRes, vmRes, "VM .tbc and Static AOT .o results must be 100% identical");
+});
+
+test("Real Wasm E2E: flagship tsfg-rpg-hud 1,000-frame zero-GC parity (Static AOT & VM .tbc)", async () => {
+  assert.ok(fs.existsSync(WASM_AOT_PATH), `missing ${WASM_AOT_PATH}`);
+  assert.ok(fs.existsSync(WASM_VM_PATH), `missing ${WASM_VM_PATH}`);
+
+  const hudDir = path.join(DATA_DIR, "tsfg-rpg-hud");
+  const hudHtml = fs.readFileSync(path.join(hudDir, "index.html"), "utf8");
+  const hudTbc = new Uint8Array(fs.readFileSync(path.join(hudDir, "rpg_hud.tbc")));
+
+  async function run1000Frames(wasmPath, isAot) {
+    const gl = createMockWebGL2Context();
+    const canvas2d = createMockCanvas2D();
+    const app = await createDongWebApp({
+      wasm: new Uint8Array(fs.readFileSync(wasmPath)),
+      canvas: makeWebCanvas(gl, canvas2d, 1280, 720),
+      gl,
+      width: 1280,
+      height: 720,
+      dpr: 1,
+      bindInput: false,
+      files: isAot ? {} : { "rpg_hud.tbc": hudTbc },
+      env: {
+        devicePixelRatio: 1,
+        OffscreenCanvas: function MockOffscreen(w, h) { canvas2d.width = w; canvas2d.height = h; return canvas2d; },
+      },
+    });
+    try {
+      assert.equal(app.loadHtml(hudHtml), 0);
+      // Warmup frame (initial mount + atlas population)
+      const f0 = app.tickAndRender();
+      assert.equal(f0.status, 0);
+      assert.ok(f0.stats.commandCount > 100, `expected >100 rpg_hud DrawList cmds, got ${f0.stats.commandCount}`);
+      assert.ok(f0.stats.drawCalls > 10, `expected >10 WebGL2 draw calls, got ${f0.stats.drawCalls}`);
+
+      const gcBefore = app.getGcAllocCount();
+      const t0 = performance.now();
+      let lastStats = f0.stats;
+      for (let i = 0; i < 1000; i += 1) {
+        const res = app.tickAndRender();
+        assert.equal(res.status, 0);
+        lastStats = res.stats;
+      }
+      const elapsedMs = performance.now() - t0;
+      const gcAfter = app.getGcAllocCount();
+      const gcDelta = gcAfter - gcBefore;
+
+      assert.equal(gcDelta, 0n, `expected 0 GC allocations over 1,000 rpg_hud frames (${isAot ? "AOT" : "VM"}), got ${gcDelta}`);
+      return {
+        mode: isAot ? "aot" : "vm",
+        commandCount: lastStats.commandCount,
+        drawCalls: lastStats.drawCalls,
+        gcDelta,
+        elapsedMs: Number(elapsedMs.toFixed(1)),
+        msPerFrame: Number((elapsedMs / 1000).toFixed(3)),
+      };
+    } finally {
+      app.destroy();
+    }
+  }
+
+  const aotMetrics = await run1000Frames(WASM_AOT_PATH, true);
+  const vmMetrics = await run1000Frames(WASM_VM_PATH, false);
+  assert.equal(aotMetrics.commandCount, vmMetrics.commandCount, "AOT and VM rpg_hud must emit identical DrawList command counts");
+  // Emit concise metric line visible in node --test diagnostics
+  console.log("[rpg_hud 1000-frame metrics]", JSON.stringify({ aot: { ...aotMetrics, gcDelta: Number(aotMetrics.gcDelta) }, vm: { ...vmMetrics, gcDelta: Number(vmMetrics.gcDelta) } }));
+});
+
+test("Real Wasm E2E: three-tier font pipeline (Tier 2 0-KB CJK host:// + headless Tier 3 embedded 14KB TTF -> async CDN TTF -> Tier 1 FreeType upgrade)", async () => {
+  assert.ok(fs.existsSync(WASM_DEFAULT_PATH), `missing ${WASM_DEFAULT_PATH}`);
+  const wasmBytes = new Uint8Array(fs.readFileSync(WASM_DEFAULT_PATH));
+
+  // Part (a): Tier 2 0-KB Canvas2D host system CJK -> host:// DrawList glyphs -> WebGL2 atlas upload
+  {
+    const gl = createMockWebGL2Context();
+    const canvas2d = createMockCanvas2D({
+      isSupported: (cp) => (cp >= 0x20 && cp <= 0x7e) || (cp >= 0x4e00 && cp <= 0x9fff),
+    });
+    const app = await createDongWebApp({
+      wasm: wasmBytes,
+      canvas: makeWebCanvas(gl, canvas2d, 480, 240),
+      gl,
+      width: 480,
+      height: 240,
+      dpr: 2,
+      bindInput: false,
+      env: {
+        devicePixelRatio: 2,
+        OffscreenCanvas: function MockOffscreen(w, h) { canvas2d.width = w; canvas2d.height = h; return canvas2d; },
+      },
+    });
+    try {
+      assert.equal(
+        app.loadHtml("<html><body style='background:#111;color:#fff;font-size:20px;font-family:PingFang SC,sans-serif'><p>Hello 世界你好</p></body></html>"),
+        0,
+      );
+      const f = app.tickAndRender();
+      assert.equal(f.status, 0);
+      assert.ok(f.stats.textGlyphs >= 4, `expected >=4 rendered CJK+ASCII glyphs, got ${f.stats.textGlyphs}`);
+      assert.ok(gl._counts.texSubImage2D >= 4, `expected >=4 glyph atlas uploads, got ${gl._counts.texSubImage2D}`);
+      assert.ok(canvas2d._stats.measureTextCalls > 0, "expected Tier 2 host text_measure calls for CJK");
+      // Confirm host:// font path was actually emitted by real dong.wasm!
+      const fontPaths = [...app.renderer._fontPathCache.values()];
+      assert.ok(fontPaths.some((p) => p.startsWith("host://")), `expected host:// font path in DrawList, got ${JSON.stringify(fontPaths)}`);
+    } finally {
+      app.destroy();
+    }
+  }
+
+  // Part (b): Headless (no Canvas2D) -> frame 0 embedded 14KB fallback TTF -> async CDN TTF fetch -> Tier 1 FreeType upgrade!
+  {
+    const realTtfPath = [
+      "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ].find((p) => fs.existsSync(p));
+    assert.ok(realTtfPath, "expected a system .ttf font for Tier 3 -> Tier 1 CDN upgrade test");
+    const realTtfBytes = new Uint8Array(fs.readFileSync(realTtfPath));
+
+    let cdnFetches = 0;
+    let relayoutTriggered = 0;
+    const gl = createMockWebGL2Context();
+
+    const app = await createDongWebApp({
+      wasm: wasmBytes,
+      canvas: makeWebCanvas(gl, null, 480, 240),
+      gl,
+      width: 480,
+      height: 240,
+      dpr: 1,
+      bindInput: false,
+      cdnFallbackFontUrl: "https://cdn.example/fonts/cjk-fallback.ttf",
+      fetch: async (url) => {
+        cdnFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          async arrayBuffer() { return realTtfBytes.slice().buffer; },
+        };
+      },
+      onNeedsRender: () => { relayoutTriggered += 1; },
+      env: { devicePixelRatio: 1 }, // Deliberately NO OffscreenCanvas & NO document!
+    });
+    try {
+      assert.equal(
+        app.loadHtml("<html><body style='background:#111;color:#fff;font-size:20px'><p>Dong Web 你好</p></body></html>"),
+        0,
+      );
+      // Frame 0: zero-latency embedded 14 KB ASCII fallback TTF rasterizes via FreeType immediately!
+      const f0 = app.tickAndRender();
+      assert.equal(f0.status, 0);
+      assert.ok(f0.stats.textGlyphs >= 5, `expected embedded 14KB TTF glyphs on frame 0, got ${f0.stats.textGlyphs}`);
+      assert.ok(gl._counts.texSubImage2D >= 5, `expected FreeType bitmap uploads on frame 0, got ${gl._counts.texSubImage2D}`);
+      const fontPaths0 = [...app.renderer._fontPathCache.values()];
+      assert.ok(fontPaths0.some((p) => p.startsWith("mem://")), `expected mem:// embedded fallback font on frame 0, got ${JSON.stringify(fontPaths0)}`);
+
+      // Wait for async Tier 3 CDN TTF download -> dong_web_register_memory_font -> hot reflow!
+      await app.textProvider.flushPendingFontLoads();
+      await app.flushPendingAsync();
+      assert.equal(cdnFetches, 1, "expected 1 deduplicated CDN TTF fallback fetch");
+      assert.ok(relayoutTriggered >= 1, "expected hot relayout/re-render notification after CDN font registration");
+
+      // Re-load / re-tick after CDN CJK TTF is registered into Tier 1 memory font store
+      assert.equal(
+        app.loadHtml("<html><body style='background:#111;color:#fff;font-size:20px'><p>Dong Web 世界</p></body></html>"),
+        0,
+      );
+      const uploadsBefore = gl._counts.texSubImage2D;
+      const f1 = app.tickAndRender();
+      assert.equal(f1.status, 0);
+      assert.ok(f1.stats.textGlyphs >= 7, `expected ASCII+CJK Tier 1 FreeType glyphs after CDN upgrade, got ${f1.stats.textGlyphs}`);
+      assert.ok(gl._counts.texSubImage2D > uploadsBefore, "expected new Tier 1 FreeType CJK glyphs uploaded to atlas");
+    } finally {
+      app.destroy();
+    }
+  }
+});
+
+test("Real Wasm E2E: strict Minigame node:vm sandbox (codeGeneration disabled) on REAL dong.aot.wasm.br via WXWebAssembly & TTWebAssembly", async () => {
+  assert.ok(fs.existsSync(WASM_AOT_BR_PATH), `missing ${WASM_AOT_BR_PATH}`);
+  const brBytes = fs.readFileSync(WASM_AOT_BR_PATH);
+  const decompressedWasm = zlib.brotliDecompressSync(brBytes);
+  const compiledModule = await WebAssembly.compile(decompressedWasm);
+
+  const hudHtml = fs.readFileSync(path.join(DATA_DIR, "tsfg-rpg-hud/index.html"), "utf8");
+  const tpakDir = path.join(DATA_DIR, "tests/tsfg");
+  const tpakHtml = fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak.html"), "utf8");
+  const pubkeyBytes = new Uint8Array(fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak.pubkey")));
+  const tpakV2Bytes = new Uint8Array(fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak_v2.tpak")));
+
+  async function runMinigamePlatform(platformName) {
+    const gl = createMockWebGL2Context();
+    const canvas2d = createMockCanvas2D({
+      isSupported: (cp) => (cp >= 0x20 && cp <= 0x7e) || (cp >= 0x4e00 && cp <= 0x9fff),
+    });
+    const listeners = new Map();
+    let canvasCount = 0;
+
+    const miniRt = {
+      env: { USER_DATA_PATH: "wxfile://usr" },
+      getPerformance: () => ({ now: () => 123456 }),
+      getDeviceInfo: () => ({ platform: "ios" }),
+      createCanvas() {
+        canvasCount += 1;
+        if (canvasCount === 1) {
+          return {
+            width: 750,
+            height: 1334,
+            getContext(kind) { return kind === "webgl2" ? gl : canvas2d._ctx; },
+          };
+        }
+        return canvas2d;
+      },
+      createImage() { return { width: 64, height: 64, onload: null, src: "" }; },
+    };
+    for (const ev of ["TouchStart", "TouchMove", "TouchEnd", "TouchCancel", "KeyboardInput", "KeyboardConfirm"]) {
+      miniRt["on" + ev] = (fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, new Set());
+        listeners.get(ev).add(fn);
+      };
+      miniRt["off" + ev] = (fn) => listeners.get(ev)?.delete(fn);
+    }
+
+    const instantiatePaths = [];
+    const miniWasmApi = {
+      async instantiate(staticPath, imports) {
+        instantiatePaths.push(staticPath);
+        const inst = await WebAssembly.instantiate(compiledModule, imports);
+        return { instance: inst };
+      },
+    };
+
+    const globals = platformName === "wechat"
+      ? { WXWebAssembly: miniWasmApi, wx: miniRt }
+      : { TTWebAssembly: miniWasmApi, tt: miniRt };
+
+    const { mod, sandbox } = loadMinigameStrictVm(globals);
+    // Double-check sandbox truly lacks browser/Node/WebAssembly globals AND forbids eval/new Function
+    assert.equal(sandbox.window, undefined);
+    assert.equal(sandbox.document, undefined);
+    assert.equal(sandbox.WebAssembly, undefined);
+    assert.equal(sandbox.SharedArrayBuffer, undefined);
+    assert.equal(sandbox.fetch, undefined);
+    assert.equal(sandbox.process, undefined);
+
+    const app = await mod.createDongMinigameApp({
+      wasmPath: "subpkg/dong.wasm.br",
+      width: 1280,
+      height: 720,
+      dpr: 1,
+    });
+    try {
+      assert.equal(app.platform, platformName);
+      assert.equal(app.mode, "single");
+      assert.equal(app.dynamicNativeCode, false);
+      assert.deepEqual(instantiatePaths, ["subpkg/dong.wasm.br"]);
+
+      // 1) Boot flagship tsfg-rpg-hud (static AOT!) + verify DrawList & WebGL2 draw calls + touch input
+      assert.equal(app.loadHtml(hudHtml), 0);
+      const f1 = app.tickAndRender();
+      assert.equal(f1.status, 0);
+      assert.ok(f1.stats.commandCount > 100, `expected >100 rpg_hud DrawList cmds in ${platformName}, got ${f1.stats.commandCount}`);
+      assert.ok(f1.stats.drawCalls > 10, `expected >10 WebGL2 drawCalls in ${platformName}, got ${f1.stats.drawCalls}`);
+
+      // Dispatch touch events through wx/tt.onTouchStart/Move/End without error
+      for (const fn of listeners.get("TouchStart") || []) fn({ touches: [{ clientX: 120, clientY: 200 }] });
+      for (const fn of listeners.get("TouchMove") || []) fn({ touches: [{ clientX: 140, clientY: 210 }] });
+      for (const fn of listeners.get("TouchEnd") || []) fn({ changedTouches: [{ clientX: 140, clientY: 210 }] });
+      assert.equal(app.tickAndRender().status, 0);
+
+      // 2) Verify 0-KB CJK host text rasterization inside scrubbed minigame VM
+      const uploadsBefore = gl._counts.texSubImage2D;
+      assert.equal(app.loadHtml("<html><body style='background:#000;color:#fff;font-size:20px'><p>微信抖音小游戏中文渲染</p></body></html>"), 0);
+      const fCjk = app.tickAndRender();
+      assert.equal(fCjk.status, 0);
+      assert.ok(fCjk.stats.textGlyphs >= 8, `expected >=8 CJK glyphs rendered in ${platformName}, got ${fCjk.stats.textGlyphs}`);
+      assert.ok(gl._counts.texSubImage2D > uploadsBefore, "expected 0-KB Canvas2D CJK glyphs uploaded to atlas");
+
+      // 3) Verify pure-data signed .tpak live-patch (51 -> 507) & rollback (-> 51) on REAL dong.aot.wasm.br!
+      assert.equal(app.loadHtml(tpakHtml), 0);
+      assert.equal(app.tickAndRender().status, 0);
+      assert.equal(app.callTsfg("computeDeterministicMathBits").value, EXPECTED_DET_MATH);
+      assert.equal(app.callTsfg("getPatchableBonus", [5]).value, 51n);
+
+      assert.equal(app.setTpakPublicKey(pubkeyBytes), 0);
+      const mounted = app.mountTpak(tpakV2Bytes);
+      assert.equal(mounted.status, 0);
+      assert.equal(mounted.epoch, 1n);
+      assert.equal(app.callTsfg("getPatchableBonus", [5]).value, 507n);
+
+      const rb = app.rollbackTpak();
+      assert.equal(rb.status, 0);
+      assert.equal(app.callTsfg("getPatchableBonus", [5]).value, 51n);
+
+      // 4) Fail-closed dynamic native patch (-100 CapabilityDenied)
+      assert.equal(app.prepareNativePatch().code, -100);
+      assert.throws(() => app.applyNativePatch(), (e) => e.code === -100 && e.reason === "CapabilityDenied");
+    } finally {
+      app.destroy();
+    }
+    assert.equal(listeners.get("TouchStart").size, 0, "destroy must unregister wx/tt listeners");
+  }
+
+  await runMinigamePlatform("wechat");
+  await runMinigamePlatform("douyin");
+});

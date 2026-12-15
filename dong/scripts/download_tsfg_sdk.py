@@ -12,22 +12,25 @@ Usage:
     python scripts/download_tsfg_sdk.py [options]
 
 Options:
-    --version VERSION          Release tag (default: v1.0.0-rc.3)
-    --platform PLATFORM        Target platform: windows-x64 | linux-x64 (auto-detected)
+    --version VERSION          Release tag (default: v1.0.0-rc.5)
+    --platform PLATFORM        Target platform: windows-x64 | linux-x64 | linux-arm64 | macos-arm64
     --output DIR               Install directory (default: third_party/tsfg_sdk)
     --sha256 HEX               Override expected archive SHA-256 hex digest
-    --sha256sums PATH          Optional local SHA256SUMS.txt for SDK & AOT archives
+    --sha256sums PATH          Optional local SHA256SUMS.txt for SDK, AOT, & runtime-targets archives
     --local-zip PATH           Use a local SDK archive instead of downloading
     --with-aot-toolchain       Also install companion tsfg-aot-toolchain-<platform>
     --local-aot-toolchain PATH Use a local AOT toolchain archive (alias: --local-aot-zip)
+    --with-runtime-targets     Also install tsfg-runtime-targets-1.0.0.tar.gz into <output>/runtime-targets/
+    --local-runtime-targets P  Use a local tsfg-runtime-targets archive (.tar.gz)
     --verify-only              Verify an existing SDK installation without downloading
     --force                    Re-download and reinstall even if .installed.stamp matches
 
 Environment variables:
-    TSFG_SDK_MIRROR_BASE       Optional mirror base URL (replaces GitHub releases base)
-    TSFG_SDK_LOCAL_ZIP         Optional local SDK archive path
-    TSFG_SDK_LOCAL_AOT_ZIP     Optional local AOT toolchain archive path
-    GITHUB_TOKEN               Optional GitHub bearer token for authenticated downloads
+    TSFG_SDK_MIRROR_BASE            Optional mirror base URL (replaces GitHub releases base)
+    TSFG_SDK_LOCAL_ZIP              Optional local SDK archive path
+    TSFG_SDK_LOCAL_AOT_ZIP          Optional local AOT toolchain archive path
+    TSFG_SDK_LOCAL_RUNTIME_TARGETS  Optional local runtime-targets archive path
+    GITHUB_TOKEN                    Optional GitHub bearer token for authenticated downloads
 """
 
 import argparse
@@ -48,15 +51,57 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 TSFG_REPO = "xuelongling/tsfg"
-DEFAULT_VERSION = "v1.0.0-rc.3"
+DEFAULT_VERSION = "v1.0.0-rc.5"
 DEFAULT_OUTPUT = "third_party/tsfg_sdk"
+DEFAULT_RUNTIME_TARGETS_ASSET = "tsfg-runtime-targets-1.0.0.tar.gz"
 GITHUB_RELEASE_BASE = "https://github.com"
 STAMP_FILENAME = ".installed.stamp"
 MANIFEST_FILENAME = "sdk-manifest.json"
+MATRIX_MANIFEST_FILENAME = "matrix-manifest.json"
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 # Locked release checksums & asset names per (version, platform).
 KNOWN_RELEASES: Dict[Tuple[str, str], Dict[str, Optional[str]]] = {
+    ("v1.0.0-rc.5", "linux-x64"): {
+        "asset": "tsfg-sdk-linux-x64.tar.gz",
+        "aot_asset": "tsfg-aot-toolchain-linux-x64.tar.gz",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".tar.gz",
+        "archive_sha256": "96582d61d2c87a6686efb966d59ab474560c8d997b7d61d6e173f0b55ea20e98",
+        "manifest_sha256": "1083b4bbd6b6bf573db2e77514e3e1dfbe7fb7d92582835ee03e959ee5601e1c",
+        "aot_sha256": "4257952cc0b52e4005ef24beb1782ce22805e81576d56eb70a9656b12fe7dffe",
+        "runtime_targets_sha256": "3c3e0c7760c42af708c273f12bce5e0f7b6d3952eb571a9140258e5feb37a70a",
+    },
+    ("v1.0.0-rc.5", "windows-x64"): {
+        "asset": "tsfg-sdk-windows-x64.zip",
+        "aot_asset": "tsfg-aot-toolchain-windows-x64.zip",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".zip",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+        "aot_sha256": None,
+        "runtime_targets_sha256": "3c3e0c7760c42af708c273f12bce5e0f7b6d3952eb571a9140258e5feb37a70a",
+    },
+    ("v1.0.0-rc.5", "linux-arm64"): {
+        "asset": "tsfg-sdk-linux-arm64.tar.gz",
+        "aot_asset": "tsfg-aot-toolchain-linux-arm64.tar.gz",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".tar.gz",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+        "aot_sha256": None,
+        "runtime_targets_sha256": "3c3e0c7760c42af708c273f12bce5e0f7b6d3952eb571a9140258e5feb37a70a",
+    },
+    ("v1.0.0-rc.5", "macos-arm64"): {
+        "asset": "tsfg-sdk-macos-arm64.tar.gz",
+        "aot_asset": "tsfg-aot-toolchain-macos-arm64.tar.gz",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".tar.gz",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+        "aot_sha256": None,
+        "runtime_targets_sha256": "3c3e0c7760c42af708c273f12bce5e0f7b6d3952eb571a9140258e5feb37a70a",
+    },
     ("v1.0.0-rc.3", "windows-x64"): {
         "asset": "tsfg-windows-x64-sdk.zip",
         "archive_ext": ".zip",
@@ -139,13 +184,19 @@ def get_release_spec(version: str, plat: str, sha256_override: Optional[str]) ->
     if known is not None:
         spec = dict(known)
         spec.setdefault("aot_asset", f"tsfg-aot-toolchain-{plat}{ext}")
+        spec.setdefault("runtime_targets_asset", DEFAULT_RUNTIME_TARGETS_ASSET)
+        spec.setdefault("aot_sha256", None)
+        spec.setdefault("runtime_targets_sha256", None)
     else:
         spec = {
             "asset": f"tsfg-sdk-{plat}{ext}",
             "aot_asset": f"tsfg-aot-toolchain-{plat}{ext}",
+            "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
             "archive_ext": ext,
             "archive_sha256": None,
             "manifest_sha256": None,
+            "aot_sha256": None,
+            "runtime_targets_sha256": None,
         }
 
     if sha256_override:
@@ -434,11 +485,13 @@ def extract_archive(archive_path: Path, dest_dir: Path) -> None:
 
 
 def normalize_top_level(staging_dir: Path) -> None:
-    """Flatten single top-level wrapper directory (e.g. tsfg-windows-x64-sdk/)."""
+    """Flatten single top-level wrapper directory (e.g. tsfg-sdk-linux-x64/ or tsfg-runtime-targets-1.0.0/)."""
     for _ in range(3):
-        if (staging_dir / "include" / "tsfg_runtime.h").is_file() or (
-            staging_dir / MANIFEST_FILENAME
-        ).is_file():
+        if (
+            (staging_dir / "include" / "tsfg_runtime.h").is_file()
+            or (staging_dir / MANIFEST_FILENAME).is_file()
+            or (staging_dir / MATRIX_MANIFEST_FILENAME).is_file()
+        ):
             return
 
         entries = [p for p in staging_dir.iterdir() if p.name != "__MACOSX"]
@@ -711,6 +764,22 @@ def main() -> int:
         help="Use a local tsfg-aot-toolchain archive (.zip or .tar.gz) alongside the SDK",
     )
     parser.add_argument(
+        "--with-runtime-targets",
+        action="store_true",
+        help="Also download/install tsfg-runtime-targets-1.0.0.tar.gz into <output>/runtime-targets/",
+    )
+    parser.add_argument(
+        "--local-runtime-targets",
+        dest="local_runtime_targets",
+        default=None,
+        help="Use a local tsfg-runtime-targets archive (.tar.gz) instead of downloading",
+    )
+    parser.add_argument(
+        "--runtime-targets-sha256",
+        default=None,
+        help="Override expected SHA-256 hex digest for the runtime-targets archive",
+    )
+    parser.add_argument(
         "--verify-only",
         action="store_true",
         help="Verify existing installation without downloading",
@@ -743,11 +812,17 @@ def main() -> int:
     expected_manifest_sha = spec["manifest_sha256"]
     asset_name = spec["asset"] or ""
     aot_asset_name = spec.get("aot_asset") or f"tsfg-aot-toolchain-{plat}{spec['archive_ext']}"
+    rt_asset_name = spec.get("runtime_targets_asset") or DEFAULT_RUNTIME_TARGETS_ASSET
     local_zip = args.local_zip or os.environ.get("TSFG_SDK_LOCAL_ZIP", "").strip() or None
     local_aot = (
         args.local_aot_toolchain
         or os.environ.get("TSFG_SDK_LOCAL_AOT_TOOLCHAIN", "").strip()
         or os.environ.get("TSFG_SDK_LOCAL_AOT_ZIP", "").strip()
+        or None
+    )
+    local_rt = (
+        args.local_runtime_targets
+        or os.environ.get("TSFG_SDK_LOCAL_RUNTIME_TARGETS", "").strip()
         or None
     )
 
@@ -760,12 +835,25 @@ def main() -> int:
 
     want_aot = bool(args.with_aot_toolchain or local_aot)
     aot_out_dir = output_dir.parent / f"tsfg-aot-toolchain-{plat}"
-    expected_aot_sha: Optional[str] = None
-    if sums_map:
+    expected_aot_sha: Optional[str] = spec.get("aot_sha256")
+    if not expected_aot_sha and sums_map:
         if local_aot and Path(local_aot).name in sums_map:
             expected_aot_sha = sums_map[Path(local_aot).name]
         elif aot_asset_name in sums_map:
             expected_aot_sha = sums_map[aot_asset_name]
+
+    want_rt = bool(args.with_runtime_targets or local_rt)
+    rt_out_dir = output_dir / "runtime-targets"
+    expected_rt_sha: Optional[str] = (
+        strip_sha256_prefix(args.runtime_targets_sha256)
+        if args.runtime_targets_sha256
+        else spec.get("runtime_targets_sha256")
+    )
+    if not expected_rt_sha and sums_map:
+        if local_rt and Path(local_rt).name in sums_map:
+            expected_rt_sha = sums_map[Path(local_rt).name]
+        elif rt_asset_name in sums_map:
+            expected_rt_sha = sums_map[rt_asset_name]
 
     def check_aot_stamp(aot_dir: Path) -> bool:
         stamp_path = aot_dir / STAMP_FILENAME
@@ -808,6 +896,78 @@ def main() -> int:
                 )
         return True, "", actual_manifest_sha
 
+    def check_rt_stamp(rt_dir: Path) -> bool:
+        stamp_path = rt_dir / STAMP_FILENAME
+        if not stamp_path.is_file() or not (rt_dir / MATRIX_MANIFEST_FILENAME).is_file():
+            return False
+        if not (rt_dir / "lib" / "wasm32-web-single" / "libtsfg_runtime.a").is_file():
+            return False
+        try:
+            st = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if st.get("version") != args.version:
+            return False
+        if expected_rt_sha and st.get("archive_sha256") != strip_sha256_prefix(expected_rt_sha):
+            return False
+        return True
+
+    def verify_rt_tree(rt_dir: Path) -> Tuple[bool, str, Optional[str]]:
+        manifest_path = rt_dir / MATRIX_MANIFEST_FILENAME
+        if not manifest_path.is_file():
+            return False, f"Missing {MATRIX_MANIFEST_FILENAME} in runtime-targets", None
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return False, f"Failed to parse {MATRIX_MANIFEST_FILENAME}: {e}", None
+        actual_manifest_sha = canonical_json_sha256(manifest_data)
+
+        targets = manifest_data.get("targets") if isinstance(manifest_data, dict) else None
+        if not isinstance(targets, list) or not targets:
+            return False, f"{MATRIX_MANIFEST_FILENAME} has no targets list", actual_manifest_sha
+
+        verified_targets = 0
+        for item in targets:
+            if not isinstance(item, dict):
+                continue
+            rel = item.get("path")
+            digest = item.get("sha256")
+            if not isinstance(rel, str) or not rel:
+                continue
+            norm_rel = _normalize_manifest_relpath(rel)
+            if not norm_rel or _has_unsafe_path_syntax(norm_rel):
+                return False, f"Unsafe path in {MATRIX_MANIFEST_FILENAME}: {rel}", actual_manifest_sha
+            full = rt_dir / norm_rel
+            if not _is_within_dir(rt_dir, full) or not full.is_file():
+                return (
+                    False,
+                    f"File listed in {MATRIX_MANIFEST_FILENAME} is missing: {norm_rel}",
+                    actual_manifest_sha,
+                )
+            if isinstance(digest, str) and digest:
+                expected_hex = strip_sha256_prefix(digest)
+                actual_hex = sha256_file(full)
+                if actual_hex != expected_hex:
+                    return (
+                        False,
+                        f"runtime-targets SHA-256 mismatch for {norm_rel}: expected {expected_hex}, got {actual_hex}",
+                        actual_manifest_sha,
+                    )
+            verified_targets += 1
+
+        if not (rt_dir / "lib" / "wasm32-web-single" / "libtsfg_runtime.a").is_file():
+            return (
+                False,
+                "Missing required wasm32 runtime target: lib/wasm32-web-single/libtsfg_runtime.a",
+                actual_manifest_sha,
+            )
+
+        print(
+            f"[tsfg-sdk] Verified {MATRIX_MANIFEST_FILENAME} "
+            f"(sha256={actual_manifest_sha[:12]}..., {verified_targets} runtime targets)."
+        )
+        return True, "", actual_manifest_sha
+
     # Mode 1: --verify-only performs full tree + manifest + stamp integrity check.
     if args.verify_only:
         if not output_dir.is_dir():
@@ -839,6 +999,17 @@ def main() -> int:
             if not aot_ok:
                 print(f"[tsfg-sdk] ERROR: {aot_err}", file=sys.stderr)
                 return 1
+        if want_rt:
+            if not rt_out_dir.is_dir() or not check_rt_stamp(rt_out_dir):
+                print(
+                    f"[tsfg-sdk] ERROR: runtime-targets stamp missing or mismatched at {rt_out_dir}",
+                    file=sys.stderr,
+                )
+                return 1
+            rt_ok, rt_err, _ = verify_rt_tree(rt_out_dir)
+            if not rt_ok:
+                print(f"[tsfg-sdk] ERROR: {rt_err}", file=sys.stderr)
+                return 1
         print(f"[tsfg-sdk] OK: verified {args.version} ({plat}) at {output_dir}")
         return 0
 
@@ -847,9 +1018,10 @@ def main() -> int:
         and check_fast_stamp(output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha)
     )
     aot_up_to_date = (not want_aot) or (not args.force and check_aot_stamp(aot_out_dir))
+    rt_up_to_date = (not want_rt) or (sdk_up_to_date and not args.force and check_rt_stamp(rt_out_dir))
 
     # Mode 2: Fast idempotent check (<10 ms) unless --force.
-    if sdk_up_to_date and aot_up_to_date:
+    if sdk_up_to_date and aot_up_to_date and rt_up_to_date:
         print(f"[tsfg-sdk] Up to date: {args.version} ({plat}) at {output_dir}")
         return 0
 
@@ -918,7 +1090,7 @@ def main() -> int:
             )
             print(f"[tsfg-sdk] Installed {args.version} ({plat}) to {output_dir}")
         else:
-            print(f"[tsfg-sdk] Base SDK up to date at {output_dir}; installing companion AOT toolchain...")
+            print(f"[tsfg-sdk] Base SDK up to date at {output_dir}; installing companion packages...")
 
         # Optional companion AOT toolchain (`tsfg-aot-toolchain-<platform>`, auto-discovered by `tsfgc`).
         if want_aot and not aot_up_to_date:
@@ -953,6 +1125,8 @@ def main() -> int:
                         )
                         return 1
                     print(f"[tsfg-sdk] AOT toolchain SHA-256 verified: {actual_aot_sha}")
+                else:
+                    print(f"[tsfg-sdk] AOT toolchain SHA-256 computed (unpinned): {actual_aot_sha}")
 
                 extract_archive(aot_archive, aot_staging)
                 normalize_top_level(aot_staging)
@@ -974,6 +1148,69 @@ def main() -> int:
             finally:
                 if aot_staging.exists():
                     shutil.rmtree(aot_staging, ignore_errors=True)
+
+        # Optional cross-platform runtime targets matrix (`<output>/runtime-targets/`, including
+        # `lib/wasm32-web-single/libtsfg_runtime.a` and `lib/wasm32-web-shared/libtsfg_runtime.a`).
+        if want_rt and not rt_up_to_date:
+            rt_staging = output_dir / f"runtime-targets.tmp.{os.getpid()}"
+            if rt_staging.exists():
+                shutil.rmtree(rt_staging)
+            try:
+                if local_rt:
+                    rt_archive = Path(local_rt)
+                    if not rt_archive.is_file():
+                        print(
+                            f"[tsfg-sdk] ERROR: Local runtime-targets archive not found: {rt_archive}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    print(f"[tsfg-sdk] Using local runtime-targets archive: {rt_archive}")
+                    actual_rt_sha = sha256_file(rt_archive)
+                else:
+                    if not tmp_download_dir:
+                        tmp_download_dir = tempfile.mkdtemp(prefix="tsfg_sdk_dl_")
+                    rt_archive = Path(tmp_download_dir) / rt_asset_name
+                    rt_url, rt_is_gh = build_download_url(args.version, rt_asset_name)
+                    actual_rt_sha = download_and_hash(
+                        rt_url, rt_archive, rt_is_gh, args.version, rt_asset_name
+                    )
+
+                if expected_rt_sha:
+                    exp_rt_norm = strip_sha256_prefix(expected_rt_sha)
+                    if actual_rt_sha != exp_rt_norm:
+                        print(
+                            f"[tsfg-sdk] ERROR: runtime-targets SHA-256 mismatch!\n"
+                            f"  expected: {exp_rt_norm}\n"
+                            f"  actual:   {actual_rt_sha}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    print(f"[tsfg-sdk] runtime-targets SHA-256 verified: {actual_rt_sha}")
+                else:
+                    print(f"[tsfg-sdk] runtime-targets SHA-256 computed (unpinned): {actual_rt_sha}")
+
+                extract_archive(rt_archive, rt_staging)
+                normalize_top_level(rt_staging)
+                rt_ok, rt_err, actual_rt_manifest_sha = verify_rt_tree(rt_staging)
+                if not rt_ok:
+                    print(
+                        f"[tsfg-sdk] ERROR: Unpacked runtime-targets verification failed: {rt_err}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                atomic_activate(rt_staging, rt_out_dir)
+                write_stamp(
+                    output_dir=rt_out_dir,
+                    version=args.version,
+                    plat="multi",
+                    asset=rt_asset_name,
+                    archive_sha256=actual_rt_sha,
+                    manifest_sha256=actual_rt_manifest_sha,
+                )
+                print(f"[tsfg-sdk] Installed runtime-targets ({args.version}) to {rt_out_dir}")
+            finally:
+                if rt_staging.exists():
+                    shutil.rmtree(rt_staging, ignore_errors=True)
 
         return 0
     except Exception as e:

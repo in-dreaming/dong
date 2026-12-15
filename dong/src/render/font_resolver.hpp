@@ -1,8 +1,10 @@
-﻿#pragma once
+#pragma once
 
-#include <string>
-#include <vector>
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace dong::render {
 
@@ -11,6 +13,36 @@ std::vector<std::string> splitFontFamilies(const std::string& css_value);
 
 // 将字体族名映射到标准化别名（sans-serif / serif / monospace 等）
 std::string canonicalFontFamily(const std::string& name);
+
+// Register an in-memory TTF/OTF font under (family, weight, italic).
+// Opens via FT_New_Memory_Face and invalidates font resolution & shaping caches.
+bool registerMemoryFont(const std::string& family,
+                        int weight,
+                        bool italic,
+                        const uint8_t* data,
+                        size_t len);
+
+// Register a parsed CSS @font-face rule (loads data: URI or DongFileSystem file into memory font store,
+// or notifies DongHostTextProvider::request_font_load for remote/uncached URLs).
+void registerCssFontFaceRule(const std::string& family,
+                             const std::string& src,
+                             const std::string& weight,
+                             const std::string& style,
+                             const std::string& resource_root);
+
+// Snapshot list of all currently registered memory font virtual paths ("mem://...").
+std::vector<std::string> getRegisteredMemoryFontPaths();
+
+// Clear FontResolver memoization cache (e.g. after registering new fonts or host text providers).
+void invalidateFontResolverCache();
+
+// Virtual host-rendered font path helpers ("host://<family>:<weight>:<italic>").
+bool isHostVirtualFontPath(std::string_view path);
+std::string makeHostVirtualFontPath(const std::string& family, int weight, bool italic);
+bool parseHostVirtualFontPath(std::string_view path,
+                              std::string& out_family,
+                              int& out_weight,
+                              bool& out_italic);
 
 // 根据 font-family 声明返回本地可用的字体文件路径（不含 font-weight 信息，等价于 CSS 的 400/normal）
 std::string resolveFontPath(const std::string& requested_family);

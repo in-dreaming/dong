@@ -1,18 +1,21 @@
 #include "tsfg_module_slot.hpp"
 
 #include "../core/log.h"
+#include "dong_platform.h"
 
 #include <algorithm>
 #include <cstring>
+#if !defined(__wasm__)
 #include <filesystem>
 #include <fstream>
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#else
+#elif !defined(__wasm__)
 #include <dlfcn.h>
 #endif
 
@@ -187,13 +190,37 @@ bool parseTbcExportDescriptors(const uint8_t* bytes,
 
 bool readBinaryFile(const std::string& path, std::vector<uint8_t>& out) {
     out.clear();
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    std::streamsize sz = f.tellg();
-    if (sz <= 0) return false;
-    f.seekg(0, std::ios::beg);
-    out.resize(static_cast<size_t>(sz));
-    return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
+    if (path.empty()) return false;
+
+#if !defined(__wasm__)
+    {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (f.is_open()) {
+            const std::streamsize sz = f.tellg();
+            if (sz > 0) {
+                f.seekg(0, std::ios::beg);
+                out.resize(static_cast<size_t>(sz));
+                if (static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz))) {
+                    return true;
+                }
+                out.clear();
+            }
+        }
+    }
+#endif
+
+    if (DongFileSystem* fs = DONG_FS()) {
+        DongFileData data{};
+        if (dong_fs_read_all(fs, path.c_str(), &data) == DONG_FS_OK && data.data && data.size > 0u) {
+            const auto* bytes = static_cast<const uint8_t*>(data.data);
+            out.assign(bytes, bytes + data.size);
+            dong_fs_free_data(fs, &data);
+            return true;
+        }
+        dong_fs_free_data(fs, &data);
+    }
+
+    return false;
 }
 
 std::string tsfgFormatExceptionUtf8(TsfgEngineHandle eng, const TsfgVal& exc) {
@@ -287,6 +314,10 @@ void TsfgModuleSlot::unload() {
 }
 
 void TsfgModuleSlot::bindAotPatchRedirectTable(const std::string& dll_path) {
+#if defined(__wasm__)
+    (void)dll_path;
+    return;
+#else
     if (!engine_ || dll_path.empty()) return;
 
     using TablePtrFn = void** (*)();
@@ -362,6 +393,7 @@ void TsfgModuleSlot::bindAotPatchRedirectTable(const std::string& dll_path) {
                           rc, table_len, name_.c_str());
         }
     }
+#endif
 }
 
 void TsfgModuleSlot::bindVmPatchRedirectTable(const uint8_t* bytes, size_t len) {
@@ -481,6 +513,13 @@ bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
                                     const std::string& module_name,
                                     const std::string& dll_path) {
     unload();
+#if defined(__wasm__)
+    (void)engine;
+    (void)dll_path;
+    last_error_ = "dynamic-aot-unsupported-on-wasm";
+    DONG_LOG_ERROR("[tsfg] Dynamic AOT shared libraries are unsupported on wasm32 ('%s')", module_name.c_str());
+    return false;
+#else
     if (!engine || dll_path.empty()) {
         DONG_LOG_ERROR("[tsfg] loadAotLibrary: invalid arguments for '%s'", module_name.c_str());
         return false;
@@ -507,6 +546,72 @@ bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
     DONG_LOG_INFO("[tsfg] Loaded AOT shared-host module '%s' from '%s' (%u/%u typed __dong_* exports)",
                   name_.c_str(), dll_path.c_str(), exports_.bound_count, gen::DongScriptExports::kExportCount);
     return true;
+#endif
+}
+
+bool TsfgModuleSlot::loadStaticModule(TsfgEngineHandle engine,
+                                      const DongStaticTsfgModuleEntry& entry) {
+    unload();
+    if (!engine || !entry.slug || !entry.slug[0] || !entry.get_desc) {
+        DONG_LOG_ERROR("[tsfg] loadStaticModule: invalid arguments");
+        return false;
+    }
+
+    const TsfgHotModuleDesc* desc = entry.get_desc();
+    if (!desc) {
+        last_error_ = "static-module-null-desc";
+        DONG_LOG_ERROR("[tsfg] loadStaticModule: null TsfgHotModuleDesc for '%s'", entry.slug);
+        return false;
+    }
+
+    name_ = entry.slug;
+    source_path_ = std::string("static://") + entry.slug;
+
+    TsfgStaticHotModuleBind bind{};
+    bind.struct_size = static_cast<uint32_t>(sizeof(TsfgStaticHotModuleBind));
+    bind.reserved = 0u;
+    bind.desc = desc;
+
+    void** table_ptr = entry.get_redirect_table_ptr ? entry.get_redirect_table_ptr() : nullptr;
+    const uint32_t table_len = entry.get_redirect_table_len ? entry.get_redirect_table_len() : 0u;
+    const TsfgPatchRedirectEntry* descs_ptr =
+        entry.get_redirect_descriptors_ptr ? entry.get_redirect_descriptors_ptr() : nullptr;
+    if (table_ptr != nullptr && descs_ptr != nullptr && table_len > 0u) {
+        bind.patch_redirect_table = table_ptr;
+        bind.patch_redirect_descs = descs_ptr;
+        bind.patch_redirect_count = table_len;
+    }
+
+    if (entry.companion_tbc_ptr != nullptr && entry.companion_tbc_len > 0u) {
+        bind.companion_tbc_ptr = entry.companion_tbc_ptr;
+        bind.companion_tbc_len = entry.companion_tbc_len;
+    }
+
+    TsfgModuleHandle mh = tsfg_engine_load_static_hot_module_ex(engine, &bind, TSFG_LOAD_AUTO_INIT);
+    if (!mh) {
+        recordLoadFailureDiagnostics(engine, "StaticAOT");
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_load_static_hot_module_ex failed for '%s'", entry.slug);
+        name_.clear();
+        source_path_.clear();
+        return false;
+    }
+
+    engine_ = engine;
+    module_ = mh;
+    tier_ = TsfgModuleTier::AotStatic;
+    // Static redirect table binding & unbinding are owned by `tsfg_engine_load_static_hot_module_ex`
+    // and `tsfg_engine_unload_module` so multiple static modules can stay bound simultaneously.
+    bound_redirect_table_ = false;
+    (void)exports_.bind(engine_, module_);
+
+    DONG_LOG_INFO("[tsfg] Loaded static AOT module '%s' (exports=%u, redirect_slots=%u, companion_tbc=%zu bytes, %u/%u typed __dong_* exports)",
+                  name_.c_str(),
+                  desc->export_count,
+                  bind.patch_redirect_count,
+                  bind.companion_tbc_len,
+                  exports_.bound_count,
+                  gen::DongScriptExports::kExportCount);
+    return true;
 }
 
 bool TsfgModuleSlot::hasExport(const std::string& export_name) const {
@@ -526,7 +631,9 @@ bool TsfgModuleSlot::finishTypedCall(const char* export_name, int32_t rc) {
         return false;
     }
 
-    const char* tier_tag = (tier_ == TsfgModuleTier::BytecodeVm) ? "VM" : "AOT";
+    const char* tier_tag = (tier_ == TsfgModuleTier::BytecodeVm) ? "VM"
+                         : (tier_ == TsfgModuleTier::AotStatic) ? "StaticAOT"
+                                                                : "AOT";
     const char* fn_label = (export_name && export_name[0]) ? export_name : "<export>";
 
     const int32_t trap = tsfg_rt_get_trap(engine_);
@@ -582,7 +689,9 @@ bool TsfgModuleSlot::callExport(const std::string& export_name,
         return false;
     }
 
-    const char* tier_tag = (tier_ == TsfgModuleTier::BytecodeVm) ? "VM" : "AOT";
+    const char* tier_tag = (tier_ == TsfgModuleTier::BytecodeVm) ? "VM"
+                         : (tier_ == TsfgModuleTier::AotStatic) ? "StaticAOT"
+                                                                : "AOT";
 
     uint32_t fn_idx = 0;
     if (tsfg_module_find_export(module_, export_name.c_str(), &fn_idx) != 0) {

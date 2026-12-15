@@ -318,6 +318,44 @@ DONG_API const dong_draw_glyph_t* dong_draw_cmd_get_glyphs(const dong_draw_cmd_t
 DONG_API const dong_draw_gradient_stop_t* dong_draw_cmd_get_gradient_stops(const dong_draw_cmd_t* cmd,
                                                                            uint32_t* out_count);
 
+/** Bitmap metadata returned by dong_engine_rasterize_glyph_bitmap(). */
+typedef struct dong_glyph_bitmap_info_t {
+    uint32_t width;          /**< Rasterized bitmap width in pixels */
+    uint32_t height;         /**< Rasterized bitmap height in pixels */
+    int32_t  bearing_x;      /**< Horizontal bearing in pixels right of pen */
+    int32_t  bearing_y;      /**< Vertical bearing in pixels above baseline */
+    float    advance_x;      /**< Horizontal advance in pixels */
+    uint32_t is_rgba;        /**< 0 = 1-byte/px alpha8 mask, 1 = 4-byte/px RGBA8 color glyph */
+    uint32_t required_bytes; /**< Required output buffer size: width * height * (is_rgba ? 4 : 1) */
+    uint32_t reserved;       /**< Reserved padding (0) */
+} dong_glyph_bitmap_info_t;
+
+/**
+ * Rasterize a FreeType glyph from a DrawList font_id into an alpha8 or RGBA8 bitmap
+ * for host GPU atlas upload (WebGL2 / custom renderers).
+ *
+ * When out_buf is NULL or out_cap < out_info->required_bytes, still populates *out_info
+ * so callers can query required dimensions/bytes before allocating.
+ * Returns 1 on success (including size query when out_buf == NULL), 0 on error or
+ * when font_id refers to a host-rendered virtual font ("host://...").
+ */
+DONG_API int dong_engine_rasterize_glyph_bitmap(dong_engine_t* engine,
+                                                uint32_t font_id,
+                                                uint32_t glyph_id,
+                                                float font_size_px,
+                                                uint8_t* out_buf,
+                                                uint32_t out_cap,
+                                                dong_glyph_bitmap_info_t* out_info);
+
+/**
+ * Update known decoded dimensions for a registered DrawList image_id (e.g. after async
+ * browser/minigame image decode). Returns 1 if image_id was found and updated, 0 otherwise.
+ */
+DONG_API int dong_engine_set_drawlist_image_dimensions(dong_engine_t* engine,
+                                                       uint32_t image_id,
+                                                       uint32_t width,
+                                                       uint32_t height);
+
 #ifdef __cplusplus
 }
 #endif

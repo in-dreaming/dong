@@ -9,7 +9,7 @@ const IoDir = std.Io.Dir;
 // tsfg Binary SDK Configuration
 // =============================================================================
 const TSFG_SDK_DEFAULT_DIR = "third_party/tsfg_sdk";
-const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.3";
+const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.5";
 
 // =============================================================================
 // Build Configuration (loaded from build.env)
@@ -77,6 +77,7 @@ const PlatformInfo = struct {
     is_ios: bool,
     is_android: bool,
     is_ohos: bool,
+    is_wasm: bool,
     is_mobile: bool,
     is_desktop: bool,
     is_native: bool,
@@ -97,6 +98,7 @@ fn getPlatformInfo(b: *std.Build, target: std.Build.ResolvedTarget) PlatformInfo
     const is_linux = os_tag == .linux;
     const is_android = is_linux and (abi == .android or abi == .androideabi);
     const is_ohos = is_linux and (abi == .ohos or abi == .ohoseabi);
+    const is_wasm = cpu_arch == .wasm32;
 
     const host_os = builtin.os.tag;
     const host_cpu = builtin.cpu.arch;
@@ -114,12 +116,13 @@ fn getPlatformInfo(b: *std.Build, target: std.Build.ResolvedTarget) PlatformInfo
         .is_ios = is_ios,
         .is_android = is_android,
         .is_ohos = is_ohos,
+        .is_wasm = is_wasm,
         .is_mobile = is_ios or is_android or is_ohos,
         .is_desktop = is_windows or is_macos or (is_linux and !is_android and !is_ohos),
         .is_native = is_native,
         .lib_prefix = if (is_windows) "" else "lib",
         .static_lib_ext = if (is_windows) ".lib" else ".a",
-        .shared_lib_ext = if (is_windows) ".dll" else if (is_macos or is_ios) ".dylib" else ".so",
+        .shared_lib_ext = if (is_windows) ".dll" else if (is_macos or is_ios) ".dylib" else if (is_wasm) ".wasm" else ".so",
         .target_triple = target_triple,
     };
 }
@@ -152,6 +155,8 @@ fn linkSystemLib(c: *std.Build.Step.Compile, name: []const u8) void {
 
 const Backend = enum { gpu, none };
 
+const WebThreading = enum { single, shared };
+
 const TsfgAotProfile = enum {
     @"dev-hotreload",
     @"release-patchable",
@@ -182,6 +187,11 @@ const BuildOptions = struct {
     package_only: bool,
     tsfg_aot: bool,
     tsfg_aot_profile: TsfgAotProfile,
+    web_threading: WebThreading,
+    web_msdf: bool,
+    web_static_apps: ?[]const u8,
+    web_debug: bool,
+    with_runtime_targets: bool,
     python_exe: ?[]const u8,
 };
 
@@ -198,16 +208,41 @@ fn resolveBackend(b: *std.Build, platform: PlatformInfo, libs_only: bool) Backen
 fn getBuildOptions(b: *std.Build, platform: PlatformInfo) BuildOptions {
     const android_api_level = b.option(u32, "android-api", "Android API level (default: 21)") orelse 21;
     const ios_target = b.option([]const u8, "ios-target", "iOS deployment target (default: 12.0)") orelse "12.0";
-    const libs_only = b.option(bool, "libs-only", "Only build static libraries") orelse platform.is_mobile;
+    const libs_only = b.option(bool, "libs-only", "Only build static libraries") orelse (platform.is_mobile or platform.is_wasm);
     const backend = resolveBackend(b, platform, libs_only);
     const optimize_size = b.option(bool, "optimize-size", "Optimize for binary size (LTO, /O1, no RTTI, etc.)") orelse false;
     const package_only = b.option(bool, "package-only", "Skip examples/apps (for Zig package consumers)") orelse false;
-    const tsfg_aot = b.option(bool, "tsfg-aot", "Also compile tsfg UI modules to native AOT hot-dll/hot-so") orelse false;
+    const tsfg_aot = b.option(bool, "tsfg-aot", "Also compile tsfg UI modules to native AOT hot-dll/hot-so (or static AOT on web)") orelse false;
     const tsfg_aot_profile = b.option(
         TsfgAotProfile,
         "tsfg-aot-profile",
         "tsfg AOT compilation profile: dev-hotreload | release-patchable (default) | release-lto",
     ) orelse .@"release-patchable";
+    const web_threading = b.option(
+        WebThreading,
+        "web-threading",
+        "Wasm32 Web threading mode for `zig build web`: single (default) | shared",
+    ) orelse .single;
+    const web_msdf = b.option(
+        bool,
+        "web-msdf",
+        "Include msdfgen in `zig build web` (default: false to save ~200 KB)",
+    ) orelse false;
+    const web_static_apps = b.option(
+        []const u8,
+        "web-static-apps",
+        "Comma-separated tsfg app slugs to statically AOT-link into dong.wasm (e.g. rpg_hud,counter)",
+    );
+    const web_debug = b.option(
+        bool,
+        "web-debug",
+        "Keep Debug optimization for `zig build web` instead of defaulting to ReleaseSmall",
+    ) orelse false;
+    const with_runtime_targets = b.option(
+        bool,
+        "with-runtime-targets",
+        "Download tsfg-runtime-targets-1.0.0.tar.gz when running `zig build tsfg-sdk`",
+    ) orelse false;
     const python_exe = b.option([]const u8, "python", "Path to Python 3 executable (overrides PYTHON_EXE)");
 
     return .{
@@ -219,6 +254,11 @@ fn getBuildOptions(b: *std.Build, platform: PlatformInfo) BuildOptions {
         .package_only = package_only,
         .tsfg_aot = tsfg_aot,
         .tsfg_aot_profile = tsfg_aot_profile,
+        .web_threading = web_threading,
+        .web_msdf = web_msdf,
+        .web_static_apps = web_static_apps,
+        .web_debug = web_debug,
+        .with_runtime_targets = with_runtime_targets,
         .python_exe = python_exe,
     };
 }
@@ -270,6 +310,8 @@ pub fn build(b: *std.Build) void {
         config.python_exe,
         config.tsfg_sdk_version,
         tsfg_sdk_dir,
+        options.with_runtime_targets,
+        options.tsfg_aot,
     );
     const tsfg_sdk_named_step = b.step("tsfg-sdk", "Ensure tsfg Binary SDK is downloaded and verified");
     tsfg_sdk_named_step.dependOn(&tsfg_sdk_explicit_cmd.step);
@@ -289,6 +331,21 @@ pub fn build(b: *std.Build) void {
         &tsfg_bindgen_cmd.step
     else
         null;
+
+    // ==========================================================================
+    // WebAssembly Single-`.wasm` Reactor Pipeline (`zig build web`)
+    // ==========================================================================
+    addWebBuildStep(
+        b,
+        optimize,
+        host_is_windows,
+        install_prefix,
+        &config,
+        options,
+        tsfg_sdk_dir,
+        tsfg_sdk_step,
+        tsfg_bindgen_auto_step,
+    );
 
     const cmake_build_type = if (platform.is_windows) "Release" else switch (optimize) {
         .Debug => "Debug",
@@ -312,12 +369,28 @@ pub fn build(b: *std.Build) void {
     const msdfgen = buildMsdfgen(b, target, deps_optimize, platform, freetype);
 
     const core_only = options.libs_only or options.backend == .none or options.package_only;
+    const disable_msdf = platform.is_wasm and !options.web_msdf;
 
     // ==========================================================================
     // Mobile / Cross-compile / Core-only: libs-only mode
     // ==========================================================================
     if (core_only) {
-        const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, tsfg_bindgen_auto_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
+        const dong_core = buildDongCore(
+            b,
+            target,
+            optimize,
+            platform,
+            options.backend,
+            disable_msdf,
+            tsfg_sdk_dir,
+            tsfg_sdk_step,
+            tsfg_bindgen_auto_step,
+            lexbor,
+            yoga,
+            freetype,
+            harfbuzz,
+            if (disable_msdf) null else msdfgen,
+        );
 
         const libs_only_step = b.step("libs", "Build only static libraries (for mobile/engine integration)");
         if (tsfg_sdk_step) |step| {
@@ -847,7 +920,22 @@ pub fn build(b: *std.Build) void {
     // ==========================================================================
     // Dong Core (Pure Zig Build)
     // ==========================================================================
-    const dong_core = buildDongCore(b, target, optimize, platform, options.backend, tsfg_sdk_dir, tsfg_sdk_step, tsfg_bindgen_auto_step, lexbor, yoga, freetype, harfbuzz, msdfgen);
+    const dong_core = buildDongCore(
+        b,
+        target,
+        optimize,
+        platform,
+        options.backend,
+        false,
+        tsfg_sdk_dir,
+        tsfg_sdk_step,
+        tsfg_bindgen_auto_step,
+        lexbor,
+        yoga,
+        freetype,
+        harfbuzz,
+        msdfgen,
+    );
     const dong_core_step = b.step("dong-core", "Build Dong Core (pure Zig)");
     dong_core_step.dependOn(&dong_core.step);
 
@@ -1044,12 +1132,12 @@ fn exportDongPackage(
 // =============================================================================
 // Lexbor Build
 // =============================================================================
-fn buildLexbor(
+fn createLexborLib(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     platform: PlatformInfo,
-) *std.Build.Step.InstallArtifact {
+) *std.Build.Step.Compile {
     const lexbor = b.addLibrary(.{
         .name = "lexbor_static",
         .linkage = .static,
@@ -1136,26 +1224,43 @@ fn buildLexbor(
     }
 
     const source_slice = sources.toOwnedSlice() catch unreachable;
+    const lexbor_flags: []const []const u8 = if (platform.is_wasm) &.{
+        "-std=c11",
+        "-fvisibility=hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+    } else &.{
+        "-std=c11",
+    };
     lexbor.root_module.addCSourceFiles(.{
         .files = source_slice,
-        .flags = &.{"-std=c11"},
+        .flags = lexbor_flags,
     });
 
     lexbor.root_module.addIncludePath(b.path(lexbor_src));
     lexbor.root_module.addCMacro("LEXBOR_STATIC", "");
     linkLibC(lexbor);
 
-    return b.addInstallArtifact(lexbor, .{});
+    return lexbor;
+}
+
+fn buildLexbor(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    platform: PlatformInfo,
+) *std.Build.Step.InstallArtifact {
+    return b.addInstallArtifact(createLexborLib(b, target, optimize, platform), .{});
 }
 
 // =============================================================================
 // Yoga Build
 // =============================================================================
-fn buildYoga(
+fn createYogaLib(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.InstallArtifact {
+) *std.Build.Step.Compile {
     const yoga = b.addLibrary(.{
         .name = "yogacore",
         .linkage = .static,
@@ -1163,6 +1268,20 @@ fn buildYoga(
     });
 
     const yoga_src = "third_party/yoga";
+    const yoga_is_wasm = target.result.cpu.arch == .wasm32;
+    const yoga_flags: []const []const u8 = if (yoga_is_wasm) &.{
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+    } else &.{
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+    };
 
     yoga.root_module.addCSourceFiles(.{
         .files = &.{
@@ -1186,28 +1305,32 @@ fn buildYoga(
             yoga_src ++ "/yoga/node/LayoutResults.cpp",
             yoga_src ++ "/yoga/node/Node.cpp",
         },
-        .flags = &.{
-            "-std=c++20",
-            "-fno-exceptions",
-            "-fno-rtti",
-        },
+        .flags = yoga_flags,
     });
 
     yoga.root_module.addIncludePath(b.path(yoga_src));
     linkLibCpp(yoga);
 
-    return b.addInstallArtifact(yoga, .{});
+    return yoga;
+}
+
+fn buildYoga(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.InstallArtifact {
+    return b.addInstallArtifact(createYogaLib(b, target, optimize), .{});
 }
 
 // =============================================================================
 // FreeType Build
 // =============================================================================
-fn buildFreeType(
+fn createFreeTypeLib(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     platform: PlatformInfo,
-) *std.Build.Step.InstallArtifact {
+) *std.Build.Step.Compile {
     const freetype = b.addLibrary(.{
         .name = "freetype",
         .linkage = .static,
@@ -1281,15 +1404,38 @@ fn buildFreeType(
     }) catch unreachable;
 
     const source_slice = sources.toOwnedSlice() catch unreachable;
+    const ft_flags: []const []const u8 = if (platform.is_wasm) &.{
+        "-DFT2_BUILD_LIBRARY",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+        "-fvisibility=hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+    } else &.{
+        "-DFT2_BUILD_LIBRARY",
+    };
+
     freetype.root_module.addCSourceFiles(.{
         .files = source_slice,
-        .flags = &.{
-            "-DFT2_BUILD_LIBRARY",
-        },
+        .flags = ft_flags,
     });
 
+    if (platform.is_wasm) {
+        freetype.root_module.addIncludePath(b.path("src/web/ft_wasm_config"));
+    }
     freetype.root_module.addIncludePath(b.path(ft_include));
     linkLibC(freetype);
+
+    return freetype;
+}
+
+fn buildFreeType(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    platform: PlatformInfo,
+) *std.Build.Step.InstallArtifact {
+    const freetype = createFreeTypeLib(b, target, optimize, platform);
+    const ft_include = "third_party/freetype/include";
 
     const ft_dst = b.fmt("{s}/freetype/include/freetype2", .{b.install_prefix});
     const copy_headers = b.addSystemCommand(if (builtin.os.tag == .windows) &.{
@@ -1334,6 +1480,54 @@ fn isGeneratedFileStale(io: Io, input_path: []const u8, output_path: []const u8)
     const out_stat = IoDir.cwd().statFile(io, output_path, .{}) catch return true;
     const in_stat = IoDir.cwd().statFile(io, input_path, .{}) catch return false;
     return in_stat.mtime.nanoseconds > out_stat.mtime.nanoseconds;
+}
+
+fn createHarfBuzzLib(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    platform: PlatformInfo,
+) *std.Build.Step.Compile {
+    const hb_src = "third_party/harfbuzz/src";
+    const hb_amalgamation = hb_src ++ "/harfbuzz.cc";
+
+    const harfbuzz = b.addLibrary(.{
+        .name = "harfbuzz",
+        .linkage = .static,
+        .root_module = createRootModule(b, target, optimize),
+    });
+
+    const hb_flags: []const []const u8 = if (platform.is_wasm) &.{
+        "-std=c++17",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DHAVE_FREETYPE",
+        "-DHB_NO_MT",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+    } else &.{
+        "-std=c++17",
+        "-DHAVE_FREETYPE",
+        "-DHB_NO_MT",
+    };
+
+    harfbuzz.root_module.addCSourceFiles(.{
+        .files = &.{
+            hb_amalgamation,
+        },
+        .flags = hb_flags,
+    });
+
+    harfbuzz.root_module.addIncludePath(b.path(hb_src));
+    if (platform.is_wasm) {
+        harfbuzz.root_module.addIncludePath(b.path("src/web/ft_wasm_config"));
+    }
+    harfbuzz.root_module.addIncludePath(b.path("third_party/freetype/include"));
+    linkLibCpp(harfbuzz);
+    return harfbuzz;
 }
 
 fn buildHarfBuzz(
@@ -1435,26 +1629,7 @@ fn buildHarfBuzz(
         return hb_step;
     }
 
-    const harfbuzz = b.addLibrary(.{
-        .name = "harfbuzz",
-        .linkage = .static,
-        .root_module = createRootModule(b, target, optimize),
-    });
-
-    harfbuzz.root_module.addCSourceFiles(.{
-        .files = &.{
-            hb_amalgamation,
-        },
-        .flags = &.{
-            "-std=c++17",
-            "-DHAVE_FREETYPE",
-            "-DHB_NO_MT",
-        },
-    });
-
-    harfbuzz.root_module.addIncludePath(b.path(hb_src));
-    harfbuzz.root_module.addIncludePath(b.path("third_party/freetype/include"));
-    linkLibCpp(harfbuzz);
+    const harfbuzz = createHarfBuzzLib(b, target, optimize, platform);
     harfbuzz.step.dependOn(&freetype_artifact.step);
 
     const hb_dst = b.fmt("{s}/harfbuzz/include/harfbuzz", .{b.install_prefix});
@@ -1491,6 +1666,76 @@ fn buildHarfBuzz(
 // =============================================================================
 // msdfgen Build
 // =============================================================================
+fn createMsdfgenLib(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    platform: PlatformInfo,
+) *std.Build.Step.Compile {
+    const msdf_root = "third_party/msdfgen";
+    const msdf_flags: []const []const u8 = if (platform.is_wasm) &.{
+        "-std=c++11",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DMSDFGEN_USE_CPP11",
+        "-DMSDFGEN_DISABLE_SVG",
+        "-DMSDFGEN_DISABLE_PNG",
+        "-DMSDFGEN_PUBLIC=",
+        "-DMSDFGEN_EXT_PUBLIC=",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+    } else &.{
+        "-std=c++11",
+        "-DMSDFGEN_USE_CPP11",
+        "-DMSDFGEN_DISABLE_SVG",
+        "-DMSDFGEN_DISABLE_PNG",
+        "-DMSDFGEN_PUBLIC=",
+        "-DMSDFGEN_EXT_PUBLIC=",
+    };
+
+    const msdfgen = b.addLibrary(.{
+        .name = "msdfgen",
+        .linkage = .static,
+        .root_module = createRootModule(b, target, optimize),
+    });
+    msdfgen.root_module.addCSourceFiles(.{
+        .files = &.{
+            msdf_root ++ "/core/Contour.cpp",
+            msdf_root ++ "/core/DistanceMapping.cpp",
+            msdf_root ++ "/core/EdgeHolder.cpp",
+            msdf_root ++ "/core/MSDFErrorCorrection.cpp",
+            msdf_root ++ "/core/Projection.cpp",
+            msdf_root ++ "/core/Scanline.cpp",
+            msdf_root ++ "/core/Shape.cpp",
+            msdf_root ++ "/core/contour-combiners.cpp",
+            msdf_root ++ "/core/convergent-curve-ordering.cpp",
+            msdf_root ++ "/core/edge-coloring.cpp",
+            msdf_root ++ "/core/edge-segments.cpp",
+            msdf_root ++ "/core/edge-selectors.cpp",
+            msdf_root ++ "/core/equation-solver.cpp",
+            msdf_root ++ "/core/msdf-error-correction.cpp",
+            msdf_root ++ "/core/msdfgen.cpp",
+            msdf_root ++ "/core/rasterization.cpp",
+            msdf_root ++ "/core/render-sdf.cpp",
+            msdf_root ++ "/core/sdf-error-estimation.cpp",
+            msdf_root ++ "/core/shape-description.cpp",
+            msdf_root ++ "/ext/import-font.cpp",
+            msdf_root ++ "/ext/resolve-shape-geometry.cpp",
+        },
+        .flags = msdf_flags,
+    });
+    msdfgen.root_module.addIncludePath(b.path(msdf_root));
+    if (platform.is_wasm) {
+        msdfgen.root_module.addIncludePath(b.path("src/web/ft_wasm_config"));
+    }
+    msdfgen.root_module.addIncludePath(b.path("third_party/freetype/include"));
+    linkLibCpp(msdfgen);
+    return msdfgen;
+}
+
 fn buildMsdfgen(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -1526,15 +1771,6 @@ fn buildMsdfgen(
 
         @panic("msdfgen sources missing (third_party/msdfgen) and no usable prebuilt archive found under zig-out");
     }
-
-    const common_flags = &.{
-        "-std=c++11",
-        "-DMSDFGEN_USE_CPP11",
-        "-DMSDFGEN_DISABLE_SVG",
-        "-DMSDFGEN_DISABLE_PNG",
-        "-DMSDFGEN_PUBLIC=",
-        "-DMSDFGEN_EXT_PUBLIC=",
-    };
 
     if (platform.is_windows and platform.is_native) {
         const build_dir = "third_party/msdfgen/build-zig";
@@ -1591,40 +1827,7 @@ fn buildMsdfgen(
         return step;
     }
 
-    const msdfgen = b.addLibrary(.{
-        .name = "msdfgen",
-        .linkage = .static,
-        .root_module = createRootModule(b, target, optimize),
-    });
-    msdfgen.root_module.addCSourceFiles(.{
-        .files = &.{
-            msdf_root ++ "/core/Contour.cpp",
-            msdf_root ++ "/core/DistanceMapping.cpp",
-            msdf_root ++ "/core/EdgeHolder.cpp",
-            msdf_root ++ "/core/MSDFErrorCorrection.cpp",
-            msdf_root ++ "/core/Projection.cpp",
-            msdf_root ++ "/core/Scanline.cpp",
-            msdf_root ++ "/core/Shape.cpp",
-            msdf_root ++ "/core/contour-combiners.cpp",
-            msdf_root ++ "/core/convergent-curve-ordering.cpp",
-            msdf_root ++ "/core/edge-coloring.cpp",
-            msdf_root ++ "/core/edge-segments.cpp",
-            msdf_root ++ "/core/edge-selectors.cpp",
-            msdf_root ++ "/core/equation-solver.cpp",
-            msdf_root ++ "/core/msdf-error-correction.cpp",
-            msdf_root ++ "/core/msdfgen.cpp",
-            msdf_root ++ "/core/rasterization.cpp",
-            msdf_root ++ "/core/render-sdf.cpp",
-            msdf_root ++ "/core/sdf-error-estimation.cpp",
-            msdf_root ++ "/core/shape-description.cpp",
-            msdf_root ++ "/ext/import-font.cpp",
-            msdf_root ++ "/ext/resolve-shape-geometry.cpp",
-        },
-        .flags = common_flags,
-    });
-    msdfgen.root_module.addIncludePath(b.path(msdf_root));
-    msdfgen.root_module.addIncludePath(b.path("third_party/freetype/include"));
-    linkLibCpp(msdfgen);
+    const msdfgen = createMsdfgenLib(b, target, optimize, platform);
     msdfgen.step.dependOn(&freetype_artifact.step);
 
     return &b.addInstallArtifact(msdfgen, .{}).step;
@@ -1633,26 +1836,60 @@ fn buildMsdfgen(
 // =============================================================================
 // Dong Core Build (Pure Zig — matches CMakeLists.txt dong target 1:1)
 // =============================================================================
-fn buildDongCore(
+fn createDongCoreLib(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     platform: PlatformInfo,
     backend: Backend,
+    disable_msdf: bool,
     tsfg_sdk_dir: []const u8,
     tsfg_sdk_step: ?*std.Build.Step,
     tsfg_bindgen_auto_step: ?*std.Build.Step,
-    lexbor_artifact: *std.Build.Step.InstallArtifact,
-    yoga_artifact: *std.Build.Step.InstallArtifact,
-    freetype_artifact: *std.Build.Step.InstallArtifact,
-    harfbuzz_step: *std.Build.Step,
-    msdfgen_step: *std.Build.Step,
-) *std.Build.Step.InstallArtifact {
+) *std.Build.Step.Compile {
     const dong_core = b.addLibrary(.{
         .name = "dong_core",
         .linkage = .static,
         .root_module = createRootModule(b, target, optimize),
     });
+
+    const cxx_flags: []const []const u8 = if (platform.is_wasm) (if (disable_msdf) &.{
+        "-std=c++20",
+        "-DDONG_STATIC",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+        "-DDONG_DISABLE_MSDF=1",
+    } else &.{
+        "-std=c++20",
+        "-DDONG_STATIC",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+    }) else &.{
+        "-std=c++20",
+        "-DDONG_STATIC",
+    };
+
+    const c_flags: []const []const u8 = if (platform.is_wasm) &.{
+        "-std=c11",
+        "-DDONG_STATIC",
+        "-fvisibility=hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+    } else &.{
+        "-std=c11",
+        "-DDONG_STATIC",
+    };
 
     dong_core.root_module.addCSourceFiles(.{
         .files = &.{
@@ -1732,12 +1969,13 @@ fn buildDongCore(
             "src/layout/sticky_positioning.cpp",
             "src/layout/table_layout.cpp",
             "src/layout/grid_layout.cpp",
-            // Script (tsfg v1.0.0-rc.3)
+            // Script (tsfg v1.0.0-rc.5)
             "src/script/script_engine.cpp",
             "src/script/script_host_bridge.cpp",
             "src/script/script_host_scene.cpp",
             "src/script/script_host_overlay.cpp",
             "src/script/tsfg_module_slot.cpp",
+            "src/script/tsfg_static_registry_default.cpp",
             "src/script/tsfg_host_callbacks.cpp",
             "src/script/tsfg_cmd_decoder.cpp",
             // Render (platform-agnostic IR, Painter, GlyphAtlas, UI Graph, GTC, Slug)
@@ -1751,6 +1989,7 @@ fn buildDongCore(
             "src/render/painter/painter_caret.cpp",
             "src/render/render_surface.cpp",
             "src/render/resource_manager.cpp",
+            "src/render/embedded_fallback_font.cpp",
             "src/render/font_resolver.cpp",
             "src/render/font_finder.cpp",
             "src/render/text_shaper.cpp",
@@ -1771,33 +2010,34 @@ fn buildDongCore(
             "src/render/slug/slug_band_builder.cpp",
             "src/render/slug/slug_font_cache.cpp",
         },
-        .flags = &.{
-            "-std=c++20",
-            "-DDONG_STATIC",
-        },
+        .flags = cxx_flags,
     });
 
     dong_core.root_module.addCSourceFiles(.{
         .files = &.{
             "src/core/platform.c",
         },
-        .flags = &.{
-            "-std=c11",
-            "-DDONG_STATIC",
-        },
+        .flags = c_flags,
     });
 
     const io = b.graph.io;
     dong_core.root_module.addIncludePath(b.path("include"));
     dong_core.root_module.addIncludePath(b.path("src"));
+    if (platform.is_wasm) {
+        dong_core.root_module.addIncludePath(b.path("src/web/ft_wasm_config"));
+    }
     const tsfg_inc_path = b.fmt("{s}/include", .{tsfg_sdk_dir});
     const tsfg_lib_path = b.fmt("{s}/lib", .{tsfg_sdk_dir});
     if (std.fs.path.isAbsolute(tsfg_sdk_dir)) {
         dong_core.root_module.addIncludePath(.{ .cwd_relative = tsfg_inc_path });
-        dong_core.root_module.addLibraryPath(.{ .cwd_relative = tsfg_lib_path });
+        if (!platform.is_wasm) {
+            dong_core.root_module.addLibraryPath(.{ .cwd_relative = tsfg_lib_path });
+        }
     } else {
         dong_core.root_module.addIncludePath(b.path(tsfg_inc_path));
-        dong_core.root_module.addLibraryPath(b.path(tsfg_lib_path));
+        if (!platform.is_wasm) {
+            dong_core.root_module.addLibraryPath(b.path(tsfg_lib_path));
+        }
     }
     dong_core.root_module.addIncludePath(b.path("third_party/lexbor/source"));
     dong_core.root_module.addIncludePath(b.path("third_party/yoga"));
@@ -1812,12 +2052,17 @@ fn buildDongCore(
         dong_core.root_module.addIncludePath(b.path("zig-out/harfbuzz/include"));
     }
 
-    dong_core.root_module.addIncludePath(b.path("zig-out/msdfgen/include"));
-    if (fileExists(io, "third_party/msdfgen/core/Contour.cpp")) {
-        dong_core.root_module.addIncludePath(b.path("third_party"));
+    if (!disable_msdf) {
+        dong_core.root_module.addIncludePath(b.path("zig-out/msdfgen/include"));
+        if (fileExists(io, "third_party/msdfgen/core/Contour.cpp")) {
+            dong_core.root_module.addIncludePath(b.path("third_party"));
+        }
     }
     dong_core.root_module.addCMacro("MSDFGEN_PUBLIC", "");
     dong_core.root_module.addCMacro("MSDFGEN_EXT_PUBLIC", "");
+    if (disable_msdf) {
+        dong_core.root_module.addCMacro("DONG_DISABLE_MSDF", "1");
+    }
     if (backend == .none) {
         dong_core.root_module.addCMacro("DONG_BACKEND_NONE", "1");
     } else {
@@ -1859,11 +2104,44 @@ fn buildDongCore(
     if (tsfg_bindgen_auto_step) |step| {
         dong_core.step.dependOn(step);
     }
+
+    return dong_core;
+}
+
+fn buildDongCore(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    platform: PlatformInfo,
+    backend: Backend,
+    disable_msdf: bool,
+    tsfg_sdk_dir: []const u8,
+    tsfg_sdk_step: ?*std.Build.Step,
+    tsfg_bindgen_auto_step: ?*std.Build.Step,
+    lexbor_artifact: *std.Build.Step.InstallArtifact,
+    yoga_artifact: *std.Build.Step.InstallArtifact,
+    freetype_artifact: *std.Build.Step.InstallArtifact,
+    harfbuzz_step: *std.Build.Step,
+    msdfgen_step: ?*std.Build.Step,
+) *std.Build.Step.InstallArtifact {
+    const dong_core = createDongCoreLib(
+        b,
+        target,
+        optimize,
+        platform,
+        backend,
+        disable_msdf,
+        tsfg_sdk_dir,
+        tsfg_sdk_step,
+        tsfg_bindgen_auto_step,
+    );
     dong_core.step.dependOn(&lexbor_artifact.step);
     dong_core.step.dependOn(&yoga_artifact.step);
     dong_core.step.dependOn(&freetype_artifact.step);
     dong_core.step.dependOn(harfbuzz_step);
-    dong_core.step.dependOn(msdfgen_step);
+    if (msdfgen_step) |step| {
+        dong_core.step.dependOn(step);
+    }
 
     return b.addInstallArtifact(dong_core, .{});
 }
@@ -2116,6 +2394,83 @@ fn addPythonScriptCommand(
     });
 }
 
+fn addPythonScriptCommandWithTailArgs(
+    b: *std.Build,
+    host_is_windows: bool,
+    python_override: ?[]const u8,
+    config_python_exe: ?[]const u8,
+    script_args: []const []const u8,
+) *std.Build.Step.Run {
+    if (host_is_windows) {
+        var ps_args = std.array_list.Managed(u8).init(b.allocator);
+        for (script_args, 0..) |arg, i| {
+            if (i > 0) ps_args.appendSlice(", ") catch unreachable;
+            ps_args.appendSlice(psSingleQuote(b.allocator, arg)) catch unreachable;
+        }
+        const cli_py = psSingleQuote(b.allocator, python_override orelse "");
+        const cfg_py = psSingleQuote(b.allocator, config_python_exe orelse "");
+        const wf = b.addWriteFiles();
+        const ps1 = wf.add("dong_run_py.ps1", b.fmt(
+            "param([Parameter(ValueFromRemainingArguments=$true)][string[]]$tail)\n" ++
+                "$ErrorActionPreference = 'Stop'\n" ++
+                "$pyExe = ''\n" ++
+                "$pyPrefix = @()\n" ++
+                "$cliPy = {s}\n" ++
+                "$cfgPy = {s}\n" ++
+                "if ($cliPy) {{ $pyExe = $cliPy }}\n" ++
+                "elseif ($env:PYTHON_EXE) {{ $pyExe = $env:PYTHON_EXE }}\n" ++
+                "elseif ($cfgPy) {{ $pyExe = $cfgPy }}\n" ++
+                "else {{\n" ++
+                "  $cand = Get-Command python3, python -ErrorAction SilentlyContinue | Where-Object {{ $_.Source -notlike '*WindowsApps*' }} | Select-Object -First 1\n" ++
+                "  if ($cand) {{ $pyExe = $cand.Source }}\n" ++
+                "  else {{\n" ++
+                "    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue | Select-Object -First 1\n" ++
+                "    if ($pyLauncher) {{ $pyExe = $pyLauncher.Source; $pyPrefix = @('-3') }}\n" ++
+                "  }}\n" ++
+                "}}\n" ++
+                "if (-not $pyExe) {{ throw 'Python 3 not found. Install Python 3, set PYTHON_EXE (env or build.env), or pass -Dpython=<path>.' }}\n" ++
+                "$scriptArgs = @({s}) + $tail\n" ++
+                "& $pyExe @pyPrefix @scriptArgs\n" ++
+                "exit $LASTEXITCODE\n",
+            .{ cli_py, cfg_py, ps_args.items },
+        ));
+        const cmd = b.addSystemCommand(&.{
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        });
+        cmd.addFileArg(ps1);
+        return cmd;
+    }
+
+    var sh_args = std.array_list.Managed(u8).init(b.allocator);
+    for (script_args) |arg| {
+        sh_args.append(' ') catch unreachable;
+        sh_args.appendSlice(shSingleQuote(b.allocator, arg)) catch unreachable;
+    }
+    const cli_py = shSingleQuote(b.allocator, python_override orelse "");
+    const cfg_py = shSingleQuote(b.allocator, config_python_exe orelse "");
+    return b.addSystemCommand(&.{
+        "sh",
+        "-c",
+        b.fmt(
+            "set -eu; " ++
+                "py_cli={s}; py_cfg={s}; " ++
+                "if [ -n \"$py_cli\" ]; then py=\"$py_cli\"; " ++
+                "elif [ -n \"${{PYTHON_EXE:-}}\" ]; then py=\"$PYTHON_EXE\"; " ++
+                "elif [ -n \"$py_cfg\" ]; then py=\"$py_cfg\"; " ++
+                "elif command -v python3 >/dev/null 2>&1; then py=\"python3\"; " ++
+                "elif command -v python >/dev/null 2>&1; then py=\"python\"; " ++
+                "else echo 'Python 3 not found. Install Python 3, set PYTHON_EXE (env or build.env), or pass -Dpython=<path>.' >&2; exit 1; fi; " ++
+                "exec \"$py\"{s} \"$@\"",
+            .{ cli_py, cfg_py, sh_args.items },
+        ),
+        "_",
+    });
+}
+
 // =============================================================================
 // tsfg Binary SDK Auto-download
 // =============================================================================
@@ -2159,14 +2514,24 @@ fn makeTsfgSdkDownloadCmd(
     config_python_exe: ?[]const u8,
     version: []const u8,
     sdk_dir: []const u8,
+    with_runtime_targets: bool,
+    with_aot_toolchain: bool,
 ) *std.Build.Step.Run {
-    return addPythonScriptCommand(b, host_is_windows, python_override, config_python_exe, &.{
+    var args = std.array_list.Managed([]const u8).init(b.allocator);
+    args.appendSlice(&.{
         "scripts/download_tsfg_sdk.py",
         "--version",
         version,
         "--output",
         sdk_dir,
-    });
+    }) catch unreachable;
+    if (with_aot_toolchain) {
+        args.append("--with-aot-toolchain") catch unreachable;
+    }
+    if (with_runtime_targets) {
+        args.append("--with-runtime-targets") catch unreachable;
+    }
+    return addPythonScriptCommand(b, host_is_windows, python_override, config_python_exe, args.items);
 }
 
 fn ensureTsfgSdk(
@@ -2222,6 +2587,8 @@ fn ensureTsfgSdk(
         config.python_exe,
         config.tsfg_sdk_version,
         sdk_dir,
+        false,
+        false,
     );
     return &download_cmd.step;
 }
@@ -2313,4 +2680,401 @@ fn buildTsfgUi(
         cmd.step.dependOn(step);
     }
     return cmd;
+}
+
+// =============================================================================
+// WebAssembly Single-`.wasm` Reactor Pipeline (`zig build web`)
+// =============================================================================
+fn sanitizeStaticSlugZig(allocator: std.mem.Allocator, raw: []const u8) []const u8 {
+    var out = std.array_list.Managed(u8).init(allocator);
+    if (raw.len == 0 or (raw[0] >= '0' and raw[0] <= '9')) {
+        out.appendSlice("m_") catch unreachable;
+    }
+    for (raw) |c| {
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
+            out.append(c) catch unreachable;
+        } else {
+            out.append('_') catch unreachable;
+        }
+    }
+    return out.toOwnedSlice() catch unreachable;
+}
+
+fn addWebBuildStep(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    host_is_windows: bool,
+    install_prefix: []const u8,
+    config: *const BuildConfig,
+    options: BuildOptions,
+    tsfg_sdk_dir: []const u8,
+    tsfg_sdk_step: ?*std.Build.Step,
+    tsfg_bindgen_auto_step: ?*std.Build.Step,
+) void {
+    const io = b.graph.io;
+    const threading_str: []const u8 = if (options.web_threading == .shared) "shared" else "single";
+    const web_features = switch (options.web_threading) {
+        .single => std.Target.wasm.featureSet(&.{
+            .simd128,
+            .bulk_memory,
+            .sign_ext,
+            .nontrapping_fptoint,
+            .mutable_globals,
+        }),
+        .shared => std.Target.wasm.featureSet(&.{
+            .simd128,
+            .bulk_memory,
+            .sign_ext,
+            .nontrapping_fptoint,
+            .mutable_globals,
+            .atomics,
+        }),
+    };
+    const web_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+        .cpu_model = .{ .explicit = &std.Target.wasm.cpu.mvp },
+        .cpu_features_add = web_features,
+    });
+    const web_optimize: std.builtin.OptimizeMode = if (optimize == .Debug and !options.web_debug)
+        .ReleaseSmall
+    else
+        optimize;
+    const web_platform = getPlatformInfo(b, web_target);
+    const disable_msdf = !options.web_msdf;
+
+    const web_tsfg_lib_primary = b.fmt("{s}/runtime-targets/lib/wasm32-web-{s}/libtsfg_runtime.a", .{
+        tsfg_sdk_dir,
+        threading_str,
+    });
+    const web_tsfg_lib_fallback = b.fmt("{s}/lib/wasm32-web-{s}/libtsfg_runtime.a", .{
+        tsfg_sdk_dir,
+        threading_str,
+    });
+    const web_tsfg_lib_rel = if (!fileExists(io, web_tsfg_lib_primary) and fileExists(io, web_tsfg_lib_fallback))
+        web_tsfg_lib_fallback
+    else
+        web_tsfg_lib_primary;
+    const web_rt_step: ?*std.Build.Step = if (!fileExists(io, web_tsfg_lib_rel) and config.tsfg_sdk_path == null) blk: {
+        const dl_rt = makeTsfgSdkDownloadCmd(
+            b,
+            host_is_windows,
+            options.python_exe,
+            config.python_exe,
+            config.tsfg_sdk_version,
+            tsfg_sdk_dir,
+            true,
+            false,
+        );
+        if (tsfg_sdk_step) |step| {
+            dl_rt.step.dependOn(step);
+        }
+        break :blk &dl_rt.step;
+    } else tsfg_sdk_step;
+
+    const web_lexbor = createLexborLib(b, web_target, web_optimize, web_platform);
+    const web_yoga = createYogaLib(b, web_target, web_optimize);
+    const web_freetype = createFreeTypeLib(b, web_target, web_optimize, web_platform);
+    const web_harfbuzz = createHarfBuzzLib(b, web_target, web_optimize, web_platform);
+    const web_msdfgen: ?*std.Build.Step.Compile = if (options.web_msdf)
+        createMsdfgenLib(b, web_target, web_optimize, web_platform)
+    else
+        null;
+    const web_dong_core = createDongCoreLib(
+        b,
+        web_target,
+        web_optimize,
+        web_platform,
+        .none,
+        disable_msdf,
+        tsfg_sdk_dir,
+        web_rt_step,
+        tsfg_bindgen_auto_step,
+    );
+
+    const web_exe = b.addExecutable(.{
+        .name = "dong",
+        .root_module = createRootModule(b, web_target, web_optimize),
+    });
+    web_exe.wasi_exec_model = .reactor;
+    // Do NOT enable rdynamic (--export-dynamic): explicit export_symbol_names + DONG_WEB_EXPORT
+    // attributes let wasm-ld --gc-sections dead-strip unused FreeType/Yoga/tsfg/C++ symbols
+    // (including FT_New_Face -> fopen -> wasi path_open) and dramatically shrink dong.wasm.br.
+    web_exe.rdynamic = false;
+    web_exe.export_memory = true;
+    web_exe.export_table = true;
+    web_exe.link_gc_sections = true;
+    // Use a 2 MiB Wasm stack (instead of Zig's 16 MiB default) so mobile browsers and
+    // WeChat/Douyin minigames start with compact linear memory while staying safe for deep DOM recursion.
+    web_exe.stack_size = 2 * 1024 * 1024;
+    // Keep debug sections on the intermediate reactor output so llvm-objcopy can split
+    // detached DWARF into `zig-out/web/dong.wasm.debug` before stripping `dong.wasm`.
+    web_exe.root_module.strip = false;
+    if (options.web_threading == .shared) {
+        web_exe.shared_memory = true;
+        web_exe.import_memory = true;
+        web_exe.initial_memory = 16 * 1024 * 1024;
+        web_exe.max_memory = 256 * 1024 * 1024;
+    }
+
+    // Export direct C ABI DrawList/font entrypoints from libdong_core.a + tsfg_web_abi_version
+    // alongside the 31 __attribute__((export_name("dong_web_*"))) exports in dong_web_exports.cpp.
+    web_exe.root_module.export_symbol_names = &.{
+        "dong_drawlist_get_commands",
+        "dong_engine_get_drawlist_texture_info",
+        "dong_engine_get_drawlist_font_path",
+        "dong_engine_rasterize_glyph_bitmap",
+        "dong_font_register_memory",
+        "dong_engine_invalidate_commands",
+        "tsfg_web_abi_version",
+        "tsfg_web_threading_mode",
+        "tsfg_web_init_host_capabilities",
+    };
+
+    const web_cxx_flags: []const []const u8 = if (disable_msdf) &.{
+        "-std=c++20",
+        "-DDONG_STATIC",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+        "-DDONG_DISABLE_MSDF=1",
+    } else &.{
+        "-std=c++20",
+        "-DDONG_STATIC",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DFT_CONFIG_STANDARD_LIBRARY_H=<ft_wasm_stdlib.h>",
+    };
+
+    web_exe.root_module.addCSourceFile(.{
+        .file = b.path("src/web/dong_web_exports.cpp"),
+        .flags = web_cxx_flags,
+    });
+
+    web_exe.root_module.addIncludePath(b.path("include"));
+    web_exe.root_module.addIncludePath(b.path("src"));
+    web_exe.root_module.addIncludePath(b.path("src/script"));
+    web_exe.root_module.addIncludePath(b.path("src/web/ft_wasm_config"));
+    const tsfg_inc_path = b.fmt("{s}/include", .{tsfg_sdk_dir});
+    if (std.fs.path.isAbsolute(tsfg_sdk_dir)) {
+        web_exe.root_module.addIncludePath(.{ .cwd_relative = tsfg_inc_path });
+    } else {
+        web_exe.root_module.addIncludePath(b.path(tsfg_inc_path));
+    }
+    web_exe.root_module.addIncludePath(b.path("third_party/lexbor/source"));
+    web_exe.root_module.addIncludePath(b.path("third_party/yoga"));
+    web_exe.root_module.addIncludePath(b.path("third_party/freetype/include"));
+    if (fileExists(io, "third_party/harfbuzz/src/harfbuzz.cc")) {
+        web_exe.root_module.addIncludePath(b.path("third_party/harfbuzz/src"));
+    } else {
+        web_exe.root_module.addIncludePath(b.path("zig-out/harfbuzz/include/harfbuzz"));
+        web_exe.root_module.addIncludePath(b.path("zig-out/harfbuzz/include"));
+    }
+    web_exe.root_module.addCMacro("DONG_BACKEND_NONE", "1");
+    if (disable_msdf) {
+        web_exe.root_module.addCMacro("DONG_DISABLE_MSDF", "1");
+    }
+
+    // Optional static multi-module AOT `.o` + generated registry linking (`-Dtsfg-aot=true` or `-Dweb-static-apps=...`)
+    const static_apps_csv: ?[]const u8 = blk: {
+        if (options.web_static_apps) |csv| {
+            const trimmed = std.mem.trim(u8, csv, " \t");
+            if (trimmed.len > 0) break :blk trimmed;
+        }
+        if (options.tsfg_aot) {
+            break :blk "counter,rpg_hud,test_mixed_tier_tpak";
+        }
+        break :blk null;
+    };
+
+    if (static_apps_csv) |csv| {
+        const tsfgc_path = if (host_is_windows)
+            b.fmt("{s}/bin/tsfgc.exe", .{tsfg_sdk_dir})
+        else
+            b.fmt("{s}/bin/tsfgc", .{tsfg_sdk_dir});
+        const static_out_dir = b.fmt("{s}/web/static-aot", .{install_prefix});
+
+        const static_aot_cmd = addPythonScriptCommandWithTailArgs(
+            b,
+            host_is_windows,
+            options.python_exe,
+            config.python_exe,
+            &.{
+                "packages/dong-ui/tools/compile_tsfg_apps.py",
+                "--tsfgc",
+                tsfgc_path,
+                "--out-prefix",
+                install_prefix,
+                "--target",
+                "wasm32-web",
+                "--web-threading",
+                threading_str,
+                "--static-aot",
+                "--aot-profile",
+                tsfgAotProfileToArg(options.tsfg_aot_profile),
+                "--static-out-dir",
+                static_out_dir,
+                "--only",
+                csv,
+            },
+        );
+        if (tsfg_sdk_step) |step| {
+            static_aot_cmd.step.dependOn(step);
+        }
+
+        static_aot_cmd.addArg("--static-gen-cpp");
+        const gen_cpp_path = static_aot_cmd.addOutputFileArg("tsfg_static_modules_gen.cpp");
+        web_exe.root_module.addCSourceFile(.{
+            .file = gen_cpp_path,
+            .flags = web_cxx_flags,
+        });
+
+        var slug_iter = std.mem.splitScalar(u8, csv, ',');
+        while (slug_iter.next()) |raw_tok| {
+            const tok = std.mem.trim(u8, raw_tok, " \t");
+            if (tok.len == 0) continue;
+            const slug = sanitizeStaticSlugZig(b.allocator, tok);
+            static_aot_cmd.addArg("--static-obj-out");
+            const obj_path = static_aot_cmd.addPrefixedOutputFileArg(
+                b.fmt("{s}=", .{slug}),
+                b.fmt("{s}.o", .{slug}),
+            );
+            web_exe.root_module.addObjectFile(obj_path);
+        }
+    }
+
+    // Link static archives in dependency order: dong_core -> tsfg_runtime -> harfbuzz -> [msdfgen] -> lexbor -> yoga -> freetype.
+    web_exe.root_module.linkLibrary(web_dong_core);
+    if (std.fs.path.isAbsolute(tsfg_sdk_dir)) {
+        web_exe.root_module.addObjectFile(.{ .cwd_relative = web_tsfg_lib_rel });
+    } else {
+        web_exe.root_module.addObjectFile(b.path(web_tsfg_lib_rel));
+    }
+    web_exe.root_module.linkLibrary(web_harfbuzz);
+    if (web_msdfgen) |m| {
+        web_exe.root_module.linkLibrary(m);
+    }
+    web_exe.root_module.linkLibrary(web_lexbor);
+    web_exe.root_module.linkLibrary(web_yoga);
+    web_exe.root_module.linkLibrary(web_freetype);
+    linkLibCpp(web_exe);
+    linkLibC(web_exe);
+
+    if (web_rt_step) |step| {
+        web_exe.step.dependOn(step);
+    }
+    if (tsfg_bindgen_auto_step) |step| {
+        web_exe.step.dependOn(step);
+    }
+
+    // Post-link: split detached debug info (`dong.wasm.debug`), strip `dong.wasm`,
+    // and emit deterministic RFC 7932 Brotli q11 (`dong.wasm.br`) under `<install_prefix>/web/`.
+    const web_out_dir = b.fmt("{s}/web", .{install_prefix});
+    const post_link_cmd = if (host_is_windows) blk: {
+        const wf = b.addWriteFiles();
+        const ps1 = wf.add("dong_web_postlink.ps1", b.fmt(
+            "param([string]$inWasm)\n" ++
+                "$ErrorActionPreference = 'Stop'\n" ++
+                "$outDir = {s}\n" ++
+                "$sdkDir = {s}\n" ++
+                "New-Item -ItemType Directory -Force -Path $outDir | Out-Null\n" ++
+                "$wasmOut = Join-Path $outDir 'dong.wasm'\n" ++
+                "$dbgOut = Join-Path $outDir 'dong.wasm.debug'\n" ++
+                "$brOut = Join-Path $outDir 'dong.wasm.br'\n" ++
+                "$objcopy = $null\n" ++
+                "$cands = @(\n" ++
+                "  (Join-Path (Split-Path $sdkDir -Parent) 'tsfg-aot-toolchain-windows-x64\\toolchain\\llvm\\bin\\llvm-objcopy.exe'),\n" ++
+                "  (Join-Path $sdkDir 'toolchain\\llvm\\bin\\llvm-objcopy.exe'),\n" ++
+                "  (Join-Path $env:USERPROFILE '.cache\\tsfg-tools\\llvm\\bin\\llvm-objcopy.exe')\n" ++
+                ")\n" ++
+                "foreach ($c in $cands) {{ if (Test-Path -LiteralPath $c) {{ $objcopy = $c; break }} }}\n" ++
+                "if (-not $objcopy) {{ $cmdObj = Get-Command llvm-objcopy -ErrorAction SilentlyContinue; if ($cmdObj) {{ $objcopy = $cmdObj.Source }} }}\n" ++
+                "if ($objcopy) {{\n" ++
+                "  & $objcopy --only-keep-debug $inWasm $dbgOut\n" ++
+                "  & $objcopy --strip-debug $inWasm $wasmOut\n" ++
+                "}} else {{\n" ++
+                "  Copy-Item -Force -LiteralPath $inWasm $wasmOut\n" ++
+                "}}\n" ++
+                "$nodeExe = $env:NODE_EXE\n" ++
+                "if (-not $nodeExe) {{ $cNode = Join-Path $env:USERPROFILE '.cache\\tsfg-tools\\node\\node.exe'; if (Test-Path -LiteralPath $cNode) {{ $nodeExe = $cNode }} }}\n" ++
+                "if (-not $nodeExe) {{ $cmdNode = Get-Command node -ErrorAction SilentlyContinue; if ($cmdNode) {{ $nodeExe = $cmdNode.Source }} }}\n" ++
+                "if ($nodeExe) {{\n" ++
+                "  & $nodeExe -e \"const fs=require('fs'),z=require('zlib');const b=fs.readFileSync(process.argv[1]);const br=z.brotliCompressSync(b,{{params:{{[z.constants.BROTLI_PARAM_MODE]:z.constants.BROTLI_MODE_GENERIC,[z.constants.BROTLI_PARAM_LGWIN]:22,[z.constants.BROTLI_PARAM_LGBLOCK]:0,[z.constants.BROTLI_PARAM_QUALITY]:11,[z.constants.BROTLI_PARAM_SIZE_HINT]:b.length}}}});fs.writeFileSync(process.argv[2],br);console.log('[dong-web] dong.wasm='+b.length+'B dong.wasm.br='+br.length+'B');\" $wasmOut $brOut\n" ++
+                "}} else {{ Write-Warning '[dong-web] node not found; skipped dong.wasm.br compression' }}\n",
+            .{
+                psSingleQuote(b.allocator, web_out_dir),
+                psSingleQuote(b.allocator, tsfg_sdk_dir),
+            },
+        ));
+        const cmd = b.addSystemCommand(&.{
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        });
+        cmd.addFileArg(ps1);
+        cmd.addFileArg(web_exe.getEmittedBin());
+        break :blk cmd;
+    } else blk: {
+        const cmd = b.addSystemCommand(&.{
+            "sh",
+            "-c",
+            b.fmt(
+                "set -eu; " ++
+                    "in_wasm=\"$1\"; out_dir={s}; sdk_dir={s}; " ++
+                    "mkdir -p \"$out_dir\"; " ++
+                    "wasm_out=\"$out_dir/dong.wasm\"; " ++
+                    "dbg_out=\"$out_dir/dong.wasm.debug\"; " ++
+                    "br_out=\"$out_dir/dong.wasm.br\"; " ++
+                    "sdk_parent=\"$(dirname \"$sdk_dir\")\"; " ++
+                    "objcopy=\"\"; " ++
+                    "for c in " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-x64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-macos-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_dir/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"${{HOME:-}}/.cache/tsfg-tools/llvm/bin/llvm-objcopy\"; do " ++
+                    "  if [ -x \"$c\" ]; then objcopy=\"$c\"; break; fi; " ++
+                    "done; " ++
+                    "if [ -z \"$objcopy\" ] && command -v llvm-objcopy >/dev/null 2>&1; then objcopy=\"$(command -v llvm-objcopy)\"; fi; " ++
+                    "if [ -n \"$objcopy\" ]; then " ++
+                    "  \"$objcopy\" --only-keep-debug \"$in_wasm\" \"$dbg_out\"; " ++
+                    "  \"$objcopy\" --strip-debug \"$in_wasm\" \"$wasm_out\"; " ++
+                    "else " ++
+                    "  cp -f \"$in_wasm\" \"$wasm_out\"; " ++
+                    "  echo '[dong-web] Warning: llvm-objcopy not found; dong.wasm kept unstripped' >&2; " ++
+                    "fi; " ++
+                    "node_exe=\"${{NODE_EXE:-}}\"; " ++
+                    "if [ -z \"$node_exe\" ] && [ -x \"${{HOME:-}}/.cache/tsfg-tools/node/bin/node\" ]; then node_exe=\"${{HOME:-}}/.cache/tsfg-tools/node/bin/node\"; fi; " ++
+                    "if [ -z \"$node_exe\" ] && command -v node >/dev/null 2>&1; then node_exe=\"$(command -v node)\"; fi; " ++
+                    "if [ -n \"$node_exe\" ]; then " ++
+                    "  \"$node_exe\" -e 'const fs=require(\"fs\"),z=require(\"zlib\");const b=fs.readFileSync(process.argv[1]);const br=z.brotliCompressSync(b,{{params:{{[z.constants.BROTLI_PARAM_MODE]:z.constants.BROTLI_MODE_GENERIC,[z.constants.BROTLI_PARAM_LGWIN]:22,[z.constants.BROTLI_PARAM_LGBLOCK]:0,[z.constants.BROTLI_PARAM_QUALITY]:11,[z.constants.BROTLI_PARAM_SIZE_HINT]:b.length}}}});fs.writeFileSync(process.argv[2],br);const dbgSz=fs.existsSync(process.argv[3])?fs.statSync(process.argv[3]).size:0;console.log(\"[dong-web] dong.wasm=\"+b.length+\"B dong.wasm.br=\"+br.length+\"B dong.wasm.debug=\"+dbgSz+\"B\");' \"$wasm_out\" \"$br_out\" \"$dbg_out\"; " ++
+                    "else " ++
+                    "  echo '[dong-web] Warning: node not found; skipped dong.wasm.br Brotli q11 compression' >&2; " ++
+                    "fi",
+                .{
+                    shSingleQuote(b.allocator, web_out_dir),
+                    shSingleQuote(b.allocator, tsfg_sdk_dir),
+                },
+            ),
+            "_",
+        });
+        cmd.addFileArg(web_exe.getEmittedBin());
+        break :blk cmd;
+    };
+
+    const web_step = b.step(
+        "web",
+        "Build single-binary WebAssembly reactor (zig-out/web/dong.wasm, dong.wasm.debug, dong.wasm.br)",
+    );
+    web_step.dependOn(&post_link_cmd.step);
 }

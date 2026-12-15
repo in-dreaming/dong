@@ -4,6 +4,7 @@
 #include "grid_layout.hpp"
 #include "layout_engine.hpp"
 #include "../core/log.h"
+#include "core/dong_parse_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -41,7 +42,7 @@ GridTrack parseTrackToken(const std::string& token, float container_size) {
         std::string num_str = t.substr(0, t.size() - 2);
         float val = 1.0f;
         if (!num_str.empty()) {
-            try { val = std::stof(num_str); } catch (...) { val = 1.0f; }
+            val = dong::parse::parseFloatOr(num_str, 1.0f);
         }
         track.fr_value = val;
         track.is_fr = true;
@@ -51,17 +52,14 @@ GridTrack parseTrackToken(const std::string& token, float container_size) {
     // px unit: e.g. "100px"
     if (endsWith(t, "px")) {
         std::string num_str = t.substr(0, t.size() - 2);
-        float val = 0.0f;
-        try { val = std::stof(num_str); } catch (...) { val = 0.0f; }
-        track.size = val;
+        track.size = dong::parse::parseFloatOr(num_str, 0.0f);
         return track;
     }
 
     // percentage: e.g. "50%"
     if (endsWith(t, "%")) {
         std::string num_str = t.substr(0, t.size() - 1);
-        float pct = 0.0f;
-        try { pct = std::stof(num_str); } catch (...) { pct = 0.0f; }
+        float pct = dong::parse::parseFloatOr(num_str, 0.0f);
         track.size = container_size * pct / 100.0f;
         return track;
     }
@@ -75,13 +73,7 @@ GridTrack parseTrackToken(const std::string& token, float container_size) {
     }
 
     // Plain number (no unit) → treat as px
-    try {
-        float val = std::stof(t);
-        track.size = val;
-    } catch (...) {
-        // Unknown token, default to 0
-        track.size = 0.0f;
-    }
+    track.size = dong::parse::parseFloatOr(t, 0.0f);
     return track;
 }
 
@@ -116,8 +108,7 @@ bool tryExpandRepeat(const std::string& tmpl, std::vector<std::string>& tokens, 
     std::string count_str = trim(repeat_content.substr(0, comma));
     std::string pattern = trim(repeat_content.substr(comma + 1));
 
-    int count = 1;
-    try { count = std::stoi(count_str); } catch (...) { count = 1; }
+    int count = dong::parse::parseIntOr(count_str, 1);
     if (count <= 0) count = 1;
     if (count > 100) count = 100; // Sanity limit
 
@@ -188,33 +179,31 @@ GridPlacement parsePlacementProperty(const std::string& start_str, const std::st
         if (start_val.find("span") == 0) {
             // "span N" → we'll handle after determining start position
             std::string num = trim(start_val.substr(4));
-            int span = 1;
-            try { span = std::stoi(num); } catch (...) { span = 1; }
+            int span = dong::parse::parseIntOr(num, 1);
             p.row_start = -1; // Flag for auto-placed with span
             p.row_end = span;
             return p;
         }
-        try {
-            int line = std::stoi(start_val);
+        int line = 0;
+        if (dong::parse::tryParseInt(start_val, line)) {
             // CSS grid lines are 1-based; convert to 0-based track index
             if (line > 0) p.row_start = line - 1;
             else if (line < 0) p.row_start = std::max(0, max_tracks + line);
-        } catch (...) {}
+        }
     }
 
     // Parse end
     if (!end_val.empty() && end_val != "auto") {
         if (end_val.find("span") == 0) {
             std::string num = trim(end_val.substr(4));
-            int span = 1;
-            try { span = std::stoi(num); } catch (...) { span = 1; }
+            int span = dong::parse::parseIntOr(num, 1);
             p.row_end = p.row_start + span;
         } else {
-            try {
-                int line = std::stoi(end_val);
+            int line = 0;
+            if (dong::parse::tryParseInt(end_val, line)) {
                 if (line > 0) p.row_end = line - 1;
                 else if (line < 0) p.row_end = std::max(0, max_tracks + line);
-            } catch (...) {
+            } else {
                 p.row_end = p.row_start + 1;
             }
         }

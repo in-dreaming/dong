@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: MIT
+/**
+ * `dong_host` Wasm import bridge, DrawList binary layout validation,
+ * in-memory Virtual File System, async fetch bridge, and font registration glue.
+ */
+
+import {
+  LinearMemoryView,
+  allocWasmMemory,
+  encodeUtf8,
+  toUint8Array,
+  withWasmBytes,
+  withWasmCString,
+} from "./tsfg-host.mjs";
+import { TextProvider } from "./text-provider.mjs";
+
+export const DONG_WEB_ABI_VERSION = 1;
+export const DONG_DRAWLIST_ABI_VERSION = 1;
+
+export const DONG_DRAW_CMD = Object.freeze({
+  RECT: 0,
+  ROUNDED_RECT: 1,
+  IMAGE: 2,
+  TEXT: 3,
+  SHADOW: 4,
+  GRADIENT: 5,
+  CONIC_GRADIENT: 6,
+  CLIP_PUSH: 10,
+  CLIP_POP: 11,
+  LAYER_PUSH: 12,
+  LAYER_POP: 13,
+  HOST_VIEW: 20,
+  DECAL: 21,
+  WORLD_TEXT: 22,
+  WORLD_OVERLAY: 23,
+});
+
+/**
+ * Expected wasm32 binary layout matching `include/dong_drawlist.h` & `dong_web_exports.cpp`.
+ */
+export const EXPECTED_DRAWLIST_LAYOUT = Object.freeze({
+  abiVersion: DONG_DRAWLIST_ABI_VERSION,
+  cmdSize: 160,
+  cmdType: 0,
+  cmdRect: 4,
+  cmdColor: 20,
+  cmdRadius: 36,
+  cmdStrokeWidth: 40,
+  cmdBlur: 44,
+  cmdOpacity: 48,
+  cmdImageId: 52,
+  cmdUv: 56,
+  cmdGlyphCount: 72,
+  cmdGlyphData: 76,
+  cmdGradientAngle: 80,
+  cmdStopCount: 84,
+  cmdStopData: 88,
+  cmdHostViewId: 92,
+  cmdTextFontSize: 144,
+  cmdTextBaselineX: 148,
+  cmdTextBaselineY: 152,
+  glyphSize: 20,
+  stopSize: 20,
+  texInfoSize: 28,
+  glyphBitmapInfoSize: 32,
+  glyphIdOffset: 0,
+  glyphPenXOffset: 4,
+  glyphPenYOffset: 8,
+  glyphFontPathIndexOffset: 12,
+  glyphUnitsPerEmOffset: 16,
+  stopColorOffset: 4,
+  texInfoSourcePathOffset: 12,
+  glyphBitmapRequiredBytesOffset: 24,
+});
+
+const LAYOUT_FIELD_KEYS = [
+  "abiVersion",
+  "cmdSize",
+  "cmdType",
+  "cmdRect",
+  "cmdColor",
+  "cmdRadius",
+  "cmdStrokeWidth",
+  "cmdBlur",
+  "cmdOpacity",
+  "cmdImageId",
+  "cmdUv",
+  "cmdGlyphCount",
+  "cmdGlyphData",
+  "cmdGradientAngle",
+  "cmdStopCount",
+  "cmdStopData",
+  "cmdHostViewId",
+  "cmdTextFontSize",
+  "cmdTextBaselineX",
+  "cmdTextBaselineY",
+  "glyphSize",
+  "stopSize",
+  "texInfoSize",
+  "glyphBitmapInfoSize",
+  "glyphIdOffset",
+  "glyphPenXOffset",
+  "glyphPenYOffset",
+  "glyphFontPathIndexOffset",
+  "glyphUnitsPerEmOffset",
+  "stopColorOffset",
+  "texInfoSourcePathOffset",
+  "glyphBitmapRequiredBytesOffset",
+];
+
+/**
+ * Normalizes virtual FS paths so `"./a/b"`, `"/a/b"`, and `"a\\b"` map cleanly.
+ * @param {string} rawPath
+ * @returns {string}
+ */
+export function normalizeVfsPath(rawPath) {
+  let p = String(rawPath || "").trim().replace(/\\/g, "/");
+  while (p.startsWith("./")) p = p.slice(2);
+  while (p.startsWith("/")) p = p.slice(1);
+  return p;
+}
+
+/**
+ * Calls `dong_web_drawlist_layout_info(out_u32_ptr, 32)` and asserts zero binary layout drift
+ * between Wasm C structs and JS DataView offsets.
+ *
+ * @param {Record<string, any>} exports
+ * @param {LinearMemoryView} memoryView
+ * @returns {Readonly<typeof EXPECTED_DRAWLIST_LAYOUT>}
+ */
+export function validateDrawListLayout(exports, memoryView) {
+  if (typeof exports.dong_web_drawlist_layout_info !== "function") {
+    throw new Error("Wasm module is missing required export dong_web_drawlist_layout_info");
+  }
+  const cap = LAYOUT_FIELD_KEYS.length;
+  return withWasmBytes(exports, memoryView, cap * 4, (ptr) => {
+    const reportedCount = exports.dong_web_drawlist_layout_info(ptr, cap) >>> 0;
+    if (reportedCount < 24) {
+      throw new Error(`dong_web_drawlist_layout_info returned too few fields: ${reportedCount} < 24`);
+    }
+    const dv = memoryView.dv();
+    const checkCount = Math.min(reportedCount, cap);
+    /** @type {Record<string, number>} */
+    const actual = { ...EXPECTED_DRAWLIST_LAYOUT };
+    const mismatches = [];
+    for (let i = 0; i < checkCount; i += 1) {
+      const key = LAYOUT_FIELD_KEYS[i];
+      const val = dv.getUint32(ptr + i * 4, true);
+      actual[key] = val;
+      if (val !== EXPECTED_DRAWLIST_LAYOUT[key]) {
+        mismatches.push(`${key}: expected ${EXPECTED_DRAWLIST_LAYOUT[key]}, got ${val}`);
+      }
+    }
+    if (mismatches.length > 0) {
+      throw new Error(`Dong DrawList binary ABI layout mismatch:\n  ${mismatches.join("\n  ")}`);
+    }
+    return Object.freeze(/** @type {typeof EXPECTED_DRAWLIST_LAYOUT} */ (actual));
+  });
+}
+
+/**
+ * Decodes all `dong_draw_cmd_t` entries for the current frame from Wasm linear memory.
+ * @param {Record<string, any>} exports
+ * @param {LinearMemoryView} memoryView
+ * @param {number} enginePtr
+ * @param {Readonly<typeof EXPECTED_DRAWLIST_LAYOUT>} [layout]
+ */
+export function readDrawListCommands(exports, memoryView, enginePtr, layout = EXPECTED_DRAWLIST_LAYOUT) {
+  if (!enginePtr || typeof exports.dong_drawlist_get_commands !== "function") return [];
+  return withWasmBytes(exports, memoryView, 4, (countPtr) => {
+    const cmdsPtr = exports.dong_drawlist_get_commands(enginePtr >>> 0, countPtr) >>> 0;
+    const dv = memoryView.dv();
+    const count = dv.getUint32(countPtr, true);
+    if (!cmdsPtr || count === 0) return [];
+    const out = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const base = cmdsPtr + i * layout.cmdSize;
+      const type = dv.getInt32(base + layout.cmdType, true);
+      const rect = {
+        x: dv.getFloat32(base + layout.cmdRect + 0, true),
+        y: dv.getFloat32(base + layout.cmdRect + 4, true),
+        width: dv.getFloat32(base + layout.cmdRect + 8, true),
+        height: dv.getFloat32(base + layout.cmdRect + 12, true),
+      };
+      const color = {
+        r: dv.getFloat32(base + layout.cmdColor + 0, true),
+        g: dv.getFloat32(base + layout.cmdColor + 4, true),
+        b: dv.getFloat32(base + layout.cmdColor + 8, true),
+        a: dv.getFloat32(base + layout.cmdColor + 12, true),
+      };
+      out[i] = {
+        type,
+        rect,
+        color,
+        radius: dv.getFloat32(base + layout.cmdRadius, true),
+        strokeWidth: dv.getFloat32(base + layout.cmdStrokeWidth, true),
+        blur: dv.getFloat32(base + layout.cmdBlur, true),
+        opacity: dv.getFloat32(base + layout.cmdOpacity, true),
+        imageId: dv.getUint32(base + layout.cmdImageId, true),
+        uv: [
+          dv.getFloat32(base + layout.cmdUv + 0, true),
+          dv.getFloat32(base + layout.cmdUv + 4, true),
+          dv.getFloat32(base + layout.cmdUv + 8, true),
+          dv.getFloat32(base + layout.cmdUv + 12, true),
+        ],
+        glyphCount: dv.getUint32(base + layout.cmdGlyphCount, true),
+        glyphDataPtr: dv.getUint32(base + layout.cmdGlyphData, true),
+        gradientAngle: dv.getFloat32(base + layout.cmdGradientAngle, true),
+        stopCount: dv.getUint32(base + layout.cmdStopCount, true),
+        stopDataPtr: dv.getUint32(base + layout.cmdStopData, true),
+        hostViewId: dv.getUint32(base + layout.cmdHostViewId, true),
+        textFontSize: dv.getFloat32(base + layout.cmdTextFontSize, true),
+        textBaselineX: dv.getFloat32(base + layout.cmdTextBaselineX, true),
+        textBaselineY: dv.getFloat32(base + layout.cmdTextBaselineY, true),
+      };
+    }
+    return out;
+  });
+}
+
+/**
+ * Creates the `dong_host` Wasm import namespace + Virtual File System + Three-Tier Font glue.
+ *
+ * @param {object} options
+ * @param {LinearMemoryView} options.memoryView
+ * @param {TextProvider} [options.textProvider]
+ * @param {Record<string, any>} [options.env]
+ * @param {typeof fetch | null} [options.fetch]
+ * @param {Record<string, Uint8Array | ArrayBuffer | string>} [options.files]
+ * @param {(level: number, message: string) => void} [options.onLog]
+ * @param {(name: string, payload: string) => void} [options.onHostEvent]
+ * @param {() => void} [options.onRelayoutNeeded]
+ */
+export function createDongHost(options) {
+  const { memoryView } = options;
+  const env = options.env || globalThis;
+  const fetchFn = options.fetch !== undefined ? options.fetch : (typeof env.fetch === "function" ? env.fetch.bind(env) : null);
+  const textProvider = options.textProvider || new TextProvider({ env, fetch: fetchFn });
+
+  /** @type {Map<string, Uint8Array>} */
+  const vfs = new Map();
+  /** @type {Array<{ level: number, message: string }>} */
+  const logs = [];
+  /** @type {Array<{ name: string, payload: string }>} */
+  const hostEvents = [];
+  /** @type {Set<Promise<void>>} */
+  const pendingFetches = new Set();
+
+  /** @type {Record<string, any> | null} */
+  let wasmExports = null;
+  let enginePtr = 0;
+
+  function mountFile(filePath, data) {
+    const key = normalizeVfsPath(filePath);
+    if (!key) return;
+    vfs.set(key, toUint8Array(data));
+  }
+
+  function unmountFile(filePath) {
+    vfs.delete(normalizeVfsPath(filePath));
+  }
+
+  function hasFile(filePath) {
+    return vfs.has(normalizeVfsPath(filePath));
+  }
+
+  function readFile(filePath) {
+    return vfs.get(normalizeVfsPath(filePath)) || null;
+  }
+
+  if (options.files && typeof options.files === "object") {
+    for (const [k, v] of Object.entries(options.files)) {
+      mountFile(k, v);
+    }
+  }
+
+  /**
+   * Registers an in-memory TTF/OTF font into Wasm FreeType via `dong_web_register_memory_font`
+   * (or `dong_font_register_memory`) and triggers command invalidation / relayout.
+   */
+  function registerFontMemory(family, bytes, opts = {}) {
+    if (!wasmExports) return -1;
+    const raw = toUint8Array(bytes);
+    if (raw.byteLength === 0) return -1;
+    const weight = opts.weight ?? 400;
+    const italic = opts.italic ? 1 : 0;
+    let rc = -1;
+    if (typeof wasmExports.dong_web_register_memory_font === "function") {
+      rc = withWasmBytes(wasmExports, memoryView, encodeUtf8(family), (famPtr, famLen) =>
+        withWasmBytes(wasmExports, memoryView, raw, (dataPtr, dataLen) =>
+          wasmExports.dong_web_register_memory_font(famPtr, famLen, weight | 0, italic | 0, dataPtr, dataLen) | 0,
+        ),
+      );
+    } else if (typeof wasmExports.dong_font_register_memory === "function") {
+      rc = withWasmCString(wasmExports, memoryView, family, (famPtr) =>
+        withWasmBytes(wasmExports, memoryView, raw, (dataPtr, dataLen) =>
+          wasmExports.dong_font_register_memory(famPtr, weight | 0, italic | 0, dataPtr, dataLen) | 0,
+        ),
+      );
+    }
+    if (rc === 0) {
+      if (enginePtr && typeof wasmExports.dong_engine_invalidate_commands === "function") {
+        wasmExports.dong_engine_invalidate_commands(enginePtr >>> 0);
+      }
+      if (typeof options.onRelayoutNeeded === "function") {
+        options.onRelayoutNeeded();
+      }
+    }
+    return rc;
+  }
+
+  textProvider.setOnFontLoaded(({ family, weight, italic, bytes }) => {
+    if (!wasmExports || !enginePtr) return;
+    registerFontMemory(family, bytes, { weight, italic });
+  });
+
+  function completeFetch(reqId, status, bodyBytes) {
+    if (!wasmExports || !enginePtr || typeof wasmExports.dong_web_complete_fetch !== "function") {
+      return;
+    }
+    const raw = bodyBytes ? toUint8Array(bodyBytes) : new Uint8Array(0);
+    if (raw.byteLength === 0) {
+      wasmExports.dong_web_complete_fetch(enginePtr >>> 0, reqId >>> 0, status | 0, 0, 0);
+      return;
+    }
+    withWasmBytes(wasmExports, memoryView, raw, (bodyPtr, bodyLen) => {
+      wasmExports.dong_web_complete_fetch(enginePtr >>> 0, reqId >>> 0, status | 0, bodyPtr, bodyLen);
+    });
+  }
+
+  const dongHost = {
+    log(level, ptr, len) {
+      const msg = memoryView.readUtf8(ptr >>> 0, len >>> 0);
+      logs.push({ level: level | 0, message: msg });
+      if (logs.length > 1024) logs.shift();
+      if (typeof options.onLog === "function") {
+        options.onLog(level | 0, msg);
+      }
+    },
+
+    fs_exists(pathPtr, pathLen) {
+      const filePath = memoryView.readUtf8(pathPtr >>> 0, pathLen >>> 0);
+      return hasFile(filePath) ? 1 : 0;
+    },
+
+    fs_read_all(pathPtr, pathLen, outPtrPtr, outLenPtr) {
+      if (!wasmExports) return 2;
+      const filePath = memoryView.readUtf8(pathPtr >>> 0, pathLen >>> 0);
+      const bytes = readFile(filePath);
+      if (!bytes) {
+        const dv = memoryView.dv();
+        dv.setUint32(outPtrPtr >>> 0, 0, true);
+        dv.setUint32(outLenPtr >>> 0, 0, true);
+        return 1; // DONG_FS_ERR_NOT_FOUND
+      }
+      let dstPtr = 0;
+      if (bytes.byteLength > 0) {
+        const alloc = allocWasmMemory(wasmExports, bytes.byteLength, 1);
+        dstPtr = alloc.ptr;
+        // Write AFTER alloc in case alloc triggered memory.grow.
+        memoryView.writeBytes(dstPtr, bytes);
+      }
+      const dv = memoryView.dv();
+      dv.setUint32(outPtrPtr >>> 0, dstPtr >>> 0, true);
+      dv.setUint32(outLenPtr >>> 0, bytes.byteLength >>> 0, true);
+      return 0; // DONG_FS_OK
+    },
+
+    fetch_async(_viewId, reqId, urlPtr, urlLen) {
+      const url = memoryView.readUtf8(urlPtr >>> 0, urlLen >>> 0);
+      const id = reqId >>> 0;
+
+      // Serve mounted VFS files asynchronously on microtask so local assets work offline.
+      const vfsData = readFile(url);
+      if (vfsData) {
+        const p = Promise.resolve().then(() => {
+          completeFetch(id, 200, vfsData);
+        }).finally(() => pendingFetches.delete(p));
+        pendingFetches.add(p);
+        return 0;
+      }
+
+      if (!fetchFn) {
+        const p = Promise.resolve().then(() => {
+          completeFetch(id, 0, null);
+        }).finally(() => pendingFetches.delete(p));
+        pendingFetches.add(p);
+        return 0;
+      }
+
+      const p = Promise.resolve()
+        .then(() => fetchFn(url))
+        .then(async (resp) => {
+          if (!resp) {
+            completeFetch(id, 0, null);
+            return;
+          }
+          const ab = await resp.arrayBuffer();
+          completeFetch(id, resp.status ?? (resp.ok ? 200 : 500), new Uint8Array(ab));
+        })
+        .catch(() => {
+          completeFetch(id, 0, null);
+        })
+        .finally(() => pendingFetches.delete(p));
+      pendingFetches.add(p);
+      return 0;
+    },
+
+    host_event(namePtr, nameLen, payloadPtr, payloadLen) {
+      const name = memoryView.readUtf8(namePtr >>> 0, nameLen >>> 0);
+      const payload = memoryView.readUtf8(payloadPtr >>> 0, payloadLen >>> 0);
+      hostEvents.push({ name, payload });
+      if (hostEvents.length > 512) hostEvents.shift();
+      if (typeof options.onHostEvent === "function") {
+        options.onHostEvent(name, payload);
+      }
+    },
+
+    can_handle_codepoint(cp, famPtr, famLen) {
+      const family = memoryView.readUtf8(famPtr >>> 0, famLen >>> 0);
+      return textProvider.canHandleCodepoint(cp >>> 0, family) ? 1 : 0;
+    },
+
+    text_measure(txtPtr, txtLen, famPtr, famLen, weight, italic, sizePx, outMetricsPtr) {
+      const text = memoryView.readUtf8(txtPtr >>> 0, txtLen >>> 0);
+      const family = memoryView.readUtf8(famPtr >>> 0, famLen >>> 0);
+      const metrics = textProvider.measureText(text, family, weight | 0, (italic | 0) !== 0, sizePx);
+      if (!metrics) return 0;
+      const dv = memoryView.dv();
+      const base = outMetricsPtr >>> 0;
+      dv.setFloat32(base + 0, metrics.width, true);
+      dv.setFloat32(base + 4, metrics.ascent, true);
+      dv.setFloat32(base + 8, metrics.descent, true);
+      dv.setFloat32(base + 12, metrics.lineHeight, true);
+      return 1;
+    },
+
+    request_font_load(famPtr, famLen, srcPtr, srcLen) {
+      const family = memoryView.readUtf8(famPtr >>> 0, famLen >>> 0);
+      const src = memoryView.readUtf8(srcPtr >>> 0, srcLen >>> 0);
+      // Check VFS first for local @font-face files before network CDN.
+      const localBytes = src ? readFile(src) : null;
+      if (localBytes && localBytes.byteLength > 0) {
+        registerFontMemory(family, localBytes);
+        return;
+      }
+      textProvider.requestFontLoad(family, src);
+    },
+  };
+
+  return {
+    dongHost,
+    imports: { dong_host: dongHost },
+    textProvider,
+    logs,
+    hostEvents,
+    mountFile,
+    unmountFile,
+    hasFile,
+    readFile,
+    registerFontMemory,
+    bindInstance(exports, engPtr = 0) {
+      wasmExports = exports;
+      if (engPtr) enginePtr = engPtr >>> 0;
+    },
+    setEnginePtr(ptr) {
+      enginePtr = ptr >>> 0;
+    },
+    async flushPendingFetches() {
+      if (pendingFetches.size > 0) {
+        await Promise.allSettled(Array.from(pendingFetches));
+      }
+      await textProvider.flushPendingFontLoads();
+    },
+  };
+}

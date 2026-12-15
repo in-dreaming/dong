@@ -1,25 +1,17 @@
 #include "resource_pack.hpp"
 #include "../core/log.h"
+#include "../core/dong_path_utils.hpp"
 #include <cstring>
-#include <fstream>
 
 namespace dong::resource {
 
 bool ResourcePack::loadFromFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) {
+    if (!dong::path::readAllViaPlatformFS(path, owned_data_) || owned_data_.empty()) {
         DONG_LOG_ERROR("[ResourcePack] Failed to open: %s", path.c_str());
         return false;
     }
 
-    auto file_size = static_cast<uint64_t>(f.tellg());
-    f.seekg(0);
-
-    owned_data_.resize(file_size);
-    f.read(reinterpret_cast<char*>(owned_data_.data()), file_size);
-    f.close();
-
-    return loadFromMemory(owned_data_.data(), file_size);
+    return loadFromMemory(owned_data_.data(), static_cast<uint64_t>(owned_data_.size()));
 }
 
 bool ResourcePack::loadFromMemory(const void* data, uint64_t size) {

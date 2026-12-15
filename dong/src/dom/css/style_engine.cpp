@@ -6,6 +6,7 @@
 
 #include "../../core/log.h"
 #include "../../core/profiler.h"
+#include "core/dong_parse_utils.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -34,22 +35,18 @@ void applyPresentationalAttributesIfAny(DOMNodePtr node) {
     if (tag == "img" || tag == "video" || tag == "canvas") {
         if (!cs.isExplicitlySet(CSSPropertyId::Width) && node->hasAttribute("width")) {
             const std::string& w = node->getAttribute("width");
-            if (!w.empty()) {
-                try {
-                    float px = std::stof(w);
-                    cs.width = CSSValue(px, CSSValue::Unit::PIXEL);
-                    cs.markExplicitlySet(CSSPropertyId::Width);
-                } catch (...) {}
+            float px = 0.0f;
+            if (!w.empty() && dong::parse::tryParseFloat(w, px)) {
+                cs.width = CSSValue(px, CSSValue::Unit::PIXEL);
+                cs.markExplicitlySet(CSSPropertyId::Width);
             }
         }
         if (!cs.isExplicitlySet(CSSPropertyId::Height) && node->hasAttribute("height")) {
             const std::string& h = node->getAttribute("height");
-            if (!h.empty()) {
-                try {
-                    float px = std::stof(h);
-                    cs.height = CSSValue(px, CSSValue::Unit::PIXEL);
-                    cs.markExplicitlySet(CSSPropertyId::Height);
-                } catch (...) {}
+            float px = 0.0f;
+            if (!h.empty() && dong::parse::tryParseFloat(h, px)) {
+                cs.height = CSSValue(px, CSSValue::Unit::PIXEL);
+                cs.markExplicitlySet(CSSPropertyId::Height);
             }
         }
     }

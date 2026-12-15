@@ -13,8 +13,8 @@ namespace dong {
 
 namespace {
 
-std::mutex& driverRegistryMutex() {
-    static std::mutex m;
+dong::Mutex& driverRegistryMutex() {
+    static dong::Mutex m;
     return m;
 }
 
@@ -24,7 +24,7 @@ std::unordered_map<DongGPUDriver*, std::vector<std::weak_ptr<DongContext>>>& dri
 }
 
 struct DefaultContextStorage {
-    std::mutex mutex;
+    dong::Mutex mutex;
     std::shared_ptr<DongContext> ctx;
 };
 
@@ -35,7 +35,7 @@ DefaultContextStorage& defaultContextStorage() {
 
 void removeFromDriverRegistry(DongGPUDriver* driver, const DongContext* ctx_ptr) {
     if (!driver) return;
-    std::lock_guard<std::mutex> reg_lock(driverRegistryMutex());
+    dong::LockGuard<dong::Mutex> reg_lock(driverRegistryMutex());
     auto& reg = driverRegistry();
     auto it = reg.find(driver);
     if (it == reg.end()) return;
@@ -59,13 +59,13 @@ DongContext::DongContext() = default;
 
 DongContext::~DongContext() {
     shutdownGlyphAtlas();
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     slug_font_cache_.reset();
 }
 
 std::shared_ptr<DongContext> DongContext::defaultContext() {
     auto& storage = defaultContextStorage();
-    std::lock_guard<std::mutex> lock(storage.mutex);
+    dong::LockGuard<dong::Mutex> lock(storage.mutex);
     if (!storage.ctx) {
         storage.ctx = std::make_shared<DongContext>();
     }
@@ -74,13 +74,13 @@ std::shared_ptr<DongContext> DongContext::defaultContext() {
 
 std::shared_ptr<DongContext> DongContext::defaultContextIfCreated() {
     auto& storage = defaultContextStorage();
-    std::lock_guard<std::mutex> lock(storage.mutex);
+    dong::LockGuard<dong::Mutex> lock(storage.mutex);
     return storage.ctx;
 }
 
 std::shared_ptr<DongContext> DongContext::findForDriver(DongGPUDriver* driver) {
     if (!driver) return nullptr;
-    std::lock_guard<std::mutex> lock(driverRegistryMutex());
+    dong::LockGuard<dong::Mutex> lock(driverRegistryMutex());
     auto& reg = driverRegistry();
     auto it = reg.find(driver);
     if (it == reg.end()) return nullptr;
@@ -108,7 +108,7 @@ void DongContext::detachDriver(DongGPUDriver* driver) {
 
     std::vector<std::shared_ptr<DongContext>> to_detach;
     {
-        std::lock_guard<std::mutex> lock(driverRegistryMutex());
+        dong::LockGuard<dong::Mutex> lock(driverRegistryMutex());
         auto& reg = driverRegistry();
         auto it = reg.find(driver);
         if (it != reg.end()) {
@@ -142,7 +142,7 @@ bool DongContext::initializeGlyphAtlas(DongGPUDriver* driver) {
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     if (atlas_initialized_.load(std::memory_order_acquire)) {
         return gpu_driver_.load(std::memory_order_acquire) == driver;
     }
@@ -177,7 +177,7 @@ bool DongContext::initializeGlyphAtlas(DongGPUDriver* driver) {
     atlas_initialized_.store(true, std::memory_order_release);
 
     if (auto self = weak_from_this().lock()) {
-        std::lock_guard<std::mutex> reg_lock(driverRegistryMutex());
+        dong::LockGuard<dong::Mutex> reg_lock(driverRegistryMutex());
         auto& vec = driverRegistry()[driver];
         vec.erase(
             std::remove_if(vec.begin(), vec.end(),
@@ -201,7 +201,7 @@ void DongContext::shutdownGlyphAtlasIfDriver(DongGPUDriver* driver) {
     if (!driver) return;
     DongGPUDriver* old_driver = nullptr;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         if (gpu_driver_.load(std::memory_order_acquire) != driver) {
             return;
         }
@@ -219,7 +219,7 @@ void DongContext::shutdownGlyphAtlasIfDriver(DongGPUDriver* driver) {
 void DongContext::shutdownGlyphAtlas() {
     DongGPUDriver* old_driver = nullptr;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        dong::LockGuard<dong::Mutex> lock(mutex_);
         old_driver = gpu_driver_.load(std::memory_order_acquire);
         for (size_t i = 0; i < kGlyphAtlasTierCount; ++i) {
             glyph_atlas_tiers_[i] = GlyphAtlasTier{};
@@ -232,7 +232,7 @@ void DongContext::shutdownGlyphAtlas() {
 }
 
 DongContext::GlyphAtlasTier* DongContext::getGlyphAtlasTier(uint32_t bitmap_px) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     if (active_tier_count_ == 0) {
         return nullptr;
     }
@@ -265,7 +265,7 @@ DongContext::GlyphAtlasTier* DongContext::getGlyphAtlasTierForFontSize(float fon
 }
 
 render::slug::SlugFontCache* DongContext::slugFontCache() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     if (!slug_font_cache_) {
         slug_font_cache_ = std::make_unique<render::slug::SlugFontCache>();
     }
@@ -293,7 +293,7 @@ void DongContext::getStats(dong_context_stats_t* out_stats) const {
     out_stats->glyph_atlas_memory_bytes = 0;
     out_stats->total_memory_bytes = 0;
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    dong::LockGuard<dong::Mutex> lock(mutex_);
     out_stats->glyph_atlas_tier_count = static_cast<uint32_t>(active_tier_count_);
     uint64_t bytes = 0;
     for (size_t i = 0; i < active_tier_count_; ++i) {

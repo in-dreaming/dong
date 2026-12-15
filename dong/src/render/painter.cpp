@@ -2,6 +2,7 @@
 #include "list_marker.hpp"
 #include "../dom/dialog_element.hpp"
 #include "../dom/selection.hpp"
+#include "core/dong_parse_utils.hpp"
 #include <cstring>
 #include <iostream>
 #include <cstdint>
@@ -1096,10 +1097,9 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
         uint32_t host_view_id = 0;
         const std::string id_str = node->getAttribute("data-host-view-id");
         if (!id_str.empty()) {
-            try {
-                host_view_id = static_cast<uint32_t>(std::stoul(id_str));
-            } catch (...) {
-                host_view_id = 0;
+            uint32_t parsed_id = 0;
+            if (dong::parse::tryParseUInt32(id_str, parsed_id)) {
+                host_view_id = parsed_id;
             }
         }
 
@@ -1661,11 +1661,7 @@ void Painter::buildDisplayListNode(const dom::DOMNodePtr& node,
                         if (pos != std::string::npos) {
                             token = token.substr(0, pos);
                         }
-                        try {
-                            return std::stof(token);
-                        } catch (...) {
-                            return 0.0f;
-                        }
+                        return dong::parse::parseFloatOr(token, 0.0f);
                     };
 
                     {

@@ -1,6 +1,7 @@
 #include "css_parser.hpp"
 #include "css_parser_internal.hpp"
 #include "../../core/string_utils.h"
+#include "core/dong_parse_utils.hpp"
 #include <algorithm>
 #include <array>
 #include <sstream>
@@ -220,9 +221,10 @@ const std::array<PropertyHandler, static_cast<size_t>(CSSPropertyId::Count)>& ge
             if (val == "auto") {
                 style.z_index = std::nullopt;  // auto = no stacking context
             } else {
-                try {
-                    style.z_index = std::stoi(val);  // numeric value = create stacking context
-                } catch (...) {
+                int z = 0;
+                if (dong::parse::tryParseInt(val, z)) {
+                    style.z_index = z;  // numeric value = create stacking context
+                } else {
                     style.z_index = std::nullopt;
                 }
             }
@@ -676,16 +678,21 @@ const std::array<PropertyHandler, static_cast<size_t>(CSSPropertyId::Count)>& ge
             if (val == "auto") {
                 style.aspect_ratio = 0.0f;
             } else {
-                try {
-                    auto pos = val.find('/');
-                    if (pos != std::string::npos) {
-                        float width = std::stof(val.substr(0, pos));
-                        float height = std::stof(val.substr(pos + 1));
-                        if (height != 0.0f) style.aspect_ratio = width / height;
-                    } else {
-                        style.aspect_ratio = std::stof(val);
+                auto pos = val.find('/');
+                if (pos != std::string::npos) {
+                    float width = 0.0f;
+                    float height = 0.0f;
+                    if (dong::parse::tryParseFloat(std::string_view(val).substr(0, pos), width) &&
+                        dong::parse::tryParseFloat(std::string_view(val).substr(pos + 1), height) &&
+                        height != 0.0f) {
+                        style.aspect_ratio = width / height;
                     }
-                } catch (...) {}
+                } else {
+                    float ratio = 0.0f;
+                    if (dong::parse::tryParseFloat(val, ratio)) {
+                        style.aspect_ratio = ratio;
+                    }
+                }
             }
         });
 
@@ -1328,13 +1335,11 @@ static bool parseSignedIntToken(std::string_view sv, size_t& i, int& out) {
         return false;
     }
 
-    try {
-        out = std::stoi(std::string(sv.substr(start, i - start)));
+    if (dong::parse::tryParseInt(sv.substr(start, i - start), out)) {
         return true;
-    } catch (...) {
-        i = start;
-        return false;
     }
+    i = start;
+    return false;
 }
 
 static std::string parseQuotedStringToken(std::string_view sv, size_t& i, bool& ok) {

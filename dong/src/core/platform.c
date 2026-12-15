@@ -32,15 +32,19 @@ static int default_fs_exists(DongFileSystem* fs, const char* path) {
     if (!path || !path[0]) {
         return 0;
     }
-
+#if defined(__wasm__)
+    return 0;
+#else
     FILE* f = fopen(path, "rb");
     if (!f) {
         return 0;
     }
     fclose(f);
     return 1;
+#endif
 }
 
+#if !defined(__wasm__)
 static long default_fs_file_size(FILE* f) {
     if (!f) {
         return -1;
@@ -56,6 +60,7 @@ static long default_fs_file_size(FILE* f) {
     (void)fseek(f, cur, SEEK_SET);
     return size;
 }
+#endif
 
 static DongFileSystemResult default_fs_read_all(DongFileSystem* fs, const char* path, DongFileData* out_data) {
     (void)fs;
@@ -69,6 +74,9 @@ static DongFileSystemResult default_fs_read_all(DongFileSystem* fs, const char* 
         return DONG_FS_ERR_INVALID_ARG;
     }
 
+#if defined(__wasm__)
+    return DONG_FS_ERR_UNSUPPORTED;
+#else
     FILE* f = fopen(path, "rb");
     if (!f) {
         return DONG_FS_ERR_NOT_FOUND;
@@ -102,6 +110,7 @@ static DongFileSystemResult default_fs_read_all(DongFileSystem* fs, const char* 
     out_data->data = buf;
     out_data->size = (size_t)size;
     return DONG_FS_OK;
+#endif
 }
 
 static void default_fs_free_data(DongFileSystem* fs, DongFileData* data) {
@@ -306,6 +315,7 @@ typedef struct DongPlatformImpl {
     DongImageDecoder* image_decoder;
     DongClipboard* clipboard;
     DongHttpClient* http_client;
+    DongHostTextProvider* host_text_provider;
 } DongPlatformImpl;
 
 // Global singleton storage
@@ -328,6 +338,7 @@ static void platform_init_defaults(DongPlatformImpl* impl) {
     impl->file_system = &g_default_fs;
     impl->logger = &g_default_logger;
     impl->http_client = &g_default_http;
+    impl->host_text_provider = NULL;
 }
 
 // =============================================================================
@@ -431,6 +442,18 @@ DONG_PLATFORM_API DongHttpClient* dong_platform_get_http_client(DongPlatform* pl
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
     return impl->http_client;
+}
+
+DONG_PLATFORM_API void dong_platform_set_host_text_provider(DongPlatform* platform, DongHostTextProvider* provider) {
+    if (!platform) return;
+    DongPlatformImpl* impl = platform_to_impl(platform);
+    impl->host_text_provider = provider;
+}
+
+DONG_PLATFORM_API DongHostTextProvider* dong_platform_get_host_text_provider(DongPlatform* platform) {
+    if (!platform) return NULL;
+    DongPlatformImpl* impl = platform_to_impl(platform);
+    return impl->host_text_provider;
 }
 
 #ifdef __cplusplus

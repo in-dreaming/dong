@@ -20,7 +20,7 @@ namespace dong::script {
 class ScriptHostBridge;
 struct DongUiEventInfo;
 
-// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.3`.
+// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.5`.
 // Owns one `TsfgEngineHandle` (GenGc heap + ValueArena + HotReloadRuntime + named host FFI)
 // and may be shared across multiple `EngineView` instances (`dong_engine_create_shared_script`).
 class ScriptEngine {
@@ -30,6 +30,9 @@ public:
 
     ScriptEngine(const ScriptEngine&) = delete;
     ScriptEngine& operator=(const ScriptEngine&) = delete;
+
+    // Configure process-wide default GC heap & scratch arena quotas for subsequently created engines.
+    static void setDefaultHeapQuota(size_t heap_bytes, size_t arena_bytes);
 
     bool isValid() const { return engine_ != nullptr; }
     TsfgEngineHandle rawEngine() const { return engine_; }
@@ -47,11 +50,12 @@ public:
     uint32_t defaultViewId() const { return default_view_id_; }
 
     // ========================================================================
-    // Module Loading & Export Invocation (`.tbc` VM and AOT `hot-dll`/`.so`)
+    // Module Loading & Export Invocation (`.tbc` VM, AOT `hot-dll`/`.so`, & Static AOT)
     // ========================================================================
 
-    // Load a `.tbc` bytecode module or AOT `.dll`/`.so` module from disk.
-    // When `DONG_TSFG_PREFER_AOT=1` and `aot_path` exists, loads the AOT library directly.
+    // Load a `.tbc` bytecode module, statically linked AOT module, or AOT `.dll`/`.so` module.
+    // Checks statically linked `DongStaticTsfgModuleEntry` registry first (unless DONG_TSFG_FORCE_VM=1),
+    // then native AOT shared library when `DONG_TSFG_PREFER_AOT=1`, then `.tbc` VM bytecode.
     bool loadModuleFromFile(uint32_t view_id,
                             const std::string& module_path,
                             const std::string& aot_path = "");
@@ -61,6 +65,15 @@ public:
                                 const std::string& module_name,
                                 const uint8_t* bytecode_ptr,
                                 size_t bytecode_len);
+
+    // Load a statically linked AOT module by slug from `dong_tsfg_get_static_modules()`.
+    bool loadStaticModule(uint32_t view_id, const std::string& slug);
+
+    // Hot-reload a `.tbc` bytecode module in memory (verifies before swapping, preserves DOM & atlases).
+    bool hotReloadBytecode(uint32_t view_id,
+                           const std::string& module_name,
+                           const uint8_t* ptr,
+                           size_t len);
 
     // Unload all script modules attached to `view_id` (e.g. on HTML reload).
     void unloadModulesForView(uint32_t view_id);

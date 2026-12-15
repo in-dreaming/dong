@@ -6,7 +6,7 @@ This file is the single source of truth for AI coding agents working in this rep
 
 ## Project Overview
 
-**Dong** is a GPU-accelerated HTML/CSS rendering engine written in C++20, designed for embedding in games and interactive applications. It provides a complete web-like UI system with DOM, CSS styling, layout (Yoga), TypeScript scripting (**tsfg v1.0.0-rc.3** VM `.tbc` + AOT native `hot-dll`/`hot-so`), and hardware-accelerated rendering via **`in-dreaming/gpu` + Slang** (Dong's sole graphics backend and shader pipeline).
+**Dong** is a GPU-accelerated HTML/CSS rendering engine written in C++20, designed for embedding in games and interactive applications. It provides a complete web-like UI system with DOM, CSS styling, layout (Yoga), TypeScript scripting (**tsfg v1.0.0-rc.5** VM `.tbc` + AOT native `hot-dll`/`hot-so` + multi-module static AOT `.o`), and hardware-accelerated rendering via **`in-dreaming/gpu` + Slang** (Desktop) or WebGL2 DrawList reactor (`zig build web`, Browser & WeChat/Douyin Minigames).
 
 ## Build System
 
@@ -19,11 +19,15 @@ cd dong
 zig build                    # Build everything (tsfg SDK + deps + dong + dong_gpu_backend + appcore + examples + tsfg-ui)
 zig build examples           # Build all examples & tsfg UI apps to zig-out/bin
 zig build deps               # Build only third-party dependencies
-zig build tsfg-sdk           # Ensure/verify tsfg Binary SDK under third_party/tsfg_sdk
+zig build tsfg-sdk           # Ensure/verify tsfg Binary SDK under third_party/tsfg_sdk (add -Dwith-runtime-targets=true for wasm32/mobile matrix)
 zig build tsfg-bindgen       # Regenerate src/script/tsfg_host_bindings_gen.hpp from packages/dong-ui/src/host.ts
 zig build tsfg-ui            # Compile @dong/ui (dong_ui.tpkg), tsfg examples & tests (.tbc; works with -Dbackend=none)
 zig build -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable  # Also emit AOT hot-dll / hot-so (dev-hotreload | release-patchable | release-lto)
 zig build dong-core -Dbackend=none  # Platform-agnostic core library only (headless / libs-only)
+
+# WebAssembly single-`.wasm` reactor builds (Browser + WeChat/Douyin Minigames)
+zig build web                # Pure-.tbc reactor -> zig-out/web/dong.{wasm,wasm.br,wasm.debug} (-Dweb-threading=single|shared, -Dweb-msdf=false|true)
+zig build web -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable  # Link static multi-module AOT `.o` apps (default: counter,rpg_hud,test_mixed_tier_tpak; override via -Dweb-static-apps=<csv>)
 
 # Individual dependency builds (pure Zig)
 zig build lexbor             # Build Lexbor only
@@ -243,9 +247,12 @@ dong_engine_send_mouse_wheel(dong_engine_t* engine, float delta_x, float delta_y
 dong_engine_send_key(dong_engine_t* engine, uint32_t key_code, int pressed);
 dong_engine_send_text(dong_engine_t* engine, const char* text);
 
-// tsfg Script Engine (VM .tbc & AOT release-patchable .dll/.so modules, @interpreted mixed-tier)
+// tsfg Script Engine (VM .tbc, AOT release-patchable .dll/.so, & static multi-module AOT .o, @interpreted mixed-tier)
 dong_engine_load_tsfg_module(dong_engine_t* engine, const char* module_path);
 dong_engine_load_tsfg_bytecode(dong_engine_t* engine, const char* module_name, const uint8_t* ptr, size_t len);
+dong_engine_load_tsfg_static_module(dong_engine_t* engine, const char* module_slug);
+dong_engine_hot_reload_tsfg_bytecode(dong_engine_t* engine, const char* module_name, const uint8_t* ptr, size_t len);
+dong_engine_set_tsfg_default_heap_quota(size_t heap_bytes, size_t arena_bytes);
 dong_engine_call_tsfg(dong_engine_t* engine, const char* export_name, const dong_script_arg_t* args, uint32_t argc, int64_t* out_i64_result);
 dong_engine_get_gc_alloc_count(dong_engine_t* engine);
 dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
@@ -349,7 +356,7 @@ Orchestrated by Zig & CMake:
 - **HarfBuzz**: Text shaping (pure Zig)
 - **msdfgen**: Multi-channel signed distance field glyph generation (pure Zig)
 - **in-dreaming/gpu**: Cross-platform GPU abstraction + Slang shader compiler (`slang-rhi`, CMake)
-- **tsfg (v1.0.0-rc.3 + ECP-0013/0014)**: Static TypeScript game script engine (split precompiled Binary SDK + optional `tsfg-aot-toolchain-<platform>`: self-contained static `tsfg_runtime` with unified `TSFG_LOAD_AUTO_INIT` VM/AOT loader, `-Dtsfg-aot-profile=release-patchable`, signed `.tpak` live patching & rollback, frame-end quiescent batch hot-reload, `@interpreted` mixed-tier AOT↔VM, 0-ULP deterministic math, custom host allocator delegation, `tsfg_val_helpers.h`, `ScratchByteWriter`/`scratchWrite*`, and native `tsfgc` with `.tpkg` linking & `tsfgc bindgen --lang cpp`)
+- **tsfg (v1.0.0-rc.5 + ECP-0013/0014)**: Static TypeScript game script engine (split precompiled Binary SDK + optional `tsfg-aot-toolchain-<platform>` + cross-platform `tsfg-runtime-targets-1.0.0` matrix incl. `wasm32-web-{single,shared}`: self-contained static `tsfg_runtime` with unified `TSFG_LOAD_AUTO_INIT` VM/AOT/static-AOT loader `tsfg_engine_load_static_hot_module_ex`, `-Dtsfg-aot-profile=release-patchable`, signed `.tpak` live patching & rollback, frame-end quiescent batch hot-reload, `@interpreted` mixed-tier AOT↔VM, 0-ULP deterministic math, custom host allocator delegation, `tsfg_val_helpers.h`, `ScratchByteWriter`/`scratchWrite*`, and native `tsfgc` with `.tpkg` linking, `--mode static-obj --static-module <slug>`, & `tsfgc bindgen --lang cpp`)
 - **lexbor**: Fast HTML parser (pure Zig)
 - **Yoga**: Flexbox layout engine (pure Zig)
 - **gpu_texture_compress**: BC7/ASTC texture compression & `stb_image`

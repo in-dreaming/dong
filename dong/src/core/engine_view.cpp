@@ -10,10 +10,11 @@
 #include "../dom/contenteditable.hpp"
 #include "../dom/dialog_element.hpp"
 #include "../dom/scene_compiler.hpp"
+#include "../render/font_metrics.hpp"
+#include "../render/font_resolver.hpp"
 
 #include <chrono>
 #include <cstdlib>
-#include <filesystem>
 #include <functional>
 #include <string>
 #include <unordered_set>
@@ -277,6 +278,18 @@ bool EngineView::Impl::loadHTML(const char* html_content) {
     {
         DONG_PROFILE_SCOPE_CAT("HTML::parse", "init");
         if (!dom_manager->loadHTML(html_content)) return false;
+    }
+
+    // Wire parsed CSS @font-face rules into Dong's Three-Tier FontResolver / memory font store.
+    if (auto* se = dom_manager->getStyleEngine()) {
+        const size_t sheet_count = se->stylesheetCount();
+        for (size_t i = 0; i < sheet_count; ++i) {
+            const auto* sheet = se->stylesheetAt(i);
+            if (!sheet) continue;
+            for (const auto& ff : sheet->getFontFaces()) {
+                render::registerCssFontFaceRule(ff.family, ff.src, ff.weight, ff.style, resource_root);
+            }
+        }
     }
 
     open_select_element.reset();
@@ -904,6 +917,13 @@ bool EngineView::focusNav(int dir) { return impl_ ? impl_->focusNav(dir) : false
 bool EngineView::sendGamepadButton(int32_t gamepad_id, int button, bool pressed) { return impl_ ? impl_->sendGamepadButton(gamepad_id, button, pressed) : false; }
 bool EngineView::loadTsfgModule(const char* module_path, const char* aot_path) { return impl_ ? impl_->loadTsfgModule(module_path, aot_path) : false; }
 bool EngineView::loadTsfgBytecode(const char* module_name, const uint8_t* bytecode_ptr, size_t bytecode_len) { return impl_ ? impl_->loadTsfgBytecode(module_name, bytecode_ptr, bytecode_len) : false; }
+bool EngineView::loadTsfgStaticModule(const char* module_slug) { return impl_ ? impl_->loadTsfgStaticModule(module_slug) : false; }
+bool EngineView::hotReloadTsfgBytecode(const char* module_name, const uint8_t* bytecode_ptr, size_t bytecode_len) { return impl_ ? impl_->hotReloadTsfgBytecode(module_name, bytecode_ptr, bytecode_len) : false; }
+bool EngineView::completeAsyncFetch(uint32_t req_id, int32_t status_code, const char* body, size_t body_len, const char* error_msg) {
+    return (impl_ && impl_->script_bridge)
+        ? impl_->script_bridge->completeAsyncFetch(req_id, status_code, body, body_len, error_msg)
+        : false;
+}
 bool EngineView::callTsfg(const char* export_name, const dong_script_arg_t* args, uint32_t argc, int64_t* out_i64_result) { return impl_ ? impl_->callTsfg(export_name, args, argc, out_i64_result) : false; }
 uint64_t EngineView::getGcAllocCount() const { return impl_ ? impl_->getGcAllocCount() : 0; }
 int32_t EngineView::getLastTsfgTrap() const { return impl_ ? impl_->getLastTsfgTrap() : 0; }
@@ -984,8 +1004,29 @@ bool EngineView::getDrawListTextureInfo(uint32_t image_id, dong_drawlist_texture
     return impl_ ? impl_->drawlist_emitter_.getTextureInfo(image_id, out_info) : false;
 }
 
+bool EngineView::setDrawListImageDimensions(uint32_t image_id, uint32_t width, uint32_t height) {
+    return impl_ ? impl_->drawlist_emitter_.setTextureDimensionsById(image_id, width, height) : false;
+}
+
 const char* EngineView::getDrawListFontPath(uint32_t font_id) const {
     return impl_ ? impl_->drawlist_emitter_.getFontPath(font_id) : nullptr;
+}
+
+bool EngineView::rasterizeGlyphBitmap(uint32_t font_id,
+                                      uint32_t glyph_id,
+                                      float font_size_px,
+                                      uint8_t* out_buf,
+                                      uint32_t out_cap,
+                                      dong_glyph_bitmap_info_t* out_info) const {
+    if (!impl_ || !out_info || font_id == 0u) {
+        return false;
+    }
+    const char* font_path = impl_->drawlist_emitter_.getFontPath(font_id);
+    if (!font_path || !font_path[0]) {
+        return false;
+    }
+    return render::rasterizeGlyphBitmapFromFontPath(
+        font_path, glyph_id, font_size_px, out_buf, out_cap, out_info);
 }
 
 std::shared_ptr<DongContext> EngineView::getContext() const { return impl_ ? impl_->shared_context : nullptr; }

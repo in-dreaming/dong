@@ -84,7 +84,7 @@ get_filename_component(TSFG_SDK_PATH_ABS "${TSFG_SDK_PATH}" ABSOLUTE BASE_DIR "$
 
 add_library(tsfg_runtime STATIC IMPORTED GLOBAL)
 if(WIN32)
-    # tsfg v1.0.0-rc.3 bundles compiler-rt builtins directly into tsfg_runtime.lib.
+    # tsfg v1.0.0-rc.5 bundles compiler-rt builtins directly into tsfg_runtime.lib.
     set_target_properties(tsfg_runtime PROPERTIES
         IMPORTED_LOCATION "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib"
         INTERFACE_INCLUDE_DIRECTORIES "${TSFG_SDK_PATH_ABS}/include"
@@ -232,12 +232,13 @@ add_library(dong SHARED
     src/layout/display_contents.cpp
     src/layout/table_layout.cpp
     src/layout/grid_layout.cpp
-    # Script (tsfg v1.0.0-rc.3)
+    # Script (tsfg v1.0.0-rc.5)
     src/script/script_engine.cpp
     src/script/script_host_bridge.cpp
     src/script/script_host_scene.cpp
     src/script/script_host_overlay.cpp
     src/script/tsfg_module_slot.cpp
+    src/script/tsfg_static_registry_default.cpp
     src/script/tsfg_host_callbacks.cpp
     src/script/tsfg_cmd_decoder.cpp
     # Render (platform-agnostic IR, Painter, GlyphAtlas, Slug, UI Graph)
@@ -254,6 +255,7 @@ add_library(dong SHARED
     src/render/glyph_atlas.cpp
     src/render/dong_ui_graph.cpp
     src/render/ui_pass_compiler.cpp
+    src/render/embedded_fallback_font.cpp
     src/render/font_resolver.cpp
     src/render/font_finder.cpp
     src/render/text_shaper.cpp

@@ -6,7 +6,7 @@
 namespace dong {
 
 std::unique_ptr<GlobalShared> GlobalShared::s_instance;
-std::mutex GlobalShared::s_mutex;
+dong::Mutex GlobalShared::s_mutex;
 
 GlobalShared::GlobalShared(std::shared_ptr<DongContext> context)
     : context_(std::move(context)) {}
@@ -14,7 +14,7 @@ GlobalShared::GlobalShared(std::shared_ptr<DongContext> context)
 GlobalShared::~GlobalShared() = default;
 
 GlobalShared* GlobalShared::instance() {
-    std::lock_guard<std::mutex> lock(s_mutex);
+    dong::LockGuard<dong::Mutex> lock(s_mutex);
     return s_instance.get();
 }
 
@@ -24,7 +24,7 @@ bool GlobalShared::initialize(DongGPUDriver* driver) {
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(s_mutex);
+    dong::LockGuard<dong::Mutex> lock(s_mutex);
     auto ctx = DongContext::defaultContext();
     if (!ctx) {
         return false;
@@ -58,7 +58,7 @@ bool GlobalShared::initialize(DongGPUDriver* driver) {
 void GlobalShared::shutdown() {
     std::shared_ptr<DongContext> ctx_to_shutdown;
     {
-        std::lock_guard<std::mutex> lock(s_mutex);
+        dong::LockGuard<dong::Mutex> lock(s_mutex);
         if (!s_instance) {
             return;
         }
@@ -79,7 +79,7 @@ void GlobalShared::shutdown() {
 }
 
 bool GlobalShared::isInitialized() {
-    std::lock_guard<std::mutex> lock(s_mutex);
+    dong::LockGuard<dong::Mutex> lock(s_mutex);
     return s_instance && s_instance->context_ && s_instance->context_->isGlyphAtlasInitialized();
 }
 

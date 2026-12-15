@@ -1,0 +1,38 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dong Web — Browser Wasm + WebGL2 Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; background: #0f172a; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; }
+    .shell { display: flex; flex-direction: column; width: 100%; height: 100%; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: #1e293b; border-bottom: 1px solid #334155; font-size: 13px; gap: 12px; }
+    header .title { font-weight: 600; color: #38bdf8; }
+    header .meta { display: flex; gap: 14px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+    .stage { position: relative; flex: 1; width: 100%; overflow: hidden; }
+    canvas { display: block; width: 100%; height: 100%; outline: none; }
+    #ime-proxy { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <span class="title">Dong Web (Wasm32 + WebGL2 + tsfg)</span>
+      <div class="meta">
+        <span id="stat-cmds">cmds: 0</span>
+        <span id="stat-draws">draws: 0</span>
+        <span id="stat-glyphs">glyphs: 0</span>
+        <span id="stat-hmr">hmr: connecting</span>
+      </div>
+    </header>
+    <div class="stage">
+      <canvas id="dong-canvas" tabindex="0"></canvas>
+      <input id="ime-proxy" type="text" autocomplete="off" />
+    </div>
+  </div>
+  <script type="module" src="./main.mjs"></script>
+</body>
+</html>

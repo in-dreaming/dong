@@ -1,7 +1,10 @@
 #include "text_shaper.hpp"
 
+#include "embedded_fallback_font.hpp"
 #include "font_metrics.hpp"
 #include "font_resolver.hpp"
+#include "dong_platform.h"
+#include "dong_host_text.h"
 
 #include <hb-ft.h>
 #include <hb.h>
@@ -9,19 +12,22 @@
 #include FT_FREETYPE_H
 
 #include "../core/log.h"
+#include "../core/dong_threading.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <cstdlib>
 #include <list>
-#include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
+#if !defined(__wasm__)
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#endif
 
 namespace dong::render {
 
@@ -29,6 +35,35 @@ namespace {
 
 // Approximate CSS `line-height: normal` as ~1.2 * font-size.
 constexpr float kDefaultLineHeightMultiplier = 1.2f;
+constexpr uint32_t kHostUnitsPerEm = 1000u;
+constexpr float kHostMeasureRefPx = 64.0f;
+
+size_t encodeUtf8Codepoint(uint32_t cp, char out[4]) {
+    if (cp <= 0x7Fu) {
+        out[0] = static_cast<char>(cp);
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        out[0] = static_cast<char>(0xC0u | (cp >> 6));
+        out[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        out[0] = static_cast<char>(0xE0u | (cp >> 12));
+        out[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    if (cp <= 0x10FFFFu) {
+        out[0] = static_cast<char>(0xF0u | (cp >> 18));
+        out[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+        out[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        out[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        return 4;
+    }
+    out[0] = '?';
+    return 1;
+}
 
 // Helper function to set language on HarfBuzz buffer
 void setHbLanguage(hb_buffer_t* buffer, const std::string& lang) {
@@ -206,8 +241,8 @@ struct ShapedLruCache {
     }
 };
 
-std::mutex& getShapeMutex() {
-    static std::mutex s_shape_mutex;
+dong::Mutex& getShapeMutex() {
+    static dong::Mutex s_shape_mutex;
     return s_shape_mutex;
 }
 
@@ -216,6 +251,133 @@ ShapedLruCache& getShapedCache() {
     return s_cache;
 }
 
+// Wasm-side C++ glyph-width & coverage cache for DongHostTextProvider ("host://...").
+// Avoids repeated Wasm->JS crossings for recurring ASCII & CJK glyphs.
+struct HostFontMetricsEntry {
+    float ascent_units = 820.0f;
+    float descent_units = -200.0f;
+    float line_height_units = 1200.0f;
+};
+
+struct HostGlyphCacheKey {
+    std::string host_path;
+    uint32_t codepoint = 0;
+
+    bool operator==(const HostGlyphCacheKey& o) const {
+        return codepoint == o.codepoint && host_path == o.host_path;
+    }
+};
+
+struct HostGlyphCacheKeyHash {
+    std::size_t operator()(const HostGlyphCacheKey& k) const {
+        std::size_t h = std::hash<std::string>{}(k.host_path);
+        h ^= std::hash<uint32_t>{}(k.codepoint) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct HostTextCache {
+    static constexpr size_t kMaxGlyphEntries = 8192;
+    std::unordered_map<std::string, HostFontMetricsEntry> font_metrics;
+    std::unordered_map<HostGlyphCacheKey, float, HostGlyphCacheKeyHash> glyph_advances;
+    std::unordered_map<HostGlyphCacheKey, bool, HostGlyphCacheKeyHash> codepoint_support;
+
+    void clear() {
+        font_metrics.clear();
+        glyph_advances.clear();
+        codepoint_support.clear();
+    }
+};
+
+HostTextCache& getHostTextCache() {
+    static HostTextCache s_cache;
+    return s_cache;
+}
+
+bool hostProviderHandlesCodepointLocked(DongHostTextProvider* provider,
+                                        const std::string& host_path,
+                                        const std::string& family,
+                                        uint32_t codepoint) {
+    if (!provider || !provider->vtable) {
+        return false;
+    }
+    auto& cache = getHostTextCache();
+    HostGlyphCacheKey key{host_path, codepoint};
+    auto it = cache.codepoint_support.find(key);
+    if (it != cache.codepoint_support.end()) {
+        return it->second;
+    }
+    const bool ok = dong_host_text_can_handle(provider, codepoint, family.c_str()) != 0;
+    if (cache.codepoint_support.size() >= HostTextCache::kMaxGlyphEntries) {
+        cache.codepoint_support.clear();
+    }
+    cache.codepoint_support.emplace(std::move(key), ok);
+    return ok;
+}
+
+HostFontMetricsEntry getHostFontMetricsLocked(DongHostTextProvider* provider,
+                                              const std::string& host_path,
+                                              const std::string& family,
+                                              int weight,
+                                              bool italic) {
+    auto& cache = getHostTextCache();
+    auto it = cache.font_metrics.find(host_path);
+    if (it != cache.font_metrics.end()) {
+        return it->second;
+    }
+    HostFontMetricsEntry entry{};
+    DongHostTextMetrics m{};
+    if (dong_host_text_measure(provider, "Hg", 2, family.c_str(), weight, italic ? 1 : 0, kHostMeasureRefPx, &m)) {
+        const float px_to_units = static_cast<float>(kHostUnitsPerEm) / kHostMeasureRefPx;
+        if (std::isfinite(m.ascent_px) && m.ascent_px > 0.0f) {
+            entry.ascent_units = m.ascent_px * px_to_units;
+        }
+        if (std::isfinite(m.descent_px)) {
+            const float signed_desc = (m.descent_px > 0.0f) ? -m.descent_px : m.descent_px;
+            if (signed_desc < 0.0f) {
+                entry.descent_units = signed_desc * px_to_units;
+            }
+        }
+        if (std::isfinite(m.line_height_px) && m.line_height_px > 0.0f) {
+            entry.line_height_units = m.line_height_px * px_to_units;
+        } else {
+            entry.line_height_units = (entry.ascent_units - entry.descent_units) * 1.15f;
+        }
+    }
+    cache.font_metrics.emplace(host_path, entry);
+    return entry;
+}
+
+float getHostGlyphAdvanceUnitsLocked(DongHostTextProvider* provider,
+                                     const std::string& host_path,
+                                     const std::string& family,
+                                     int weight,
+                                     bool italic,
+                                     uint32_t codepoint) {
+    auto& cache = getHostTextCache();
+    HostGlyphCacheKey key{host_path, codepoint};
+    auto it = cache.glyph_advances.find(key);
+    if (it != cache.glyph_advances.end()) {
+        return it->second;
+    }
+
+    char utf8[4];
+    const size_t utf8_len = encodeUtf8Codepoint(codepoint, utf8);
+    float adv_units = (codepoint >= 0x2E80u) ? 1000.0f : 600.0f;
+    DongHostTextMetrics m{};
+    if (dong_host_text_measure(provider, utf8, utf8_len, family.c_str(), weight, italic ? 1 : 0, kHostMeasureRefPx, &m) &&
+        std::isfinite(m.width_px) && m.width_px >= 0.0f) {
+        adv_units = m.width_px * (static_cast<float>(kHostUnitsPerEm) / kHostMeasureRefPx);
+    }
+
+    if (cache.glyph_advances.size() >= HostTextCache::kMaxGlyphEntries) {
+        cache.glyph_advances.clear();
+    }
+    cache.glyph_advances.emplace(std::move(key), adv_units);
+    return adv_units;
+}
+
+#if !defined(__wasm__)
 class SharedBackgroundShaperWorker {
 public:
     static SharedBackgroundShaperWorker& instance() {
@@ -286,25 +448,70 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
 };
+#endif
 
 struct CachedFontInfo {
     ScopedFTFace scoped_face;
     FT_Face face = nullptr;
     hb_font_t* hb_font = nullptr;
     uint32_t units_per_em = 0;
+
+    CachedFontInfo() = default;
+    CachedFontInfo(const CachedFontInfo&) = delete;
+    CachedFontInfo& operator=(const CachedFontInfo&) = delete;
+
+    CachedFontInfo(CachedFontInfo&& other) noexcept
+        : scoped_face(std::move(other.scoped_face))
+        , face(other.face)
+        , hb_font(other.hb_font)
+        , units_per_em(other.units_per_em) {
+        other.face = nullptr;
+        other.hb_font = nullptr;
+        other.units_per_em = 0;
+    }
+
+    CachedFontInfo& operator=(CachedFontInfo&& other) noexcept {
+        if (this != &other) {
+            reset();
+            scoped_face = std::move(other.scoped_face);
+            face = other.face;
+            hb_font = other.hb_font;
+            units_per_em = other.units_per_em;
+            other.face = nullptr;
+            other.hb_font = nullptr;
+            other.units_per_em = 0;
+        }
+        return *this;
+    }
+
+    ~CachedFontInfo() {
+        reset();
+    }
+
+    void reset() noexcept {
+        if (hb_font) {
+            dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
+            hb_font_destroy(hb_font);
+            hb_font = nullptr;
+        }
+        face = nullptr;
+        scoped_face.reset();
+        units_per_em = 0;
+    }
 };
 
 using FontCache = std::unordered_map<std::string, CachedFontInfo>;
 
 FontCache& getFontCache() {
-    // Ensure getSharedFreeTypeMutex() is constructed before s_font_cache so static
-    // destruction releases ScopedFTFace handles while the mutex is still alive.
     (void)getSharedFreeTypeMutex();
     static FontCache s_font_cache;
     return s_font_cache;
 }
 
 CachedFontInfo* getOrCreateFontInfo(const std::string& font_path) {
+    if (font_path.empty() || isHostVirtualFontPath(font_path)) {
+        return nullptr;
+    }
     FontCache& font_cache = getFontCache();
     auto it = font_cache.find(font_path);
     if (it != font_cache.end()) {
@@ -319,15 +526,12 @@ CachedFontInfo* getOrCreateFontInfo(const std::string& font_path) {
     hb_font_t* hb_font = nullptr;
     uint32_t units_per_em = 0;
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
         hb_font = hb_ft_font_create_referenced(scoped_face.get());
         if (!hb_font) {
             return nullptr;
         }
 
-        // hb_ft_font_create_referenced() already attaches hb-ft font funcs and uses the provided FT_Face.
-        // Do NOT call hb_ft_font_set_funcs() here: that API is for hb_font_t created from hb_face_t and it
-        // will create a new internal FT_Face, which breaks metrics for our cached face.
         units_per_em = scoped_face->units_per_EM;
         if (units_per_em == 0 && scoped_face->size && scoped_face->size->metrics.y_ppem > 0) {
             units_per_em = static_cast<uint32_t>(scoped_face->size->metrics.y_ppem);
@@ -361,10 +565,19 @@ struct HbBufferHolder {
 };
 
 hb_buffer_t* getThreadLocalHbBuffer() {
+#if defined(__wasm__)
+    static hb_buffer_t* s_buffer = nullptr;
+    if (!s_buffer) {
+        s_buffer = hb_buffer_create();
+    }
+    hb_buffer_reset(s_buffer);
+    return s_buffer;
+#else
     thread_local HbBufferHolder tl_buffer;
     hb_buffer_t* buffer = tl_buffer.buffer;
     hb_buffer_reset(buffer);
     return buffer;
+#endif
 }
 
 void addUtf8SpanToHbBuffer(hb_buffer_t* buffer, const char* ptr, int span_len) {
@@ -620,9 +833,56 @@ bool shapeSpan(const std::string& text,
     return true;
 }
 
+bool shapeHostSpan(const std::string& text,
+                   size_t byte_start,
+                   size_t byte_end,
+                   std::string_view host_path,
+                   uint16_t font_path_index,
+                   uint32_t primary_units_per_em,
+                   float& pen_x_units,
+                   float& pen_y_units,
+                   std::vector<ShapedGlyph>& out_glyphs) {
+    DongHostTextProvider* provider = DONG_HOST_TEXT();
+    if (!provider || byte_end <= byte_start) {
+        return false;
+    }
+
+    std::string family;
+    int weight = 400;
+    bool italic = false;
+    parseHostVirtualFontPath(host_path, family, weight, italic);
+    const std::string host_path_str(host_path);
+    const float units_scale = computeUnitsScale(primary_units_per_em, kHostUnitsPerEm);
+
+    size_t i = byte_start;
+    while (i < byte_end) {
+        const Utf8DecodeResult dec = decodeUtf8At(text, i);
+        const uint32_t cp = dec.ok ? dec.codepoint : static_cast<uint32_t>('?');
+        const size_t step = dec.length > 0 ? static_cast<size_t>(dec.length) : 1u;
+
+        const float adv_units = getHostGlyphAdvanceUnitsLocked(
+            provider, host_path_str, family, weight, italic, cp) * units_scale;
+
+        out_glyphs.push_back(makeShapedGlyph(
+            cp, // For "host://" virtual fonts, glyph_id IS the Unicode codepoint
+            pen_x_units,
+            pen_y_units,
+            0.0f,
+            0.0f,
+            adv_units,
+            static_cast<uint32_t>(i),
+            font_path_index,
+            kHostUnitsPerEm));
+        pen_x_units += adv_units;
+        i += step;
+    }
+    return true;
+}
+
 struct FontChoice {
     std::string_view path;
     CachedFontInfo* info = nullptr;
+    bool is_host = false;
 };
 
 class FontChooser {
@@ -630,43 +890,64 @@ public:
     FontChooser(const std::string& primary_path,
                 CachedFontInfo* primary_font,
                 const std::vector<std::pair<std::string, CachedFontInfo*>>& fallbacks,
-                std::vector<std::string>& out_font_paths)
+                std::vector<std::string>& out_font_paths,
+                const std::string& host_fallback_path,
+                const std::string& host_fallback_family,
+                DongHostTextProvider* host_provider)
         : primary_path_(primary_path)
         , primary_font_(primary_font)
+        , primary_is_host_(isHostVirtualFontPath(primary_path))
         , fallbacks_(fallbacks)
-        , out_font_paths_(out_font_paths) {}
+        , out_font_paths_(out_font_paths)
+        , host_fallback_path_(host_fallback_path)
+        , host_fallback_family_(host_fallback_family)
+        , host_provider_(host_provider) {}
 
     FontChoice choose(uint32_t codepoint) {
-        if (!primary_font_ || !primary_font_->face) {
-            return {std::string_view(primary_path_), primary_font_};
+        if (primary_is_host_) {
+            if (host_provider_ &&
+                hostProviderHandlesCodepointLocked(host_provider_, primary_path_, host_fallback_family_, codepoint)) {
+                return {std::string_view(primary_path_), nullptr, true};
+            }
+            for (const auto& [fallback_path, fallback_font] : fallbacks_) {
+                if (fallback_font && fallback_font->face &&
+                    FT_Get_Char_Index(fallback_font->face, codepoint) != 0) {
+                    return {std::string_view(fallback_path), fallback_font, false};
+                }
+            }
+            return {std::string_view(primary_path_), nullptr, true};
         }
 
-        if (codepoint <= 127) {
-            return {std::string_view(primary_path_), primary_font_};
+        if (!primary_font_ || !primary_font_->face) {
+            return {std::string_view(primary_path_), primary_font_, false};
+        }
+
+        if (codepoint <= 127 && FT_Get_Char_Index(primary_font_->face, codepoint) != 0) {
+            return {std::string_view(primary_path_), primary_font_, false};
         }
 
         const FT_UInt glyph_index = FT_Get_Char_Index(primary_font_->face, codepoint);
         if (glyph_index != 0) {
-            return {std::string_view(primary_path_), primary_font_};
+            return {std::string_view(primary_path_), primary_font_, false};
         }
 
         for (const auto& [fallback_path, fallback_font] : fallbacks_) {
             if (!fallback_font || !fallback_font->face) {
                 continue;
             }
-
             const FT_UInt fallback_glyph = FT_Get_Char_Index(fallback_font->face, codepoint);
             if (fallback_glyph != 0) {
-                DONG_LOG_DEBUG("[TextShaper] Fallback for U+%04X: '%s' (units_per_em=%u, primary=%u)",
-                               codepoint,
-                               fallback_path.c_str(),
-                               fallback_font->units_per_em,
-                               primary_font_->units_per_em);
-                return {std::string_view(fallback_path), fallback_font};
+                return {std::string_view(fallback_path), fallback_font, false};
             }
         }
 
-        return {std::string_view(primary_path_), primary_font_};
+        // Fallback to 0-KB HostTextProvider (e.g. CJK inside a custom English @font-face).
+        if (host_provider_ && !host_fallback_path_.empty() &&
+            hostProviderHandlesCodepointLocked(host_provider_, host_fallback_path_, host_fallback_family_, codepoint)) {
+            return {std::string_view(host_fallback_path_), nullptr, true};
+        }
+
+        return {std::string_view(primary_path_), primary_font_, false};
     }
 
     uint16_t indexFor(std::string_view path) {
@@ -682,8 +963,12 @@ public:
 private:
     const std::string& primary_path_;
     CachedFontInfo* primary_font_ = nullptr;
+    bool primary_is_host_ = false;
     const std::vector<std::pair<std::string, CachedFontInfo*>>& fallbacks_;
     std::vector<std::string>& out_font_paths_;
+    const std::string& host_fallback_path_;
+    const std::string& host_fallback_family_;
+    DongHostTextProvider* host_provider_ = nullptr;
 };
 
 void shapeByFontSegments(const std::string& text,
@@ -699,6 +984,17 @@ void shapeByFontSegments(const std::string& text,
     FontChoice seg_choice = chooser.choose(extractCodepoint(text, 0));
     uint16_t seg_font_index = chooser.indexFor(seg_choice.path);
 
+    auto flushSegment = [&](size_t start, size_t end, const FontChoice& choice, uint16_t font_idx) {
+        if (end <= start) return;
+        if (choice.is_host) {
+            (void)shapeHostSpan(text, start, end, choice.path, font_idx, primary_units_per_em,
+                                pen_x_units, pen_y_units, out_glyphs);
+        } else {
+            (void)shapeSpan(text, start, end, choice.info, font_idx, primary_units_per_em,
+                            pen_x_units, pen_y_units, out_glyphs, lang);
+        }
+    };
+
     while (i < text.size()) {
         const size_t char_len = utf8CharLen(static_cast<uint8_t>(text[i]));
         const size_t char_end = std::min(i + char_len, text.size());
@@ -706,10 +1002,7 @@ void shapeByFontSegments(const std::string& text,
 
         FontChoice choice = chooser.choose(codepoint);
         if (choice.path != seg_choice.path) {
-            if (i > seg_start) {
-                (void)shapeSpan(text, seg_start, i, seg_choice.info, seg_font_index, primary_units_per_em,
-                                pen_x_units, pen_y_units, out_glyphs, lang);
-            }
+            flushSegment(seg_start, i, seg_choice, seg_font_index);
             seg_start = i;
             seg_choice = choice;
             seg_font_index = chooser.indexFor(seg_choice.path);
@@ -718,10 +1011,7 @@ void shapeByFontSegments(const std::string& text,
         i = char_end;
     }
 
-    if (i > seg_start) {
-        (void)shapeSpan(text, seg_start, i, seg_choice.info, seg_font_index, primary_units_per_em,
-                        pen_x_units, pen_y_units, out_glyphs, lang);
-    }
+    flushSegment(seg_start, i, seg_choice, seg_font_index);
 }
 
 void applyPrimaryFontMetrics(CachedFontInfo* primary_font, const std::string& primary_font_path, ShapedText& out_text) {
@@ -761,7 +1051,7 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
                             request.font_style, request.font_size, request.lang};
 
     {
-        std::lock_guard<std::mutex> lock(getShapeMutex());
+        dong::LockGuard<dong::Mutex> lock(getShapeMutex());
         if (getShapedCache().get(cache_key, out_text)) {
             return true;
         }
@@ -774,31 +1064,33 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(getShapeMutex());
-    // Re-check cache after acquiring shape mutex in case another thread shaped the same key.
+    dong::LockGuard<dong::Mutex> lock(getShapeMutex());
     if (getShapedCache().get(cache_key, out_text)) {
         return true;
     }
 
-    // Lock ordering: getShapeMutex() -> getSharedFreeTypeMutex() for FT/HB face calls.
-    CachedFontInfo* primary_font = getOrCreateFontInfo(primary_font_path);
-    if (!primary_font) {
-        DONG_LOG_INFO("TextShaper: failed to load primary font '%s'", primary_font_path.c_str());
-        return false;
+    DongHostTextProvider* host_provider = DONG_HOST_TEXT();
+    const bool primary_is_host = isHostVirtualFontPath(primary_font_path);
+
+    CachedFontInfo* primary_font = nullptr;
+    if (!primary_is_host) {
+        primary_font = getOrCreateFontInfo(primary_font_path);
+        if (!primary_font) {
+            DONG_LOG_INFO("TextShaper: failed to load primary font '%s'", primary_font_path.c_str());
+            return false;
+        }
     }
 
     out_text.font_paths.clear();
     out_text.font_path = primary_font_path;
     out_text.font_paths.push_back(primary_font_path);
 
-    const uint32_t effective_upem = (primary_font->units_per_em > 0) ? primary_font->units_per_em : 1000u;
-    if (primary_font->units_per_em == 0) {
-        DONG_LOG_WARN("TextShaper: primary font '%s' has units_per_em=0; using fallback %u",
-                      primary_font_path.c_str(), effective_upem);
-    }
+    const uint32_t effective_upem = primary_is_host
+        ? kHostUnitsPerEm
+        : ((primary_font && primary_font->units_per_em > 0) ? primary_font->units_per_em : 1000u);
 
     out_text.units_per_em = effective_upem;
-    out_text.scale_to_pixels = computeScaleToPixels(request.font_size, primary_font->units_per_em);
+    out_text.scale_to_pixels = computeScaleToPixels(request.font_size, effective_upem);
     out_text.glyphs.clear();
 
     float pen_x_units = 0.0f;
@@ -807,9 +1099,17 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
     std::vector<std::string> fallback_fonts = getEmojiFallbackFonts();
     const std::vector<std::string>& cjk_fallbacks = getCJKFallbackFonts();
     fallback_fonts.insert(fallback_fonts.end(), cjk_fallbacks.begin(), cjk_fallbacks.end());
+    const std::vector<std::string> mem_fallbacks = getRegisteredMemoryFontPaths();
+    for (const auto& mp : mem_fallbacks) {
+        if (mp != primary_font_path) {
+            fallback_fonts.push_back(mp);
+        }
+    }
+    if (primary_font_path != kEmbeddedFallbackFontPath) {
+        fallback_fonts.push_back(kEmbeddedFallbackFontPath);
+    }
 
-    // Pre-open all fallback faces before acquiring getSharedFreeTypeMutex(), since
-    // getOrCreateFontInfo() calls acquireDesignUnitsFace() which acquires it.
+    // Pre-open all FreeType fallback faces before acquiring getSharedFreeTypeMutex().
     std::vector<std::pair<std::string, CachedFontInfo*>> resolved_fallbacks;
     resolved_fallbacks.reserve(fallback_fonts.size());
     for (const auto& fb_path : fallback_fonts) {
@@ -819,11 +1119,32 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
         }
     }
 
+    std::string host_fallback_path;
+    std::string host_fallback_family;
+    int host_weight = 400;
+    bool host_italic = false;
+    if (primary_is_host) {
+        host_fallback_path = primary_font_path;
+        parseHostVirtualFontPath(primary_font_path, host_fallback_family, host_weight, host_italic);
+    } else if (host_provider) {
+        host_fallback_family = request.font_family.empty() ? "sans-serif" : request.font_family;
+        host_fallback_path = makeHostVirtualFontPath(host_fallback_family, 400, false);
+    }
+
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
-        FontChooser chooser(primary_font_path, primary_font, resolved_fallbacks, out_text.font_paths);
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
+        FontChooser chooser(primary_font_path, primary_font, resolved_fallbacks, out_text.font_paths,
+                            host_fallback_path, host_fallback_family, host_provider);
         shapeByFontSegments(request.text, chooser, effective_upem, pen_x_units, pen_y_units, out_text.glyphs, request.lang);
-        applyPrimaryFontMetrics(primary_font, primary_font_path, out_text);
+        if (primary_is_host) {
+            const HostFontMetricsEntry hm = getHostFontMetricsLocked(
+                host_provider, primary_font_path, host_fallback_family, host_weight, host_italic);
+            out_text.ascent_units = hm.ascent_units;
+            out_text.descent_units = hm.descent_units;
+            out_text.line_height_units = hm.line_height_units;
+        } else {
+            applyPrimaryFontMetrics(primary_font, primary_font_path, out_text);
+        }
     }
 
     out_text.width_units = pen_x_units;
@@ -837,7 +1158,7 @@ size_t TextShaper::prewarmCache(const std::vector<TextShapeRequest>& requests) {
     for (const auto& req : requests) {
         ShapedCacheKey key{req.text, req.font_family, req.font_weight, req.font_style, req.font_size, req.lang};
         {
-            std::lock_guard<std::mutex> lock(getShapeMutex());
+            dong::LockGuard<dong::Mutex> lock(getShapeMutex());
             if (getShapedCache().contains(key)) continue;
         }
         if (shape(req, dummy)) {
@@ -848,28 +1169,51 @@ size_t TextShaper::prewarmCache(const std::vector<TextShapeRequest>& requests) {
 }
 
 void TextShaper::submitBackgroundRequests(std::vector<TextShapeRequest> requests) {
+#if !defined(__wasm__)
     SharedBackgroundShaperWorker::instance().submit(std::move(requests));
+#else
+    (void)requests;
+#endif
 }
 
 void TextShaper::startBackgroundThread() {
+#if !defined(__wasm__)
     SharedBackgroundShaperWorker::instance().start();
+#endif
 }
 
 void TextShaper::stopBackgroundThread() {
+#if !defined(__wasm__)
     SharedBackgroundShaperWorker::instance().stop();
+#endif
 }
 
 bool TextShaper::isBackgroundThreadRunning() const {
+#if !defined(__wasm__)
     return SharedBackgroundShaperWorker::instance().isRunning();
+#else
+    return false;
+#endif
 }
 
 void TextShaper::clearShapedCache() {
-    std::lock_guard<std::mutex> lock(getShapeMutex());
+    dong::LockGuard<dong::Mutex> lock(getShapeMutex());
     getShapedCache().clear();
+    getHostTextCache().clear();
+}
+
+void TextShaper::clearAllCaches() {
+    {
+        dong::LockGuard<dong::Mutex> lock(getShapeMutex());
+        getShapedCache().clear();
+        getHostTextCache().clear();
+        getFontCache().clear();
+    }
+    TextMeasureCache::instance().clear();
 }
 
 size_t TextShaper::shapedCacheSize() const {
-    std::lock_guard<std::mutex> lock(getShapeMutex());
+    dong::LockGuard<dong::Mutex> lock(getShapeMutex());
     return getShapedCache().size();
 }
 

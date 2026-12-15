@@ -1,6 +1,7 @@
 #include "script_engine.hpp"
 
 #include "script_host_bridge.hpp"
+#include "tsfg_static_registry.h"
 
 #include "../core/log.h"
 
@@ -8,14 +9,26 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
+#if !defined(__wasm__)
+#include <atomic>
 #include <filesystem>
 #include <fstream>
-#include <vector>
+#endif
 
 namespace dong::script {
 
 namespace {
 
+#if defined(__wasm__)
+size_t g_default_heap_bytes = 8u * 1024u * 1024u;
+size_t g_default_arena_bytes = 512u * 1024u;
+#else
+std::atomic<size_t> g_default_heap_bytes{16u * 1024u * 1024u};
+std::atomic<size_t> g_default_arena_bytes{1024u * 1024u};
+#endif
+
+#if !defined(__wasm__)
 uint64_t readEnvU64(const char* name, uint64_t fallback, uint64_t min_val = 1) {
     const char* s = std::getenv(name);
     if (!s || !s[0]) return fallback;
@@ -33,6 +46,7 @@ bool readEnvBool(const char* name, bool fallback = false) {
     }
     return true;
 }
+#endif
 
 bool endsWithCI(const std::string& str, const std::string& suffix) {
     if (str.size() < suffix.size()) return false;
@@ -46,6 +60,90 @@ bool endsWithCI(const std::string& str, const std::string& suffix) {
     return true;
 }
 
+std::string sanitizeModuleSlug(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out;
+}
+
+std::string extractModuleSlugCandidate(const std::string& path_or_slug) {
+    if (path_or_slug.empty()) return {};
+    size_t start = 0u;
+    const size_t slash = path_or_slug.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        start = slash + 1u;
+    }
+    std::string stem = path_or_slug.substr(start);
+    static constexpr const char* kExts[] = { ".tbc", ".dll", ".so", ".dylib", ".wasm", ".o" };
+    for (const char* ext : kExts) {
+        const std::string ext_s(ext);
+        if (endsWithCI(stem, ext_s) && stem.size() > ext_s.size()) {
+            stem.resize(stem.size() - ext_s.size());
+            break;
+        }
+    }
+    return stem;
+}
+
+const DongStaticTsfgModuleEntry* findStaticModuleEntry(const std::string& query) {
+    if (query.empty()) return nullptr;
+    size_t count = 0u;
+    const DongStaticTsfgModuleEntry* entries = dong_tsfg_get_static_modules(&count);
+    if (!entries || count == 0u) return nullptr;
+
+    const std::string stem = extractModuleSlugCandidate(query);
+    const std::string san_stem = sanitizeModuleSlug(stem);
+    const std::string san_query = sanitizeModuleSlug(query);
+
+    for (size_t i = 0u; i < count; ++i) {
+        if (entries[i].slug && query == entries[i].slug) {
+            return &entries[i];
+        }
+    }
+    if (!stem.empty()) {
+        for (size_t i = 0u; i < count; ++i) {
+            if (entries[i].slug && stem == entries[i].slug) {
+                return &entries[i];
+            }
+        }
+    }
+    if (!san_stem.empty()) {
+        for (size_t i = 0u; i < count; ++i) {
+            if (entries[i].slug && san_stem == entries[i].slug) {
+                return &entries[i];
+            }
+        }
+    }
+    if (!san_query.empty()) {
+        for (size_t i = 0u; i < count; ++i) {
+            if (entries[i].slug && san_query == entries[i].slug) {
+                return &entries[i];
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool moduleNamesMatch(const std::string& loaded_name, const std::string& query) {
+    if (loaded_name.empty() || query.empty()) return false;
+    if (loaded_name == query) return true;
+    const std::string a = extractModuleSlugCandidate(loaded_name);
+    const std::string b = extractModuleSlugCandidate(query);
+    if (!a.empty() && a == b) return true;
+    const std::string sa = sanitizeModuleSlug(a);
+    const std::string sb = sanitizeModuleSlug(b);
+    return !sa.empty() && sa == sb;
+}
+
+#if !defined(__wasm__)
 bool isNativeLibraryPath(const std::string& path) {
     return endsWithCI(path, ".dll") || endsWithCI(path, ".so") || endsWithCI(path, ".dylib");
 }
@@ -57,6 +155,7 @@ constexpr const char* kHostNativeLibExt =
     ".dylib";
 #else
     ".so";
+#endif
 #endif
 
 inline TsfgVal allocUtf8StringVal(TsfgEngineHandle eng, const char* data, size_t len) {
@@ -137,6 +236,23 @@ bool hasNonZeroHash32(const uint8_t hash[32]) {
 
 } // namespace
 
+void ScriptEngine::setDefaultHeapQuota(size_t heap_bytes, size_t arena_bytes) {
+    if (heap_bytes >= 64u * 1024u) {
+#if defined(__wasm__)
+        g_default_heap_bytes = heap_bytes;
+#else
+        g_default_heap_bytes.store(heap_bytes, std::memory_order_relaxed);
+#endif
+    }
+    if (arena_bytes >= 16u * 1024u) {
+#if defined(__wasm__)
+        g_default_arena_bytes = arena_bytes;
+#else
+        g_default_arena_bytes.store(arena_bytes, std::memory_order_relaxed);
+#endif
+    }
+}
+
 ScriptEngine::ScriptEngine() {
     const uint32_t abi_ver = tsfg_runtime_abi_version();
     if (abi_ver != TSFG_RUNTIME_ABI_VERSION) {
@@ -145,15 +261,29 @@ ScriptEngine::ScriptEngine() {
         return;
     }
 
-    const uint64_t heap_mb = readEnvU64("DONG_TSFG_HEAP_MB", 16u, 1u);
-    const uint64_t arena_kb = readEnvU64("DONG_TSFG_ARENA_KB", 1024u, 16u);
+#if defined(__wasm__)
+    size_t heap_bytes = g_default_heap_bytes;
+    size_t arena_bytes = g_default_arena_bytes;
+    call_fuel_budget_ = 500000u;
+    call_max_depth_ = 64u;
+    prefer_aot_ = false;
+    profiling_enabled_ = false;
+#else
+    size_t heap_bytes = g_default_heap_bytes.load(std::memory_order_relaxed);
+    size_t arena_bytes = g_default_arena_bytes.load(std::memory_order_relaxed);
+    if (const char* env_heap = std::getenv("DONG_TSFG_HEAP_MB"); env_heap && env_heap[0]) {
+        const uint64_t fallback_mb = std::max<uint64_t>(1u, heap_bytes / (1024u * 1024u));
+        heap_bytes = static_cast<size_t>(readEnvU64("DONG_TSFG_HEAP_MB", fallback_mb, 1u)) * 1024u * 1024u;
+    }
+    if (const char* env_arena = std::getenv("DONG_TSFG_ARENA_KB"); env_arena && env_arena[0]) {
+        const uint64_t fallback_kb = std::max<uint64_t>(16u, arena_bytes / 1024u);
+        arena_bytes = static_cast<size_t>(readEnvU64("DONG_TSFG_ARENA_KB", fallback_kb, 16u)) * 1024u;
+    }
     call_fuel_budget_ = readEnvU64("DONG_TSFG_FUEL", 500000u, 1u);
     call_max_depth_ = static_cast<uint32_t>(readEnvU64("DONG_TSFG_MAX_DEPTH", 64u, 4u));
     prefer_aot_ = readEnvBool("DONG_TSFG_PREFER_AOT", false);
     profiling_enabled_ = readEnvBool("DONG_PROFILER", false);
-
-    const size_t heap_bytes = static_cast<size_t>(heap_mb) * 1024u * 1024u;
-    const size_t arena_bytes = static_cast<size_t>(arena_kb) * 1024u;
+#endif
 
     engine_ = tsfg_engine_create(heap_bytes, arena_bytes, 1u);
     if (!engine_) {
@@ -172,16 +302,17 @@ ScriptEngine::ScriptEngine() {
     // Named `dong_host_*` FFI callbacks are registered lazily on first script load
     // so `dong_engine_set_tsfg_allocator()` can switch allocators cleanly before scripts load.
 
-    DONG_LOG_INFO("[tsfg] ScriptEngine initialized (abi=%u, heap=%lluMiB, arena=%lluKiB, fuel=%llu, depth=%u, preferAot=%d)",
+    DONG_LOG_INFO("[tsfg] ScriptEngine initialized (abi=%u, heap=%zuKiB, arena=%zuKiB, fuel=%llu, depth=%u, preferAot=%d)",
                   abi_ver,
-                  static_cast<unsigned long long>(heap_mb),
-                  static_cast<unsigned long long>(arena_kb),
+                  heap_bytes / 1024u,
+                  arena_bytes / 1024u,
                   static_cast<unsigned long long>(call_fuel_budget_),
                   call_max_depth_,
                   prefer_aot_ ? 1 : 0);
 }
 
 ScriptEngine::~ScriptEngine() {
+#if !defined(__wasm__)
     if (engine_ && profiling_enabled_) {
         const char* prof_out = std::getenv("DONG_TSFG_PROFILE_OUTPUT");
         if (prof_out && prof_out[0]) {
@@ -198,6 +329,7 @@ ScriptEngine::~ScriptEngine() {
             }
         }
     }
+#endif
 
     if (lifetime_token_) {
         *lifetime_token_ = false;
@@ -384,10 +516,30 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
                                       const std::string& aot_path) {
     if (!engine_) return false;
     (void)ensureHostCallbacksRegistered();
+
+    // 1. Check statically linked multi-module AOT registry first (works on wasm32 AND native
+    //    without dlopen/dlsym or filesystem lookups). Allow DONG_TSFG_FORCE_VM=1 escape hatch.
+    const bool force_vm =
+#if defined(__wasm__)
+        false;
+#else
+        readEnvBool("DONG_TSFG_FORCE_VM", false);
+#endif
+    if (!force_vm) {
+        const DongStaticTsfgModuleEntry* static_entry = findStaticModuleEntry(module_path);
+        if (!static_entry && !aot_path.empty()) {
+            static_entry = findStaticModuleEntry(aot_path);
+        }
+        if (static_entry && static_entry->slug) {
+            return loadStaticModule(view_id, static_entry->slug);
+        }
+    }
+
+#if !defined(__wasm__)
     namespace fs = std::filesystem;
     std::error_code ec;
 
-    // Decide between AOT shared-host library and `.tbc` VM bytecode.
+    // 2. Decide between AOT shared-host library and `.tbc` VM bytecode.
     // On Linux/macOS, HTML tags may specify `data-aot="foo.dll"`; automatically probe
     // replacing the extension with the host platform shared-library extension (.dll/.dylib/.so).
     std::string chosen_aot;
@@ -437,7 +589,11 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         modules_.push_back(LoadedModule{mod_id, view_id, std::move(slot)});
         return initializeLoadedSlot(*raw_slot, mod_id, view_id);
     }
+#else
+    (void)aot_path;
+#endif
 
+    // 3. Fallback to `.tbc` VM bytecode via readBinaryFile (uses DongFileSystem on wasm32).
     if (module_path.empty()) {
         DONG_LOG_ERROR("[tsfg] loadModuleFromFile: empty module path");
         return false;
@@ -469,6 +625,101 @@ bool ScriptEngine::loadModuleFromBytecode(uint32_t view_id,
     if (slot->hasBoundRedirectTable()) {
         for (auto& m : modules_) {
             if (m.slot) m.slot->clearRedirectOwnership();
+        }
+    }
+
+    TsfgModuleSlot* raw_slot = slot.get();
+    modules_.push_back(LoadedModule{mod_id, view_id, std::move(slot)});
+    return initializeLoadedSlot(*raw_slot, mod_id, view_id);
+}
+
+bool ScriptEngine::loadStaticModule(uint32_t view_id, const std::string& slug) {
+    if (!engine_ || slug.empty()) {
+        last_error_ = "static-module-invalid-arg";
+        return false;
+    }
+    (void)ensureHostCallbacksRegistered();
+
+    const DongStaticTsfgModuleEntry* entry = findStaticModuleEntry(slug);
+    if (!entry) {
+        last_error_ = "static-module-not-found";
+        DONG_LOG_WARN("[tsfg] Static AOT module '%s' not found in linked registry", slug.c_str());
+        return false;
+    }
+
+    const uint32_t mod_id = next_module_id_++;
+    ScopedActiveModule active_guard(active_module_id_, mod_id);
+    auto slot = std::make_unique<TsfgModuleSlot>();
+    slot->setDefaultCallBudget(call_fuel_budget_, call_max_depth_);
+    if (!slot->loadStaticModule(engine_, *entry)) {
+        recordSlotStatus(*slot);
+        return false;
+    }
+
+    TsfgModuleSlot* raw_slot = slot.get();
+    modules_.push_back(LoadedModule{mod_id, view_id, std::move(slot)});
+    return initializeLoadedSlot(*raw_slot, mod_id, view_id);
+}
+
+bool ScriptEngine::hotReloadBytecode(uint32_t view_id,
+                                     const std::string& module_name,
+                                     const uint8_t* ptr,
+                                     size_t len) {
+    if (!engine_ || !ptr || len < 48u || std::memcmp(ptr, "TSFGR05B", 8) != 0) {
+        last_error_ = "hot-reload-invalid-bytecode";
+        DONG_LOG_ERROR("[tsfg] hotReloadBytecode: invalid TSFGR05B bytecode buffer (%zu bytes)", len);
+        return false;
+    }
+    (void)ensureHostCallbacksRegistered();
+
+    const std::string effective_name = module_name.empty() ? std::string("hot_reload.tbc") : module_name;
+    const uint32_t eff_view = view_id ? view_id : default_view_id_;
+    const uint32_t mod_id = next_module_id_++;
+
+    // Verify & load candidate module BEFORE tearing down the active module so bad bytecode
+    // never breaks the running script state.
+    ScopedActiveModule active_guard(active_module_id_, mod_id);
+    auto slot = std::make_unique<TsfgModuleSlot>();
+    slot->setDefaultCallBudget(call_fuel_budget_, call_max_depth_);
+    if (!slot->loadBytecode(engine_, effective_name, ptr, len)) {
+        recordSlotStatus(*slot);
+        return false;
+    }
+
+    if (slot->hasBoundRedirectTable()) {
+        for (auto& m : modules_) {
+            if (m.slot) m.slot->clearRedirectOwnership();
+        }
+    }
+
+    // Determine whether a specific module in this view matches `module_name`; otherwise replace
+    // all modules owned by `view_id` (matching live_reloader behavior).
+    bool has_named_match = false;
+    size_t view_module_count = 0u;
+    size_t matched_count = 0u;
+    for (const auto& m : modules_) {
+        if (m.owner_view_id == view_id) {
+            ++view_module_count;
+            if (m.slot && moduleNamesMatch(m.slot->name(), effective_name)) {
+                has_named_match = true;
+                ++matched_count;
+            }
+        }
+    }
+
+    const bool replacing_all_for_view = (!has_named_match) || (matched_count == view_module_count);
+    modules_.erase(
+        std::remove_if(modules_.begin(), modules_.end(),
+                       [&](const LoadedModule& m) {
+                           if (m.owner_view_id != view_id) return false;
+                           if (!has_named_match) return true;
+                           return m.slot && moduleNamesMatch(m.slot->name(), effective_name);
+                       }),
+        modules_.end());
+
+    if (replacing_all_for_view) {
+        if (ScriptHostBridge* bridge = getViewBridge(eff_view)) {
+            bridge->clearScriptCallbacksForHotReload();
         }
     }
 

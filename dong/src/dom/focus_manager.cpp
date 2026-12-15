@@ -1,4 +1,5 @@
-﻿#include "focus_manager.hpp"
+#include "focus_manager.hpp"
+#include "core/dong_parse_utils.hpp"
 #include <algorithm>
 
 namespace dong::dom {
@@ -122,12 +123,7 @@ namespace {
         
         if (element->hasAttribute("tabindex")) {
             std::string tabindex = element->getAttribute("tabindex");
-            try {
-                int value = std::stoi(tabindex);
-                return value;
-            } catch (...) {
-                return 0; // 解析失败，视为 0
-            }
+            return dong::parse::parseIntOr(tabindex, 0);
         }
         
         // 默认可聚焦元素（无 tabindex 属性）

@@ -6,7 +6,9 @@
 #include <cstdlib>
 #include <functional>
 #include <sstream>
+#if !defined(__wasm__)
 #include <thread>
+#endif
 #include <unordered_set>
 
 #include "../core/log.h"
@@ -20,6 +22,9 @@
 
 namespace dong::script {
 namespace {
+
+ScriptHostBridge::AsyncFetchHandler g_async_fetch_handler = nullptr;
+void* g_async_fetch_user_data = nullptr;
 
 std::string normalizeEventType(std::string_view type) {
     std::string out;
@@ -205,9 +210,10 @@ ScriptHostBridge::ScriptHostBridge(ScriptEngine* engine,
 
 ScriptHostBridge::~ScriptHostBridge() {
     if (fetch_state_) {
-        std::lock_guard<std::mutex> lock(fetch_state_->mutex);
+        dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
         fetch_state_->alive = false;
         fetch_state_->pending_keys.clear();
+        fetch_state_->pending_module_by_req_id.clear();
         fetch_state_->completions.clear();
     }
     scene_.reset();
@@ -1701,14 +1707,20 @@ void ScriptHostBridge::tickAnimationFrames(double timestamp_ms) {
     }
 }
 
+void ScriptHostBridge::setGlobalAsyncFetchHandler(AsyncFetchHandler handler, void* user_data) {
+    g_async_fetch_handler = handler;
+    g_async_fetch_user_data = user_data;
+}
+
 void ScriptHostBridge::startFetch(uint32_t req_id, const std::string& url) {
     if (req_id == 0 || url.empty() || !fetch_state_) return;
 
     const uint32_t mod_id = currentModuleId();
     const uint64_t fetch_key = makeModuleKey(mod_id, req_id);
     {
-        std::lock_guard<std::mutex> lock(fetch_state_->mutex);
+        dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
         fetch_state_->pending_keys.insert(fetch_key);
+        fetch_state_->pending_module_by_req_id[req_id] = mod_id;
     }
 
     std::string resource_root;
@@ -1720,17 +1732,26 @@ void ScriptHostBridge::startFetch(uint32_t req_id, const std::string& url) {
 
     auto worker = [shared, req_id, mod_id, fetch_key, norm_url, resource_root]() {
         dong::ResourceLoadResult res = dong::loadTextResource(norm_url, resource_root);
-        std::lock_guard<std::mutex> lock(shared->mutex);
+        dong::LockGuard<dong::Mutex> lock(shared->mutex);
         if (!shared->alive) return;
         if (shared->pending_keys.find(fetch_key) == shared->pending_keys.end()) {
             return; // Aborted or reset while in flight
         }
         shared->pending_keys.erase(fetch_key);
+        shared->pending_module_by_req_id.erase(req_id);
         shared->completions.push_back(FetchCompletion{req_id, mod_id, std::move(res)});
     };
 
     if (dong::isHttpUrl(norm_url)) {
+        if (g_async_fetch_handler &&
+            g_async_fetch_handler(view_id_, req_id, norm_url.data(), norm_url.size(), g_async_fetch_user_data)) {
+            return;
+        }
+#if !defined(__wasm__)
         std::thread(std::move(worker)).detach();
+#else
+        worker();
+#endif
     } else {
         worker();
     }
@@ -1740,7 +1761,8 @@ void ScriptHostBridge::abortFetch(uint32_t req_id) {
     if (req_id == 0 || !fetch_state_) return;
     const uint32_t mod_id = currentModuleId();
     const uint64_t fetch_key = makeModuleKey(mod_id, req_id);
-    std::lock_guard<std::mutex> lock(fetch_state_->mutex);
+    dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
+    fetch_state_->pending_module_by_req_id.erase(req_id);
     if (fetch_state_->pending_keys.erase(fetch_key) == 0 && mod_id == 0u) {
         for (auto it = fetch_state_->pending_keys.begin(); it != fetch_state_->pending_keys.end(); ) {
             if (static_cast<uint32_t>(*it & 0xFFFFFFFFULL) == req_id) {
@@ -1752,12 +1774,61 @@ void ScriptHostBridge::abortFetch(uint32_t req_id) {
     }
 }
 
+bool ScriptHostBridge::completeAsyncFetch(uint32_t req_id,
+                                          int32_t status_code,
+                                          const char* body,
+                                          size_t body_len,
+                                          const char* error_msg) {
+    if (req_id == 0 || !fetch_state_) return false;
+    dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
+    if (!fetch_state_->alive) return false;
+
+    uint32_t mod_id = 0;
+    auto mod_it = fetch_state_->pending_module_by_req_id.find(req_id);
+    if (mod_it != fetch_state_->pending_module_by_req_id.end()) {
+        mod_id = mod_it->second;
+        fetch_state_->pending_module_by_req_id.erase(mod_it);
+    }
+
+    const uint64_t fetch_key = makeModuleKey(mod_id, req_id);
+    if (fetch_state_->pending_keys.erase(fetch_key) == 0) {
+        bool erased = false;
+        for (auto it = fetch_state_->pending_keys.begin(); it != fetch_state_->pending_keys.end(); ++it) {
+            if (static_cast<uint32_t>(*it & 0xFFFFFFFFULL) == req_id) {
+                mod_id = static_cast<uint32_t>(*it >> 32);
+                fetch_state_->pending_keys.erase(it);
+                erased = true;
+                break;
+            }
+        }
+        if (!erased) {
+            return false; // Unknown or aborted request
+        }
+    }
+
+    dong::ResourceLoadResult res;
+    res.status_code = static_cast<int>(status_code);
+    res.success = (status_code >= 200 && status_code < 300);
+    if (body && body_len > 0) {
+        res.content.assign(body, body_len);
+    }
+    if (error_msg && error_msg[0]) {
+        res.error_msg = error_msg;
+    } else if (!res.success) {
+        res.error_msg = (status_code > 0)
+            ? ("HTTP " + std::to_string(status_code))
+            : "Network error";
+    }
+    fetch_state_->completions.push_back(FetchCompletion{req_id, mod_id, std::move(res)});
+    return true;
+}
+
 void ScriptHostBridge::processFetches() {
     if (!engine_ || !fetch_state_) return;
 
     std::vector<FetchCompletion> ready;
     {
-        std::lock_guard<std::mutex> lock(fetch_state_->mutex);
+        dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
         if (fetch_state_->completions.empty()) return;
         ready.swap(fetch_state_->completions);
     }
@@ -1776,8 +1847,9 @@ void ScriptHostBridge::processFetches() {
 
 void ScriptHostBridge::resetFetches() {
     if (!fetch_state_) return;
-    std::lock_guard<std::mutex> lock(fetch_state_->mutex);
+    dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
     fetch_state_->pending_keys.clear();
+    fetch_state_->pending_module_by_req_id.clear();
     fetch_state_->completions.clear();
 }
 

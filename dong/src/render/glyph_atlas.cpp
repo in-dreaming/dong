@@ -9,9 +9,11 @@
 #include <atomic>
 
 // MSDF 生成库
+#if !defined(DONG_DISABLE_MSDF)
 #include <msdfgen/msdfgen.h>
 #include <msdfgen/core/edge-coloring.h>
 #include <msdfgen/ext/import-font.h>
+#endif
 
 // FreeType
 #include <ft2build.h>
@@ -25,7 +27,7 @@ GlyphAtlas::GlyphAtlas(DongGPUDriver* driver)
     : driver_(driver) {}
 
 GlyphAtlas::~GlyphAtlas() {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (!driver_) {
         return;
     }
@@ -46,7 +48,7 @@ GlyphAtlas::~GlyphAtlas() {
 
 
 GPUTextureHandle GlyphAtlas::getAtlasTexture() const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (pages_.empty()) {
         return nullptr;
     }
@@ -54,7 +56,7 @@ GPUTextureHandle GlyphAtlas::getAtlasTexture() const {
 }
 
 GPUTextureHandle GlyphAtlas::getAtlasTextureForPage(uint32_t page_index) const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (page_index >= pages_.size()) {
         return nullptr;
     }
@@ -62,7 +64,7 @@ GPUTextureHandle GlyphAtlas::getAtlasTextureForPage(uint32_t page_index) const {
 }
 
 void* GlyphAtlas::getNativeTextureHandleForPage(uint32_t page_index) const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (page_index >= pages_.size() || !driver_) {
         return nullptr;
     }
@@ -318,7 +320,7 @@ bool GlyphAtlas::initialize(uint32_t width,
                              uint32_t height,
                              uint32_t glyph_bitmap_size,
                              float glyph_distance_range) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (!driver_) {
         DONG_LOG_ERROR("GlyphAtlas::initialize: GPU driver not set");
         return false;
@@ -352,7 +354,7 @@ bool GlyphAtlas::initialize(uint32_t width,
 }
 
 const AtlasEntry* GlyphAtlas::getGlyph(uint32_t glyph_id, const std::string& font_path) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (font_path.empty()) {
         return nullptr;
     }
@@ -380,7 +382,7 @@ const AtlasEntry* GlyphAtlas::getGlyph(uint32_t glyph_id, const std::string& fon
 }
 
 const AtlasEntry* GlyphAtlas::addGlyph(uint32_t glyph_id, const std::string& font_path) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (font_path.empty()) {
         DONG_LOG_WARN("GlyphAtlas::addGlyph: font path is empty for glyph %u", glyph_id);
         return nullptr;
@@ -519,7 +521,7 @@ const AtlasEntry* GlyphAtlas::addGlyph(uint32_t glyph_id, const std::string& fon
 
 void GlyphAtlas::addGlyphsBatched(const std::vector<GlyphRequest>& requests) {
     DONG_PROFILE_SCOPE_CAT("addGlyphsBatched", "glyph_atlas");
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
 
     if (requests.empty() || !driver_) {
         return;
@@ -824,6 +826,15 @@ bool GlyphAtlas::generateMSDF(uint32_t glyph_id, const std::string& font_path,
                                std::vector<uint8_t>& out_bitmap,
                                uint32_t& out_width, uint32_t& out_height,
                                GlyphMetrics& out_metrics) {
+#if defined(DONG_DISABLE_MSDF)
+    (void)glyph_id;
+    (void)font_path;
+    out_bitmap.clear();
+    out_width = 0;
+    out_height = 0;
+    out_metrics = {};
+    return false;
+#else
     if (font_path.empty()) {
         return false;
     }
@@ -838,7 +849,7 @@ bool GlyphAtlas::generateMSDF(uint32_t glyph_id, const std::string& font_path,
 
     msdfgen::Shape shape;
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
 
         out_metrics.units_per_em = face->units_per_EM;
         if (out_metrics.units_per_em == 0) {
@@ -1130,11 +1141,12 @@ bool GlyphAtlas::generateMSDF(uint32_t glyph_id, const std::string& font_path,
             min_r, max_r, min_g, max_g, min_b, max_b);
 
     return true;
+#endif
 }
 
 const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string& font_path,
                                              uint32_t render_size) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    dong::LockGuard<dong::RecursiveMutex> lock(mutex_);
     if (font_path.empty()) {
         return nullptr;
     }
@@ -1187,7 +1199,7 @@ const AtlasEntry* GlyphAtlas::addColorGlyph(uint32_t glyph_id, const std::string
     bool is_empty_glyph = false;
 
     {
-        std::lock_guard<std::mutex> ft_lock(getSharedFreeTypeMutex());
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
 
         // Check if font has color capability
         if (!FT_HAS_COLOR(face)) {

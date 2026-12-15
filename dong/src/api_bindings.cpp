@@ -7,13 +7,16 @@
 #include "core/profiler.h"
 #include "render/text_renderer_mode.hpp"
 #include "render/drawlist_emitter.hpp"
+#include "render/font_resolver.hpp"
 #include "render/gpu_ir.hpp"
+#include "script/script_engine.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 
 namespace {
 
@@ -27,6 +30,16 @@ static inline void pluginLog(const dong_plugin_vtable_t* plugin, void* plugin_us
         return;
     }
     plugin->log(plugin_user, level, msg);
+}
+
+template <typename SE>
+void callSetDefaultHeapQuotaIfAvailable(size_t heap_bytes, size_t arena_bytes) {
+    if constexpr (requires { SE::setDefaultHeapQuota(heap_bytes, arena_bytes); }) {
+        SE::setDefaultHeapQuota(heap_bytes, arena_bytes);
+    } else {
+        (void)heap_bytes;
+        (void)arena_bytes;
+    }
 }
 
 } // namespace
@@ -77,44 +90,41 @@ dong_result_t dong_engine_create(const dong_engine_desc_t* desc, dong_engine_t**
     const uint32_t w = desc->width > 0 ? desc->width : 960;
     const uint32_t h = desc->height > 0 ? desc->height : 540;
 
-    try {
-        auto* engine = new dong_engine_t();
-        engine->plugin = desc->plugin;
-        engine->plugin_user = desc->plugin_user;
-        engine->width = w;
-        engine->height = h;
-
-        auto shared_ctx = desc->context
-            ? dong::unwrapDongContext(desc->context)
-            : dong::DongContext::defaultContext();
-        engine->view = std::make_unique<dong::EngineView>(w, h, std::move(shared_ctx));
-        if (!engine->view || !engine->view->isInitialized()) {
-            delete engine;
-            return DONG_ERR_INTERNAL;
-        }
-
-        if (engine->plugin) {
-            engine->view->setPlugin(engine->plugin, engine->plugin_user);
-        }
-
-        if (desc->html) {
-            (void)engine->view->loadHTML(desc->html);
-        }
-
-
-        if (pluginCanLog(engine->plugin)) {
-            char msg[256];
-            std::snprintf(msg, sizeof(msg), "Engine created (%ux%u, html=%s)",
-                          engine->width, engine->height, desc->html ? "loaded" : "none");
-            pluginLog(engine->plugin, engine->plugin_user, DONG_LOG_INFO, msg);
-        }
-
-        *out_engine = engine;
-        return DONG_OK;
-    } catch (...) {
-        *out_engine = nullptr;
+    auto* engine = new (std::nothrow) dong_engine_t();
+    if (!engine) {
         return DONG_ERR_INTERNAL;
     }
+    engine->plugin = desc->plugin;
+    engine->plugin_user = desc->plugin_user;
+    engine->width = w;
+    engine->height = h;
+
+    auto shared_ctx = desc->context
+        ? dong::unwrapDongContext(desc->context)
+        : dong::DongContext::defaultContext();
+    engine->view.reset(new (std::nothrow) dong::EngineView(w, h, std::move(shared_ctx)));
+    if (!engine->view || !engine->view->isInitialized()) {
+        delete engine;
+        return DONG_ERR_INTERNAL;
+    }
+
+    if (engine->plugin) {
+        engine->view->setPlugin(engine->plugin, engine->plugin_user);
+    }
+
+    if (desc->html) {
+        (void)engine->view->loadHTML(desc->html);
+    }
+
+    if (pluginCanLog(engine->plugin)) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "Engine created (%ux%u, html=%s)",
+                      engine->width, engine->height, desc->html ? "loaded" : "none");
+        pluginLog(engine->plugin, engine->plugin_user, DONG_LOG_INFO, msg);
+    }
+
+    *out_engine = engine;
+    return DONG_OK;
 }
 
 void dong_engine_destroy(dong_engine_t* engine) {
@@ -668,55 +678,53 @@ dong_result_t dong_engine_create_shared_script(
     const uint32_t w = desc->width > 0 ? desc->width : 960;
     const uint32_t h = desc->height > 0 ? desc->height : 540;
 
-    try {
-        auto* engine = new dong_engine_t();
-        engine->plugin = desc->plugin ? desc->plugin : script_source->plugin;
-        engine->plugin_user = desc->plugin ? desc->plugin_user : script_source->plugin_user;
-        engine->width = w;
-        engine->height = h;
-
-        auto shared_ctx = desc->context
-            ? dong::unwrapDongContext(desc->context)
-            : script_source->view->getContext();
-        if (!shared_ctx) {
-            shared_ctx = dong::DongContext::defaultContext();
-        }
-        if (shared_se_owner) {
-            engine->view = std::make_unique<dong::EngineView>(
-                w, h, std::move(shared_se_owner), std::move(shared_ctx));
-        } else {
-            engine->view = std::make_unique<dong::EngineView>(
-                w, h, shared_se_raw, std::move(shared_ctx));
-        }
-        if (!engine->view || !engine->view->isInitialized()) {
-            delete engine;
-            return DONG_ERR_INTERNAL;
-        }
-
-        engine->view->setViewName(view_name);
-
-        if (engine->plugin) {
-            engine->view->setPlugin(engine->plugin, engine->plugin_user);
-        }
-
-        if (desc->html) {
-            (void)engine->view->loadHTML(desc->html);
-        }
-
-        if (pluginCanLog(engine->plugin)) {
-            char msg[256];
-            std::snprintf(msg, sizeof(msg),
-                          "Engine created (shared-script, %ux%u, view='%s')",
-                          engine->width, engine->height, view_name);
-            pluginLog(engine->plugin, engine->plugin_user, DONG_LOG_INFO, msg);
-        }
-
-        *out_engine = engine;
-        return DONG_OK;
-    } catch (...) {
-        *out_engine = nullptr;
+    auto* engine = new (std::nothrow) dong_engine_t();
+    if (!engine) {
         return DONG_ERR_INTERNAL;
     }
+    engine->plugin = desc->plugin ? desc->plugin : script_source->plugin;
+    engine->plugin_user = desc->plugin ? desc->plugin_user : script_source->plugin_user;
+    engine->width = w;
+    engine->height = h;
+
+    auto shared_ctx = desc->context
+        ? dong::unwrapDongContext(desc->context)
+        : script_source->view->getContext();
+    if (!shared_ctx) {
+        shared_ctx = dong::DongContext::defaultContext();
+    }
+    if (shared_se_owner) {
+        engine->view.reset(new (std::nothrow) dong::EngineView(
+            w, h, std::move(shared_se_owner), std::move(shared_ctx)));
+    } else {
+        engine->view.reset(new (std::nothrow) dong::EngineView(
+            w, h, shared_se_raw, std::move(shared_ctx)));
+    }
+    if (!engine->view || !engine->view->isInitialized()) {
+        delete engine;
+        return DONG_ERR_INTERNAL;
+    }
+
+    engine->view->setViewName(view_name);
+
+    if (engine->plugin) {
+        engine->view->setPlugin(engine->plugin, engine->plugin_user);
+    }
+
+    if (desc->html) {
+        (void)engine->view->loadHTML(desc->html);
+    }
+
+    if (pluginCanLog(engine->plugin)) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "Engine created (shared-script, %ux%u, view='%s')",
+                      engine->width, engine->height, view_name);
+        pluginLog(engine->plugin, engine->plugin_user, DONG_LOG_INFO, msg);
+    }
+
+    *out_engine = engine;
+    return DONG_OK;
 }
 
 // ============================================================================
@@ -733,19 +741,18 @@ dong_result_t dong_context_create(const dong_context_desc_t* desc, dong_context_
         return DONG_ERR_VERSION_MISMATCH;
     }
 
-    try {
-        auto ctx = std::make_shared<dong::DongContext>();
-        if (desc && desc->gpu_driver) {
-            if (!ctx->initializeGlyphAtlas(desc->gpu_driver)) {
-                return DONG_ERR_INTERNAL;
-            }
+    auto ctx = std::make_shared<dong::DongContext>();
+    if (desc && desc->gpu_driver) {
+        if (!ctx->initializeGlyphAtlas(desc->gpu_driver)) {
+            return DONG_ERR_INTERNAL;
         }
-        *out_ctx = new dong_context_t{std::move(ctx)};
-        return DONG_OK;
-    } catch (...) {
-        *out_ctx = nullptr;
+    }
+    auto* wrapper = new (std::nothrow) dong_context_t{std::move(ctx)};
+    if (!wrapper) {
         return DONG_ERR_INTERNAL;
     }
+    *out_ctx = wrapper;
+    return DONG_OK;
 }
 
 void dong_context_destroy(dong_context_t* ctx) {
@@ -762,6 +769,50 @@ dong_result_t dong_context_get_stats(const dong_context_t* ctx, dong_context_sta
     }
     shared->getStats(out_stats);
     return DONG_OK;
+}
+
+// ============================================================================
+// Static AOT, Memory Hot-Reload, Script Quotas & Memory Font API
+// ============================================================================
+
+dong_result_t dong_engine_load_tsfg_static_module(dong_engine_t* engine,
+                                                  const char* module_slug) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view || !module_slug || !module_slug[0]) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->loadTsfgStaticModule(module_slug) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_hot_reload_tsfg_bytecode(dong_engine_t* engine,
+                                                   const char* module_name,
+                                                   const uint8_t* bytecode_ptr,
+                                                   size_t bytecode_len) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view || !bytecode_ptr || bytecode_len == 0) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->hotReloadTsfgBytecode(module_name, bytecode_ptr, bytecode_len)
+        ? DONG_OK
+        : DONG_ERR_INTERNAL;
+}
+
+void dong_engine_set_tsfg_default_heap_quota(size_t heap_bytes, size_t arena_bytes) {
+    callSetDefaultHeapQuotaIfAvailable<dong::script::ScriptEngine>(heap_bytes, arena_bytes);
+}
+
+dong_result_t dong_font_register_memory(const char* family,
+                                        int32_t weight,
+                                        int32_t italic,
+                                        const uint8_t* font_bytes,
+                                        size_t font_len) {
+    if (!family || !family[0] || !font_bytes || font_len == 0) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return dong::render::registerMemoryFont(
+        family, static_cast<int>(weight), italic != 0, font_bytes, font_len)
+        ? DONG_OK
+        : DONG_ERR_INTERNAL;
 }
 
 // ============================================================================
@@ -796,12 +847,36 @@ int dong_engine_get_drawlist_texture_info(dong_engine_t* engine,
     return engine->view->getDrawListTextureInfo(image_id, out_info) ? 1 : 0;
 }
 
+int dong_engine_set_drawlist_image_dimensions(dong_engine_t* engine,
+                                              uint32_t image_id,
+                                              uint32_t width,
+                                              uint32_t height) {
+    if (!engine || !engine->view || image_id == 0) {
+        return 0;
+    }
+    return engine->view->setDrawListImageDimensions(image_id, width, height) ? 1 : 0;
+}
+
 const char* dong_engine_get_drawlist_font_path(dong_engine_t* engine,
                                                uint32_t font_id) {
     if (!engine || !engine->view || font_id == 0) {
         return nullptr;
     }
     return engine->view->getDrawListFontPath(font_id);
+}
+
+int dong_engine_rasterize_glyph_bitmap(dong_engine_t* engine,
+                                       uint32_t font_id,
+                                       uint32_t glyph_id,
+                                       float font_size_px,
+                                       uint8_t* out_buf,
+                                       uint32_t out_cap,
+                                       dong_glyph_bitmap_info_t* out_info) {
+    if (!engine || !engine->view || font_id == 0 || !out_info) {
+        return 0;
+    }
+    return engine->view->rasterizeGlyphBitmap(
+        font_id, glyph_id, font_size_px, out_buf, out_cap, out_info) ? 1 : 0;
 }
 
 const dong_draw_glyph_t* dong_draw_cmd_get_glyphs(const dong_draw_cmd_t* cmd,

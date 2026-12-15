@@ -3,6 +3,7 @@
 #include "../details_element.hpp"
 #include "../input_element.hpp"
 #include "../select_element.hpp"
+#include "core/dong_parse_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -391,13 +392,13 @@ std::pair<int, int> SelectorMatcher::parseNthExpression(const std::string& expr)
         } else if (n_pos == 1 && e[0] == '+') {
             a = 1;
         } else {
-            try { a = std::stoi(e.substr(0, n_pos)); } catch (...) { a = 1; }
+            a = dong::parse::parseIntOr(std::string_view(e).substr(0, n_pos), 1);
         }
         if (n_pos + 1 < e.length()) {
-            try { b = std::stoi(e.substr(n_pos + 1)); } catch (...) { b = 0; }
+            b = dong::parse::parseIntOr(std::string_view(e).substr(n_pos + 1), 0);
         }
     } else {
-        try { b = std::stoi(e); } catch (...) { b = 0; }
+        b = dong::parse::parseIntOr(e, 0);
     }
     return {a, b};
 }

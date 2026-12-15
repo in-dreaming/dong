@@ -185,6 +185,32 @@ DONG_API dong_result_t dong_engine_load_tsfg_bytecode(
     const uint8_t* bytecode_ptr,
     size_t bytecode_len);
 
+// Load a statically linked tsfg AOT module by registered slug (e.g., wasm32 / iOS static AOT).
+DONG_API dong_result_t dong_engine_load_tsfg_static_module(
+    dong_engine_t* engine,
+    const char* module_slug);
+
+// Hot-reload a tsfg .tbc bytecode module from memory (preserving DOM & GPU atlases).
+DONG_API dong_result_t dong_engine_hot_reload_tsfg_bytecode(
+    dong_engine_t* engine,
+    const char* module_name,
+    const uint8_t* bytecode_ptr,
+    size_t bytecode_len);
+
+// Configure default tsfg heap and arena quotas (in bytes) for newly created ScriptEngine instances.
+DONG_API void dong_engine_set_tsfg_default_heap_quota(
+    size_t heap_bytes,
+    size_t arena_bytes);
+
+// Register an in-memory TTF/OTF font buffer under the given CSS family/weight/italic style.
+// Copies the bytes into Dong's memory font store and opens via FT_New_Memory_Face (no disk access).
+DONG_API dong_result_t dong_font_register_memory(
+    const char* family,
+    int32_t weight,
+    int32_t italic,
+    const uint8_t* font_bytes,
+    size_t font_len);
+
 typedef enum dong_script_arg_kind_t {
     DONG_SCRIPT_ARG_I32  = 0,
     DONG_SCRIPT_ARG_I64  = 1,

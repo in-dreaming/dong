@@ -1,9 +1,12 @@
-﻿#pragma once
+#pragma once
 
 #include <string>
 #include <unordered_map>
 #include <cstdint>
-#include <mutex>
+#include <cstddef>
+
+#include "../core/dong_threading.hpp"
+#include "../../include/dong_drawlist.h"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -41,7 +44,28 @@ bool initializeFontLibrary();
 FT_Library getSharedFreeTypeLibrary();
 
 // 保护共享 FT_Library 以及共享 FT_Face 访问的全局互斥锁。
-std::mutex& getSharedFreeTypeMutex();
+dong::Mutex& getSharedFreeTypeMutex();
+
+// Register (or replace) raw TTF/OTF bytes in Dong's pinned memory font store under `virtual_path`.
+// The buffer stays pinned for the lifetime of any FT_New_Memory_Face opened against it.
+bool registerMemoryFontBytes(const std::string& virtual_path, const uint8_t* data, size_t len);
+
+// Returns true if `virtual_path` resolves to an in-memory font buffer (including built-in fallback).
+bool hasMemoryFontBytes(const std::string& virtual_path);
+
+// Open an FT_Face from memory store, embedded fallback, DongFileSystem, or disk path.
+// Caller MUST hold getSharedFreeTypeMutex().
+FT_Error openFreeTypeFaceLocked(FT_Library lib, const std::string& font_path, FT_Face* out_face);
+
+// Rasterize a glyph from a FreeType-backed font_path into alpha8 or RGBA8 pixels for host atlases.
+// Returns false for "host://" virtual fonts or invalid glyphs. When out_buf == nullptr, fills out_info
+// and returns true as a buffer-size query.
+bool rasterizeGlyphBitmapFromFontPath(const std::string& font_path,
+                                      uint32_t glyph_id,
+                                      float font_size_px,
+                                      uint8_t* out_buf,
+                                      uint32_t out_cap,
+                                      dong_glyph_bitmap_info_t* out_info);
 
 // RAII handle holding an FT_Reference_Face reference to an FT_Face so concurrent
 // LRU eviction cannot free the underlying face while a caller is using it.

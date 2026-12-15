@@ -3,9 +3,9 @@
 #include "dong_gtc_format_map.hpp"
 
 #include <cstring>
-#include <mutex>
 #include <new>
 #include <string>
+#include "core/dong_threading.hpp"
 
 namespace {
 
@@ -15,7 +15,7 @@ using EncodeRgbaFn = DongImageDecoderResult (*)(void*, const DongDecodedImage*, 
 using CompressRegionFn = int (*)(void*, const uint8_t*, uint32_t, uint32_t, DongImageFormat, void*, uint32_t,
                                  uint32_t);
 
-std::mutex g_default_mutex;
+dong::Mutex g_default_mutex;
 DongGtcContext* g_default_ctx = nullptr;
 CanEncodeFn g_in_dreaming_can_encode = nullptr;
 EncodeRgbaFn g_in_dreaming_encode_rgba = nullptr;
@@ -47,7 +47,7 @@ void dong_gtc_register_in_dreaming_callbacks(
                                           const DongEncodeOptions*, DongDecodedImage*),
     int (*compress_region)(void*, const uint8_t*, uint32_t, uint32_t, DongImageFormat, void*, uint32_t,
                            uint32_t)) {
-    std::lock_guard<std::mutex> lock(g_default_mutex);
+    dong::LockGuard<dong::Mutex> lock(g_default_mutex);
     g_in_dreaming_can_encode = can_encode;
     g_in_dreaming_encode_rgba = encode_rgba;
     g_in_dreaming_compress_region = compress_region;
@@ -70,7 +70,7 @@ DongGtcContext* dong_gtc_create(void* native_device, DongGtcBackendKind backend)
     ctx->native_device = native_device;
     ctx->shader_dir = default_shader_dir();
     if (backend == DONG_GTC_BACKEND_IN_DREAMING_GPU) {
-        std::lock_guard<std::mutex> lock(g_default_mutex);
+        dong::LockGuard<dong::Mutex> lock(g_default_mutex);
         ctx->in_dreaming_can_encode = g_in_dreaming_can_encode;
         ctx->in_dreaming_encode_rgba = g_in_dreaming_encode_rgba;
         ctx->in_dreaming_compress_region = g_in_dreaming_compress_region;
@@ -83,7 +83,7 @@ void dong_gtc_destroy(DongGtcContext* ctx) {
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(g_default_mutex);
+        dong::LockGuard<dong::Mutex> lock(g_default_mutex);
         if (g_default_ctx == ctx) {
             g_default_ctx = nullptr;
         }
@@ -92,7 +92,7 @@ void dong_gtc_destroy(DongGtcContext* ctx) {
 }
 
 void dong_gtc_set_default(DongGtcContext* ctx) {
-    std::lock_guard<std::mutex> lock(g_default_mutex);
+    dong::LockGuard<dong::Mutex> lock(g_default_mutex);
     g_default_ctx = ctx;
     if (g_default_ctx && g_default_ctx->backend == DONG_GTC_BACKEND_IN_DREAMING_GPU) {
         if (!g_default_ctx->in_dreaming_can_encode) {
@@ -108,7 +108,7 @@ void dong_gtc_set_default(DongGtcContext* ctx) {
 }
 
 DongGtcContext* dong_gtc_get_default(void) {
-    std::lock_guard<std::mutex> lock(g_default_mutex);
+    dong::LockGuard<dong::Mutex> lock(g_default_mutex);
     return g_default_ctx;
 }
 

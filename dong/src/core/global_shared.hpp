@@ -12,10 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 
 #include "dong.h"
 #include "dong_context.hpp"
+#include "dong_threading.hpp"
 
 struct DongGPUDriver;
 
@@ -68,7 +68,7 @@ private:
     explicit GlobalShared(std::shared_ptr<DongContext> context);
 
     static std::unique_ptr<GlobalShared> s_instance;
-    static std::mutex s_mutex;
+    static dong::Mutex s_mutex;
 
     std::atomic<int> ref_count_{0};
     std::shared_ptr<DongContext> context_;

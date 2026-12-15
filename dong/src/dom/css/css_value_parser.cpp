@@ -1,5 +1,6 @@
 #include "css_parser.hpp"
 #include "css_parser_internal.hpp"
+#include "core/dong_parse_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -366,11 +367,7 @@ float CSSParser::parseFloat(const std::string& s) {
         ++i;
     }
     if (i == 0) return 0.0f;
-    try {
-        return std::stof(v.substr(0, i));
-    } catch (...) {
-        return 0.0f;
-    }
+    return dong::parse::parseFloatOr(std::string_view(v).substr(0, i), 0.0f);
 }
 
 
@@ -443,13 +440,12 @@ bool parseStrictCssTimeSeconds(std::string_view token, float& out_seconds) {
         return false;
     }
 
-    try {
-        float val = std::stof(std::string(token.substr(num_start, i - num_start)));
-        out_seconds = is_ms ? (val / 1000.0f) : val;
-        return true;
-    } catch (...) {
+    float val = 0.0f;
+    if (!dong::parse::tryParseFloat(token.substr(num_start, i - num_start), val)) {
         return false;
     }
+    out_seconds = is_ms ? (val / 1000.0f) : val;
+    return true;
 }
 
 bool parseStrictCssNumber(std::string_view token, float& out_val) {
@@ -471,12 +467,7 @@ bool parseStrictCssNumber(std::string_view token, float& out_val) {
         }
     }
     if (!has_digit) return false;
-    try {
-        out_val = std::stof(std::string(token));
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return dong::parse::tryParseFloat(token, out_val);
 }
 
 } // anonymous namespace

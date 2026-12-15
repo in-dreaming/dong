@@ -9,10 +9,11 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <string>
 #include <unordered_set>
 #include <vector>
+
+#include "dong_path_utils.hpp"
 
 namespace dong {
 
@@ -23,24 +24,12 @@ std::string resolveVideoUrlForPlugin(const std::string& src, const std::string& 
     if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0 || src.rfind("data:", 0) == 0) {
         return {};
     }
-    std::string path = src;
-    if (path.rfind("file://", 0) == 0) {
-        path = path.substr(std::string("file://").size());
-        if (path.size() >= 3 && path[0] == '/' &&
-            std::isalpha(static_cast<unsigned char>(path[1])) && path[2] == ':') {
-            path.erase(path.begin());
-        }
-    }
+    std::string path = dong::path::stripFileUrlPrefix(src);
     if (isAbsolutePath(path)) {
         return path;
     }
     if (!resource_root.empty()) {
-        try {
-            namespace fs = std::filesystem;
-            fs::path resolved = fs::path(resource_root) / fs::path(path);
-            return resolved.lexically_normal().string();
-        } catch (...) {
-        }
+        return dong::path::joinAndNormalize(resource_root, path);
     }
     return path;
 }

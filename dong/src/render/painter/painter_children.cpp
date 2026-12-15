@@ -9,6 +9,7 @@
 
 #include "../list_marker.hpp"
 #include "../../dom/details_element.hpp"
+#include "core/dong_parse_utils.hpp"
 
 namespace dong::render {
 
@@ -104,9 +105,7 @@ int calculateListItemCounter(const dom::DOMNodePtr& li_node) {
 
     int start = 1;
     if (parent->getTagName() == "ol" && parent->hasAttribute("start")) {
-        try {
-            start = std::stoi(parent->getAttribute("start"));
-        } catch (...) {}
+        start = dong::parse::parseIntOr(parent->getAttribute("start"), 1);
     }
 
     int counter = start;

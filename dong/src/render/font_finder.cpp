@@ -1,8 +1,12 @@
-﻿#include "font_finder.hpp"
+#include "font_finder.hpp"
 #include "../core/log.h"
+#include "../core/dong_path_utils.hpp"
 
 #include <algorithm>
+#include <cctype>
+#if !defined(__wasm__)
 #include <filesystem>
+#endif
 #include <unordered_set>
 #include <vector>
 #include <limits>
@@ -17,62 +21,76 @@ namespace dong::render {
 
 namespace {
 
-// 鐢ㄦ埛鑷畾涔夊瓧浣撹矾寰勫垪琛?
+// User custom font paths
 std::vector<std::string> g_custom_font_paths;
 bool g_font_finder_initialized = false;
 
-// 鏀寔鐨勫瓧浣撴枃浠舵墿灞曞悕
+// Supported font file extensions
 const std::unordered_set<std::string> kFontExtensions = {
     ".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2"
 };
 
-// 妫€鏌ユ枃浠舵槸鍚︿负瀛椾綋鏂囦欢
+#if !defined(__wasm__)
+// Check if path points to a supported font file
 bool isFontFile(const std::string& path) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_regular_file(path, ec) || ec) {
         return false;
     }
-    
-    std::string ext = fs::path(path).extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+    const std::string ext = dong::path::extensionLower(path);
     return kFontExtensions.find(ext) != kFontExtensions.end();
 }
 
-// 鎵弿鐩綍涓殑瀛椾綋鏂囦欢
+// Scan directory recursively without throwing exceptions
 void scanDirectoryForFonts(const std::string& dir_path, std::vector<std::string>& out_fonts) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    
+
     if (!fs::is_directory(dir_path, ec) || ec) {
         return;
     }
-    
-    try {
-        for (const auto& entry : fs::recursive_directory_iterator(dir_path, ec)) {
-            if (!ec && isFontFile(entry.path().string())) {
-                out_fonts.push_back(entry.path().string());
+
+    for (auto it = fs::recursive_directory_iterator(dir_path, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        std::error_code entry_ec;
+        if (it->is_regular_file(entry_ec) && !entry_ec) {
+            const std::string p = it->path().string();
+            if (isFontFile(p)) {
+                out_fonts.push_back(p);
             }
         }
-    } catch (const std::exception& e) {
-        DONG_LOG_INFO("FontFinder: error scanning directory '%s': %s", dir_path.c_str(), e.what());
     }
 }
+#endif
 
-// 浠庤嚜瀹氫箟璺緞鏀堕泦瀛椾綋鏂囦欢
+// Collect custom font files
 std::vector<std::string> collectCustomFonts() {
     std::vector<std::string> fonts;
+#if !defined(__wasm__)
     namespace fs = std::filesystem;
-    
+
     for (const auto& path : g_custom_font_paths) {
         std::error_code ec;
-        if (fs::is_directory(path, ec)) {
+        if (fs::is_directory(path, ec) && !ec) {
             scanDirectoryForFonts(path, fonts);
-        } else if (fs::is_regular_file(path, ec) && isFontFile(path)) {
+        } else if (fs::is_regular_file(path, ec) && !ec && isFontFile(path)) {
             fonts.push_back(path);
         }
     }
-    
+#else
+    for (const auto& path : g_custom_font_paths) {
+        if (dong::path::existsViaPlatformFS(path)) {
+            const std::string ext = dong::path::extensionLower(path);
+            if (kFontExtensions.find(ext) != kFontExtensions.end()) {
+                fonts.push_back(path);
+            }
+        }
+    }
+#endif
+
     return fonts;
 }
 
@@ -213,20 +231,24 @@ std::vector<FontMatch> findSystemFonts(const std::string& family_name, int weigh
 }
 
 void addCustomFontPath(const std::string& path) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    
     if (path.empty()) {
         return;
     }
-    
-    // 妫€鏌ヨ矾寰勬槸鍚﹀瓨鍦?
+
+#if !defined(__wasm__)
+    namespace fs = std::filesystem;
+    std::error_code ec;
     if (!fs::exists(path, ec) || ec) {
         DONG_LOG_INFO("FontFinder: custom font path does not exist: '%s'", path.c_str());
         return;
     }
-    
-    // 妫€鏌ユ槸鍚﹀凡娣诲姞
+#else
+    if (!dong::path::existsViaPlatformFS(path)) {
+        DONG_LOG_INFO("FontFinder: custom font path does not exist: '%s'", path.c_str());
+        return;
+    }
+#endif
+
     auto it = std::find(g_custom_font_paths.begin(), g_custom_font_paths.end(), path);
     if (it == g_custom_font_paths.end()) {
         g_custom_font_paths.push_back(path);

@@ -2,6 +2,7 @@
 #include "../dom/dom/dom_node.hpp"
 #include "../dom/css/css_parser.hpp"
 #include "../dom/css/style_engine.hpp"
+#include "core/dong_parse_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -119,16 +120,15 @@ bool parseRgbaColor(const std::string& raw, ParsedRGBA& out) {
         if (parts.size() < 3) return false;
 
         auto parseChannel = [](const std::string& token, int& dst) -> bool {
-            try {
-                float v = std::stof(token);
-                if (token.find('%') != std::string::npos) {
-                    v = v * 2.55f;
-                }
-                dst = std::clamp(static_cast<int>(std::lround(v)), 0, 255);
-                return true;
-            } catch (...) {
+            float v = 0.0f;
+            if (!dong::parse::tryParseFloat(token, v)) {
                 return false;
             }
+            if (token.find('%') != std::string::npos) {
+                v = v * 2.55f;
+            }
+            dst = std::clamp(static_cast<int>(std::lround(v)), 0, 255);
+            return true;
         };
 
         if (!parseChannel(parts[0], out.r) ||
@@ -138,15 +138,14 @@ bool parseRgbaColor(const std::string& raw, ParsedRGBA& out) {
         }
         out.a = 255;
         if (parts.size() >= 4) {
-            try {
-                float av = std::stof(parts[3]);
-                if (parts[3].find('%') != std::string::npos) {
-                    av = av / 100.0f;
-                }
-                out.a = std::clamp(static_cast<int>(std::lround(av * 255.0f)), 0, 255);
-            } catch (...) {
+            float av = 0.0f;
+            if (!dong::parse::tryParseFloat(parts[3], av)) {
                 return false;
             }
+            if (parts[3].find('%') != std::string::npos) {
+                av = av / 100.0f;
+            }
+            out.a = std::clamp(static_cast<int>(std::lround(av * 255.0f)), 0, 255);
         }
         return true;
     }
@@ -1234,21 +1233,20 @@ bool AnimationController::parseNumericValue(const std::string& value, float& out
         return false;
     }
 
-    try {
-        size_t pos = 0;
-        float parsed = std::stof(trimmed, &pos);
-        // Ensure remainder is empty or a simple unit (not a space-separated list like "10px 20px")
-        std::string tail = trimmed.substr(pos);
-        for (char ch : tail) {
-            if (std::isspace(static_cast<unsigned char>(ch)) || ch == ',' || ch == '(' || ch == ')') {
-                return false;
-            }
-        }
-        out = parsed;
-        return true;
-    } catch (...) {
+    size_t pos = 0;
+    float parsed = 0.0f;
+    if (!dong::parse::tryParseFloat(trimmed, parsed, &pos)) {
         return false;
     }
+    // Ensure remainder is empty or a simple unit (not a space-separated list like "10px 20px")
+    std::string tail = trimmed.substr(pos);
+    for (char ch : tail) {
+        if (std::isspace(static_cast<unsigned char>(ch)) || ch == ',' || ch == '(' || ch == ')') {
+            return false;
+        }
+    }
+    out = parsed;
+    return true;
 }
 
 std::pair<const dong::dom::CSSKeyframe*, const dong::dom::CSSKeyframe*>

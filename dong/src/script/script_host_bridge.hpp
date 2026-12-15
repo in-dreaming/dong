@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -12,6 +11,7 @@
 #include <vector>
 
 #include "dong.h"
+#include "../core/dong_threading.hpp"
 #include "../core/resource_loader.hpp"
 #include "../dom/dom/dom_node.hpp"
 #include "../dom/dom_manager.hpp"
@@ -271,8 +271,20 @@ public:
     void cancelAnimationFrame(uint32_t raf_id);
     void tickAnimationFrames(double timestamp_ms);
 
+    using AsyncFetchHandler = bool (*)(uint32_t view_id,
+                                       uint32_t req_id,
+                                       const char* url,
+                                       size_t url_len,
+                                       void* user_data);
+    static void setGlobalAsyncFetchHandler(AsyncFetchHandler handler, void* user_data);
+
     void startFetch(uint32_t req_id, const std::string& url);
     void abortFetch(uint32_t req_id);
+    bool completeAsyncFetch(uint32_t req_id,
+                            int32_t status_code,
+                            const char* body,
+                            size_t body_len,
+                            const char* error_msg = nullptr);
     void processFetches();
     void resetFetches();
 
@@ -326,9 +338,10 @@ private:
     };
 
     struct FetchSharedState {
-        std::mutex mutex;
+        dong::Mutex mutex;
         bool alive = true;
         std::unordered_set<uint64_t> pending_keys;
+        std::unordered_map<uint32_t, uint32_t> pending_module_by_req_id;
         std::vector<FetchCompletion> completions;
     };
 

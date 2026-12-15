@@ -95,6 +95,9 @@ public:
     // tsfg Script Engine
     bool loadTsfgModule(const char* module_path, const char* aot_path = nullptr);
     bool loadTsfgBytecode(const char* module_name, const uint8_t* bytecode_ptr, size_t bytecode_len);
+    bool loadTsfgStaticModule(const char* module_slug);
+    bool hotReloadTsfgBytecode(const char* module_name, const uint8_t* bytecode_ptr, size_t bytecode_len);
+    bool completeAsyncFetch(uint32_t req_id, int32_t status_code, const char* body, size_t body_len, const char* error_msg = nullptr);
     bool callTsfg(const char* export_name,
                   const dong_script_arg_t* args,
                   uint32_t argc,
@@ -135,7 +138,14 @@ public:
     const void* getCommandList() const;
     const dong_draw_cmd_t* getDrawListCommands(uint32_t* out_count);
     bool getDrawListTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const;
+    bool setDrawListImageDimensions(uint32_t image_id, uint32_t width, uint32_t height);
     const char* getDrawListFontPath(uint32_t font_id) const;
+    bool rasterizeGlyphBitmap(uint32_t font_id,
+                              uint32_t glyph_id,
+                              float font_size_px,
+                              uint8_t* out_buf,
+                              uint32_t out_cap,
+                              dong_glyph_bitmap_info_t* out_info) const;
     void invalidateCommands();
 
     // Shared context bound to this view

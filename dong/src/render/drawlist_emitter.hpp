@@ -49,6 +49,9 @@ public:
                             uint32_t height,
                             void* native_handle = nullptr);
 
+    /// Update known decoded dimensions for an already-registered non-zero `image_id`.
+    bool setTextureDimensionsById(uint32_t image_id, uint32_t width, uint32_t height);
+
     /// Query texture metadata associated with a registered non-zero `image_id`.
     bool getTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const;
 

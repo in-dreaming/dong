@@ -13,6 +13,7 @@
 #include "../../dom/css/computed_style.hpp"
 #include "../../dom/dom/dom_node.hpp"
 #include "../../core/string_utils.h"
+#include "../../core/dong_parse_utils.hpp"
 
 namespace dong::render::painter_detail {
 
@@ -172,11 +173,12 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
                                 std::string potential_pct = trim(p.substr(last_space + 1));
                                 if (!potential_pct.empty() && potential_pct.back() == '%') {
                                     potential_pct.pop_back();
-                                    try {
-                                        pct = std::stof(potential_pct);
+                                    float parsed_pct = 0.0f;
+                                    if (dong::parse::tryParseFloat(potential_pct, parsed_pct)) {
+                                        pct = parsed_pct;
                                         color_str = trim(p.substr(0, last_space));
                                         return;
-                                    } catch (...) {}
+                                    }
                                 }
                             }
                             color_str = p;
@@ -247,12 +249,7 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
             v.pop_back();
         }
 
-        float f = 0.0f;
-        try {
-            f = std::stof(v);
-        } catch (...) {
-            f = 0.0f;
-        }
+        float f = dong::parse::parseFloatOr(v, 0.0f);
 
         if (!is_alpha) {
             if (is_percent) {
@@ -399,11 +396,7 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
             for (char c : color_args) {
                 if (c == ',' || c == ' ') {
                     if (!current.empty()) {
-                        try {
-                            components.push_back(std::stof(current));
-                        } catch (...) {
-                            components.push_back(0.0f);
-                        }
+                        components.push_back(dong::parse::parseFloatOr(current, 0.0f));
                         current.clear();
                     }
                 } else {
@@ -411,11 +404,7 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
                 }
             }
             if (!current.empty()) {
-                try {
-                    components.push_back(std::stof(current));
-                } catch (...) {
-                    components.push_back(0.0f);
-                }
+                components.push_back(dong::parse::parseFloatOr(current, 0.0f));
             }
 
             if (components.size() >= 3) {
@@ -432,17 +421,10 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
                 alpha_trimmed.erase(0, alpha_trimmed.find_first_not_of(" \t\n\r"));
                 if (!alpha_trimmed.empty() && alpha_trimmed.back() == '%') {
                     alpha_trimmed.pop_back();
-                    try {
-                        alpha_val = std::stof(alpha_trimmed) / 100.0f;
-                    } catch (...) {
-                        alpha_val = 1.0f;
-                    }
+                    float parsed = 0.0f;
+                    alpha_val = dong::parse::tryParseFloat(alpha_trimmed, parsed) ? (parsed / 100.0f) : 1.0f;
                 } else if (!alpha_trimmed.empty()) {
-                    try {
-                        alpha_val = std::stof(alpha_trimmed);
-                    } catch (...) {
-                        alpha_val = 1.0f;
-                    }
+                    alpha_val = dong::parse::parseFloatOr(alpha_trimmed, 1.0f);
                 }
 
                 // Clamp values
@@ -491,11 +473,7 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
             for (char c : color_args) {
                 if (c == ',' || c == ' ') {
                     if (!current.empty()) {
-                        try {
-                            components.push_back(std::stof(current));
-                        } catch (...) {
-                            components.push_back(0.0f);
-                        }
+                        components.push_back(dong::parse::parseFloatOr(current, 0.0f));
                         current.clear();
                     }
                 } else {
@@ -503,11 +481,7 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
                 }
             }
             if (!current.empty()) {
-                try {
-                    components.push_back(std::stof(current));
-                } catch (...) {
-                    components.push_back(0.0f);
-                }
+                components.push_back(dong::parse::parseFloatOr(current, 0.0f));
             }
 
             if (components.size() >= 3) {
@@ -524,17 +498,10 @@ inline void parseCssColor(const std::string& css, uint8_t& r, uint8_t& g, uint8_
                 alpha_trimmed.erase(0, alpha_trimmed.find_first_not_of(" \t\n\r"));
                 if (!alpha_trimmed.empty() && alpha_trimmed.back() == '%') {
                     alpha_trimmed.pop_back();
-                    try {
-                        alpha_val = std::stof(alpha_trimmed) / 100.0f;
-                    } catch (...) {
-                        alpha_val = 1.0f;
-                    }
+                    float parsed = 0.0f;
+                    alpha_val = dong::parse::tryParseFloat(alpha_trimmed, parsed) ? (parsed / 100.0f) : 1.0f;
                 } else if (!alpha_trimmed.empty()) {
-                    try {
-                        alpha_val = std::stof(alpha_trimmed);
-                    } catch (...) {
-                        alpha_val = 1.0f;
-                    }
+                    alpha_val = dong::parse::parseFloatOr(alpha_trimmed, 1.0f);
                 }
 
                 // Clamp values

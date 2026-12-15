@@ -3,6 +3,7 @@
 #include "../../core/log.h"
 #include "../../core/profiler.h"
 #include "../../core/resource_loader.hpp"
+#include "core/dong_parse_utils.hpp"
 #include <lexbor/html/html.h>
 #include <lexbor/dom/dom.h>
 #include <lexbor/css/css.h>
@@ -354,30 +355,22 @@ CSSValue HTMLParser::parseCSSValue(const std::string& value) {
     }
     
     if (value.find('%') != std::string::npos) {
-        try {
-            float val = std::stof(value);
+        float val = 0.0f;
+        if (dong::parse::tryParseFloat(value, val)) {
             return CSSValue(val, CSSValue::Unit::PERCENT);
-        } catch (...) {
-            return CSSValue(0, CSSValue::Unit::AUTO);
         }
-    }
-    
-    try {
-        size_t pos = 0;
-        float val = std::stof(value, &pos);
-        return CSSValue(val, CSSValue::Unit::PIXEL);
-    } catch (...) {
         return CSSValue(0, CSSValue::Unit::AUTO);
     }
+    
+    float val = 0.0f;
+    if (dong::parse::tryParseFloat(value, val)) {
+        return CSSValue(val, CSSValue::Unit::PIXEL);
+    }
+    return CSSValue(0, CSSValue::Unit::AUTO);
 }
 
 float HTMLParser::parseLength(const std::string& value) {
-    try {
-        size_t pos = 0;
-        return std::stof(value, &pos);
-    } catch (...) {
-        return 0.0f;
-    }
+    return dong::parse::parseFloatOr(value, 0.0f);
 }
 
 void HTMLParser::parseMarginShorthand(const std::string& value, ComputedStyle& style) {

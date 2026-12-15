@@ -1,0 +1,12 @@
+{
+  "name": "@dong/minigame",
+  "version": "0.1.0",
+  "description": "Self-contained <20KB WeChat/Douyin minigame Wasm & WebGL2 host runtime for Dong",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "sideEffects": false
+}

@@ -22,7 +22,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <string_view>
 #include <utility>
 
@@ -258,26 +257,7 @@ bool probeImageDimensionsFromSource(const std::string& image_src,
         }
     }
 
-    std::vector<uint8_t> header_buf;
-    {
-        std::ifstream f(path, std::ios::binary);
-        if (f.is_open()) {
-            header_buf.resize(kMaxHeaderProbeBytes);
-            f.read(reinterpret_cast<char*>(header_buf.data()),
-                   static_cast<std::streamsize>(header_buf.size()));
-            const std::streamsize got = f.gcount();
-            if (got > 0) {
-                header_buf.resize(static_cast<size_t>(got));
-                if (probeImageDimensionsFromBytes(header_buf.data(), header_buf.size(), out_w, out_h)) {
-                    return true;
-                }
-            } else {
-                header_buf.clear();
-            }
-        }
-    }
-
-    // 3. Fallback via injected DongFileSystem (e.g. .dpkg virtual assets) + optional DongImageDecoder
+    // 2. Local / virtual path via injected DongFileSystem (disk on native, virtual FS/.dpkg on Wasm)
     DongPlatform* platform = dong_platform_get();
     DongFileSystem* fs = platform ? dong_platform_get_file_system(platform) : nullptr;
     if (fs) {
@@ -382,6 +362,16 @@ void DrawListEmitter::setTextureMetadata(const std::string& image_src,
     if (width > 0) rec.width = width;
     if (height > 0) rec.height = height;
     if (native_handle != nullptr) rec.native_handle = native_handle;
+}
+
+bool DrawListEmitter::setTextureDimensionsById(uint32_t image_id, uint32_t width, uint32_t height) {
+    if (image_id == 0 || image_id > texture_records_.size()) {
+        return false;
+    }
+    TextureRecord& rec = texture_records_[image_id - 1];
+    if (width > 0) rec.width = width;
+    if (height > 0) rec.height = height;
+    return true;
 }
 
 bool DrawListEmitter::getTextureInfo(uint32_t image_id, dong_drawlist_texture_info_t* out_info) const {

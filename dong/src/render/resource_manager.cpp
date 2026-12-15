@@ -429,23 +429,24 @@ FontResource* ResourceManager::loadFont(const std::string& font_name,
     resource->font_size = size;
     resource->file_path = resolved_path;
     
-    // Create a sized face for this font size
-    // Note: We reference the design face and create a new sized instance
+    // Create a sized face for this font size via unified memory/VFS/disk FreeType loader.
     FT_Face sized_face = nullptr;
     FT_Library ft_lib = getSharedFreeTypeLibrary();
     if (ft_lib) {
-        FT_Error error = FT_New_Face(ft_lib, resolved_path.c_str(), 0, &sized_face);
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
+        FT_Error error = openFreeTypeFaceLocked(ft_lib, resolved_path, &sized_face);
         if (error != 0) {
-            DONG_LOG_ERROR("[ResourceManager] FT_New_Face failed for '%s': error=%d",
+            DONG_LOG_ERROR("[ResourceManager] openFreeTypeFaceLocked failed for '%s': error=%d",
                            resolved_path.c_str(), error);
             sized_face = nullptr;
         } else {
-            DONG_LOG_INFO("[ResourceManager] FT_New_Face succeeded for '%s'", resolved_path.c_str());
+            DONG_LOG_INFO("[ResourceManager] Opened font face for '%s'", resolved_path.c_str());
         }
     } else {
         DONG_LOG_ERROR("[ResourceManager] FreeType library not initialized");
     }
     if (sized_face) {
+        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
         FT_Set_Pixel_Sizes(sized_face, 0, static_cast<FT_UInt>(size));
         resource->ft_face = sized_face;
     } else {

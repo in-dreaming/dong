@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: MIT
+/**
+ * Shared deterministic test fixtures for `@dong/web` and `@dong/minigame` test suites:
+ * - Mock WebGL2RenderingContext with full call & GL-state tracking (for overlayMode verification)
+ * - Mock Canvas2D context with realistic glyph/tofu pixel patterns (for Tier 2 CJK & tofu probing)
+ * - Mock Dong Wasm reactor module matching `dong/src/web/dong_web_exports.cpp` & `include/dong_drawlist.h`
+ */
+
+export const MOCK_DRAWLIST_LAYOUT_32 = [
+  1,   // [0] abiVersion
+  160, // [1] sizeof(dong_draw_cmd_t)
+  0,   // [2] offsetof(type)
+  4,   // [3] offsetof(rect)
+  20,  // [4] offsetof(color)
+  36,  // [5] offsetof(radius)
+  40,  // [6] offsetof(stroke_width)
+  44,  // [7] offsetof(blur)
+  48,  // [8] offsetof(opacity)
+  52,  // [9] offsetof(image_id)
+  56,  // [10] offsetof(uv)
+  72,  // [11] offsetof(glyph_count)
+  76,  // [12] offsetof(glyph_data)
+  80,  // [13] offsetof(gradient_angle)
+  84,  // [14] offsetof(stop_count)
+  88,  // [15] offsetof(stop_data)
+  92,  // [16] offsetof(host_view_id)
+  144, // [17] offsetof(text_font_size)
+  148, // [18] offsetof(text_baseline_x)
+  152, // [19] offsetof(text_baseline_y)
+  20,  // [20] sizeof(dong_draw_glyph_t)
+  20,  // [21] sizeof(dong_draw_gradient_stop_t)
+  28,  // [22] sizeof(dong_drawlist_texture_info_t)
+  32,  // [23] sizeof(dong_glyph_bitmap_info_t)
+  0,   // [24] offsetof(dong_draw_glyph_t, glyph_id)
+  4,   // [25] offsetof(dong_draw_glyph_t, pen_x_units)
+  8,   // [26] offsetof(dong_draw_glyph_t, pen_y_units)
+  12,  // [27] offsetof(dong_draw_glyph_t, font_path_index)
+  16,  // [28] offsetof(dong_draw_glyph_t, units_per_em)
+  4,   // [29] offsetof(dong_draw_gradient_stop_t, color)
+  12,  // [30] offsetof(dong_drawlist_texture_info_t, source_path)
+  24,  // [31] offsetof(dong_glyph_bitmap_info_t, required_bytes)
+];
+
+/**
+ * Creates a deterministic mock WebGL2RenderingContext that tracks GL state and every draw/upload call.
+ */
+export function createMockWebGL2Context(initialState = {}) {
+  let nextId = 1;
+  const calls = [];
+  const state = {
+    program: initialState.program ?? { id: "host-prog" },
+    vao: initialState.vao ?? { id: "host-vao" },
+    arrayBuffer: initialState.arrayBuffer ?? { id: "host-vbo" },
+    activeTexture: initialState.activeTexture ?? 33985, // TEXTURE1
+    texture2D: initialState.texture2D ?? { id: "host-tex" },
+    framebuffer: initialState.framebuffer ?? { id: "host-fbo" },
+    renderbuffer: initialState.renderbuffer ?? { id: "host-rbo" },
+    viewport: new Int32Array(initialState.viewport ?? [10, 20, 800, 600]),
+    scissorBox: new Int32Array(initialState.scissorBox ?? [1, 2, 300, 200]),
+    colorClearValue: new Float32Array(initialState.colorClearValue ?? [0.1, 0.2, 0.3, 1.0]),
+    stencilClearValue: initialState.stencilClearValue ?? 0,
+    scissorTest: initialState.scissorTest ?? true,
+    blend: initialState.blend ?? false,
+    depthTest: initialState.depthTest ?? true,
+    cullFace: initialState.cullFace ?? true,
+    stencilTest: initialState.stencilTest ?? false,
+    blendSrcRgb: initialState.blendSrcRgb ?? 1,
+    blendDstRgb: initialState.blendDstRgb ?? 0,
+    blendSrcAlpha: initialState.blendSrcAlpha ?? 1,
+    blendDstAlpha: initialState.blendDstAlpha ?? 0,
+    blendEqRgb: initialState.blendEqRgb ?? 32774,
+    blendEqAlpha: initialState.blendEqAlpha ?? 32774,
+    unpackAlignment: initialState.unpackAlignment ?? 4,
+    unpackFlipY: initialState.unpackFlipY ?? false,
+    unpackPremul: initialState.unpackPremul ?? false,
+    colorMask: [true, true, true, true],
+    stencilMask: 0xff,
+  };
+
+  const gl = {
+    // WebGL2 enum constants
+    VERTEX_SHADER: 35633,
+    FRAGMENT_SHADER: 35632,
+    COMPILE_STATUS: 35713,
+    LINK_STATUS: 35714,
+    ARRAY_BUFFER: 34962,
+    STATIC_DRAW: 35044,
+    DYNAMIC_DRAW: 35048,
+    FLOAT: 5126,
+    TRIANGLE_STRIP: 5,
+    TEXTURE_2D: 3553,
+    TEXTURE0: 33984,
+    RGBA: 6408,
+    UNSIGNED_BYTE: 5121,
+    LINEAR: 9729,
+    CLAMP_TO_EDGE: 33071,
+    TEXTURE_MIN_FILTER: 10241,
+    TEXTURE_MAG_FILTER: 10240,
+    TEXTURE_WRAP_S: 10242,
+    TEXTURE_WRAP_T: 10243,
+    UNPACK_ALIGNMENT: 3317,
+    UNPACK_FLIP_Y_WEBGL: 37440,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 37441,
+    FRAMEBUFFER: 36160,
+    COLOR_ATTACHMENT0: 36064,
+    RENDERBUFFER: 36161,
+    RENDERBUFFER_BINDING: 36007,
+    DEPTH24_STENCIL8: 35056,
+    DEPTH_STENCIL_ATTACHMENT: 33306,
+    BLEND: 3042,
+    SRC_ALPHA: 770,
+    ONE_MINUS_SRC_ALPHA: 771,
+    ONE: 1,
+    FUNC_ADD: 32774,
+    DEPTH_TEST: 2929,
+    CULL_FACE: 2884,
+    SCISSOR_TEST: 3089,
+    STENCIL_TEST: 2960,
+    EQUAL: 514,
+    KEEP: 7680,
+    INCR: 7682,
+    DECR: 7683,
+    STENCIL_BUFFER_BIT: 1024,
+    COLOR_BUFFER_BIT: 16384,
+    COLOR_CLEAR_VALUE: 3106,
+    STENCIL_CLEAR_VALUE: 2961,
+    CURRENT_PROGRAM: 35725,
+    VERTEX_ARRAY_BINDING: 34229,
+    ARRAY_BUFFER_BINDING: 34964,
+    ACTIVE_TEXTURE: 34016,
+    TEXTURE_BINDING_2D: 32873,
+    FRAMEBUFFER_BINDING: 36006,
+    VIEWPORT: 2978,
+    SCISSOR_BOX: 3088,
+    BLEND_SRC_RGB: 32969,
+    BLEND_DST_RGB: 32968,
+    BLEND_SRC_ALPHA: 32971,
+    BLEND_DST_ALPHA: 32970,
+    BLEND_EQUATION_RGB: 32777,
+    BLEND_EQUATION_ALPHA: 34877,
+
+    _calls: calls,
+    _state: state,
+    _uploadedInstances: [],
+    _uploadPixelStoreSnapshots: [],
+    _counts: {
+      drawArraysInstanced: 0,
+      drawArrays: 0,
+      texSubImage2D: 0,
+      texImage2D: 0,
+      createFramebuffer: 0,
+      deleteFramebuffer: 0,
+      deleteTexture: 0,
+      deleteRenderbuffer: 0,
+      stencilOp: 0,
+      scissor: 0,
+    },
+
+    createShader(type) { return { kind: "shader", id: nextId++, type }; },
+    shaderSource(sh, src) { sh.src = src; calls.push(["shaderSource", sh.type, src.length]); },
+    compileShader(sh) { sh.compiled = true; },
+    getShaderParameter(_sh, p) { return p === 35713 ? true : 0; },
+    getShaderInfoLog() { return ""; },
+    deleteShader(sh) { calls.push(["deleteShader", sh?.id]); },
+
+    createProgram() { return { kind: "program", id: nextId++ }; },
+    attachShader(pr, sh) { calls.push(["attachShader", pr.id, sh.type]); },
+    linkProgram(pr) { pr.linked = true; },
+    getProgramParameter(_pr, p) { return p === 35714 ? true : 0; },
+    getProgramInfoLog() { return ""; },
+    deleteProgram(pr) { calls.push(["deleteProgram", pr?.id]); },
+    useProgram(pr) { state.program = pr; calls.push(["useProgram", pr?.id ?? null]); },
+    getUniformLocation(pr, name) { return { progId: pr.id, name }; },
+    uniform1i(loc, v) { calls.push(["uniform1i", loc?.name, v]); },
+    uniform1f(loc, v) { calls.push(["uniform1f", loc?.name, v]); },
+    uniform2f(loc, x, y) { calls.push(["uniform2f", loc?.name, x, y]); },
+    uniform4f(loc, a, b, c, d) { calls.push(["uniform4f", loc?.name, a, b, c, d]); },
+    uniform1fv(loc, arr) { calls.push(["uniform1fv", loc?.name, arr.length]); },
+    uniform4fv(loc, arr) { calls.push(["uniform4fv", loc?.name, arr.length]); },
+
+    createBuffer() { return { kind: "buffer", id: nextId++ }; },
+    bindBuffer(target, buf) { if (target === 34962) state.arrayBuffer = buf; },
+    bufferData(target, dataOrSize, usage) { calls.push(["bufferData", target, typeof dataOrSize === "number" ? dataOrSize : dataOrSize.byteLength, usage]); },
+    bufferSubData(target, offset, data) {
+      if (data instanceof Float32Array) gl._uploadedInstances.push(Float32Array.from(data));
+      calls.push(["bufferSubData", target, offset, data.byteLength]);
+    },
+    deleteBuffer(b) { calls.push(["deleteBuffer", b?.id]); },
+
+    createVertexArray() { return { kind: "vao", id: nextId++ }; },
+    bindVertexArray(vao) { state.vao = vao; },
+    deleteVertexArray(vao) { calls.push(["deleteVertexArray", vao?.id]); },
+    enableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    vertexAttribDivisor() {},
+
+    createTexture() { return { kind: "texture", id: nextId++ }; },
+    activeTexture(u) { state.activeTexture = u; },
+    bindTexture(target, t) { if (target === 3553) state.texture2D = t; },
+    texParameteri() {},
+    pixelStorei(p, v) {
+      if (p === 3317) state.unpackAlignment = v;
+      else if (p === 37440) state.unpackFlipY = !!v;
+      else if (p === 37441) state.unpackPremul = !!v;
+    },
+    texImage2D(...args) {
+      gl._counts.texImage2D += 1;
+      gl._uploadPixelStoreSnapshots.push({ op: "texImage2D", flipY: state.unpackFlipY, premul: state.unpackPremul, align: state.unpackAlignment });
+      calls.push(["texImage2D", ...args.slice(0, 6)]);
+    },
+    texSubImage2D(target, level, x, y, w, h, fmt, type, pixels) {
+      gl._counts.texSubImage2D += 1;
+      gl._uploadPixelStoreSnapshots.push({ op: "texSubImage2D", flipY: state.unpackFlipY, premul: state.unpackPremul, align: state.unpackAlignment });
+      calls.push(["texSubImage2D", x, y, w, h, pixels?.byteLength ?? 0]);
+    },
+    deleteTexture(t) { if (t) gl._counts.deleteTexture += 1; calls.push(["deleteTexture", t?.id]); },
+
+    createFramebuffer() { gl._counts.createFramebuffer += 1; return { kind: "fbo", id: nextId++ }; },
+    bindFramebuffer(target, fbo) { if (target === 36160) state.framebuffer = fbo; },
+    framebufferTexture2D(target, att, textarget, tex) { calls.push(["framebufferTexture2D", att, tex?.id]); },
+    deleteFramebuffer(fbo) { if (fbo) gl._counts.deleteFramebuffer += 1; calls.push(["deleteFramebuffer", fbo?.id]); },
+
+    createRenderbuffer() { return { kind: "rbo", id: nextId++ }; },
+    bindRenderbuffer(target, rbo) { if (target === 36161) state.renderbuffer = rbo; },
+    renderbufferStorage() {},
+    framebufferRenderbuffer() {},
+    deleteRenderbuffer(r) { if (r) gl._counts.deleteRenderbuffer += 1; calls.push(["deleteRenderbuffer", r?.id]); },
+
+    viewport(x, y, w, h) { state.viewport = new Int32Array([x, y, w, h]); },
+    scissor(x, y, w, h) { gl._counts.scissor += 1; state.scissorBox = new Int32Array([x, y, w, h]); calls.push(["scissor", x, y, w, h]); },
+    enable(cap) {
+      if (cap === 3089) state.scissorTest = true;
+      else if (cap === 3042) state.blend = true;
+      else if (cap === 2929) state.depthTest = true;
+      else if (cap === 2884) state.cullFace = true;
+      else if (cap === 2960) state.stencilTest = true;
+    },
+    disable(cap) {
+      if (cap === 3089) state.scissorTest = false;
+      else if (cap === 3042) state.blend = false;
+      else if (cap === 2929) state.depthTest = false;
+      else if (cap === 2884) state.cullFace = false;
+      else if (cap === 2960) state.stencilTest = false;
+    },
+    isEnabled(cap) {
+      if (cap === 3089) return state.scissorTest;
+      if (cap === 3042) return state.blend;
+      if (cap === 2929) return state.depthTest;
+      if (cap === 2884) return state.cullFace;
+      if (cap === 2960) return state.stencilTest;
+      return false;
+    },
+    blendFuncSeparate(sr, dr, sa, da) {
+      state.blendSrcRgb = sr; state.blendDstRgb = dr; state.blendSrcAlpha = sa; state.blendDstAlpha = da;
+    },
+    blendEquationSeparate(rgb, alpha) {
+      state.blendEqRgb = rgb; state.blendEqAlpha = alpha;
+    },
+    colorMask(r, g, b, a) { state.colorMask = [!!r, !!g, !!b, !!a]; },
+    stencilMask(m) { state.stencilMask = m; },
+    stencilFunc(fn, ref, mask) { calls.push(["stencilFunc", fn, ref, mask]); },
+    stencilOp(sfail, dpfail, dppass) { gl._counts.stencilOp += 1; calls.push(["stencilOp", sfail, dpfail, dppass]); },
+    clearStencil(v) { state.stencilClearValue = v | 0; calls.push(["clearStencil", v]); },
+    clearColor(r, g, b, a) { state.colorClearValue = new Float32Array([r, g, b, a]); calls.push(["clearColor", r, g, b, a]); },
+    clear(mask) { calls.push(["clear", mask]); },
+    drawArrays(mode, first, count) { gl._counts.drawArrays += 1; calls.push(["drawArrays", mode, first, count]); },
+    drawArraysInstanced(mode, first, count, primCount) {
+      gl._counts.drawArraysInstanced += 1;
+      calls.push(["drawArraysInstanced", mode, count, primCount]);
+    },
+
+    getParameter(p) {
+      switch (p) {
+        case 35725: return state.program;
+        case 34229: return state.vao;
+        case 34964: return state.arrayBuffer;
+        case 34016: return state.activeTexture;
+        case 32873: return state.texture2D;
+        case 36006: return state.framebuffer;
+        case 36007: return state.renderbuffer;
+        case 2978: return new Int32Array(state.viewport);
+        case 3088: return new Int32Array(state.scissorBox);
+        case 3106: return new Float32Array(state.colorClearValue);
+        case 2961: return state.stencilClearValue;
+        case 32969: return state.blendSrcRgb;
+        case 32968: return state.blendDstRgb;
+        case 32971: return state.blendSrcAlpha;
+        case 32970: return state.blendDstAlpha;
+        case 32777: return state.blendEqRgb;
+        case 34877: return state.blendEqAlpha;
+        case 3317: return state.unpackAlignment;
+        case 37440: return state.unpackFlipY;
+        case 37441: return state.unpackPremul;
+        default: return 0;
+      }
+    },
+  };
+  return gl;
+}
+
+/**
+ * Creates a deterministic mock 2D canvas whose `fillText` paints distinct pixel patterns for
+ * supported codepoints and a canonical tofu box for unsupported codepoints (matching `\uFFFF`).
+ */
+export function createMockCanvas2D(options = {}) {
+  const isSupported = options.isSupported ?? ((cp) => (
+    (cp >= 0x20 && cp <= 0x7e) || (cp >= 0x4e00 && cp <= 0x9fff)
+  ));
+  let width = 64;
+  let height = 64;
+  let pixels = new Uint8ClampedArray(width * height * 4);
+  let currentFont = "400 16px sans-serif";
+  const stats = { fillTextCalls: 0, getImageDataCalls: 0, measureTextCalls: 0 };
+
+  function resize(w, h) {
+    width = Math.max(1, w | 0);
+    height = Math.max(1, h | 0);
+    pixels = new Uint8ClampedArray(width * height * 4);
+  }
+
+  const ctx = {
+    get font() { return currentFont; },
+    set font(v) { currentFont = String(v); },
+    fillStyle: "#ffffff",
+    textBaseline: "alphabetic",
+    clearRect() { pixels.fill(0); },
+    measureText(text) {
+      stats.measureTextCalls += 1;
+      const m = /(\d+(?:\.\d+)?)px/.exec(currentFont);
+      const px = m ? Number(m[1]) : 16;
+      const str = String(text || "");
+      let w = 0;
+      for (const ch of str) {
+        const cp = ch.codePointAt(0) || 0;
+        w += cp > 0x2e80 ? px : px * 0.6;
+      }
+      return {
+        width: w,
+        actualBoundingBoxAscent: px * 0.8,
+        actualBoundingBoxDescent: px * 0.2,
+        fontBoundingBoxAscent: px * 0.85,
+        fontBoundingBoxDescent: px * 0.25,
+      };
+    },
+    fillText(text, x, y) {
+      stats.fillTextCalls += 1;
+      const str = String(text || "");
+      const cp = str.codePointAt(0) ?? 0xffff;
+      const supported = cp !== 0xffff && isSupported(cp, currentFont);
+      // Paint deterministic 12x12-visible pattern: tofu draws hollow 4x4 box at (2..5,2..5);
+      // supported glyph draws codepoint-seeded pixels at (1..8, 1..8) distinct from tofu.
+      const setPx = (px, py, alpha = 255) => {
+        if (px < 0 || py < 0 || px >= width || py >= height) return;
+        const idx = (py * width + px) * 4;
+        pixels[idx] = 255;
+        pixels[idx + 1] = 255;
+        pixels[idx + 2] = 255;
+        pixels[idx + 3] = alpha;
+      };
+      if (!supported) {
+        // Canonical tofu rectangle
+        for (let py = 2; py <= 6; py += 1) {
+          for (let px = 2; px <= 6; px += 1) {
+            if (py === 2 || py === 6 || px === 2 || px === 6) setPx(px, py, 220);
+          }
+        }
+      } else {
+        const ox = Math.max(0, Math.min(width - 4, Math.floor(x)));
+        const oy = Math.max(2, Math.min(height - 2, Math.floor(y)));
+        setPx(ox, oy - 2, 255);
+        setPx(ox + 1, oy - 1, 255);
+        setPx(ox + 2, oy - 2, 255);
+        setPx(ox + (cp % 3), Math.max(0, oy - 3), 240);
+      }
+    },
+    getImageData(sx, sy, sw, sh) {
+      stats.getImageDataCalls += 1;
+      const out = new Uint8ClampedArray(sw * sh * 4);
+      for (let row = 0; row < sh; row += 1) {
+        const srcY = sy + row;
+        if (srcY < 0 || srcY >= height) continue;
+        for (let col = 0; col < sw; col += 1) {
+          const srcX = sx + col;
+          if (srcX < 0 || srcX >= width) continue;
+          const s = (srcY * width + srcX) * 4;
+          const d = (row * sw + col) * 4;
+          out[d] = pixels[s];
+          out[d + 1] = pixels[s + 1];
+          out[d + 2] = pixels[s + 2];
+          out[d + 3] = pixels[s + 3];
+        }
+      }
+      return { width: sw, height: sh, data: out };
+    },
+  };
+
+  const canvas = {
+    get width() { return width; },
+    set width(v) { resize(v, height); },
+    get height() { return height; },
+    set height(v) { resize(width, v); },
+    getContext(kind) {
+      if (kind === "2d") return ctx;
+      if (kind === "webgl2") return options.gl || null;
+      return null;
+    },
+    _ctx: ctx,
+    _stats: stats,
+  };
+  return canvas;
+}
+
+/**
+ * Builds a realistic mock Dong Wasm reactor `exports` object backed by a real `WebAssembly.Memory`
+ * (or custom memory-like `{ buffer }` for scrubbed VMs without global `WebAssembly`), supporting
+ * binary DrawList writing, FreeType glyph rasterization, fonts, images, VFS/fetch/text host calls,
+ * and `.tbc`/`.tpak`/static module lifecycle.
+ */
+export function createMockDongWasm(options = {}) {
+  let buffer = new ArrayBuffer(1024 * 1024); // 1 MiB linear memory
+  const memory = {
+    get buffer() { return buffer; },
+    grow(pages) {
+      const oldPages = buffer.byteLength >>> 16;
+      const next = new ArrayBuffer(buffer.byteLength + pages * 65536);
+      new Uint8Array(next).set(new Uint8Array(buffer));
+      buffer = next;
+      return oldPages;
+    },
+  };
+
+  let bump = 4096;
+  const alloc = (size) => {
+    const n = Math.max(8, (size + 7) & ~7);
+    if (bump + n > buffer.byteLength) memory.grow(Math.ceil((bump + n - buffer.byteLength) / 65536));
+    const ptr = bump;
+    bump += n;
+    return ptr;
+  };
+  const free = () => {};
+
+  const writeCString = (str) => {
+    const bytes = new TextEncoder().encode(str);
+    const p = alloc(bytes.length + 1);
+    const u8 = new Uint8Array(buffer);
+    u8.set(bytes, p);
+    u8[p + bytes.length] = 0;
+    return p;
+  };
+  const readStr = (p, n) => new TextDecoder().decode(new Uint8Array(buffer, p >>> 0, n >>> 0));
+
+  const state = {
+    initialized: false,
+    quota: null,
+    width: 0,
+    height: 0,
+    destroyed: false,
+    html: "",
+    staticModules: [],
+    tbcModules: new Map(),
+    tpakPubKey: null,
+    tpakEpoch: 0n,
+    tpakHistory: [],
+    pendingHotReload: false,
+    hotReloadCommits: 0,
+    gcAllocCount: 42n,
+    lastTrap: 0,
+    registeredFonts: [],
+    imageDims: new Map(),
+    completedFetches: [],
+    events: [],
+    ticks: 0,
+    cursor: "pointer",
+    // DrawList configuration
+    commandsPtr: 0,
+    commandsCount: 0,
+    fontPaths: new Map(), // fontId -> ptr
+    textures: new Map(),  // imageId -> { width, height, sourcePathPtr }
+    freetypeGlyphs: new Map(), // `${fontId}:${glyphId}` -> { w, h, bx, by, isRgba, pixels }
+    layoutOverride: options.layoutOverride || null,
+    abiVersion: options.abiVersion ?? 1,
+    callHandlers: options.callHandlers || {},
+  };
+
+  let hostImports = null;
+
+  /** Writes a list of high-level DrawList commands into Wasm linear memory using exact C ABI offsets. */
+  function setDrawCommands(cmds) {
+    const count = cmds.length;
+    const base = count > 0 ? alloc(count * 160) : 0;
+    const dv = new DataView(buffer);
+    new Uint8Array(buffer, base, count * 160).fill(0);
+
+    for (let i = 0; i < count; i += 1) {
+      const c = cmds[i];
+      const o = base + i * 160;
+      dv.setInt32(o + 0, c.type | 0, true);
+      if (c.rect) {
+        dv.setFloat32(o + 4, c.rect.x || 0, true);
+        dv.setFloat32(o + 8, c.rect.y || 0, true);
+        dv.setFloat32(o + 12, c.rect.width || 0, true);
+        dv.setFloat32(o + 16, c.rect.height || 0, true);
+      }
+      if (c.color) {
+        dv.setFloat32(o + 20, c.color.r ?? 0, true);
+        dv.setFloat32(o + 24, c.color.g ?? 0, true);
+        dv.setFloat32(o + 28, c.color.b ?? 0, true);
+        dv.setFloat32(o + 32, c.color.a ?? 1, true);
+      }
+      dv.setFloat32(o + 36, c.radius || 0, true);
+      dv.setFloat32(o + 40, c.strokeWidth || 0, true);
+      dv.setFloat32(o + 44, c.blur || 0, true);
+      dv.setFloat32(o + 48, c.opacity ?? 1, true);
+      dv.setUint32(o + 52, c.imageId || 0, true);
+      const uv = c.uv || [0, 0, 1, 1];
+      dv.setFloat32(o + 56, uv[0], true);
+      dv.setFloat32(o + 60, uv[1], true);
+      dv.setFloat32(o + 64, uv[2], true);
+      dv.setFloat32(o + 68, uv[3], true);
+
+      if (c.glyphs && c.glyphs.length > 0) {
+        const gp = alloc(c.glyphs.length * 20);
+        const dv2 = new DataView(buffer);
+        for (let j = 0; j < c.glyphs.length; j += 1) {
+          const g = c.glyphs[j];
+          const go = gp + j * 20;
+          dv2.setUint32(go + 0, g.glyphId >>> 0, true);
+          dv2.setFloat32(go + 4, g.penXUnits || 0, true);
+          dv2.setFloat32(go + 8, g.penYUnits || 0, true);
+          dv2.setUint16(go + 12, g.fontId || 0, true);
+          dv2.setUint16(go + 14, 0, true);
+          dv2.setUint32(go + 16, g.unitsPerEm || 1000, true);
+        }
+        const dv3 = new DataView(buffer);
+        dv3.setUint32(o + 72, c.glyphs.length, true);
+        dv3.setUint32(o + 76, gp, true);
+      }
+
+      dv.setFloat32(o + 80, c.gradientAngle || 0, true);
+      if (c.stops && c.stops.length > 0) {
+        const sp = alloc(c.stops.length * 20);
+        const dv2 = new DataView(buffer);
+        for (let j = 0; j < c.stops.length; j += 1) {
+          const s = c.stops[j];
+          const so = sp + j * 20;
+          dv2.setFloat32(so + 0, s.position, true);
+          dv2.setFloat32(so + 4, s.color.r, true);
+          dv2.setFloat32(so + 8, s.color.g, true);
+          dv2.setFloat32(so + 12, s.color.b, true);
+          dv2.setFloat32(so + 16, s.color.a, true);
+        }
+        const dv3 = new DataView(buffer);
+        dv3.setUint32(o + 84, c.stops.length, true);
+        dv3.setUint32(o + 88, sp, true);
+      }
+
+      dv.setUint32(o + 92, c.hostViewId || 0, true);
+      dv.setFloat32(o + 144, c.textFontSize || 0, true);
+      dv.setFloat32(o + 148, c.textBaselineX || 0, true);
+      dv.setFloat32(o + 152, c.textBaselineY || 0, true);
+    }
+    state.commandsPtr = base;
+    state.commandsCount = count;
+  }
+
+  function registerFontPath(fontId, path) {
+    state.fontPaths.set(fontId >>> 0, writeCString(path));
+  }
+
+  function registerTextureInfo(imageId, sourcePath, width = 0, height = 0) {
+    state.textures.set(imageId >>> 0, {
+      width,
+      height,
+      sourcePathPtr: writeCString(sourcePath),
+    });
+  }
+
+  function registerFreeTypeGlyph(fontId, glyphId, glyph) {
+    state.freetypeGlyphs.set(`${fontId}:${glyphId}`, glyph);
+  }
+
+  let cursorPtr = 0;
+  const exports = {
+    memory,
+    _initialize() { state.initialized = true; },
+    dong_web_abi_version() { return state.abiVersion; },
+    dong_web_alloc: alloc,
+    dong_web_free: free,
+    dong_web_drawlist_layout_info(outPtr, cap) {
+      const table = state.layoutOverride || MOCK_DRAWLIST_LAYOUT_32;
+      const n = Math.min(cap >>> 0, table.length);
+      const dv = new DataView(buffer);
+      for (let i = 0; i < n; i += 1) dv.setUint32((outPtr >>> 0) + i * 4, table[i], true);
+      return table.length;
+    },
+    dong_web_set_script_quota(heapBytes, arenaBytes) { state.quota = { heapBytes: heapBytes >>> 0, arenaBytes: arenaBytes >>> 0 }; },
+    dong_web_create(w, h) { state.width = w >>> 0; state.height = h >>> 0; return 0x1000; },
+    dong_web_destroy() { state.destroyed = true; },
+    dong_web_resize(eng, w, h) { state.width = w >>> 0; state.height = h >>> 0; state.events.push(["resize", w >>> 0, h >>> 0]); return 0; },
+    dong_web_load_html(_eng, p, n) { state.html = readStr(p, n); return 0; },
+    dong_web_tick() { state.ticks += 1; return 0; },
+    dong_web_mouse_move(_eng, x, y) { state.events.push(["mouse_move", x | 0, y | 0]); },
+    dong_web_mouse_button(_eng, b, pr) { state.events.push(["mouse_button", b | 0, pr | 0]); },
+    dong_web_mouse_wheel(_eng, dx, dy) { state.events.push(["mouse_wheel", dx, dy]); },
+    dong_web_key(_eng, k, pr) { state.events.push(["key", k >>> 0, pr | 0]); },
+    dong_web_text(_eng, p, n) { state.events.push(["text", readStr(p, n)]); },
+    dong_web_text_editing(_eng, p, n, cur, sel) { state.events.push(["text_editing", readStr(p, n), cur | 0, sel | 0]); },
+    dong_web_get_cursor() {
+      cursorPtr = writeCString(state.cursor);
+      return cursorPtr;
+    },
+    dong_web_set_image_dimensions(_eng, id, w, h) {
+      state.imageDims.set(id >>> 0, { width: w >>> 0, height: h >>> 0 });
+      const info = state.textures.get(id >>> 0);
+      if (info) { info.width = w >>> 0; info.height = h >>> 0; }
+      return 0;
+    },
+    dong_web_complete_fetch(_eng, reqId, status, p, n) {
+      const body = n > 0 ? new Uint8Array(buffer, p >>> 0, n >>> 0).slice() : new Uint8Array(0);
+      state.completedFetches.push({ reqId: reqId >>> 0, status: status | 0, body });
+      return 0;
+    },
+    dong_web_load_static_module(_eng, p, n) {
+      state.staticModules.push(readStr(p, n));
+      return 0;
+    },
+    dong_web_load_tbc(_eng, np, nn, dp, dn) {
+      const name = readStr(np, nn);
+      state.tbcModules.set(name, new Uint8Array(buffer, dp >>> 0, dn >>> 0).slice());
+      return 0;
+    },
+    dong_web_hot_reload_tbc(_eng, np, nn, dp, dn) {
+      const name = readStr(np, nn);
+      state.tbcModules.set(name, new Uint8Array(buffer, dp >>> 0, dn >>> 0).slice());
+      state.pendingHotReload = true;
+      return 0;
+    },
+    dong_web_call_tsfg(_eng, np, nn, outI64) {
+      const name = readStr(np, nn);
+      const handler = state.callHandlers[name];
+      if (handler) {
+        const res = handler([], hostImports, memory);
+        if (res && typeof res === "object") {
+          new DataView(buffer).setBigInt64(outI64 >>> 0, BigInt(res.value ?? 0n), true);
+          if (res.trapCode) {
+            state.lastTrap = res.trapCode;
+            const msgBytes = new TextEncoder().encode(res.trapMessage || "trap");
+            const mp = alloc(msgBytes.length);
+            new Uint8Array(buffer).set(msgBytes, mp);
+            hostImports?.tsfg_host?.on_trap?.(res.trapCode, mp, msgBytes.length);
+          }
+          return res.status ?? 0;
+        }
+        new DataView(buffer).setBigInt64(outI64 >>> 0, BigInt(res ?? 0n), true);
+        return 0;
+      }
+      new DataView(buffer).setBigInt64(outI64 >>> 0, 123n, true);
+      return 0;
+    },
+    dong_web_call_tsfg_i32(_eng, np, nn, argc, a0, a1, outI64) {
+      const name = readStr(np, nn);
+      const args = argc === 1 ? [a0 | 0] : [a0 | 0, a1 | 0];
+      const handler = state.callHandlers[name];
+      if (handler) {
+        const res = handler(args, hostImports, memory);
+        new DataView(buffer).setBigInt64(outI64 >>> 0, BigInt(typeof res === "object" ? res.value ?? 0n : res ?? 0n), true);
+        return typeof res === "object" ? (res.status ?? 0) : 0;
+      }
+      new DataView(buffer).setBigInt64(outI64 >>> 0, BigInt((a0 | 0) + (a1 | 0)), true);
+      return 0;
+    },
+    dong_web_set_tpak_pubkey(_eng, p) {
+      state.tpakPubKey = p ? new Uint8Array(buffer, p >>> 0, 32).slice() : null;
+      return 0;
+    },
+    dong_web_mount_tpak(_eng, dp, dn, outEpoch) {
+      state.tpakEpoch += 1n;
+      state.tpakHistory.push(new Uint8Array(buffer, dp >>> 0, dn >>> 0).slice());
+      new DataView(buffer).setBigUint64(outEpoch >>> 0, state.tpakEpoch, true);
+      return 0;
+    },
+    dong_web_rollback_tpak(_eng, outEpoch) {
+      if (state.tpakEpoch > 0n) state.tpakEpoch -= 1n;
+      new DataView(buffer).setBigUint64(outEpoch >>> 0, state.tpakEpoch, true);
+      return 0;
+    },
+    dong_web_commit_pending_hot_reload() {
+      if (state.pendingHotReload) {
+        state.pendingHotReload = false;
+        state.hotReloadCommits += 1;
+      }
+      return 0;
+    },
+    dong_web_get_gc_alloc_count() { return state.gcAllocCount; },
+    dong_web_get_last_trap() { return state.lastTrap; },
+    dong_web_register_memory_font(fp, fn, w, it, dp, dn) {
+      const family = readStr(fp, fn);
+      const bytes = new Uint8Array(buffer, dp >>> 0, dn >>> 0).slice();
+      state.registeredFonts.push({ family, weight: w | 0, italic: it | 0, bytes });
+      return 0;
+    },
+    dong_drawlist_get_commands(_eng, outCountPtr) {
+      new DataView(buffer).setUint32(outCountPtr >>> 0, state.commandsCount, true);
+      return state.commandsPtr;
+    },
+    dong_engine_get_drawlist_font_path(_eng, fontId) {
+      return state.fontPaths.get(fontId >>> 0) || 0;
+    },
+    dong_engine_get_drawlist_texture_info(_eng, imageId, outInfoPtr) {
+      const info = state.textures.get(imageId >>> 0);
+      if (!info) return 0;
+      const dv = new DataView(buffer);
+      const o = outInfoPtr >>> 0;
+      dv.setUint32(o + 0, imageId >>> 0, true);
+      dv.setUint32(o + 4, info.width >>> 0, true);
+      dv.setUint32(o + 8, info.height >>> 0, true);
+      dv.setUint32(o + 12, info.sourcePathPtr >>> 0, true);
+      dv.setUint32(o + 16, 0, true);
+      dv.setUint32(o + 20, 0, true);
+      dv.setUint32(o + 24, 0, true);
+      return 1;
+    },
+    dong_engine_rasterize_glyph_bitmap(_eng, fontId, glyphId, _px, outBuf, outCap, outInfoPtr) {
+      options.onRasterize?.({ fontId: fontId >>> 0, glyphId: glyphId >>> 0, outBuf: outBuf >>> 0, outCap: outCap >>> 0, memory });
+      const g = state.freetypeGlyphs.get(`${fontId >>> 0}:${glyphId >>> 0}`);
+      if (!g) return 0;
+      const reqBytes = g.w * g.h * (g.isRgba ? 4 : 1);
+      const dv = new DataView(buffer);
+      const o = outInfoPtr >>> 0;
+      dv.setUint32(o + 0, g.w >>> 0, true);
+      dv.setUint32(o + 4, g.h >>> 0, true);
+      dv.setInt32(o + 8, g.bx | 0, true);
+      dv.setInt32(o + 12, g.by | 0, true);
+      dv.setFloat32(o + 16, g.advanceX ?? g.w, true);
+      dv.setUint32(o + 20, g.isRgba ? 1 : 0, true);
+      dv.setUint32(o + 24, reqBytes >>> 0, true);
+      dv.setUint32(o + 28, 0, true);
+      // Match real C++ (font_metrics.cpp:497-499):
+      // outBuf == 0 is a size query returning 1; outBuf != 0 with outCap < reqBytes returns 0!
+      if (!outBuf) return 1;
+      if ((outCap >>> 0) < reqBytes) return 0;
+      new Uint8Array(buffer).set(g.pixels.subarray(0, reqBytes), outBuf >>> 0);
+      return 1;
+    },
+  };
+
+  return {
+    exports,
+    memory,
+    state,
+    setDrawCommands,
+    registerFontPath,
+    registerTextureInfo,
+    registerFreeTypeGlyph,
+    bindHostImports(imp) { hostImports = imp; },
+    writeCString,
+  };
+}

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 /**
  * Dong Engine 日志分级系统（平台无关）
@@ -19,8 +19,8 @@
 #include <cstdarg>
 #include <chrono>
 #include <atomic>
-#include <mutex>
 #include <cstring>
+#include "dong_threading.hpp"
 
 // =============================================================================
 // Runtime log filtering (defaults to WARN)
@@ -33,7 +33,7 @@
 //
 // 注意：这里的“level”采用 DongLoggerLevel 的顺序：TRACE(0) < DEBUG(1) < INFO(2) < WARN(3) < ERROR(4)
 
-inline std::once_flag g_dong_log_level_once;
+inline dong::OnceFlag g_dong_log_level_once;
 inline std::atomic<int> g_dong_log_level_runtime{static_cast<int>(DONG_LOGGER_LEVEL_WARN)};
 
 static inline DongLoggerLevel dongParseRuntimeLogLevel(const char* v) {
@@ -55,7 +55,7 @@ static inline DongLoggerLevel dongParseRuntimeLogLevel(const char* v) {
 }
 
 static inline void dongInitRuntimeLogLevelOnce() {
-    std::call_once(g_dong_log_level_once, []() {
+    dong::callOnce(g_dong_log_level_once, []() {
         const char* v = std::getenv("DONG_LOG_LEVEL");
         const DongLoggerLevel parsed = dongParseRuntimeLogLevel(v);
         g_dong_log_level_runtime.store(static_cast<int>(parsed), std::memory_order_relaxed);

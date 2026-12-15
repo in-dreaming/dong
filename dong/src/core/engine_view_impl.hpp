@@ -4,6 +4,7 @@
 #include "context.hpp"
 #include "devtools_inspector.hpp"
 #include "dong_context.hpp"
+#include "dong_path_utils.hpp"
 
 #include "../dom/dom_manager.hpp"
 #include "../dom/style_engine.hpp"
@@ -35,7 +36,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#if !defined(__wasm__)
 #include <filesystem>
+#endif
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -61,60 +64,15 @@ inline std::string toPx(float v) {
 }
 
 inline bool hasUriSchemePrefix(const std::string& p) {
-    const size_t pos = p.find("://");
-    if (pos == std::string::npos || pos == 0) {
-        return p.rfind("data:", 0) == 0;
-    }
-    for (size_t i = 0; i < pos; ++i) {
-        const unsigned char c = static_cast<unsigned char>(p[i]);
-        if (!(std::isalnum(c) || c == '+' || c == '-' || c == '.')) {
-            return false;
-        }
-    }
-    return true;
+    return dong::path::hasUriScheme(p);
 }
 
 inline bool isAbsolutePath(const std::string& p) {
-    if (hasUriSchemePrefix(p)) {
-        return true;
-    }
-    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
-        return true;
-    }
-    if (!p.empty() && (p[0] == '/' || p[0] == '\\')) {
-        return true;
-    }
-    return false;
+    return dong::path::isAbsolute(p);
 }
 
 inline std::string joinResourcePath(const std::string& root, const std::string& rel) {
-    if (rel.empty() || root.empty() || isAbsolutePath(rel)) {
-        return rel;
-    }
-    // Preserve `<scheme>://` prefix (e.g. Godot `res://` or `user://`) so `std::filesystem::path::lexically_normal()`
-    // never collapses `res://ui` into `res:/ui`.
-    const size_t scheme_pos = root.find("://");
-    if (scheme_pos != std::string::npos && hasUriSchemePrefix(root)) {
-        const std::string scheme = root.substr(0, scheme_pos + 3);
-        const std::string tail = root.substr(scheme_pos + 3);
-        try {
-            namespace fs = std::filesystem;
-            std::string norm = (fs::path(tail) / fs::path(rel)).lexically_normal().generic_string();
-            while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
-            if (norm == ".") norm.clear();
-            return scheme + norm;
-        } catch (...) {
-            std::string out = root;
-            if (!out.empty() && out.back() != '/') out += '/';
-            return out + rel;
-        }
-    }
-    try {
-        namespace fs = std::filesystem;
-        return (fs::path(root) / fs::path(rel)).lexically_normal().string();
-    } catch (...) {
-        return rel;
-    }
+    return dong::path::joinAndNormalize(root, rel);
 }
 
 // --- P0-6 S1: Invalidation tracking ---
@@ -170,7 +128,9 @@ struct EngineView::Impl {
     // Live-reload tracking for `.tbc` tsfg modules (DONG_LIVE_RELOAD=1 / DONG_HOT_RELOAD=1).
     struct WatchedTsfgModule {
         std::string disk_tbc_path;
+#if !defined(__wasm__)
         std::filesystem::file_time_type last_mtime{};
+#endif
         bool has_mtime = false;
     };
     std::vector<WatchedTsfgModule> watched_tsfg_modules_;
@@ -391,6 +351,8 @@ struct EngineView::Impl {
     void flushStyleLayoutAfterScripts();
     bool loadTsfgModule(const char* module_path, const char* aot_path = nullptr);
     bool loadTsfgBytecode(const char* module_name, const uint8_t* bytecode_ptr, size_t bytecode_len);
+    bool loadTsfgStaticModule(const char* module_slug);
+    bool hotReloadTsfgBytecode(const char* module_name, const uint8_t* bytecode_ptr, size_t bytecode_len);
     bool callTsfg(const char* export_name,
                   const dong_script_arg_t* args,
                   uint32_t argc,

@@ -9,6 +9,7 @@
 #include "dong.h"
 #include "tsfg_host_bindings_gen.hpp"
 #include "tsfg_runtime.h"
+#include "tsfg_static_registry.h"
 #include "tsfg_val_helpers.h"
 
 namespace dong::script {
@@ -17,9 +18,10 @@ enum class TsfgModuleTier : uint8_t {
     None = 0,
     BytecodeVm = 1,
     AotSharedHost = 2,
+    AotStatic = 3,
 };
 
-// Read a whole binary file into `out`. Returns false if missing/empty/unreadable.
+// Read a whole binary file into `out` (routes through DongFileSystem on wasm32 and as native fallback).
 bool readBinaryFile(const std::string& path, std::vector<uint8_t>& out);
 
 // Format any managed tsfg exception or value as UTF-8 via `tsfg_rt_format_exception_utf8`.
@@ -33,7 +35,8 @@ void captureTsfgTrapInfo(TsfgEngineHandle eng,
                          dong_tsfg_trap_info_t& out_info);
 
 // Unified wrapper around a tsfg `TsfgModuleHandle`
-// (covers BOTH `.tbc` persistent VM modules and AOT `hot-dll`/`.so` shared-host modules).
+// (covers `.tbc` persistent VM modules, AOT `hot-dll`/`.so` shared-host modules,
+//  and statically linked multi-module AOT objects via `tsfg_engine_load_static_hot_module_ex`).
 class TsfgModuleSlot {
 public:
     TsfgModuleSlot() = default;
@@ -52,6 +55,10 @@ public:
     bool loadAotLibrary(TsfgEngineHandle engine,
                         const std::string& module_name,
                         const std::string& dll_path);
+
+    // Load a statically linked AOT module via `tsfg_engine_load_static_hot_module_ex(..., TSFG_LOAD_AUTO_INIT)`.
+    bool loadStaticModule(TsfgEngineHandle engine,
+                          const DongStaticTsfgModuleEntry& entry);
 
     void unload();
 
