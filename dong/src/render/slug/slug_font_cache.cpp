@@ -37,14 +37,11 @@ FT_Face SlugFontCache::getOrOpenFace(const std::string& font_path) {
     }
 
     FT_Face face = nullptr;
-    {
-        dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
-        FT_Error err = openFreeTypeFaceLocked(lib, font_path, &face);
-        if (err || !face) {
-            DONG_LOG_WARN("[SlugFontCache] openFreeTypeFaceLocked failed for '%s': %d",
-                          font_path.c_str(), err);
-            return nullptr;
-        }
+    const FT_Error err = openFreeTypeFace(lib, font_path, &face);
+    if (err || !face) {
+        DONG_LOG_WARN("[SlugFontCache] openFreeTypeFace failed for '%s': %d",
+                      font_path.c_str(), err);
+        return nullptr;
     }
 
     face_cache_[font_path] = face;

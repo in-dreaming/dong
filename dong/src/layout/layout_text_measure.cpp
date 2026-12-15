@@ -1,5 +1,6 @@
 #include "layout_engine_internal.hpp"
 #include "../core/log.h"
+#include "../render/font_resolver.hpp"
 #include "../render/text_shaper.hpp"
 #include <yoga/YGConfig.h>
 #include <yoga/YGNode.h>
@@ -27,6 +28,9 @@ bool CachedShapedParagraph::matches(const std::string& req_text,
                                     float req_font_size,
                                     const std::string& req_lang) const {
     if (!valid || segments.empty()) {
+        return false;
+    }
+    if (font_generation != dong::render::getFontRegistryGeneration()) {
         return false;
     }
     if (text != req_text) return false;
@@ -725,6 +729,7 @@ WrappedTextMetrics measureWrappedTextPx(const dom::DOMNode* node,
     req.font_size = font_size;
     req.lang = lang;
 
+    const uint64_t current_font_gen = dong::render::getFontRegistryGeneration();
     CachedShapedParagraph local_para;
     CachedShapedParagraph& para = cache_slot ? *cache_slot : local_para;
     para.valid = false;
@@ -740,6 +745,7 @@ WrappedTextMetrics measureWrappedTextPx(const dom::DOMNode* node,
     para.white_space = style.white_space;
     para.has_forced_newlines = has_forced_newlines;
     para.wrap_width_px = wrap_width_px;
+    para.font_generation = current_font_gen;
 
     if (has_forced_newlines) {
         TextShapeRequest sample_req = req;

@@ -73,8 +73,14 @@ export function createMockWebGL2Context(initialState = {}) {
     unpackAlignment: initialState.unpackAlignment ?? 4,
     unpackFlipY: initialState.unpackFlipY ?? false,
     unpackPremul: initialState.unpackPremul ?? false,
-    colorMask: [true, true, true, true],
-    stencilMask: 0xff,
+    colorMask: initialState.colorMask ? [...initialState.colorMask] : [true, true, true, true],
+    stencilMask: initialState.stencilMask ?? 0xff,
+    stencilFunc: initialState.stencilFunc ?? 519,
+    stencilRef: initialState.stencilRef ?? 0,
+    stencilValueMask: initialState.stencilValueMask ?? 0xff,
+    stencilFail: initialState.stencilFail ?? 7680,
+    stencilPassDepthFail: initialState.stencilPassDepthFail ?? 7680,
+    stencilPassDepthPass: initialState.stencilPassDepthPass ?? 7680,
   };
 
   const gl = {
@@ -92,6 +98,7 @@ export function createMockWebGL2Context(initialState = {}) {
     TEXTURE0: 33984,
     RGBA: 6408,
     UNSIGNED_BYTE: 5121,
+    NEAREST: 9728,
     LINEAR: 9729,
     CLAMP_TO_EDGE: 33071,
     TEXTURE_MIN_FILTER: 10241,
@@ -117,13 +124,22 @@ export function createMockWebGL2Context(initialState = {}) {
     SCISSOR_TEST: 3089,
     STENCIL_TEST: 2960,
     EQUAL: 514,
+    ALWAYS: 519,
     KEEP: 7680,
     INCR: 7682,
     DECR: 7683,
     STENCIL_BUFFER_BIT: 1024,
     COLOR_BUFFER_BIT: 16384,
     COLOR_CLEAR_VALUE: 3106,
+    COLOR_WRITEMASK: 3107,
     STENCIL_CLEAR_VALUE: 2961,
+    STENCIL_FUNC: 2962,
+    STENCIL_VALUE_MASK: 2963,
+    STENCIL_FAIL: 2964,
+    STENCIL_PASS_DEPTH_FAIL: 2965,
+    STENCIL_PASS_DEPTH_PASS: 2966,
+    STENCIL_REF: 2967,
+    STENCIL_WRITEMASK: 2968,
     CURRENT_PROGRAM: 35725,
     VERTEX_ARRAY_BINDING: 34229,
     ARRAY_BUFFER_BINDING: 34964,
@@ -154,20 +170,44 @@ export function createMockWebGL2Context(initialState = {}) {
       deleteRenderbuffer: 0,
       stencilOp: 0,
       scissor: 0,
+      blockedStencilClear: 0,
     },
 
-    createShader(type) { return { kind: "shader", id: nextId++, type }; },
-    shaderSource(sh, src) { sh.src = src; calls.push(["shaderSource", sh.type, src.length]); },
-    compileShader(sh) { sh.compiled = true; },
-    getShaderParameter(_sh, p) { return p === 35713 ? true : 0; },
-    getShaderInfoLog() { return ""; },
+    createShader(type) { return { kind: "shader", id: nextId++, type, src: "", compiled: false, log: "" }; },
+    shaderSource(sh, src) { sh.src = String(src || ""); calls.push(["shaderSource", sh.type, sh.src.length]); },
+    compileShader(sh) {
+      const src = sh.src || "";
+      // Enforce GLSL ES 3.00 header and reject multi-variable layout(location=...) declarations!
+      if (!src.startsWith("#version 300 es")) {
+        sh.compiled = false;
+        sh.log = "ERROR: missing #version 300 es header";
+      } else if (/\blayout\s*\([^)]*\blocation\b[^)]*\)\s*(?:in|out)\s+[A-Za-z_]\w*\s+[A-Za-z_]\w*\s*,/.test(src)) {
+        sh.compiled = false;
+        sh.log = "ERROR: 'location' : location must only be specified for a single input or output variable";
+      } else {
+        sh.compiled = true;
+        sh.log = "";
+      }
+    },
+    getShaderParameter(sh, p) { return p === 35713 ? Boolean(sh?.compiled) : 0; },
+    getShaderInfoLog(sh) { return sh?.log || ""; },
     deleteShader(sh) { calls.push(["deleteShader", sh?.id]); },
 
-    createProgram() { return { kind: "program", id: nextId++ }; },
-    attachShader(pr, sh) { calls.push(["attachShader", pr.id, sh.type]); },
-    linkProgram(pr) { pr.linked = true; },
-    getProgramParameter(_pr, p) { return p === 35714 ? true : 0; },
-    getProgramInfoLog() { return ""; },
+    createProgram() { return { kind: "program", id: nextId++, shaders: [], boundAttribs: new Map(), linked: false, log: "" }; },
+    attachShader(pr, sh) { pr.shaders.push(sh); calls.push(["attachShader", pr.id, sh.type]); },
+    bindAttribLocation(pr, idx, name) { pr.boundAttribs.set(name, idx | 0); calls.push(["bindAttribLocation", pr.id, idx | 0, name]); },
+    linkProgram(pr) {
+      const bad = pr.shaders.find((s) => !s.compiled);
+      if (pr.shaders.length < 2 || bad) {
+        pr.linked = false;
+        pr.log = bad?.log || "ERROR: incomplete shader stages";
+      } else {
+        pr.linked = true;
+        pr.log = "";
+      }
+    },
+    getProgramParameter(pr, p) { return p === 35714 ? Boolean(pr?.linked) : 0; },
+    getProgramInfoLog(pr) { return pr?.log || ""; },
     deleteProgram(pr) { calls.push(["deleteProgram", pr?.id]); },
     useProgram(pr) { state.program = pr; calls.push(["useProgram", pr?.id ?? null]); },
     getUniformLocation(pr, name) { return { progId: pr.id, name }; },
@@ -252,17 +292,35 @@ export function createMockWebGL2Context(initialState = {}) {
     },
     blendFuncSeparate(sr, dr, sa, da) {
       state.blendSrcRgb = sr; state.blendDstRgb = dr; state.blendSrcAlpha = sa; state.blendDstAlpha = da;
+      calls.push(["blendFuncSeparate", sr, dr, sa, da]);
     },
     blendEquationSeparate(rgb, alpha) {
       state.blendEqRgb = rgb; state.blendEqAlpha = alpha;
     },
     colorMask(r, g, b, a) { state.colorMask = [!!r, !!g, !!b, !!a]; },
-    stencilMask(m) { state.stencilMask = m; },
-    stencilFunc(fn, ref, mask) { calls.push(["stencilFunc", fn, ref, mask]); },
-    stencilOp(sfail, dpfail, dppass) { gl._counts.stencilOp += 1; calls.push(["stencilOp", sfail, dpfail, dppass]); },
+    stencilMask(m) { state.stencilMask = m & 0xff; calls.push(["stencilMask", state.stencilMask]); },
+    stencilFunc(fn, ref, mask) {
+      state.stencilFunc = fn;
+      state.stencilRef = ref;
+      state.stencilValueMask = mask;
+      calls.push(["stencilFunc", fn, ref, mask]);
+    },
+    stencilOp(sfail, dpfail, dppass) {
+      state.stencilFail = sfail;
+      state.stencilPassDepthFail = dpfail;
+      state.stencilPassDepthPass = dppass;
+      gl._counts.stencilOp += 1;
+      calls.push(["stencilOp", sfail, dpfail, dppass]);
+    },
     clearStencil(v) { state.stencilClearValue = v | 0; calls.push(["clearStencil", v]); },
     clearColor(r, g, b, a) { state.colorClearValue = new Float32Array([r, g, b, a]); calls.push(["clearColor", r, g, b, a]); },
-    clear(mask) { calls.push(["clear", mask]); },
+    clear(mask) {
+      const stencilCleared = (mask & 1024) !== 0 && (state.stencilMask & 0xff) !== 0;
+      if ((mask & 1024) !== 0 && (state.stencilMask & 0xff) === 0) {
+        gl._counts.blockedStencilClear += 1;
+      }
+      calls.push(["clear", mask, { stencilMask: state.stencilMask, stencilCleared }]);
+    },
     drawArrays(mode, first, count) { gl._counts.drawArrays += 1; calls.push(["drawArrays", mode, first, count]); },
     drawArraysInstanced(mode, first, count, primCount) {
       gl._counts.drawArraysInstanced += 1;
@@ -281,7 +339,15 @@ export function createMockWebGL2Context(initialState = {}) {
         case 2978: return new Int32Array(state.viewport);
         case 3088: return new Int32Array(state.scissorBox);
         case 3106: return new Float32Array(state.colorClearValue);
+        case 3107: return [...state.colorMask];
         case 2961: return state.stencilClearValue;
+        case 2962: return state.stencilFunc;
+        case 2963: return state.stencilValueMask;
+        case 2964: return state.stencilFail;
+        case 2965: return state.stencilPassDepthFail;
+        case 2966: return state.stencilPassDepthPass;
+        case 2967: return state.stencilRef;
+        case 2968: return state.stencilMask;
         case 32969: return state.blendSrcRgb;
         case 32968: return state.blendDstRgb;
         case 32971: return state.blendSrcAlpha;
@@ -306,6 +372,8 @@ export function createMockCanvas2D(options = {}) {
   const isSupported = options.isSupported ?? ((cp) => (
     (cp >= 0x20 && cp <= 0x7e) || (cp >= 0x4e00 && cp <= 0x9fff)
   ));
+  const isColorEmoji = options.isColorEmoji ?? (() => false);
+  const blankNonchar = options.blankNonchar ?? false;
   let width = 64;
   let height = 64;
   let pixels = new Uint8ClampedArray(width * height * 4);
@@ -334,43 +402,52 @@ export function createMockCanvas2D(options = {}) {
         const cp = ch.codePointAt(0) || 0;
         w += cp > 0x2e80 ? px : px * 0.6;
       }
-      return {
+      const base = {
         width: w,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: w,
         actualBoundingBoxAscent: px * 0.8,
         actualBoundingBoxDescent: px * 0.2,
         fontBoundingBoxAscent: px * 0.85,
         fontBoundingBoxDescent: px * 0.25,
       };
+      return options.measureOverride ? { ...base, ...options.measureOverride(str, px, currentFont) } : base;
     },
     fillText(text, x, y) {
       stats.fillTextCalls += 1;
       const str = String(text || "");
-      const cp = str.codePointAt(0) ?? 0xffff;
-      const supported = cp !== 0xffff && isSupported(cp, currentFont);
-      // Paint deterministic 12x12-visible pattern: tofu draws hollow 4x4 box at (2..5,2..5);
-      // supported glyph draws codepoint-seeded pixels at (1..8, 1..8) distinct from tofu.
-      const setPx = (px, py, alpha = 255) => {
+      const cp = str.codePointAt(0) ?? 0x0378;
+      // Simulate real CoreText/DirectWrite/Pango where noncharacter U+FFFF renders blank
+      // while unassigned BMP codepoint U+0378 renders the canonical .notdef tofu rectangle.
+      if (blankNonchar && cp === 0xffff) return;
+      const supported = cp !== 0x0378 && cp !== 0xffff && isSupported(cp, currentFont);
+      const setPx = (px, py, r = 255, g = 255, b = 255, alpha = 255) => {
         if (px < 0 || py < 0 || px >= width || py >= height) return;
         const idx = (py * width + px) * 4;
-        pixels[idx] = 255;
-        pixels[idx + 1] = 255;
-        pixels[idx + 2] = 255;
+        pixels[idx] = r;
+        pixels[idx + 1] = g;
+        pixels[idx + 2] = b;
         pixels[idx + 3] = alpha;
       };
       if (!supported) {
         // Canonical tofu rectangle
         for (let py = 2; py <= 6; py += 1) {
           for (let px = 2; px <= 6; px += 1) {
-            if (py === 2 || py === 6 || px === 2 || px === 6) setPx(px, py, 220);
+            if (py === 2 || py === 6 || px === 2 || px === 6) setPx(px, py, 255, 255, 255, 220);
           }
         }
+      } else if (isColorEmoji(cp, currentFont)) {
+        const ox = Math.max(0, Math.min(width - 4, Math.floor(x)));
+        const oy = Math.max(2, Math.min(height - 2, Math.floor(y)));
+        setPx(ox, oy - 2, 255, 180, 20, 255);
+        setPx(ox + 1, oy - 1, 240, 80, 30, 255);
       } else {
         const ox = Math.max(0, Math.min(width - 4, Math.floor(x)));
         const oy = Math.max(2, Math.min(height - 2, Math.floor(y)));
-        setPx(ox, oy - 2, 255);
-        setPx(ox + 1, oy - 1, 255);
-        setPx(ox + 2, oy - 2, 255);
-        setPx(ox + (cp % 3), Math.max(0, oy - 3), 240);
+        setPx(ox, oy - 2, 255, 255, 255, 255);
+        setPx(ox + 1, oy - 1, 255, 255, 255, 255);
+        setPx(ox + 2, oy - 2, 255, 255, 255, 255);
+        setPx(ox + (cp % 3), Math.max(0, oy - 3), 255, 255, 255, 240);
       }
     },
     getImageData(sx, sy, sw, sh) {
@@ -696,8 +773,15 @@ export function createMockDongWasm(options = {}) {
     dong_web_register_memory_font(fp, fn, w, it, dp, dn) {
       const family = readStr(fp, fn);
       const bytes = new Uint8Array(buffer, dp >>> 0, dn >>> 0).slice();
+      if (typeof options.onRegisterFont === "function") {
+        const rc = options.onRegisterFont({ family, weight: w | 0, italic: it | 0, bytes });
+        if (rc !== 0) return rc | 0;
+      }
       state.registeredFonts.push({ family, weight: w | 0, italic: it | 0, bytes });
       return 0;
+    },
+    dong_engine_invalidate_commands() {
+      state.invalidations = (state.invalidations || 0) + 1;
     },
     dong_drawlist_get_commands(_eng, outCountPtr) {
       new DataView(buffer).setUint32(outCountPtr >>> 0, state.commandsCount, true);
@@ -734,7 +818,7 @@ export function createMockDongWasm(options = {}) {
       dv.setFloat32(o + 16, g.advanceX ?? g.w, true);
       dv.setUint32(o + 20, g.isRgba ? 1 : 0, true);
       dv.setUint32(o + 24, reqBytes >>> 0, true);
-      dv.setUint32(o + 28, 0, true);
+      dv.setUint32(o + 28, (g.actualRasterPx ?? 0) >>> 0, true);
       // Match real C++ (font_metrics.cpp:497-499):
       // outBuf == 0 is a size query returning 1; outBuf != 0 with outCap < reqBytes returns 0!
       if (!outBuf) return 1;

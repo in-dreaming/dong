@@ -5,16 +5,19 @@
 #include "dong_logger.h"
 #include "dong_host_text.h"
 
+#include "../core/dong_threading.hpp"
 #include "../core/engine_view.hpp"
 #include "../render/font_resolver.hpp"
 #include "../script/script_host_bridge.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 
 #if defined(__wasm__)
 #define DONG_WEB_IMPORT(name) __attribute__((import_module("dong_host"), import_name(name)))
@@ -25,6 +28,56 @@
 #endif
 
 namespace {
+
+constexpr uint32_t kMinWebViewportDim = 1u;
+constexpr uint32_t kMaxWebViewportDim = 16384u;
+
+uint32_t clampWebViewportDim(uint32_t v, uint32_t fallback_if_zero) {
+    const uint32_t base = (v == 0u) ? fallback_if_zero : v;
+    return std::clamp(base, kMinWebViewportDim, kMaxWebViewportDim);
+}
+
+// ============================================================================
+// Live Web Engine Handle Registry (guards double-destroy & stale async callbacks)
+// ============================================================================
+
+dong::Mutex& webEngineRegistryMutex() {
+    static dong::Mutex s_mtx;
+    return s_mtx;
+}
+
+std::unordered_set<dong_engine_t*>& liveWebEngines() {
+    static std::unordered_set<dong_engine_t*> s_engines;
+    return s_engines;
+}
+
+bool isLiveWebEngine(dong_engine_t* engine) {
+    if (!engine) {
+        return false;
+    }
+    dong::LockGuard<dong::Mutex> lock(webEngineRegistryMutex());
+    return liveWebEngines().find(engine) != liveWebEngines().end();
+}
+
+bool hasEmbeddedNul(const char* ptr, uint32_t len) {
+    return ptr != nullptr && len > 0u && std::memchr(ptr, '\0', static_cast<size_t>(len)) != nullptr;
+}
+
+std::string sanitizeUtf8NoNul(const char* ptr, uint32_t len) {
+    if (!ptr || len == 0u) {
+        return {};
+    }
+    std::string out;
+    out.reserve(static_cast<size_t>(len));
+    for (uint32_t i = 0; i < len; ++i) {
+        if (ptr[i] == '\0') {
+            out.append("\xEF\xBF\xBD", 3u); // U+FFFD replacement instead of silent C-string truncation
+        } else {
+            out.push_back(ptr[i]);
+        }
+    }
+    return out;
+}
 
 // ============================================================================
 // Wasm Imports from JS Host ("dong_host" module)
@@ -73,6 +126,8 @@ int32_t dong_host_text_measure(const char* txt_ptr,
 DONG_WEB_IMPORT("request_font_load")
 void dong_host_request_font_load(const char* fam_ptr,
                                  uint32_t fam_len,
+                                 int32_t weight,
+                                 int32_t italic,
                                  const char* src_ptr,
                                  uint32_t src_len);
 }
@@ -86,7 +141,8 @@ inline void dong_host_host_event(const char*, uint32_t, const char*, uint32_t) {
 inline int32_t dong_host_can_handle_codepoint(uint32_t, const char*, uint32_t) { return 0; }
 inline int32_t dong_host_text_measure(const char*, uint32_t, const char*, uint32_t,
                                       int32_t, int32_t, float, float*) { return 0; }
-inline void dong_host_request_font_load(const char*, uint32_t, const char*, uint32_t) {}
+inline void dong_host_request_font_load(const char*, uint32_t, int32_t, int32_t,
+                                        const char*, uint32_t) {}
 #endif
 
 // ============================================================================
@@ -120,6 +176,9 @@ DongFileSystemResult webFsReadAll(DongFileSystem*, const char* path, DongFileDat
         path, static_cast<uint32_t>(std::strlen(path)), &buf_ptr, &buf_len);
     if (rc != 0) {
         return DONG_FS_ERR_NOT_FOUND;
+    }
+    if (buf_len > 0u && buf_ptr == 0u) {
+        return DONG_FS_ERR_IO;
     }
     out_data->data = reinterpret_cast<void*>(static_cast<uintptr_t>(buf_ptr));
     out_data->size = static_cast<size_t>(buf_len);
@@ -178,12 +237,18 @@ int webHostTextMeasure(DongHostTextProvider*,
     return 1;
 }
 
-void webHostTextRequestFont(DongHostTextProvider*, const char* family, const char* src_url) {
+void webHostTextRequestFont(DongHostTextProvider*,
+                            const char* family,
+                            int weight,
+                            int italic,
+                            const char* src_url) {
     if (!src_url || !src_url[0]) return;
     const char* fam = family ? family : "";
     dong_host_request_font_load(
         fam,
         static_cast<uint32_t>(std::strlen(fam)),
+        static_cast<int32_t>(weight),
+        italic ? 1 : 0,
         src_url,
         static_cast<uint32_t>(std::strlen(src_url)));
 }
@@ -212,27 +277,24 @@ void webHostEventForward(const char* event_name, const char* payload, void*) {
         data, static_cast<uint32_t>(std::strlen(data)));
 }
 
-bool g_web_platform_initialized = false;
+bool g_web_default_quota_applied = false;
 bool g_web_quota_overridden = false;
 
 void ensureWebPlatformInitialized() {
-    if (g_web_platform_initialized) {
-        return;
-    }
-    g_web_platform_initialized = true;
-
     // Default to a mobile/minigame-friendly 8 MiB heap + 512 KiB arena unless overridden.
-    if (!g_web_quota_overridden) {
+    if (!g_web_quota_overridden && !g_web_default_quota_applied) {
+        g_web_default_quota_applied = true;
         dong_engine_set_tsfg_default_heap_quota(8u * 1024u * 1024u, 512u * 1024u);
     }
 
 #if defined(__wasm__)
     DongPlatform* platform = dong_platform_get();
-    dong_platform_set_logger(platform, &g_web_logger);
-    dong_platform_set_file_system(platform, &g_web_fs);
-    dong_platform_set_host_text_provider(platform, &g_web_host_text);
-    dong::script::ScriptHostBridge::setGlobalAsyncFetchHandler(webAsyncFetchDispatch, nullptr);
-    dong::render::invalidateFontResolverCache();
+    if (dong_platform_get_host_text_provider(platform) != &g_web_host_text) {
+        dong_platform_set_logger(platform, &g_web_logger);
+        dong_platform_set_file_system(platform, &g_web_fs);
+        dong_platform_set_host_text_provider(platform, &g_web_host_text);
+        dong::script::ScriptHostBridge::setGlobalAsyncFetchHandler(webAsyncFetchDispatch, nullptr);
+    }
 #endif
 }
 
@@ -316,12 +378,16 @@ dong_engine_t* dong_web_create(uint32_t width, uint32_t height) {
 
     dong_engine_desc_t desc{};
     desc.api_version = DONG_API_VERSION;
-    desc.width = width > 0u ? width : 960u;
-    desc.height = height > 0u ? height : 540u;
+    desc.width = clampWebViewportDim(width, 960u);
+    desc.height = clampWebViewportDim(height, 540u);
 
     dong_engine_t* engine = nullptr;
     if (dong_engine_create(&desc, &engine) != DONG_OK || !engine) {
         return nullptr;
+    }
+    {
+        dong::LockGuard<dong::Mutex> lock(webEngineRegistryMutex());
+        liveWebEngines().insert(engine);
     }
     (void)dong_engine_set_host_event_callback(engine, webHostEventForward, nullptr);
     return engine;
@@ -329,52 +395,73 @@ dong_engine_t* dong_web_create(uint32_t width, uint32_t height) {
 
 DONG_WEB_EXPORT("dong_web_destroy")
 void dong_web_destroy(dong_engine_t* engine) {
+    if (!engine) {
+        return;
+    }
+    {
+        dong::LockGuard<dong::Mutex> lock(webEngineRegistryMutex());
+        if (liveWebEngines().erase(engine) == 0u) {
+            return; // Reject double-free or unknown handle
+        }
+    }
     dong_engine_destroy(engine);
 }
 
 DONG_WEB_EXPORT("dong_web_resize")
 int32_t dong_web_resize(dong_engine_t* engine, uint32_t width, uint32_t height) {
-    return static_cast<int32_t>(dong_engine_resize(engine, width, height));
+    if (!isLiveWebEngine(engine)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
+    const uint32_t w = clampWebViewportDim(width, kMinWebViewportDim);
+    const uint32_t h = clampWebViewportDim(height, kMinWebViewportDim);
+    return static_cast<int32_t>(dong_engine_resize(engine, w, h));
 }
 
 DONG_WEB_EXPORT("dong_web_load_html")
 int32_t dong_web_load_html(dong_engine_t* engine, const char* ptr, uint32_t len) {
-    if (!engine || !ptr) {
+    if (!isLiveWebEngine(engine) || (len > 0u && !ptr)) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
     }
-    std::string html(ptr, static_cast<size_t>(len));
+    std::string html = sanitizeUtf8NoNul(ptr, len);
     return static_cast<int32_t>(dong_engine_load_html(engine, html.c_str()));
 }
 
 DONG_WEB_EXPORT("dong_web_tick")
 int32_t dong_web_tick(dong_engine_t* engine) {
+    if (!isLiveWebEngine(engine)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
     return static_cast<int32_t>(dong_engine_tick(engine));
 }
 
 DONG_WEB_EXPORT("dong_web_mouse_move")
 void dong_web_mouse_move(dong_engine_t* engine, int32_t x, int32_t y) {
+    if (!isLiveWebEngine(engine)) return;
     (void)dong_engine_send_mouse_move(engine, x, y);
 }
 
 DONG_WEB_EXPORT("dong_web_mouse_button")
 void dong_web_mouse_button(dong_engine_t* engine, int32_t button, int32_t pressed) {
+    if (!isLiveWebEngine(engine)) return;
     (void)dong_engine_send_mouse_button(engine, button, pressed != 0 ? 1 : 0);
 }
 
 DONG_WEB_EXPORT("dong_web_mouse_wheel")
 void dong_web_mouse_wheel(dong_engine_t* engine, float dx, float dy) {
+    if (!isLiveWebEngine(engine)) return;
     (void)dong_engine_send_mouse_wheel(engine, dx, dy);
 }
 
 DONG_WEB_EXPORT("dong_web_key")
 void dong_web_key(dong_engine_t* engine, uint32_t key_code, int32_t pressed) {
+    if (!isLiveWebEngine(engine)) return;
     (void)dong_engine_send_key(engine, key_code, pressed != 0 ? 1 : 0);
 }
 
 DONG_WEB_EXPORT("dong_web_text")
 void dong_web_text(dong_engine_t* engine, const char* ptr, uint32_t len) {
-    if (!engine || !ptr || len == 0u) return;
-    std::string txt(ptr, static_cast<size_t>(len));
+    if (!isLiveWebEngine(engine) || !ptr || len == 0u) return;
+    std::string txt = sanitizeUtf8NoNul(ptr, len);
     (void)dong_engine_send_text(engine, txt.c_str());
 }
 
@@ -384,13 +471,14 @@ void dong_web_text_editing(dong_engine_t* engine,
                            uint32_t len,
                            int32_t cursor,
                            int32_t sel_len) {
-    if (!engine) return;
-    std::string txt = (ptr && len > 0u) ? std::string(ptr, static_cast<size_t>(len)) : std::string{};
+    if (!isLiveWebEngine(engine)) return;
+    std::string txt = (ptr && len > 0u) ? sanitizeUtf8NoNul(ptr, len) : std::string{};
     (void)dong_engine_send_text_editing(engine, txt.c_str(), cursor, sel_len);
 }
 
 DONG_WEB_EXPORT("dong_web_get_cursor")
 const char* dong_web_get_cursor(dong_engine_t* engine, int32_t x, int32_t y) {
+    if (!isLiveWebEngine(engine)) return "auto";
     return dong_engine_get_cursor_at(engine, x, y);
 }
 
@@ -399,7 +487,12 @@ int32_t dong_web_set_image_dimensions(dong_engine_t* engine,
                                       uint32_t img_id,
                                       uint32_t width,
                                       uint32_t height) {
-    return dong_engine_set_drawlist_image_dimensions(engine, img_id, width, height) ? 0 : -1;
+    if (!isLiveWebEngine(engine)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
+    return dong_engine_set_drawlist_image_dimensions(engine, img_id, width, height)
+        ? static_cast<int32_t>(DONG_OK)
+        : static_cast<int32_t>(DONG_ERR_INVALID_ARG);
 }
 
 DONG_WEB_EXPORT("dong_web_complete_fetch")
@@ -408,6 +501,9 @@ int32_t dong_web_complete_fetch(dong_engine_t* engine,
                                 int32_t status,
                                 const char* body_ptr,
                                 uint32_t body_len) {
+    if (!isLiveWebEngine(engine) || (body_len > 0u && !body_ptr)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
     dong::EngineView* view = dong::getEngineView(engine);
     if (!view) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
@@ -423,7 +519,7 @@ int32_t dong_web_load_tbc(dong_engine_t* engine,
                           uint32_t name_n,
                           const uint8_t* data_p,
                           uint32_t data_n) {
-    if (!engine || !data_p || data_n == 0u) {
+    if (!isLiveWebEngine(engine) || !data_p || data_n == 0u || hasEmbeddedNul(name_p, name_n)) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
     }
     std::string name = (name_p && name_n > 0u)
@@ -437,7 +533,7 @@ DONG_WEB_EXPORT("dong_web_load_static_module")
 int32_t dong_web_load_static_module(dong_engine_t* engine,
                                     const char* slug_p,
                                     uint32_t slug_n) {
-    if (!engine || !slug_p || slug_n == 0u) {
+    if (!isLiveWebEngine(engine) || !slug_p || slug_n == 0u || hasEmbeddedNul(slug_p, slug_n)) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
     }
     std::string slug(slug_p, static_cast<size_t>(slug_n));
@@ -450,7 +546,7 @@ int32_t dong_web_hot_reload_tbc(dong_engine_t* engine,
                                 uint32_t name_n,
                                 const uint8_t* data_p,
                                 uint32_t data_n) {
-    if (!engine || !data_p || data_n == 0u) {
+    if (!isLiveWebEngine(engine) || !data_p || data_n == 0u || hasEmbeddedNul(name_p, name_n)) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
     }
     std::string name = (name_p && name_n > 0u)
@@ -465,7 +561,7 @@ int32_t dong_web_call_tsfg(dong_engine_t* engine,
                            const char* name_p,
                            uint32_t name_n,
                            int64_t* out_i64_ptr) {
-    if (!engine || !name_p || name_n == 0u) {
+    if (!isLiveWebEngine(engine) || !name_p || name_n == 0u || hasEmbeddedNul(name_p, name_n)) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
     }
     std::string export_name(name_p, static_cast<size_t>(name_n));
@@ -481,7 +577,7 @@ int32_t dong_web_call_tsfg_i32(dong_engine_t* engine,
                                int32_t a0,
                                int32_t a1,
                                int64_t* out_i64_ptr) {
-    if (!engine || !name_p || name_n == 0u || argc > 2u) {
+    if (!isLiveWebEngine(engine) || !name_p || name_n == 0u || argc > 2u || hasEmbeddedNul(name_p, name_n)) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
     }
     dong_script_arg_t args[2]{};
@@ -496,6 +592,9 @@ int32_t dong_web_call_tsfg_i32(dong_engine_t* engine,
 
 DONG_WEB_EXPORT("dong_web_set_tpak_pubkey")
 int32_t dong_web_set_tpak_pubkey(dong_engine_t* engine, const uint8_t* pk32) {
+    if (!isLiveWebEngine(engine)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
     return static_cast<int32_t>(dong_engine_set_tsfg_tpak_public_key(engine, pk32));
 }
 
@@ -504,28 +603,39 @@ int32_t dong_web_mount_tpak(dong_engine_t* engine,
                             const uint8_t* data_p,
                             uint32_t data_n,
                             uint64_t* out_epoch_ptr) {
+    if (!isLiveWebEngine(engine)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
     return static_cast<int32_t>(
         dong_engine_mount_tsfg_tpak(engine, data_p, static_cast<size_t>(data_n), out_epoch_ptr));
 }
 
 DONG_WEB_EXPORT("dong_web_rollback_tpak")
 int32_t dong_web_rollback_tpak(dong_engine_t* engine, uint64_t* out_epoch_ptr) {
+    if (!isLiveWebEngine(engine)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
     return static_cast<int32_t>(dong_engine_rollback_tsfg_tpak(engine, out_epoch_ptr));
 }
 
 DONG_WEB_EXPORT("dong_web_commit_pending_hot_reload")
 int32_t dong_web_commit_pending_hot_reload(dong_engine_t* engine) {
+    if (!isLiveWebEngine(engine)) {
+        return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
+    }
     dong_tsfg_hot_reload_stats_t stats{};
     return static_cast<int32_t>(dong_engine_commit_pending_tsfg_hot_reload(engine, &stats));
 }
 
 DONG_WEB_EXPORT("dong_web_get_gc_alloc_count")
 uint64_t dong_web_get_gc_alloc_count(dong_engine_t* engine) {
+    if (!isLiveWebEngine(engine)) return 0u;
     return dong_engine_get_gc_alloc_count(engine);
 }
 
 DONG_WEB_EXPORT("dong_web_get_last_trap")
 int32_t dong_web_get_last_trap(dong_engine_t* engine) {
+    if (!isLiveWebEngine(engine)) return 0;
     return dong_engine_get_last_tsfg_trap(engine);
 }
 
@@ -536,7 +646,7 @@ int32_t dong_web_register_memory_font(const char* fam_p,
                                       int32_t italic,
                                       const uint8_t* data_p,
                                       uint32_t data_n) {
-    if (!fam_p || fam_n == 0u || !data_p || data_n == 0u) {
+    if (!fam_p || fam_n == 0u || !data_p || data_n == 0u || hasEmbeddedNul(fam_p, fam_n)) {
         return static_cast<int32_t>(DONG_ERR_INVALID_ARG);
     }
     std::string family(fam_p, static_cast<size_t>(fam_n));

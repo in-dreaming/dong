@@ -601,7 +601,9 @@ void DrawListEmitter::emit(const GPUCommandList& gpu_cmds,
                         g.font_path_index = getOrRegisterFontId(
                             gpu_cmds.resolveGlyphFont(p, src.font_path_index));
                         g._pad = 0;
-                        g.units_per_em = src.units_per_em;
+                        g.units_per_em = (p.units_per_em > 0u)
+                            ? p.units_per_em
+                            : (src.units_per_em > 0u ? src.units_per_em : 1000u);
                         glyph_storage_.push_back(g);
                     }
                     glyph_fixups.emplace_back(cmd_idx, glyph_offset);

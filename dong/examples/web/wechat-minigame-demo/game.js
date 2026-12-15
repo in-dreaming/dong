@@ -65,7 +65,8 @@ async function main() {
   app.loadHtml(HUD_HTML);
 
   // Example: pure-data signed `.tpak` hot-patch helper (strictly zero dynamic native code!)
-  // To apply a signed patch from CDN:
+  // Register your 32-byte Ed25519 release public key before mounting any signed `.tpak`:
+  //   app.setTpakPublicKey(pubkey32); // Uint8Array(32)
   //   rt.request({
   //     url: "https://cdn.example.com/patches/ui-patch.tpak",
   //     responseType: "arraybuffer",

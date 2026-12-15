@@ -14,19 +14,26 @@
 #include "dong_world_text.h"
 
 #include "core/dong_context.hpp"
+#include "core/dong_parse_utils.hpp"
+#include "core/dong_path_utils.hpp"
 #include "core/engine_view.hpp"
 #include "core/global_shared.hpp"
 #include "core/hit_tester.hpp"
 
 #include "animation/animation_controller.hpp"
+#include "dom/css/css_parser.hpp"
 #include "dom/dialog_element.hpp"
 #include "dom/dom_manager.hpp"
 #include "dom/event_system.hpp"
 #include "dom/focus_manager.hpp"
+#include "dom/input_element.hpp"
 #include "dom/select_element.hpp"
 #include "dom/style_engine.hpp"
 #include "layout/layout_engine.hpp"
 #include "render/drawlist_emitter.hpp"
+#include "render/embedded_fallback_font.hpp"
+#include "render/font_metrics.hpp"
+#include "render/font_resolver.hpp"
 #include "render/gpu_ir.hpp"
 #include "render/painter.hpp"
 #include "render/render_surface.hpp"
@@ -1428,6 +1435,232 @@ void testDrawListTextMetricsFontPathAndUriJoin() {
     }
 }
 
+void testLateMemoryFontUpgradeTriggersRelayoutAndDrawListSwitch() {
+    struct MockHostText {
+        DongHostTextProvider provider{};
+        DongHostTextProviderVTable vtable{};
+        MockHostText() {
+            vtable.can_handle_codepoint = [](DongHostTextProvider*, uint32_t, const char*) -> int { return 1; };
+            vtable.measure_text = [](DongHostTextProvider*, const char*, size_t, const char*,
+                                     int, int, float sz, DongHostTextMetrics* out) -> int {
+                out->width_px = sz * 2.0f; // Exaggerated advance to make relayout delta obvious
+                out->ascent_px = sz * 0.8f;
+                out->descent_px = sz * 0.2f;
+                out->line_height_px = sz * 1.2f;
+                return 1;
+            };
+            vtable.request_font_load = nullptr;
+            provider.vtable = &vtable;
+            provider.user_data = this;
+        }
+    };
+
+    DongPlatform* plat = dong_platform_get();
+    DongHostTextProvider* prev = plat ? dong_platform_get_host_text_provider(plat) : nullptr;
+    MockHostText mock;
+    if (plat) dong_platform_set_host_text_provider(plat, &mock.provider);
+
+    struct Guard {
+        DongPlatform* p;
+        DongHostTextProvider* prev_h;
+        ~Guard() { if (p) dong_platform_set_host_text_provider(p, prev_h); }
+    } guard{plat, prev};
+
+    dong_engine_desc_t desc{};
+    desc.api_version = DONG_API_VERSION;
+    desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
+    desc.width = 400;
+    desc.height = 200;
+    dong_engine_t* e = nullptr;
+    CHECK(dong_engine_create(&desc, &e) == DONG_OK && e != nullptr);
+
+    CHECK(dong_engine_load_html(e,
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='lbl' style='display:inline-block;font-family:LateUpgradeFont;font-size:20px'>HELLO</div>"
+        "</body></html>") == DONG_OK);
+    CHECK(dong_engine_tick(e) == DONG_OK);
+
+    auto collectFirstTextFontPath = [e]() -> std::string {
+        uint32_t count = 0u;
+        const dong_draw_cmd_t* cmds = dong_drawlist_get_commands(e, &count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (cmds[i].type == DONG_DRAW_CMD_TEXT) {
+                uint32_t gc = 0u;
+                const dong_draw_glyph_t* gs = dong_draw_cmd_get_glyphs(&cmds[i], &gc);
+                if (gs && gc > 0u) {
+                    const char* fp = dong_engine_get_drawlist_font_path(e, gs[0].font_path_index);
+                    if (fp) return std::string(fp);
+                }
+            }
+        }
+        return {};
+    };
+
+    const std::string frame0_font = collectFirstTextFontPath();
+    CHECK(frame0_font.rfind("host://", 0) == 0);
+
+    // Register Tier-1 memory font late (with comma-separated alias list) and tick.
+    CHECK(dong_font_register_memory(
+        "LateUpgradeFont, 'LateUpgradeAlias'", 400, 0,
+        dong::render::getEmbeddedFallbackFontData(),
+        dong::render::getEmbeddedFallbackFontSize()) == DONG_OK);
+
+    CHECK(dong_engine_tick(e) == DONG_OK);
+    const std::string frame1_font = collectFirstTextFontPath();
+    CHECK(frame1_font.rfind("mem://lateupgradefont:400:0@", 0) == 0);
+    CHECK(dong::render::resolveFontPath("LateUpgradeAlias", "400", "normal") == frame1_font);
+
+    dong_engine_destroy(e);
+}
+
+void testFontFaceRequestWeightItalicWoff2RetryAndUriParseUtils() {
+    // 1. @font-face request_font_load weight/italic threading, WOFF2 skipping, single candidate, retry
+    {
+        struct ReqRecord {
+            std::string family;
+            int weight = 0;
+            int italic = 0;
+            std::string url;
+        };
+        struct MockHost {
+            DongHostTextProvider provider{};
+            DongHostTextProviderVTable vtable{};
+            std::vector<ReqRecord> requests;
+            MockHost() {
+                vtable.can_handle_codepoint = [](DongHostTextProvider*, uint32_t, const char*) -> int { return 1; };
+                vtable.measure_text = nullptr;
+                vtable.request_font_load = [](DongHostTextProvider* p, const char* fam,
+                                              int w, int it, const char* url) {
+                    auto* self = static_cast<MockHost*>(p->user_data);
+                    if (self) {
+                        self->requests.push_back({fam ? fam : "", w, it, url ? url : ""});
+                    }
+                };
+                provider.vtable = &vtable;
+                provider.user_data = this;
+            }
+        };
+
+        DongPlatform* plat = dong_platform_get();
+        DongHostTextProvider* prev = plat ? dong_platform_get_host_text_provider(plat) : nullptr;
+        MockHost mock;
+        if (plat) dong_platform_set_host_text_provider(plat, &mock.provider);
+
+        struct Guard {
+            DongPlatform* p;
+            DongHostTextProvider* prev_h;
+            ~Guard() { if (p) dong_platform_set_host_text_provider(p, prev_h); }
+        } guard{plat, prev};
+
+        const std::string src =
+            "url('https://cdn.example/brand.woff2?v=1') format('woff2'), "
+            "url('https://cdn.example/brand-bold-italic.ttf') format('truetype'), "
+            "url('https://cdn.example/brand-fallback.otf') format('opentype')";
+        dong::render::registerCssFontFaceRule("RemoteBrand", src, "700", "italic", "");
+
+        CHECK(mock.requests.size() == 1u);
+        CHECK_EQ_STR(mock.requests[0].family, "RemoteBrand");
+        CHECK(mock.requests[0].weight == 700);
+        CHECK(mock.requests[0].italic == 1);
+        CHECK_EQ_STR(mock.requests[0].url, "https://cdn.example/brand-bold-italic.ttf");
+
+        // Deduplicated within same document load
+        dong::render::registerCssFontFaceRule("RemoteBrand", src, "700", "italic", "");
+        CHECK(mock.requests.size() == 1u);
+
+        // Retry allowed after resetPendingRemoteFontRequests() (e.g. reload after transient failure)
+        dong::render::resetPendingRemoteFontRequests();
+        dong::render::registerCssFontFaceRule("RemoteBrand", src, "700", "italic", "");
+        CHECK(mock.requests.size() == 2u);
+
+        // Single-char quote font-family in @font-face must not crash (css_at_rule_parser UB guard)
+        dong::dom::CSSParser css_parser;
+        auto faces = css_parser.parseFontFaceRules("@font-face { font-family: \"'\"; src: url('a.ttf'); }");
+        CHECK(faces.size() == 1u);
+        auto faces_single = css_parser.parseFontFaceRules("@font-face { font-family: '; src: url('b.ttf'); }");
+        CHECK(faces_single.size() == 1u);
+    }
+
+    // 2. dong_path_utils.hpp URI & lexical normalization edge cases
+    {
+        CHECK(dong::path::hasUriScheme("blob:https://example.com/uuid-123"));
+        CHECK(dong::path::hasUriScheme("DATA:image/png;base64,AAAA"));
+        CHECK_EQ_STR(dong::path::stripFileUrlPrefix("FILE:///tmp/test.ttf"), "/tmp/test.ttf");
+        CHECK_EQ_STR(dong::path::normalizeLexical("file:///abs/a/../b.ttf"), "file:///abs/b.ttf");
+        CHECK_EQ_STR(dong::path::normalizeLexical("https://example.com/a/../../secret"),
+                     "https://example.com/secret");
+        CHECK_EQ_STR(dong::path::joinAndNormalize("", "a/b/../c.ttf"), "a/c.ttf");
+        CHECK_EQ_STR(dong::path::joinAndNormalize("/root", "blob:https://x/1"), "blob:https://x/1");
+    }
+
+    // 3. dong_parse_utils.hpp tryParseUInt32 rejects \v-1 and \f-1
+    {
+        uint32_t out = 0u;
+        CHECK(!dong::parse::tryParseUInt32("\v-1", out));
+        CHECK(!dong::parse::tryParseUInt32("\f-1", out));
+        CHECK(!dong::parse::tryParseUInt32("  -5", out));
+        CHECK(dong::parse::tryParseUInt32(" \t 42", out) && out == 42u);
+    }
+}
+
+void testSimpleRegexPatternGroupsClassesAndQuantifiers() {
+    using dong::dom::matchSimpleRegexPattern;
+
+    // Groups & alternation
+    CHECK(matchSimpleRegexPattern("(abc)+", "abcabc"));
+    CHECK(!matchSimpleRegexPattern("(abc)+", "ab"));
+    CHECK(!matchSimpleRegexPattern("(abc)+", ""));
+    CHECK(!matchSimpleRegexPattern("a(bc)+", "a"));
+    CHECK(!matchSimpleRegexPattern("(red|blue)+", ""));
+    CHECK(!matchSimpleRegexPattern("[a-z]+(\\.[a-z]+)+", "foo"));
+    CHECK(matchSimpleRegexPattern("[a-z]+(\\.[a-z]+)+", "foo.bar"));
+    CHECK(matchSimpleRegexPattern("(a?)+", ""));
+    CHECK(matchSimpleRegexPattern("(red|blue)-team", "blue-team"));
+    CHECK(!matchSimpleRegexPattern("(red|blue)-team", "green-team"));
+    CHECK(matchSimpleRegexPattern("https?://(www\\.)?example\\.com", "https://www.example.com"));
+    CHECK(matchSimpleRegexPattern("https?://(www\\.)?example\\.com", "http://example.com"));
+    CHECK(matchSimpleRegexPattern("(?:foo|bar)\\d+", "bar42"));
+    CHECK(matchSimpleRegexPattern("(a|ab)c", "abc")); // Group alternation backtracking
+
+    // Character classes: leading ']', negated '^]', escaped range endpoints, shorthands
+    CHECK(matchSimpleRegexPattern("[]a|b]", "]"));
+    CHECK(matchSimpleRegexPattern("[]a|b]", "|"));
+    CHECK(matchSimpleRegexPattern("[^]a|b]", "x"));
+    CHECK(!matchSimpleRegexPattern("[^]a|b]", "]"));
+    CHECK(matchSimpleRegexPattern("[\\--9]+", "-059"));
+    CHECK(matchSimpleRegexPattern("[0-\\]]+", "0AZ]"));
+    CHECK(matchSimpleRegexPattern("[\\D]+", "abc"));
+    CHECK(!matchSimpleRegexPattern("[\\D]+", "a5c"));
+    CHECK(matchSimpleRegexPattern("[\\W]+", "!?"));
+    CHECK(!matchSimpleRegexPattern("[\\W]+", "a!"));
+    CHECK(matchSimpleRegexPattern("[\\S]+", "abc"));
+    CHECK(!matchSimpleRegexPattern("[\\S]+", "a b"));
+    CHECK(matchSimpleRegexPattern("[\\n\\t]+", "\t\n"));
+
+    // Mid-pattern anchors must fail
+    CHECK(matchSimpleRegexPattern("^abc$", "abc"));
+    CHECK(!matchSimpleRegexPattern("a^b", "ab"));
+    CHECK(!matchSimpleRegexPattern("a$b", "ab"));
+
+    // Strict digits-only {m,n}
+    CHECK(matchSimpleRegexPattern("a{2}", "aa"));
+    CHECK(matchSimpleRegexPattern("a{2,4}", "aaa"));
+    CHECK(!matchSimpleRegexPattern("a{2,4}", "a"));
+    CHECK(!matchSimpleRegexPattern("a{2abc}", "aa"));
+    CHECK(!matchSimpleRegexPattern("a{ 2 }", "aa"));
+    CHECK(!matchSimpleRegexPattern("a{+2}", "aa"));
+
+    // Lazy quantifiers
+    CHECK(matchSimpleRegexPattern("a+?a", "aaa"));
+    CHECK(matchSimpleRegexPattern("a*?b", "aaab"));
+    CHECK(matchSimpleRegexPattern("(ab)+?ab", "ababab"));
+
+    // Long pattern > 128 atoms (iterative fast loop must not hit recursion limit)
+    std::string long_pat(200u, 'x');
+    std::string long_val(200u, 'x');
+    CHECK(matchSimpleRegexPattern(long_pat, long_val));
+}
+
 } // namespace
 
 int main() {
@@ -1452,6 +1685,9 @@ int main() {
     runTest("context_menu_mouse_dispatch", testContextMenuMouseDispatch);
     runTest("drawlist_emitter_nineslice_mask_and_texture_dimensions", testDrawListEmitterNineSliceMaskAndTextureDimensions);
     runTest("drawlist_text_metrics_font_path_and_uri_join", testDrawListTextMetricsFontPathAndUriJoin);
+    runTest("late_memory_font_upgrade_relayout_and_drawlist_switch", testLateMemoryFontUpgradeTriggersRelayoutAndDrawListSwitch);
+    runTest("font_face_request_weight_italic_woff2_retry_and_uri_parse_utils", testFontFaceRequestWeightItalicWoff2RetryAndUriParseUtils);
+    runTest("simple_regex_pattern_groups_classes_and_quantifiers", testSimpleRegexPatternGroupsClassesAndQuantifiers);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

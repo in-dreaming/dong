@@ -235,8 +235,9 @@ std::vector<FontFaceRule> CSSParser::parseFontFaceRules(const std::string& css) 
                 
                 if (prop == "font-family") {
                     // Remove quotes
-                    if ((value.front() == '"' && value.back() == '"') ||
-                        (value.front() == '\'' && value.back() == '\'')) {
+                    if (value.size() >= 2 &&
+                        ((value.front() == '"' && value.back() == '"') ||
+                         (value.front() == '\'' && value.back() == '\''))) {
                         value = value.substr(1, value.length() - 2);
                     }
                     font_face.family = value;

@@ -3,6 +3,7 @@
 // Zero-exception number parsing helpers replacing throwing std::stoi/std::stof/std::stod
 // across Dong Core so the engine compiles cleanly under -fno-exceptions -fno-rtti.
 
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -64,7 +65,7 @@ inline bool tryParseUInt32(std::string_view s, uint32_t& out, size_t* out_pos = 
     std::string heap_buf;
     const char* cstr = detail::ensureNullTerminated(s, stack_buf, heap_buf);
     const char* p = cstr;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+    while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p)) != 0) {
         ++p;
     }
     if (*p == '-') {

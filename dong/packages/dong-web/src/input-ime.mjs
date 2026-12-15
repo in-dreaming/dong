@@ -132,13 +132,25 @@ export function mapDomKeyToDong(evt) {
 }
 
 /**
- * Normalizes a DOM `WheelEvent` delta into Dong's scroll convention (`deltaY > 0` = scroll down).
+ * Maps DOM `MouseEvent.button` (`0`=left, `1`=middle, `2`=right) to Dong's input ABI
+ * (`1`=left/primary, `2`=right/contextmenu, `3`=middle).
+ * @param {number} button
+ * @returns {number}
+ */
+export function mapDomMouseButtonToDong(button) {
+  const b = button | 0;
+  return b === 0 ? 1 : b === 2 ? 2 : b === 1 ? 3 : b;
+}
+
+/**
+ * Normalizes a DOM `WheelEvent` delta into Dong's scroll notch units (`deltaY > 0` = scroll down).
+ * Dong's `InputController` multiplies by `kScrollSpeed = 20.0f` px/notch.
  * @param {{ deltaX?: number, deltaY?: number, deltaMode?: number }} evt
  * @returns {{ deltaX: number, deltaY: number }}
  */
 export function normalizeWheelDelta(evt) {
   const mode = evt.deltaMode | 0;
-  const scale = mode === 1 ? 16 : mode === 2 ? 400 : 1;
+  const scale = mode === 1 ? 0.8 : mode === 2 ? 20 : 0.05;
   return {
     deltaX: (Number(evt.deltaX) || 0) * scale,
     deltaY: (Number(evt.deltaY) || 0) * scale,
@@ -152,7 +164,12 @@ export function normalizeWheelDelta(evt) {
  * @param {object} options
  * @param {any} options.canvas
  * @param {any} [options.imeTarget]
+ * @param {() => number} [options.nowMs]
+ * @param {number} [options.dpr]
  * @param {{
+ *   width?: number,
+ *   height?: number,
+ *   dpr?: number,
  *   sendMouseMove: (x: number, y: number) => void,
  *   sendMouseButton: (btn: number, pressed: boolean) => void,
  *   sendMouseWheel: (dx: number, dy: number) => void,
@@ -165,16 +182,48 @@ export function normalizeWheelDelta(evt) {
 export function attachInputIme(options) {
   const { canvas, target } = options;
   const imeTarget = options.imeTarget || canvas;
+  const nowMs = typeof options.nowMs === "function" ? options.nowMs : () => Date.now();
+  const TOUCH_MOUSE_GUARD_MS = 500;
   let composing = false;
   let activeTouchId = null;
+  let lastTouchMs = -Infinity;
+  let keyDownSentText = "";
+  let keyDownSentBackspace = false;
+
+  function clearImeValue() {
+    if (imeTarget && typeof imeTarget.value === "string" && imeTarget.value.length > 0) {
+      try { imeTarget.value = ""; } catch {}
+    }
+  }
+
+  function focusImeTarget() {
+    if (imeTarget && typeof imeTarget.focus === "function") {
+      try { imeTarget.focus(); } catch {}
+    }
+  }
+
+  function isSyntheticMouseEvent() {
+    return nowMs() - lastTouchMs < TOUCH_MOUSE_GUARD_MS;
+  }
 
   function toLogicalCoords(clientX, clientY) {
     const rect = typeof canvas.getBoundingClientRect === "function"
       ? canvas.getBoundingClientRect()
-      : { left: 0, top: 0 };
+      : { left: 0, top: 0, width: 0, height: 0 };
+    const rectW = Number(rect.width) || 0;
+    const rectH = Number(rect.height) || 0;
+    const dprDiv = Number(target.dpr ?? options.dpr) || 1;
+    const logicalW = Number(target.width) > 0
+      ? Number(target.width)
+      : (Number(canvas.width) > 0 && rectW > 0 ? Number(canvas.width) / dprDiv : 0);
+    const logicalH = Number(target.height) > 0
+      ? Number(target.height)
+      : (Number(canvas.height) > 0 && rectH > 0 ? Number(canvas.height) / dprDiv : 0);
+    const scaleX = logicalW > 0 && rectW > 0 ? logicalW / rectW : 1;
+    const scaleY = logicalH > 0 && rectH > 0 ? logicalH / rectH : 1;
     return {
-      x: Math.round(clientX - rect.left),
-      y: Math.round(clientY - rect.top),
+      x: Math.round((clientX - (Number(rect.left) || 0)) * scaleX),
+      y: Math.round((clientY - (Number(rect.top) || 0)) * scaleY),
     };
   }
 
@@ -188,24 +237,25 @@ export function attachInputIme(options) {
   }
 
   const onMouseMove = (e) => {
+    if (isSyntheticMouseEvent()) return;
     const { x, y } = toLogicalCoords(e.clientX, e.clientY);
     target.sendMouseMove(x, y);
     updateCursor(x, y);
   };
 
   const onMouseDown = (e) => {
+    if (isSyntheticMouseEvent()) return;
     const { x, y } = toLogicalCoords(e.clientX, e.clientY);
     target.sendMouseMove(x, y);
-    target.sendMouseButton(e.button | 0, true);
-    if (typeof imeTarget.focus === "function") {
-      try { imeTarget.focus(); } catch {}
-    }
+    target.sendMouseButton(mapDomMouseButtonToDong(e.button), true);
+    focusImeTarget();
   };
 
   const onMouseUp = (e) => {
+    if (isSyntheticMouseEvent()) return;
     const { x, y } = toLogicalCoords(e.clientX, e.clientY);
     target.sendMouseMove(x, y);
-    target.sendMouseButton(e.button | 0, false);
+    target.sendMouseButton(mapDomMouseButtonToDong(e.button), false);
   };
 
   const onWheel = (e) => {
@@ -215,15 +265,18 @@ export function attachInputIme(options) {
   };
 
   const onTouchStart = (e) => {
-    const touch = e.changedTouches?.[0];
+    lastTouchMs = nowMs();
+    const touch = e.changedTouches?.[0] || e.touches?.[0];
     if (!touch) return;
     activeTouchId = touch.identifier;
     const { x, y } = toLogicalCoords(touch.clientX, touch.clientY);
     target.sendMouseMove(x, y);
-    target.sendMouseButton(0, true);
+    target.sendMouseButton(1, true);
+    focusImeTarget();
   };
 
   const onTouchMove = (e) => {
+    lastTouchMs = nowMs();
     const touches = e.changedTouches || [];
     for (let i = 0; i < touches.length; i += 1) {
       const t = touches[i];
@@ -236,13 +289,14 @@ export function attachInputIme(options) {
   };
 
   const onTouchEnd = (e) => {
+    lastTouchMs = nowMs();
     const touches = e.changedTouches || [];
     for (let i = 0; i < touches.length; i += 1) {
       const t = touches[i];
       if (activeTouchId === null || t.identifier === activeTouchId) {
         const { x, y } = toLogicalCoords(t.clientX, t.clientY);
         target.sendMouseMove(x, y);
-        target.sendMouseButton(0, false);
+        target.sendMouseButton(1, false);
         activeTouchId = null;
         break;
       }
@@ -250,22 +304,55 @@ export function attachInputIme(options) {
   };
 
   const onKeyDown = (e) => {
-    if (composing || e.isComposing) return;
+    keyDownSentText = "";
+    keyDownSentBackspace = false;
+    if (composing || e.isComposing || e.keyCode === 229 || e.key === "Process") return;
     const keyCode = mapDomKeyToDong(e);
+    if (keyCode === DONG_KEY.TAB && typeof e.preventDefault === "function") {
+      e.preventDefault();
+    }
     if (keyCode !== DONG_KEY.UNKNOWN) {
       target.sendKey(keyCode, true);
+      if (keyCode === DONG_KEY.BACKSPACE) keyDownSentBackspace = true;
     }
     if (typeof e.key === "string" && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      keyDownSentText = e.key;
       target.sendText(e.key);
     }
   };
 
   const onKeyUp = (e) => {
-    if (composing || e.isComposing) return;
+    keyDownSentText = "";
+    keyDownSentBackspace = false;
+    if (composing || e.isComposing || e.keyCode === 229 || e.key === "Process") return;
     const keyCode = mapDomKeyToDong(e);
     if (keyCode !== DONG_KEY.UNKNOWN) {
       target.sendKey(keyCode, false);
     }
+  };
+
+  const onInput = (e) => {
+    if (composing || e.isComposing || e.inputType === "insertCompositionText" || e.inputType === "insertFromComposition") {
+      if (!composing && !e.isComposing) clearImeValue();
+      return;
+    }
+    if (e.inputType === "deleteContentBackward") {
+      if (!keyDownSentBackspace) {
+        target.sendKey(DONG_KEY.BACKSPACE, true);
+        target.sendKey(DONG_KEY.BACKSPACE, false);
+      }
+      keyDownSentBackspace = false;
+      clearImeValue();
+      return;
+    }
+    const text = typeof e.data === "string"
+      ? e.data
+      : (typeof imeTarget?.value === "string" ? imeTarget.value : "");
+    if (text.length > 0 && text !== keyDownSentText) {
+      target.sendText(text);
+    }
+    keyDownSentText = "";
+    clearImeValue();
   };
 
   const onCompositionStart = (e) => {
@@ -287,6 +374,7 @@ export function attachInputIme(options) {
     if (data.length > 0) {
       target.sendText(data);
     }
+    clearImeValue();
   };
 
   const bindings = [
@@ -300,6 +388,7 @@ export function attachInputIme(options) {
     [canvas, "touchcancel", onTouchEnd, { passive: true }],
     [imeTarget, "keydown", onKeyDown, false],
     [imeTarget, "keyup", onKeyUp, false],
+    [imeTarget, "input", onInput, false],
     [imeTarget, "compositionstart", onCompositionStart, false],
     [imeTarget, "compositionupdate", onCompositionUpdate, false],
     [imeTarget, "compositionend", onCompositionEnd, false],

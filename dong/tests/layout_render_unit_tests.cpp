@@ -28,15 +28,21 @@
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
 
+#include "dong_platform.h"
+#include "dong_host_text.h"
+
 #include "dom/dom_manager.hpp"
 #include "layout/layout_engine.hpp"
 #include "render/display_list.hpp"
+#include "render/drawlist_emitter.hpp"
+#include "render/embedded_fallback_font.hpp"
 #include "render/font_metrics.hpp"
 #include "render/font_resolver.hpp"
 #include "render/frame_arena.hpp"
 #include "render/glyph_atlas.hpp"
 #include "render/gpu_ir.hpp"
 #include "render/painter.hpp"
+#include "render/render_surface.hpp"
 #include "render/slug/slug_font_cache.hpp"
 #include "render/slug/slug_outline_loader.hpp"
 #include "render/slug/slug_vertex_builder.hpp"
@@ -1389,6 +1395,328 @@ bool test_slug_font_cache_multirow_and_thread_safety() {
     return true;
 }
 
+// ============================================================================
+// 14. Memory font replacement shared_ptr FT_OPEN_STREAM lifetime + SFNT/cmap validation
+// ============================================================================
+bool test_memory_font_replacement_stream_lifetime_and_cmap_validation() {
+    using namespace dong::render;
+
+    const uint8_t* base_data = getEmbeddedFallbackFontData();
+    const size_t base_len = getEmbeddedFallbackFontSize();
+    CHECK(base_data != nullptr && base_len > 64u, "embedded fallback font missing");
+    CHECK(validateSfntCmapBytes(base_data, base_len), "embedded fallback TTF must pass SFNT/cmap validation");
+
+    // 14a. Reject malformed SFNT/cmap buffers cleanly (preventing ft_longjmp traps on Wasm)
+    {
+        const uint8_t short_buf[4] = {0, 1, 0, 0};
+        CHECK(!validateSfntCmapBytes(short_buf, sizeof(short_buf)), "short buffer must fail validation");
+        CHECK(!registerMemoryFontBytes("mem://bad_short:400:0", short_buf, sizeof(short_buf)),
+              "registerMemoryFontBytes must reject short buffer");
+
+        const uint8_t woff2_buf[16] = {'w', 'O', 'F', '2', 0, 1, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0};
+        CHECK(!validateSfntCmapBytes(woff2_buf, sizeof(woff2_buf)), "WOFF2 header must fail SFNT validation");
+
+        // Synthetic SFNT with valid header & cmap directory pointing to truncated Format 4 subtable
+        std::vector<uint8_t> bad_cmap_ttf(48u, 0u);
+        // sfntVersion = 0x00010000, numTables = 1
+        bad_cmap_ttf[1] = 0x01u;
+        bad_cmap_ttf[5] = 0x01u;
+        // Table record 0: tag='cmap', offset=28, length=20
+        bad_cmap_ttf[12] = 'c'; bad_cmap_ttf[13] = 'm'; bad_cmap_ttf[14] = 'a'; bad_cmap_ttf[15] = 'p';
+        bad_cmap_ttf[23] = 28u;
+        bad_cmap_ttf[27] = 20u;
+        // cmap header at offset 28: version=0, numTables=1, encoding record offset=12
+        bad_cmap_ttf[31] = 1u;
+        bad_cmap_ttf[39] = 12u; // subtable starts at 28 + 12 = 40 (only 8 bytes left < 16 required for format 4!)
+        // subtable at offset 40: format = 4
+        bad_cmap_ttf[41] = 4u;
+        CHECK(!validateSfntCmapBytes(bad_cmap_ttf.data(), bad_cmap_ttf.size()),
+              "truncated cmap format 4 must fail pre-validation");
+        CHECK(!registerMemoryFontBytes("mem://bad_cmap4:400:0", bad_cmap_ttf.data(), bad_cmap_ttf.size()),
+              "registerMemoryFontBytes must reject truncated cmap format 4");
+    }
+
+    // 14b. Replace memory font 25 times (> old 16-slot retirement queue) while holding live FT_Faces
+    {
+        std::vector<uint8_t> v1(base_data, base_data + base_len);
+        v1.push_back(0u);
+        CHECK(registerMemoryFont("StreamLifetimeFont", 400, false, v1.data(), v1.size()),
+              "initial registerMemoryFont failed");
+        const std::string path1 = resolveFontPath("StreamLifetimeFont", "400", "normal");
+        CHECK(path1.rfind("mem://streamlifetimefont:400:0@", 0) == 0,
+              "expected versioned mem://...@<gen> path, got '%s'", path1.c_str());
+
+        ScopedFTFace design_face = acquireDesignUnitsFace(path1);
+        ScopedFTFace pixel_face = getOrCreateFontFace(path1, 24u);
+        CHECK(design_face && pixel_face, "failed to acquire FT_Faces for initial memory font");
+
+        std::string last_path = path1;
+        for (size_t i = 2; i <= 26; ++i) {
+            std::vector<uint8_t> vi(base_data, base_data + base_len);
+            vi.resize(base_len + i, 0u);
+            CHECK(registerMemoryFont("StreamLifetimeFont", 400, false, vi.data(), vi.size()),
+                  "replacement #%zu failed", i);
+            last_path = resolveFontPath("StreamLifetimeFont", "400", "normal");
+        }
+        CHECK(last_path != path1, "replacement must produce distinct versioned mem:// path");
+
+        // Original FT_Faces must remain valid and readable via OwnedMemoryFTStream shared_ptr!
+        {
+            dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
+            const FT_UInt gid = FT_Get_Char_Index(design_face.get(), 'A');
+            CHECK(gid != 0u, "FT_Get_Char_Index('A') failed on retired memory face");
+            CHECK(FT_Load_Glyph(design_face.get(), gid, FT_LOAD_NO_SCALE) == 0,
+                  "FT_Load_Glyph NO_SCALE failed on retired design face");
+            CHECK(FT_Load_Glyph(pixel_face.get(), gid, FT_LOAD_RENDER) == 0,
+                  "FT_Load_Glyph RENDER failed on retired pixel face");
+        }
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 15. Mixed-UPEM DrawList glyphs & rasterizeGlyphBitmap actual_raster_px
+// ============================================================================
+bool test_mixed_upem_drawlist_and_raster_clamped_px() {
+    using namespace dong::render;
+
+    // 15a. Mixed-UPEM DrawListEmitter must emit run primary units_per_em on every glyph
+    {
+        GPUCommandList gpu_list;
+        gpu_list.reset();
+
+        const FontId primary_fid = gpu_list.internFont("mem://primary_2048:400:0@1");
+        const FontId fallback_fid = gpu_list.internFont("host://sans-serif:400:0");
+        const FontId font_ids[2] = {primary_fid, fallback_fid};
+
+        GlyphInstance glyphs[2]{};
+        glyphs[0].glyph_id = 36u;
+        glyphs[0].pen_x_units = 0.0f;
+        glyphs[0].units_per_em = 2048u;
+        glyphs[0].font_path_index = 0u;
+
+        glyphs[1].glyph_id = 0x4E2Du;
+        glyphs[1].pen_x_units = 1024.0f; // In primary 2048-UPEM coordinate space!
+        glyphs[1].units_per_em = 1000u;  // Fallback font's own UPEM differs
+        glyphs[1].font_path_index = 1u;
+
+        TextPayload tp{};
+        tp.rect = {0.0f, 0.0f, 100.0f, 32.0f};
+        tp.baseline_x = 0.0f;
+        tp.baseline_y = 24.0f;
+        tp.font_size = 24.0f;
+        tp.units_per_em = 2048u;
+        tp.scale_to_pixels = 24.0f / 2048.0f;
+        tp.color = {1.0f, 1.0f, 1.0f, 1.0f};
+        tp.primary_font_id = primary_fid;
+        tp.font_ids_offset = gpu_list.arena.pushSpan(font_ids, 2u);
+        tp.font_id_count = 2u;
+        tp.glyphs_offset = gpu_list.arena.pushSpan(glyphs, 2u);
+        tp.glyph_count = 2u;
+
+        GPUCommand cmd{};
+        cmd.type = GPUCommandType::DrawText;
+        cmd.payload_offset = gpu_list.arena.emplace(tp);
+        cmd.payload_count = 1u;
+        cmd.resource_id = primary_fid;
+        gpu_list.commands.push_back(cmd);
+
+        DrawListEmitter emitter;
+        emitter.emit(gpu_list);
+
+        uint32_t cmd_count = 0u;
+        const dong_draw_cmd_t* cmds = emitter.getCommands(&cmd_count);
+        CHECK(cmds != nullptr && cmd_count == 1u, "expected 1 text draw cmd");
+
+        uint32_t gc = 0u;
+        const dong_draw_glyph_t* out_glyphs = dong_draw_cmd_get_glyphs(&cmds[0], &gc);
+        CHECK(out_glyphs != nullptr && gc == 2u, "expected 2 emitted glyphs");
+        CHECK(out_glyphs[0].units_per_em == 2048u, "glyph 0 UPEM expected 2048, got %u", out_glyphs[0].units_per_em);
+        CHECK(out_glyphs[1].units_per_em == 2048u,
+              "fallback glyph 1 UPEM must match run primary 2048, got %u", out_glyphs[1].units_per_em);
+    }
+
+    // 15b. rasterizeGlyphBitmapFromFontPath reports actual_raster_px in reserved when clamped
+    {
+        ScopedFTFace face = acquireDesignUnitsFace(kEmbeddedFallbackFontPath);
+        CHECK(static_cast<bool>(face), "embedded fallback face failed to open");
+        FT_UInt gid_a = 0u;
+        {
+            dong::LockGuard<dong::Mutex> ft_lock(getSharedFreeTypeMutex());
+            gid_a = FT_Get_Char_Index(face.get(), 'A');
+        }
+        CHECK(gid_a != 0u, "missing 'A' in embedded fallback font");
+
+        dong_glyph_bitmap_info_t info_exact{};
+        CHECK(rasterizeGlyphBitmapFromFontPath(kEmbeddedFallbackFontPath, gid_a, 24.0f, nullptr, 0u, &info_exact),
+              "size query at 24px failed");
+        CHECK(info_exact.width > 0u && info_exact.height > 0u, "expected non-empty bitmap at 24px");
+        CHECK(info_exact.reserved == 0u, "exact 24px raster must report reserved=0, got %u", info_exact.reserved);
+
+        dong_glyph_bitmap_info_t info_clamped{};
+        CHECK(rasterizeGlyphBitmapFromFontPath(kEmbeddedFallbackFontPath, gid_a, 400.0f, nullptr, 0u, &info_clamped),
+              "size query at 400px failed");
+        CHECK(info_clamped.reserved == 256u,
+              "clamped 400px raster must report actual_raster_px=256 in reserved, got %u", info_clamped.reserved);
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 16. TextShaper malformed UTF-8 hardening & CJK host fallback weight/italic
+// ============================================================================
+bool test_text_shaper_invalid_utf8_and_host_fallback_style() {
+    using namespace dong::render;
+
+    struct MockHostProvider {
+        DongHostTextProvider provider{};
+        DongHostTextProviderVTable vtable{};
+        int last_weight = 0;
+        int last_italic = 0;
+        bool saw_cjk_measure = false;
+
+        MockHostProvider() {
+            vtable.can_handle_codepoint = [](DongHostTextProvider*, uint32_t, const char*) -> int {
+                return 1;
+            };
+            vtable.measure_text = [](DongHostTextProvider* p, const char* txt, size_t len,
+                                     const char*, int weight, int italic, float sz,
+                                     DongHostTextMetrics* out) -> int {
+                auto* self = static_cast<MockHostProvider*>(p->user_data);
+                if (self && txt && len >= 3 &&
+                    static_cast<uint8_t>(txt[0]) == 0xEEu &&
+                    static_cast<uint8_t>(txt[1]) == 0x84u &&
+                    static_cast<uint8_t>(txt[2]) == 0xA3u) {
+                    self->saw_cjk_measure = true;
+                    self->last_weight = weight;
+                    self->last_italic = italic;
+                }
+                out->width_px = sz * 0.6f;
+                out->ascent_px = sz * 0.8f;
+                out->descent_px = sz * 0.2f;
+                out->line_height_px = sz * 1.2f;
+                return 1;
+            };
+            vtable.request_font_load = nullptr;
+            provider.vtable = &vtable;
+            provider.user_data = this;
+        }
+    };
+
+    DongPlatform* plat = dong_platform_get();
+    DongHostTextProvider* prev = plat ? dong_platform_get_host_text_provider(plat) : nullptr;
+    MockHostProvider mock;
+    if (plat) dong_platform_set_host_text_provider(plat, &mock.provider);
+
+    struct RestoreGuard {
+        DongPlatform* p;
+        DongHostTextProvider* prev_h;
+        ~RestoreGuard() {
+            if (p) dong_platform_set_host_text_provider(p, prev_h);
+        }
+    } guard{plat, prev};
+
+    // 16a. Malformed UTF-8: overlong NUL, surrogate U+D800, >U+10FFFF, and stray 0xE4 before '中'
+    {
+        TextShaper shaper;
+        TextShapeRequest req{};
+        req.text = std::string("\xC0\x80\xED\xA0\x80\xF4\x90\x80\x80\xE4\xE4\xB8\xAD", 13);
+        req.font_family = "sans-serif";
+        req.font_weight = "normal";
+        req.font_style = "normal";
+        req.font_size = 16.0f;
+
+        ShapedText shaped{};
+        CHECK(shaper.shape(req, shaped), "TextShaper failed on malformed UTF-8 input");
+        bool found_cjk = false;
+        for (const auto& g : shaped.glyphs) {
+            CHECK(!(g.glyph_id >= 0xD800u && g.glyph_id <= 0xDFFFu),
+                  "surrogate codepoint U+%04X leaked into host glyph_id", g.glyph_id);
+            CHECK(g.glyph_id <= 0x10FFFFu,
+                  "out-of-range codepoint U+%X leaked into host glyph_id", g.glyph_id);
+            if (g.glyph_id == 0x4E2Du) {
+                found_cjk = true;
+            }
+        }
+        CHECK(found_cjk, "failed to resync and decode valid U+4E2D ('中') after stray 0xE4 lead byte");
+    }
+
+    // 16b. Custom Latin-only Tier-1 memory font falling back to host:// preserves weight/italic
+    //      (use PUA U+E123 so no installed system CJK font intercepts before host:// fallback).
+    {
+        CHECK(registerMemoryFont("LatinOnlyBrand", 700, true,
+                                 getEmbeddedFallbackFontData(), getEmbeddedFallbackFontSize()),
+              "registerMemoryFont(LatinOnlyBrand) failed");
+        mock.saw_cjk_measure = false;
+        mock.last_weight = 0;
+        mock.last_italic = 0;
+
+        TextShaper shaper;
+        TextShapeRequest req{};
+        req.text = "A\xEE\x84\xA3"; // "A" + U+E123
+        req.font_family = "LatinOnlyBrand";
+        req.font_weight = "bold";
+        req.font_style = "italic";
+        req.font_size = 20.0f;
+
+        ShapedText shaped{};
+        CHECK(shaper.shape(req, shaped), "TextShaper failed for mixed Latin+host bold italic");
+        bool saw_bold_italic_host = false;
+        for (const auto& fp : shaped.font_paths) {
+            if (fp == "host://LatinOnlyBrand:700:1") {
+                saw_bold_italic_host = true;
+            }
+        }
+        CHECK(saw_bold_italic_host, "expected host://LatinOnlyBrand:700:1 fallback path");
+        CHECK(mock.saw_cjk_measure && mock.last_weight == 700 && mock.last_italic == 1,
+              "expected host measure_text weight=700 italic=1, got w=%d i=%d",
+              mock.last_weight, mock.last_italic);
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 17. CPUBufferSurface lazy allocation & 64-bit overflow protection
+// ============================================================================
+bool test_cpu_buffer_surface_lazy_and_overflow_safe() {
+    using namespace dong::render;
+
+    // 65536x65536*4 overflows 32-bit; must NOT wrap or throw
+    {
+        CPUBufferSurface huge(65536u, 65536u);
+        CHECK(huge.getCPUBuffer() == nullptr, "overflowing CPUBufferSurface must return nullptr");
+        huge.clear(255, 0, 0, 255); // Must not crash on nullptr backing
+    }
+
+    // 0x0 surface returns nullptr safely
+    {
+        CPUBufferSurface zero(0u, 0u);
+        CHECK(zero.getCPUBuffer() == nullptr, "0x0 CPUBufferSurface must return nullptr");
+        zero.clear(0, 0, 0, 0);
+    }
+
+    // Normal surface allocates lazily and works across clear/resize
+    {
+        CPUBufferSurface surf(16u, 8u);
+        CHECK(surf.getStride() == 64u, "expected stride 64, got %u", surf.getStride());
+        uint8_t* ptr = static_cast<uint8_t*>(surf.getCPUBuffer());
+        CHECK(ptr != nullptr, "lazy getCPUBuffer() failed for 16x8");
+        CHECK(ptr[0] == 0u && ptr[16u * 8u * 4u - 1u] == 0u, "buffer must be zero-initialized");
+        surf.clear(10u, 20u, 30u, 255u);
+        CHECK(ptr[0] == 10u && ptr[1] == 20u && ptr[2] == 30u && ptr[3] == 255u,
+              "clear pixel mismatch");
+        surf.resize(32u, 16u);
+        CHECK(surf.getWidth() == 32u && surf.getHeight() == 16u, "resize dimensions mismatch");
+        uint8_t* ptr2 = static_cast<uint8_t*>(surf.getCPUBuffer());
+        CHECK(ptr2 != nullptr && ptr2[0] == 0u, "re-allocated buffer after resize must be zeroed");
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1406,6 +1734,10 @@ int main() {
     runTest("text_shaper_units_per_em_zero_guard", test_text_shaper_units_per_em_zero_guard);
     runTest("glyph_atlas_mid_batch_eviction_and_thread_safety", test_glyph_atlas_mid_batch_eviction_and_thread_safety);
     runTest("slug_font_cache_multirow_and_thread_safety", test_slug_font_cache_multirow_and_thread_safety);
+    runTest("memory_font_replacement_stream_lifetime_and_cmap_validation", test_memory_font_replacement_stream_lifetime_and_cmap_validation);
+    runTest("mixed_upem_drawlist_and_raster_clamped_px", test_mixed_upem_drawlist_and_raster_clamped_px);
+    runTest("text_shaper_invalid_utf8_and_host_fallback_style", test_text_shaper_invalid_utf8_and_host_fallback_style);
+    runTest("cpu_buffer_surface_lazy_and_overflow_safe", test_cpu_buffer_surface_lazy_and_overflow_safe);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

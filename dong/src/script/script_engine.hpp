@@ -20,7 +20,7 @@ namespace dong::script {
 class ScriptHostBridge;
 struct DongUiEventInfo;
 
-// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.5`.
+// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.6`.
 // Owns one `TsfgEngineHandle` (GenGc heap + ValueArena + HotReloadRuntime + named host FFI)
 // and may be shared across multiple `EngineView` instances (`dong_engine_create_shared_script`).
 class ScriptEngine {
@@ -132,6 +132,9 @@ public:
     bool lastHadException() const { return last_had_exception_; }
     bool getLastTrapInfo(dong_tsfg_trap_info_t& out_info) const;
     const std::string& lastError() const { return last_error_; }
+    // True when the most recent `loadModuleFromFile()` failed strictly because the file could not be read
+    // (as opposed to a static/native/bytecode module being found and failing verification or script init).
+    bool lastLoadWasFileNotFound() const { return last_load_was_file_not_found_; }
 
     size_t loadedModuleCount() const { return modules_.size(); }
 
@@ -201,10 +204,14 @@ private:
 
     bool ensureHostCallbacksRegistered();
     bool initializeLoadedSlot(TsfgModuleSlot& slot, uint32_t module_id, uint32_t view_id);
+    void eraseModuleById(uint32_t module_id);
+    bool hasOtherViewBoundRedirectTable(uint32_t view_id) const;
+    bool hasAnyBoundRedirectTable() const;
     const LoadedModule* findModuleWithExport(uint32_t view_id,
                                              uint32_t preferred_module_id,
                                              const std::string& export_name) const;
     TsfgModuleSlot* findSlotWithExport(uint32_t view_id, const std::string& export_name) const;
+    void clearDiagnostics();
     void recordSlotStatus(const TsfgModuleSlot& slot);
     void recordEngineTrap(const char* fallback_fn);
     void flushCommandsIfExported(TsfgModuleSlot& slot);
@@ -235,6 +242,7 @@ private:
     bool has_last_trap_info_ = false;
     dong_tsfg_trap_info_t last_trap_info_{};
     std::string last_error_;
+    bool last_load_was_file_not_found_ = false;
 };
 
 using ScriptEnginePtr = std::unique_ptr<ScriptEngine>;

@@ -354,10 +354,18 @@ DONG_PLATFORM_API DongPlatform* dong_platform_get(void) {
     return impl_to_platform(&g_platform_instance);
 }
 
+// Internal hook implemented in font_resolver.cpp to clear font/shaper caches
+// and bump the font registry generation whenever the host text provider changes.
+extern void dong_internal_on_host_text_provider_changed(void);
+
 DONG_PLATFORM_API void dong_platform_reset(void) {
+    const int had_host_text = (g_platform_instance.host_text_provider != NULL);
     memset(&g_platform_instance, 0, sizeof(g_platform_instance));
     platform_init_defaults(&g_platform_instance);
     g_platform_initialized = 0;
+    if (had_host_text) {
+        dong_internal_on_host_text_provider_changed();
+    }
 }
 
 DONG_PLATFORM_API void dong_platform_set_gpu_driver(DongPlatform* platform, DongGPUDriver* driver) {
@@ -444,10 +452,18 @@ DONG_PLATFORM_API DongHttpClient* dong_platform_get_http_client(DongPlatform* pl
     return impl->http_client;
 }
 
+// Internal hook implemented in font_resolver.cpp to clear font/shaper caches
+// and bump the font registry generation whenever the host text provider changes.
+extern void dong_internal_on_host_text_provider_changed(void);
+
 DONG_PLATFORM_API void dong_platform_set_host_text_provider(DongPlatform* platform, DongHostTextProvider* provider) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
+    DongHostTextProvider* prev = impl->host_text_provider;
     impl->host_text_provider = provider;
+    if (prev != NULL || provider != NULL) {
+        dong_internal_on_host_text_provider_changed();
+    }
 }
 
 DONG_PLATFORM_API DongHostTextProvider* dong_platform_get_host_text_provider(DongPlatform* platform) {

@@ -20,33 +20,6 @@
 
 namespace dong {
 
-namespace {
-
-template <typename SE>
-bool callLoadStaticModuleIfAvailable(SE& se, uint32_t vid, const std::string& slug) {
-    if constexpr (requires(SE& s) { s.loadStaticModule(vid, slug); }) {
-        return se.loadStaticModule(vid, slug);
-    } else {
-        (void)se;
-        (void)vid;
-        (void)slug;
-        return false;
-    }
-}
-
-template <typename SE>
-bool callHotReloadBytecodeIfAvailable(SE& se, uint32_t vid, const std::string& name,
-                                      const uint8_t* ptr, size_t len) {
-    if constexpr (requires(SE& s) { s.hotReloadBytecode(vid, name, ptr, len); }) {
-        return se.hotReloadBytecode(vid, name, ptr, len);
-    } else {
-        se.unloadModulesForView(vid);
-        return se.loadModuleFromBytecode(vid, name, ptr, len);
-    }
-}
-
-} // namespace
-
 bool isTsfgScript(const dom::DOMNodePtr& script_node) {
     if (!script_node) return false;
     std::string type = script_node->getAttribute("type");
@@ -359,9 +332,10 @@ bool EngineView::Impl::loadTsfgModule(const char* module_path, const char* aot_p
     const bool mod_is_native = isNativeScriptLibraryPath(raw_mod);
 
     bool ok = script_engine->loadModuleFromFile(vid, resolved_mod, resolved_aot);
-    if (!ok && !raw_mod.empty() && !mod_exists_on_disk && !mod_is_native) {
+    if (!ok && !raw_mod.empty() && !mod_exists_on_disk && !mod_is_native &&
+        script_engine->lastLoadWasFileNotFound()) {
         // Fallback to Dong PlatformFS (e.g. .dpkg or Wasm virtual FS) ONLY when the
-        // disk file does not exist and the path is not a native shared library (.dll/.so/.dylib).
+        // module file was not found/readable (never re-execute on script verification/init/trap failure).
         std::string raw_bytes;
         if (readTextFileFromPlatformFS(raw_mod, resource_root, raw_bytes) && !raw_bytes.empty()) {
             ok = script_engine->loadModuleFromBytecode(
@@ -428,7 +402,7 @@ bool EngineView::Impl::loadTsfgStaticModule(const char* module_slug) {
     DONG_PROFILE_SCOPE_CAT("Script::loadTsfgStaticModule", "script");
     ensureScriptBridgeInitialized();
     const uint32_t vid = script_bridge ? script_bridge->getViewId() : 0;
-    bool ok = callLoadStaticModuleIfAvailable(*script_engine, vid, std::string(module_slug));
+    bool ok = script_engine->loadStaticModule(vid, std::string(module_slug));
     if (ok) {
         flushStyleLayoutAfterScripts();
     }
@@ -445,10 +419,8 @@ bool EngineView::Impl::hotReloadTsfgBytecode(const char* module_name,
     ensureScriptBridgeInitialized();
     const uint32_t vid = script_bridge ? script_bridge->getViewId() : 0;
     const std::string name = (module_name && module_name[0]) ? module_name : "memory.tbc";
-    if (script_bridge) {
-        script_bridge->clearScriptCallbacksForHotReload();
-    }
-    bool ok = callHotReloadBytecodeIfAvailable(*script_engine, vid, name, bytecode_ptr, bytecode_len);
+    // Let ScriptEngine::hotReloadBytecode validate candidate bytecode BEFORE clearing live callbacks.
+    bool ok = script_engine->hotReloadBytecode(vid, name, bytecode_ptr, bytecode_len);
     if (ok) {
         flushStyleLayoutAfterScripts();
     }

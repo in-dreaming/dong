@@ -45,16 +45,25 @@ public:
     TsfgModuleSlot(const TsfgModuleSlot&) = delete;
     TsfgModuleSlot& operator=(const TsfgModuleSlot&) = delete;
 
-    // Load a `.tbc` bytecode module from memory and auto-run `$moduleInit`.
+    // Load a `.tbc` bytecode module from memory (optionally deferring `$moduleInit` and redirect table binding).
     bool loadBytecode(TsfgEngineHandle engine,
                       const std::string& module_name,
                       const uint8_t* bytes,
-                      size_t len);
+                      size_t len,
+                      bool auto_init = true,
+                      bool bind_redirect_table = true);
+
+    // Run `$moduleInit` on a module previously loaded with `auto_init = false`.
+    bool runModuleInit();
+
+    // Bind synthetic VM PatchRedirectTable after swapping in a hot-reloaded bytecode module.
+    void bindVmRedirectTable(const uint8_t* bytes, size_t len);
 
     // Load an AOT shared-host `.dll`/`.so` via `tsfg_engine_load_hot_library_ex(..., TSFG_LOAD_AUTO_INIT)`.
     bool loadAotLibrary(TsfgEngineHandle engine,
                         const std::string& module_name,
-                        const std::string& dll_path);
+                        const std::string& dll_path,
+                        bool bind_redirect_table = true);
 
     // Load a statically linked AOT module via `tsfg_engine_load_static_hot_module_ex(..., TSFG_LOAD_AUTO_INIT)`.
     bool loadStaticModule(TsfgEngineHandle engine,

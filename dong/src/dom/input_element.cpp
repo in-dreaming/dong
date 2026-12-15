@@ -375,149 +375,487 @@ bool isEditableElement(const DOMNodePtr& node) {
     return false;
 }
 
-#if !defined(__cpp_exceptions)
 namespace {
 
-bool matchCharClass(std::string_view pat, size_t& pi, char ch) {
+constexpr int kMaxSimpleRegexSteps = 16384;
+constexpr int kMaxSimpleRegexDepth = 64;
+
+bool matchShorthand(char esc, char ch) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    switch (esc) {
+        case 'd': return std::isdigit(uc) != 0;
+        case 'D': return std::isdigit(uc) == 0;
+        case 'w': return std::isalnum(uc) != 0 || ch == '_';
+        case 'W': return !(std::isalnum(uc) != 0 || ch == '_');
+        case 's': return std::isspace(uc) != 0;
+        case 'S': return std::isspace(uc) == 0;
+        default: return false;
+    }
+}
+
+char decodeSimpleEscapeChar(char esc) {
+    switch (esc) {
+        case 'n': return '\n';
+        case 't': return '\t';
+        case 'r': return '\r';
+        default: return esc;
+    }
+}
+
+bool isShorthandEscape(char esc) {
+    return esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S';
+}
+
+bool parseClassItem(std::string_view pat, size_t& pi, bool& out_is_shorthand, char& out_ch) {
+    if (pi >= pat.size()) return false;
+    if (pat[pi] == '\\') {
+        if (pi + 1 >= pat.size()) return false;
+        const char esc = pat[pi + 1];
+        pi += 2;
+        if (isShorthandEscape(esc)) {
+            out_is_shorthand = true;
+            out_ch = esc;
+        } else {
+            out_is_shorthand = false;
+            out_ch = decodeSimpleEscapeChar(esc);
+        }
+        return true;
+    }
+    out_is_shorthand = false;
+    out_ch = pat[pi++];
+    return true;
+}
+
+// Advance `pos` from opening '[' to one past the matching ']'. Returns false if unterminated.
+bool scanCharClassEnd(std::string_view pat, size_t open_bracket, size_t& out_end) {
+    size_t j = open_bracket + 1;
+    if (j < pat.size() && pat[j] == '^') ++j;
+    if (j < pat.size() && pat[j] == ']') ++j; // Leading ']' is a literal class member
+    while (j < pat.size() && pat[j] != ']') {
+        if (pat[j] == '\\' && j + 1 < pat.size()) {
+            j += 2;
+        } else {
+            ++j;
+        }
+    }
+    if (j >= pat.size() || pat[j] != ']') {
+        return false;
+    }
+    out_end = j + 1;
+    return true;
+}
+
+// Advance from opening '(' to one past matching ')'. Returns false if unbalanced/unterminated.
+bool scanGroupEnd(std::string_view pat, size_t open_paren, size_t& out_end) {
+    int depth = 1;
+    size_t j = open_paren + 1;
+    while (j < pat.size() && depth > 0) {
+        if (pat[j] == '\\') {
+            if (j + 1 >= pat.size()) return false;
+            j += 2;
+            continue;
+        }
+        if (pat[j] == '[') {
+            size_t cls_end = 0;
+            if (!scanCharClassEnd(pat, j, cls_end)) return false;
+            j = cls_end;
+            continue;
+        }
+        if (pat[j] == '(') {
+            ++depth;
+        } else if (pat[j] == ')') {
+            --depth;
+        }
+        ++j;
+    }
+    if (depth != 0) return false;
+    out_end = j;
+    return true;
+}
+
+// Split `expr` on top-level '|' outside [...] and (...). Returns false on unbalanced delimiters.
+bool splitTopLevelAlternatives(std::string_view expr, std::vector<std::string_view>& out_alts) {
+    out_alts.clear();
+    size_t start = 0;
+    int paren_depth = 0;
+    for (size_t i = 0; i < expr.size(); ++i) {
+        const char c = expr[i];
+        if (c == '\\') {
+            if (i + 1 >= expr.size()) return false;
+            ++i;
+            continue;
+        }
+        if (c == '[') {
+            size_t cls_end = 0;
+            if (!scanCharClassEnd(expr, i, cls_end)) return false;
+            i = cls_end - 1;
+            continue;
+        }
+        if (c == '(') {
+            ++paren_depth;
+        } else if (c == ')') {
+            if (paren_depth == 0) return false;
+            --paren_depth;
+        } else if (c == '|' && paren_depth == 0) {
+            out_alts.push_back(expr.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    if (paren_depth != 0) return false;
+    out_alts.push_back(expr.substr(start));
+    return true;
+}
+
+bool matchCharClass(std::string_view pat, size_t atom_start, size_t atom_end, char ch) {
+    if (atom_end <= atom_start + 1 || pat[atom_start] != '[' || pat[atom_end - 1] != ']') {
+        return false;
+    }
+    size_t pi = atom_start + 1;
+    const size_t limit = atom_end - 1;
     bool negate = false;
-    if (pi < pat.size() && pat[pi] == '^') {
+    if (pi < limit && pat[pi] == '^') {
         negate = true;
         ++pi;
     }
     bool matched = false;
     bool first = true;
-    while (pi < pat.size() && (first || pat[pi] != ']')) {
+    while (pi < limit) {
+        if (!first && pat[pi] == ']') break;
         first = false;
-        char c1 = pat[pi++];
-        if (c1 == '\\' && pi < pat.size()) {
-            char esc = pat[pi++];
-            if (esc == 'd') matched = matched || (std::isdigit(static_cast<unsigned char>(ch)) != 0);
-            else if (esc == 'w') matched = matched || (std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_');
-            else if (esc == 's') matched = matched || (std::isspace(static_cast<unsigned char>(ch)) != 0);
-            else matched = matched || (ch == esc);
-            continue;
+        bool sh1 = false;
+        char c1 = 0;
+        if (!parseClassItem(pat.substr(0, limit), pi, sh1, c1)) {
+            return false;
         }
-        if (pi + 1 < pat.size() && pat[pi] == '-' && pat[pi + 1] != ']') {
-            ++pi;
-            char c2 = pat[pi++];
-            if (static_cast<unsigned char>(ch) >= static_cast<unsigned char>(c1) &&
-                static_cast<unsigned char>(ch) <= static_cast<unsigned char>(c2)) {
-                matched = true;
+        if (!sh1 && pi + 1 < limit && pat[pi] == '-') {
+            const size_t saved_pi = pi;
+            ++pi; // skip '-'
+            bool sh2 = false;
+            char c2 = 0;
+            if (parseClassItem(pat.substr(0, limit), pi, sh2, c2) && !sh2) {
+                const unsigned char u1 = static_cast<unsigned char>(c1);
+                const unsigned char u2 = static_cast<unsigned char>(c2);
+                if (u1 > u2) {
+                    return false; // Invalid reversed range
+                }
+                const unsigned char uch = static_cast<unsigned char>(ch);
+                if (uch >= u1 && uch <= u2) {
+                    matched = true;
+                }
+                continue;
             }
+            // Fall back to literal c1 if RHS is a shorthand class (e.g. [a-\d]).
+            pi = saved_pi;
+        }
+        if (sh1) {
+            if (matchShorthand(c1, ch)) matched = true;
         } else if (ch == c1) {
             matched = true;
         }
     }
-    if (pi >= pat.size() || pat[pi] != ']') {
-        return false; // malformed class
-    }
-    ++pi;
     return negate ? !matched : matched;
 }
 
-bool matchAtom(std::string_view pat, size_t atom_start, size_t atom_end, char ch) {
+bool matchSingleAtom(std::string_view pat, size_t atom_start, size_t atom_end, char ch) {
     if (atom_start >= atom_end) return false;
     const char c0 = pat[atom_start];
     if (c0 == '.') return ch != '\n' && ch != '\r';
-    if (c0 == '[' && atom_end > atom_start + 1) {
-        size_t idx = atom_start + 1;
-        return matchCharClass(pat, idx, ch);
-    }
+    if (c0 == '[') return matchCharClass(pat, atom_start, atom_end, ch);
     if (c0 == '\\' && atom_start + 1 < atom_end) {
-        char esc = pat[atom_start + 1];
-        if (esc == 'd') return std::isdigit(static_cast<unsigned char>(ch)) != 0;
-        if (esc == 'D') return std::isdigit(static_cast<unsigned char>(ch)) == 0;
-        if (esc == 'w') return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
-        if (esc == 'W') return !(std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_');
-        if (esc == 's') return std::isspace(static_cast<unsigned char>(ch)) != 0;
-        if (esc == 'S') return std::isspace(static_cast<unsigned char>(ch)) == 0;
-        return ch == esc;
+        const char esc = pat[atom_start + 1];
+        if (isShorthandEscape(esc)) return matchShorthand(esc, ch);
+        return ch == decodeSimpleEscapeChar(esc);
     }
     return ch == c0;
 }
 
-constexpr int kMaxSimpleRegexSteps = 4096;
-
-bool matchSimpleRegex(std::string_view pat, size_t pi, std::string_view val, size_t vi,
-                      int& steps, int depth = 0) {
-    if (depth > 128 || ++steps > kMaxSimpleRegexSteps) return false;
-    if (pi == pat.size()) return vi == val.size();
-
-    // Ignore anchors ^ at start / $ at end (full match is implicitly anchored).
-    if (pat[pi] == '^' && vi == 0) return matchSimpleRegex(pat, pi + 1, val, vi, steps, depth + 1);
-    if (pat[pi] == '$' && pi + 1 == pat.size()) return vi == val.size();
-
-    // Parse next atom [atom_start, atom_end)
-    size_t atom_start = pi;
-    size_t atom_end = pi + 1;
-    if (pat[pi] == '\\') {
-        if (pi + 1 >= pat.size()) return false;
-        atom_end = pi + 2;
-    } else if (pat[pi] == '[') {
-        size_t j = pi + 1;
-        if (j < pat.size() && pat[j] == '^') ++j;
-        if (j < pat.size() && pat[j] == ']') ++j;
-        while (j < pat.size() && pat[j] != ']') {
-            if (pat[j] == '\\' && j + 1 < pat.size()) ++j;
-            ++j;
-        }
-        if (j >= pat.size()) return false; // Unterminated '['
-        atom_end = j + 1;
+// Strict unsigned decimal integer parser: digits only, full token, bounded to 65536.
+bool parseStrictQuantifierUint(std::string_view sv, size_t& out) {
+    if (sv.empty()) return false;
+    size_t val = 0;
+    for (char c : sv) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10u + static_cast<size_t>(c - '0');
+        if (val > 65536u) return false;
     }
+    out = val;
+    return true;
+}
 
-    size_t next_pi = atom_end;
-    size_t min_rep = 1;
-    size_t max_rep = 1;
-    if (next_pi < pat.size()) {
-        char q = pat[next_pi];
-        if (q == '*') { min_rep = 0; max_rep = val.size() - vi; ++next_pi; }
-        else if (q == '+') { min_rep = 1; max_rep = val.size() - vi; ++next_pi; }
-        else if (q == '?') { min_rep = 0; max_rep = 1; ++next_pi; }
-        else if (q == '{') {
-            size_t close = pat.find('}', next_pi + 1);
-            if (close != std::string_view::npos) {
-                std::string_view inner = pat.substr(next_pi + 1, close - next_pi - 1);
-                size_t comma = inner.find(',');
-                int mn = 0, mx = 0;
-                if (comma == std::string_view::npos) {
-                    if (dong::parse::tryParseInt(inner, mn) && mn >= 0) {
-                        min_rep = max_rep = static_cast<size_t>(mn);
-                        next_pi = close + 1;
-                    }
-                } else {
-                    if (dong::parse::tryParseInt(inner.substr(0, comma), mn) && mn >= 0) {
-                        min_rep = static_cast<size_t>(mn);
-                        std::string_view hi = inner.substr(comma + 1);
-                        if (hi.empty()) {
-                            max_rep = val.size() - vi;
-                            next_pi = close + 1;
-                        } else if (dong::parse::tryParseInt(hi, mx) && mx >= mn) {
-                            max_rep = static_cast<size_t>(mx);
-                            next_pi = close + 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
+struct RegexCont {
+    std::string_view pat;
+    size_t pi = 0;
+    std::string_view repeat_group;
+    size_t rep_done = 0;
+    size_t rep_min = 0;
+    size_t rep_max = 0;
+    size_t rep_start_vi = 0;
+    bool rep_lazy = false;
+    bool is_group_repeat = false;
+    const RegexCont* next = nullptr;
+};
 
-    size_t max_possible = 0;
-    while (max_possible < max_rep && vi + max_possible < val.size() &&
-           matchAtom(pat, atom_start, atom_end, val[vi + max_possible])) {
-        ++max_possible;
-    }
-    if (max_possible < min_rep) return false;
-    for (size_t cnt = max_possible + 1; cnt-- > min_rep; ) {
+bool matchSeq(std::string_view pat, size_t pi, std::string_view val, size_t vi,
+              const RegexCont* cont, int& steps, int depth);
+
+bool matchAlternatives(std::string_view expr, std::string_view val, size_t vi,
+                       const RegexCont* cont, int& steps, int depth) {
+    if (depth > kMaxSimpleRegexDepth || ++steps > kMaxSimpleRegexSteps) return false;
+    std::vector<std::string_view> alts;
+    if (!splitTopLevelAlternatives(expr, alts)) return false;
+    for (std::string_view alt : alts) {
         if (steps >= kMaxSimpleRegexSteps) return false;
-        if (matchSimpleRegex(pat, next_pi, val, vi + cnt, steps, depth + 1)) {
+        if (matchSeq(alt, 0, val, vi, cont, steps, depth + 1)) {
             return true;
         }
     }
     return false;
 }
 
+bool matchSeq(std::string_view pat, size_t pi, std::string_view val, size_t vi,
+              const RegexCont* cont, int& steps, int depth) {
+    if (depth > kMaxSimpleRegexDepth) return false;
+
+    for (;;) {
+        if (++steps > kMaxSimpleRegexSteps) return false;
+
+        if (pi == pat.size()) {
+            if (!cont) {
+                return vi == val.size();
+            }
+            if (!cont->is_group_repeat) {
+                pat = cont->pat;
+                pi = cont->pi;
+                cont = cont->next;
+                continue;
+            }
+            // Completed one iteration of a quantified group.
+            const bool zero_width = (vi == cont->rep_start_vi);
+            const bool can_repeat = !zero_width && (cont->rep_done < cont->rep_max);
+            const bool can_stop = (cont->rep_done >= cont->rep_min);
+
+            if (cont->rep_lazy) {
+                if (can_stop && matchSeq(cont->pat, cont->pi, val, vi, cont->next, steps, depth + 1)) {
+                    return true;
+                }
+                if (can_repeat) {
+                    RegexCont next_rep = *cont;
+                    next_rep.rep_done = cont->rep_done + 1;
+                    next_rep.rep_start_vi = vi;
+                    return matchAlternatives(cont->repeat_group, val, vi, &next_rep, steps, depth + 1);
+                }
+                return false;
+            } else {
+                if (can_repeat) {
+                    RegexCont next_rep = *cont;
+                    next_rep.rep_done = cont->rep_done + 1;
+                    next_rep.rep_start_vi = vi;
+                    if (matchAlternatives(cont->repeat_group, val, vi, &next_rep, steps, depth + 1)) {
+                        return true;
+                    }
+                }
+                if (can_stop) {
+                    pat = cont->pat;
+                    pi = cont->pi;
+                    cont = cont->next;
+                    continue;
+                }
+                return false;
+            }
+        }
+
+        // Strict start/end anchors: reject unescaped non-boundary ^ or $.
+        if (pat[pi] == '^') {
+            if (vi != 0) return false;
+            ++pi;
+            continue;
+        }
+        if (pat[pi] == '$') {
+            if (vi != val.size()) return false;
+            ++pi;
+            continue;
+        }
+        if (pat[pi] == ')') {
+            return false; // Unmatched ')'
+        }
+
+        // Parse next atom: group `(...)`/`(?:...)`, escape `\x`, char class `[...]`, or single char.
+        size_t atom_start = pi;
+        size_t atom_end = pi + 1;
+        bool is_group = false;
+        std::string_view group_body;
+
+        if (pat[pi] == '\\') {
+            if (pi + 1 >= pat.size()) return false;
+            atom_end = pi + 2;
+        } else if (pat[pi] == '[') {
+            if (!scanCharClassEnd(pat, pi, atom_end)) return false;
+        } else if (pat[pi] == '(') {
+            if (!scanGroupEnd(pat, pi, atom_end)) return false;
+            is_group = true;
+            size_t body_start = pi + 1;
+            const size_t body_end = atom_end - 1;
+            if (body_start + 2 <= body_end && pat[body_start] == '?' && pat[body_start + 1] == ':') {
+                body_start += 2;
+            }
+            group_body = pat.substr(body_start, body_end - body_start);
+        }
+
+        // Parse optional quantifier + optional lazy '?' suffix.
+        size_t next_pi = atom_end;
+        size_t min_rep = 1;
+        size_t max_rep = 1;
+        bool has_quantifier = false;
+        bool lazy = false;
+
+        if (next_pi < pat.size()) {
+            const char q = pat[next_pi];
+            if (q == '*') {
+                min_rep = 0;
+                max_rep = val.size() - vi;
+                ++next_pi;
+                has_quantifier = true;
+            } else if (q == '+') {
+                min_rep = 1;
+                max_rep = std::max<size_t>(1u, val.size() - vi);
+                ++next_pi;
+                has_quantifier = true;
+            } else if (q == '?') {
+                min_rep = 0;
+                max_rep = 1;
+                ++next_pi;
+                has_quantifier = true;
+            } else if (q == '{') {
+                const size_t close = pat.find('}', next_pi + 1);
+                if (close != std::string_view::npos) {
+                    const std::string_view inner = pat.substr(next_pi + 1, close - next_pi - 1);
+                    const size_t comma = inner.find(',');
+                    size_t mn = 0;
+                    size_t mx = 0;
+                    if (comma == std::string_view::npos) {
+                        if (parseStrictQuantifierUint(inner, mn)) {
+                            min_rep = max_rep = mn;
+                            next_pi = close + 1;
+                            has_quantifier = true;
+                        }
+                    } else if (parseStrictQuantifierUint(inner.substr(0, comma), mn)) {
+                        const std::string_view hi = inner.substr(comma + 1);
+                        if (hi.empty()) {
+                            min_rep = mn;
+                            max_rep = std::max(mn, val.size() - vi + 1u);
+                            next_pi = close + 1;
+                            has_quantifier = true;
+                        } else if (parseStrictQuantifierUint(hi, mx) && mx >= mn) {
+                            min_rep = mn;
+                            max_rep = mx;
+                            next_pi = close + 1;
+                            has_quantifier = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (has_quantifier && next_pi < pat.size() && pat[next_pi] == '?') {
+            lazy = true;
+            ++next_pi;
+        }
+
+        if (is_group) {
+            if (max_rep < min_rep) {
+                return false;
+            }
+            if (min_rep == 1 && max_rep == 1) {
+                RegexCont next_cont{};
+                next_cont.pat = pat;
+                next_cont.pi = next_pi;
+                next_cont.is_group_repeat = false;
+                next_cont.next = cont;
+                return matchAlternatives(group_body, val, vi, &next_cont, steps, depth + 1);
+            }
+            if (max_rep == 0) {
+                pi = next_pi;
+                continue;
+            }
+            RegexCont rep_cont{};
+            rep_cont.pat = pat;
+            rep_cont.pi = next_pi;
+            rep_cont.repeat_group = group_body;
+            rep_cont.rep_done = 1;
+            rep_cont.rep_min = min_rep;
+            rep_cont.rep_max = max_rep;
+            rep_cont.rep_start_vi = vi;
+            rep_cont.rep_lazy = lazy;
+            rep_cont.is_group_repeat = true;
+            rep_cont.next = cont;
+
+            if (lazy) {
+                if (min_rep == 0 && matchSeq(pat, next_pi, val, vi, cont, steps, depth + 1)) {
+                    return true;
+                }
+                return matchAlternatives(group_body, val, vi, &rep_cont, steps, depth + 1);
+            } else {
+                if (matchAlternatives(group_body, val, vi, &rep_cont, steps, depth + 1)) {
+                    return true;
+                }
+                if (min_rep == 0) {
+                    pi = next_pi;
+                    continue;
+                }
+                return false;
+            }
+        }
+
+        // Fast iterative path for non-quantified single-character atoms (zero recursion!).
+        if (min_rep == 1 && max_rep == 1) {
+            if (vi >= val.size() || !matchSingleAtom(pat, atom_start, atom_end, val[vi])) {
+                return false;
+            }
+            ++vi;
+            pi = next_pi;
+            continue;
+        }
+
+        // Quantified single-character atom: count max consecutive matches, then backtrack greedy/lazy.
+        const size_t limit_rep = std::min(max_rep, val.size() - vi);
+        size_t max_possible = 0;
+        while (max_possible < limit_rep &&
+               matchSingleAtom(pat, atom_start, atom_end, val[vi + max_possible])) {
+            ++max_possible;
+        }
+        if (max_possible < min_rep) return false;
+
+        if (min_rep == max_possible) {
+            vi += min_rep;
+            pi = next_pi;
+            continue;
+        }
+
+        if (lazy) {
+            for (size_t cnt = min_rep; cnt <= max_possible; ++cnt) {
+                if (steps >= kMaxSimpleRegexSteps) return false;
+                if (matchSeq(pat, next_pi, val, vi + cnt, cont, steps, depth + 1)) {
+                    return true;
+                }
+            }
+        } else {
+            for (size_t cnt = max_possible + 1; cnt-- > min_rep; ) {
+                if (steps >= kMaxSimpleRegexSteps) return false;
+                if (matchSeq(pat, next_pi, val, vi + cnt, cont, steps, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
 } // namespace
-#endif
+
+bool matchSimpleRegexPattern(std::string_view pattern, std::string_view value) {
+    if (pattern.empty()) return true;
+    int steps = 0;
+    return matchAlternatives(pattern, value, 0, nullptr, steps, 0);
+}
 
 // Pattern validation implementation
 bool InputElementState::matchesPattern(const std::string& value) const {
@@ -535,25 +873,7 @@ bool InputElementState::matchesPattern(const std::string& value) const {
         return false;
     }
 #else
-    // Split top-level '|' alternatives
-    int steps = 0;
-    size_t start = 0;
-    int bracket = 0;
-    for (size_t i = 0; i <= pattern_.size(); ++i) {
-        if (i < pattern_.size() && pattern_[i] == '\\') { ++i; continue; }
-        if (i < pattern_.size() && pattern_[i] == '[') { ++bracket; continue; }
-        if (i < pattern_.size() && pattern_[i] == ']' && bracket > 0) { --bracket; continue; }
-        if (i == pattern_.size() || (pattern_[i] == '|' && bracket == 0)) {
-            if (matchSimpleRegex(std::string_view(pattern_).substr(start, i - start), 0, value, 0, steps)) {
-                return true;
-            }
-            if (steps >= kMaxSimpleRegexSteps) {
-                return false;
-            }
-            start = i + 1;
-        }
-    }
-    return false;
+    return matchSimpleRegexPattern(pattern_, value);
 #endif
 }
 

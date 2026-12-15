@@ -192,6 +192,16 @@ async function boot() {
   let showHud = true;
   toggleBtn.addEventListener("click", () => { showHud = !showHud; });
 
+  const onResize = () => {
+    const curDpr = Math.max(1, window.devicePixelRatio || 1);
+    const nextW = Math.max(1, Math.round(window.innerWidth));
+    const nextH = Math.max(1, Math.round(window.innerHeight));
+    canvas.width = Math.round(nextW * curDpr);
+    canvas.height = Math.round(nextH * curDpr);
+    hud.resize(nextW, nextH, curDpr);
+  };
+  window.addEventListener("resize", onResize);
+
   let rafId = 0;
   function animate(nowMs) {
     scene3d.render(nowMs * 0.001, canvas.width, canvas.height);
@@ -207,6 +217,7 @@ async function boot() {
 
   window.addEventListener("beforeunload", () => {
     cancelAnimationFrame(rafId);
+    window.removeEventListener("resize", onResize);
     hud.destroy();
     scene3d.destroy();
   });

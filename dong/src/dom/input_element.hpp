@@ -1,7 +1,8 @@
-﻿#pragma once
+#pragma once
 
 #include "dom/dom_node.hpp"
 #include <string>
+#include <string_view>
 
 namespace dong::dom {
 
@@ -142,5 +143,11 @@ bool isInputElement(const DOMNodePtr& node);
  * 辅助函数：检查节点是否为可编辑元素（input, textarea, contenteditable）
  */
 bool isEditableElement(const DOMNodePtr& node);
+
+/**
+ * Exception-free HTML5 `<input pattern>` anchored regex matcher used on `-fno-exceptions`
+ * targets (e.g. WebAssembly) and exposed for headless unit tests.
+ */
+bool matchSimpleRegexPattern(std::string_view pattern, std::string_view value);
 
 } // namespace dong::dom

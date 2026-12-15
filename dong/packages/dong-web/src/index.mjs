@@ -13,8 +13,8 @@ import {
   validateDrawListLayout,
 } from "./dong-host.mjs";
 import { connectDongHotReload } from "./hot-reload-ws.mjs";
-import { DONG_KEY, attachInputIme, mapDomKeyToDong, normalizeWheelDelta } from "./input-ime.mjs";
-import { TextProvider, parseHostFontSpec } from "./text-provider.mjs";
+import { DONG_KEY, attachInputIme, mapDomKeyToDong, mapDomMouseButtonToDong, normalizeWheelDelta } from "./input-ime.mjs";
+import { TextProvider, extractPrimaryFontFamily, parseHostFontSpec } from "./text-provider.mjs";
 import {
   LinearMemoryView,
   TSFG_CAPABILITY_DENIED,
@@ -47,7 +47,9 @@ export {
   createDongHost,
   createTsfgHost,
   createWasiShim,
+  extractPrimaryFontFamily,
   mapDomKeyToDong,
+  mapDomMouseButtonToDong,
   normalizeWheelDelta,
   parseHostFontSpec,
   readDrawListCommands,
@@ -70,20 +72,33 @@ async function instantiateWasm(wasmSource, importObject, fetchFn) {
     const resp = await fetchFn(wasmSource);
     if (!resp.ok) throw new Error(`Failed to fetch Wasm (${resp.status}): ${wasmSource}`);
     if (typeof WebAssembly.instantiateStreaming === "function" && resp.headers?.get?.("content-type")?.includes("application/wasm")) {
-      const res = await WebAssembly.instantiateStreaming(resp, importObject);
-      return res.instance;
+      const fallbackClone = typeof resp.clone === "function" ? resp.clone() : null;
+      try {
+        const res = await WebAssembly.instantiateStreaming(resp, importObject);
+        return res.instance;
+      } catch (err) {
+        if (!fallbackClone) throw err;
+        const bytes = new Uint8Array(await fallbackClone.arrayBuffer());
+        const res = await WebAssembly.instantiate(bytes, importObject);
+        return res.instance;
+      }
     }
     const bytes = new Uint8Array(await resp.arrayBuffer());
     const res = await WebAssembly.instantiate(bytes, importObject);
     return res.instance;
   }
   if (typeof Response !== "undefined" && wasmSource instanceof Response) {
-    if (typeof WebAssembly.instantiateStreaming === "function") {
+    const contentType = wasmSource.headers?.get?.("content-type") || "";
+    if (typeof WebAssembly.instantiateStreaming === "function" && (!contentType || contentType.includes("application/wasm"))) {
+      const fallbackClone = typeof wasmSource.clone === "function" ? wasmSource.clone() : null;
       try {
         const res = await WebAssembly.instantiateStreaming(wasmSource, importObject);
         return res.instance;
-      } catch {
-        // Fallback when MIME type is not application/wasm.
+      } catch (err) {
+        if (!fallbackClone) throw err;
+        const bytes = new Uint8Array(await fallbackClone.arrayBuffer());
+        const res = await WebAssembly.instantiate(bytes, importObject);
+        return res.instance;
       }
     }
     const bytes = new Uint8Array(await wasmSource.arrayBuffer());
@@ -101,6 +116,7 @@ async function instantiateWasm(wasmSource, importObject, fetchFn) {
  *
  * @param {object} options
  * @param {Uint8Array | ArrayBuffer | WebAssembly.Module | WebAssembly.Instance | Response | string} options.wasm
+ * @param {WebAssembly.Memory | null} [options.memory]
  * @param {HTMLCanvasElement | OffscreenCanvas | null} [options.canvas]
  * @param {WebGL2RenderingContext | null} [options.gl]
  * @param {number} [options.width]
@@ -111,6 +127,7 @@ async function instantiateWasm(wasmSource, importObject, fetchFn) {
  * @param {boolean} [options.bindInput]
  * @param {any} [options.imeTarget]
  * @param {string | ((family: string, src?: string) => string | null) | null} [options.cdnFallbackFontUrl]
+ * @param {number} [options.fetchTimeoutMs]
  * @param {Record<string, Uint8Array | ArrayBuffer | string>} [options.files]
  * @param {number} [options.heapBytes]
  * @param {number} [options.arenaBytes]
@@ -135,8 +152,16 @@ export async function createDongWebApp(options) {
   let width = Math.max(1, Math.round(Number(options.width ?? options.canvas?.clientWidth ?? options.canvas?.width) || 960));
   let height = Math.max(1, Math.round(Number(options.height ?? options.canvas?.clientHeight ?? options.canvas?.height) || 540));
 
+  if (options.canvas && !options.overlayMode) {
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (options.canvas.width !== targetW) options.canvas.width = targetW;
+    if (options.canvas.height !== targetH) options.canvas.height = targetH;
+  }
+
   const tsfgBundle = createTsfgHost({
     env,
+    memory: options.memory || null,
     deterministicClock: options.deterministicClock,
     entropySeed: options.entropySeed,
     onLog: options.onLog,
@@ -155,10 +180,13 @@ export async function createDongWebApp(options) {
     env,
     dpr,
     fetch: fetchFn,
+    fetchTimeoutMs: options.fetchTimeoutMs,
     cdnFallbackFontUrl: options.cdnFallbackFontUrl ?? null,
   });
 
   let dirty = true;
+  /** @type {WebGL2DrawListRenderer | null} */
+  let renderer = null;
   const dongBundle = createDongHost({
     memoryView,
     textProvider,
@@ -167,6 +195,9 @@ export async function createDongWebApp(options) {
     files: options.files,
     onLog: options.onLog,
     onHostEvent: options.onHostEvent,
+    onFontRegistered: () => {
+      renderer?.invalidateFontCaches();
+    },
     onRelayoutNeeded: () => {
       dirty = true;
       options.onNeedsRender?.();
@@ -177,14 +208,16 @@ export async function createDongWebApp(options) {
     wasi_snapshot_preview1: wasiShim,
     tsfg_host: tsfgBundle.tsfgHost,
     dong_host: dongBundle.dongHost,
+    ...(options.memory ? { env: { memory: options.memory } } : {}),
   };
 
   const instance = await instantiateWasm(options.wasm, importObject, fetchFn);
   const exports = /** @type {Record<string, any>} */ (instance.exports);
-  if (!exports.memory) {
+  const wasmMemory = exports.memory || options.memory;
+  if (!wasmMemory) {
     throw new Error("Dong Wasm module does not export linear memory");
   }
-  memoryView.attachMemory(exports.memory);
+  memoryView.attachMemory(wasmMemory);
 
   if (typeof exports._initialize === "function") {
     exports._initialize();
@@ -222,12 +255,12 @@ export async function createDongWebApp(options) {
       alpha: true,
       antialias: true,
       stencil: true,
-      premultipliedAlpha: false,
+      premultipliedAlpha: true,
       preserveDrawingBuffer: false,
     });
   }
 
-  const renderer = gl
+  renderer = gl
     ? new WebGL2DrawListRenderer(gl, {
       overlayMode: options.overlayMode === true,
       clearColor: options.clearColor,

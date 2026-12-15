@@ -14,12 +14,39 @@
 
 namespace dong::path {
 
+namespace detail {
+
+inline bool startsWithIgnoreCase(std::string_view s, std::string_view prefix) {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool isOpaqueUri(std::string_view p) {
+    return startsWithIgnoreCase(p, "data:") || startsWithIgnoreCase(p, "blob:");
+}
+
+} // namespace detail
+
 inline bool hasUriScheme(std::string_view p) {
+    if (detail::isOpaqueUri(p)) {
+        return true;
+    }
     const size_t pos = p.find("://");
     if (pos == std::string_view::npos || pos == 0) {
-        return p.size() >= 5 && p.substr(0, 5) == "data:";
+        return false;
     }
-    for (size_t i = 0; i < pos; ++i) {
+    if (!std::isalpha(static_cast<unsigned char>(p[0]))) {
+        return false;
+    }
+    for (size_t i = 1; i < pos; ++i) {
         const unsigned char c = static_cast<unsigned char>(p[i]);
         if (!(std::isalnum(c) || c == '+' || c == '-' || c == '.')) {
             return false;
@@ -42,7 +69,7 @@ inline bool isAbsolute(std::string_view p) {
 }
 
 inline std::string stripFileUrlPrefix(std::string_view src) {
-    if (src.size() >= 7 && src.substr(0, 7) == "file://") {
+    if (detail::startsWithIgnoreCase(src, "file://")) {
         std::string out(src.substr(7));
         if (out.size() >= 3 && out[0] == '/' &&
             std::isalpha(static_cast<unsigned char>(out[1])) && out[2] == ':') {
@@ -59,18 +86,31 @@ inline std::string normalizeLexical(std::string_view input) {
         return {};
     }
 
-    // Preserve `<scheme>://` prefix intact.
+    // Preserve opaque URIs (`data:...`, `blob:...`) verbatim.
+    if (detail::isOpaqueUri(input)) {
+        return std::string(input);
+    }
+
+    // Preserve `<scheme>://` and authority/root semantics intact (preventing `..` from popping hostnames
+    // and keeping the leading `/` in `file:///abs/path`).
     const size_t scheme_pos = input.find("://");
     if (scheme_pos != std::string_view::npos && hasUriScheme(input)) {
         std::string scheme(input.substr(0, scheme_pos + 3));
-        std::string tail = normalizeLexical(input.substr(scheme_pos + 3));
-        while (!tail.empty() && tail.front() == '/') {
-            tail.erase(tail.begin());
+        std::string_view rest = input.substr(scheme_pos + 3);
+        if (rest.empty()) {
+            return scheme;
         }
-        if (tail == ".") {
-            tail.clear();
+        if (rest.front() == '/' || rest.front() == '\\') {
+            // Empty authority with rooted path (e.g. `file:///abs/path`).
+            return scheme + normalizeLexical(rest);
         }
-        return scheme + tail;
+        const size_t slash = rest.find_first_of("/\\");
+        if (slash == std::string_view::npos) {
+            return scheme + std::string(rest);
+        }
+        std::string_view authority = rest.substr(0, slash);
+        std::string_view path_part = rest.substr(slash); // starts with '/' -> rooted, protects authority
+        return scheme + std::string(authority) + normalizeLexical(path_part);
     }
 
     std::string prefix;
@@ -138,25 +178,14 @@ inline std::string normalizeLexical(std::string_view input) {
 }
 
 inline std::string joinAndNormalize(std::string_view base, std::string_view rel) {
-    if (rel.empty() || base.empty() || isAbsolute(rel)) {
+    if (rel.empty()) {
+        return {};
+    }
+    if (detail::isOpaqueUri(rel)) {
         return std::string(rel);
     }
-    const size_t scheme_pos = base.find("://");
-    if (scheme_pos != std::string_view::npos && hasUriScheme(base)) {
-        std::string scheme(base.substr(0, scheme_pos + 3));
-        std::string combined(base.substr(scheme_pos + 3));
-        if (!combined.empty() && combined.back() != '/' && combined.back() != '\\') {
-            combined.push_back('/');
-        }
-        combined.append(rel.data(), rel.size());
-        std::string norm = normalizeLexical(combined);
-        while (!norm.empty() && norm.front() == '/') {
-            norm.erase(norm.begin());
-        }
-        if (norm == ".") {
-            norm.clear();
-        }
-        return scheme + norm;
+    if (base.empty() || isAbsolute(rel)) {
+        return normalizeLexical(rel);
     }
 
     std::string combined(base);

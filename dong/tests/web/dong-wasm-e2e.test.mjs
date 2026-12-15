@@ -367,25 +367,151 @@ test("Real Wasm E2E: three-tier font pipeline (Tier 2 0-KB CJK host:// + headles
       const fontPaths0 = [...app.renderer._fontPathCache.values()];
       assert.ok(fontPaths0.some((p) => p.startsWith("mem://")), `expected mem:// embedded fallback font on frame 0, got ${JSON.stringify(fontPaths0)}`);
 
-      // Wait for async Tier 3 CDN TTF download -> dong_web_register_memory_font -> hot reflow!
+      // Wait for async Tier 3 CDN TTF download -> dong_web_register_memory_font -> live hot reflow (NO app.loadHtml()!)
       await app.textProvider.flushPendingFontLoads();
       await app.flushPendingAsync();
       assert.equal(cdnFetches, 1, "expected 1 deduplicated CDN TTF fallback fetch");
       assert.ok(relayoutTriggered >= 1, "expected hot relayout/re-render notification after CDN font registration");
 
-      // Re-load / re-tick after CDN CJK TTF is registered into Tier 1 memory font store
-      assert.equal(
-        app.loadHtml("<html><body style='background:#111;color:#fff;font-size:20px'><p>Dong Web 世界</p></body></html>"),
-        0,
-      );
+      // P0 #5: Frame 1 tickAndRender() MUST render the newly registered CJK font live WITHOUT re-calling app.loadHtml()!
       const uploadsBefore = gl._counts.texSubImage2D;
       const f1 = app.tickAndRender();
       assert.equal(f1.status, 0);
-      assert.ok(f1.stats.textGlyphs >= 7, `expected ASCII+CJK Tier 1 FreeType glyphs after CDN upgrade, got ${f1.stats.textGlyphs}`);
-      assert.ok(gl._counts.texSubImage2D > uploadsBefore, "expected new Tier 1 FreeType CJK glyphs uploaded to atlas");
+      assert.ok(f1.stats.textGlyphs >= f0.stats.textGlyphs + 2, `expected live hot-upgraded ASCII+CJK glyphs (>=${f0.stats.textGlyphs + 2}) without loadHtml(), got ${f1.stats.textGlyphs}`);
+      assert.ok(gl._counts.texSubImage2D > uploadsBefore, "expected new Tier 1 FreeType CJK glyphs uploaded to atlas on live hot-upgrade");
     } finally {
       app.destroy();
     }
+  }
+
+  // Part (c) (P0 #4): Real-Wasm mixed-UPEM check (DejaVuSans 2048 UPEM + Tier 2 host:// 1000 UPEM)
+  // Verifies fallback CJK glyph X position is NOT 2.048x shifted right!
+  const dejavuPath = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+  if (fs.existsSync(dejavuPath)) {
+    const dejavuBytes = new Uint8Array(fs.readFileSync(dejavuPath));
+    const gl = createMockWebGL2Context();
+    const canvas2d = createMockCanvas2D({
+      isSupported: (cp) => (cp >= 0x20 && cp <= 0x7e) || (cp >= 0x4e00 && cp <= 0x9fff),
+    });
+    const app = await createDongWebApp({
+      wasm: wasmBytes,
+      canvas: makeWebCanvas(gl, canvas2d, 480, 120),
+      gl,
+      width: 480,
+      height: 120,
+      dpr: 1,
+      bindInput: false,
+      env: {
+        devicePixelRatio: 1,
+        OffscreenCanvas: function MockOffscreen(w, h) { canvas2d.width = w; canvas2d.height = h; return canvas2d; },
+      },
+    });
+    try {
+      assert.equal(app.registerFont("DejaVu Sans", dejavuBytes), 0);
+      assert.equal(
+        app.loadHtml("<html><body style='margin:0;padding:0;font-family:DejaVu Sans,sans-serif;font-size:20px'><p style='margin:0'>Hello 你好</p></body></html>"),
+        0,
+      );
+      gl._uploadedInstances.length = 0;
+      const frame = app.tickAndRender();
+      assert.equal(frame.status, 0);
+      assert.ok(frame.stats.textGlyphs >= 7, `expected >=7 glyphs for 'Hello 你好', got ${frame.stats.textGlyphs}`);
+      const cmds = app.getDrawListCommands();
+      const textCmd = cmds.find((c) => c.type === 3 && c.glyphCount >= 7);
+      assert.ok(textCmd, "expected TEXT command for 'Hello 你好'");
+      const dv = app.memoryView.dv();
+      const glyphXs = [];
+      for (let i = 0; i < textCmd.glyphCount; i += 1) {
+        const gp = textCmd.glyphDataPtr + i * app.drawListLayout.glyphSize;
+        const penX = dv.getFloat32(gp + app.drawListLayout.glyphPenXOffset, true);
+        const upem = dv.getUint32(gp + app.drawListLayout.glyphUnitsPerEmOffset, true);
+        glyphXs.push((penX / (upem || 1000)) * textCmd.textFontSize);
+      }
+      // Last two glyphs are '你' and '好': at 20px, 'Hello ' is ~50-65px wide (NOT 2.048x = 117px!),
+      // and '你' -> '好' advance is ~20px (NOT 2.048x = 41px!).
+      const xNi = glyphXs[glyphXs.length - 2];
+      const xHao = glyphXs[glyphXs.length - 1];
+      const cjkAdvance = xHao - xNi;
+      assert.ok(xNi > 35 && xNi < 85, `expected '你' X in (35, 85)px (not 2.048x shifted ~117px), got ${xNi.toFixed(2)}`);
+      assert.ok(cjkAdvance > 12 && cjkAdvance < 28, `expected '你'->'好' advance in (12, 28)px (not 2.048x ~41px), got ${cjkAdvance.toFixed(2)}`);
+    } finally {
+      app.destroy();
+    }
+  }
+});
+
+test("Real Wasm E2E (P0 #2): DOM left-click (button 0 -> Dong button 1) opens <select> & focuses <input>", async () => {
+  assert.ok(fs.existsSync(WASM_DEFAULT_PATH), `missing ${WASM_DEFAULT_PATH}`);
+  const wasmBytes = new Uint8Array(fs.readFileSync(WASM_DEFAULT_PATH));
+  const gl = createMockWebGL2Context();
+  const canvas2d = createMockCanvas2D();
+  const listeners = new Map();
+  const canvas = {
+    width: 480,
+    height: 300,
+    clientWidth: 480,
+    clientHeight: 300,
+    style: { cursor: "" },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 480, height: 300 }),
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    getContext(kind) { return kind === "webgl2" ? gl : canvas2d._ctx; },
+  };
+  const dispatch = (type, ev) => { for (const fn of listeners.get(type) || []) fn({ preventDefault() {}, ...ev }); };
+
+  const app = await createDongWebApp({
+    wasm: wasmBytes,
+    canvas,
+    gl,
+    width: 480,
+    height: 300,
+    dpr: 1,
+    bindInput: true,
+    env: {
+      devicePixelRatio: 1,
+      OffscreenCanvas: function MockOffscreen(w, h) { canvas2d.width = w; canvas2d.height = h; return canvas2d; },
+    },
+  });
+  try {
+    assert.equal(
+      app.loadHtml(
+        "<html><body style='margin:0;padding:0'>" +
+        "<select style='position:absolute;left:10px;top:10px;width:160px;height:32px'>" +
+        "<option>Alpha</option><option>Beta</option><option>Gamma</option></select>" +
+        "<input type='text' style='position:absolute;left:10px;top:180px;width:180px;height:32px'/>" +
+        "</body></html>",
+      ),
+      0,
+    );
+    const f0 = app.tickAndRender();
+    assert.equal(f0.status, 0);
+
+    // Click <select> with DOM left-button (button: 0 -> mapped to Dong primary button 1!)
+    dispatch("mousedown", { clientX: 60, clientY: 24, button: 0 });
+    dispatch("mouseup", { clientX: 60, clientY: 24, button: 0 });
+    const fSelect = app.tickAndRender();
+    assert.equal(fSelect.status, 0);
+    assert.ok(
+      fSelect.stats.commandCount > f0.stats.commandCount,
+      `left-clicking <select> via button 0->1 must expand dropdown (before=${f0.stats.commandCount}, after=${fSelect.stats.commandCount})`,
+    );
+
+    // Click <input> with DOM left-button (button: 0 -> 1) and type text -> text glyph count increases!
+    dispatch("mousedown", { clientX: 60, clientY: 196, button: 0 });
+    dispatch("mouseup", { clientX: 60, clientY: 196, button: 0 });
+    const fFocus = app.tickAndRender();
+    dispatch("keydown", { key: "Z", code: "KeyZ", ctrlKey: false, metaKey: false, altKey: false });
+    dispatch("keydown", { key: "9", code: "Digit9", ctrlKey: false, metaKey: false, altKey: false });
+    const fTyped = app.tickAndRender();
+    assert.ok(
+      fTyped.stats.textGlyphs > fFocus.stats.textGlyphs,
+      `clicking <input> via button 0->1 and typing must insert visible glyphs (before=${fFocus.stats.textGlyphs}, after=${fTyped.stats.textGlyphs})`,
+    );
+  } finally {
+    app.destroy();
   }
 });
 
@@ -475,10 +601,10 @@ test("Real Wasm E2E: strict Minigame node:vm sandbox (codeGeneration disabled) o
       assert.ok(f1.stats.commandCount > 100, `expected >100 rpg_hud DrawList cmds in ${platformName}, got ${f1.stats.commandCount}`);
       assert.ok(f1.stats.drawCalls > 10, `expected >10 WebGL2 drawCalls in ${platformName}, got ${f1.stats.drawCalls}`);
 
-      // Dispatch touch events through wx/tt.onTouchStart/Move/End without error
-      for (const fn of listeners.get("TouchStart") || []) fn({ touches: [{ clientX: 120, clientY: 200 }] });
-      for (const fn of listeners.get("TouchMove") || []) fn({ touches: [{ clientX: 140, clientY: 210 }] });
-      for (const fn of listeners.get("TouchEnd") || []) fn({ changedTouches: [{ clientX: 140, clientY: 210 }] });
+      // Dispatch touch events through wx/tt.onTouchStart/Move/End (with real touches:[] on TouchEnd)
+      for (const fn of listeners.get("TouchStart") || []) fn({ touches: [{ clientX: 120, clientY: 200 }], changedTouches: [{ clientX: 120, clientY: 200 }] });
+      for (const fn of listeners.get("TouchMove") || []) fn({ touches: [{ clientX: 140, clientY: 210 }], changedTouches: [{ clientX: 140, clientY: 210 }] });
+      for (const fn of listeners.get("TouchEnd") || []) fn({ touches: [], changedTouches: [{ clientX: 140, clientY: 210 }] });
       assert.equal(app.tickAndRender().status, 0);
 
       // 2) Verify 0-KB CJK host text rasterization inside scrubbed minigame VM

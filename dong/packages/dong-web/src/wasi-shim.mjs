@@ -36,7 +36,14 @@ export class WasiExitError extends Error {
  */
 export function createWasiShim(memoryView, options = {}) {
   const env = options.env || globalThis;
-  const monotonicNow = options.monotonicNowNs || (() => BigInt(Math.trunc((env.performance?.now?.() ?? Date.now()) * 1_000_000)));
+  const monotonicNow = options.monotonicNowNs || (() => {
+    if (env.performance && typeof env.performance.now === "function") {
+      const ms = Math.max(0, env.performance.now());
+      const whole = Math.trunc(ms);
+      return BigInt(whole) * 1_000_000n + BigInt(Math.trunc((ms - whole) * 1_000_000));
+    }
+    return BigInt(Date.now()) * 1_000_000n;
+  });
   const realtimeNow = options.realtimeNowNs || (() => BigInt(Date.now()) * 1_000_000n);
   const onStdout = options.onStdout || ((s) => env.console?.log?.(s));
   const onStderr = options.onStderr || ((s) => env.console?.error?.(s));
@@ -99,17 +106,20 @@ export function createWasiShim(memoryView, options = {}) {
     },
 
     fd_seek(fd, _offset, _whence, newOffsetPtr) {
+      const f = fd | 0;
       memoryView.dv().setBigUint64(newOffsetPtr >>> 0, 0n, true);
-      return (fd | 0) <= 2 ? WASI_ESPIPE : WASI_EBADF;
+      return f >= 0 && f <= 2 ? WASI_ESPIPE : WASI_EBADF;
     },
 
     fd_close(fd) {
-      return (fd | 0) <= 2 ? WASI_ESUCCESS : WASI_EBADF;
+      const f = fd | 0;
+      return f >= 0 && f <= 2 ? WASI_ESUCCESS : WASI_EBADF;
     },
 
     fd_read(fd, _iovsPtr, _iovsLen, nreadPtr) {
+      const f = fd | 0;
       memoryView.dv().setUint32(nreadPtr >>> 0, 0, true);
-      return (fd | 0) <= 2 ? WASI_ESUCCESS : WASI_EBADF;
+      return f >= 0 && f <= 2 ? WASI_ESUCCESS : WASI_EBADF;
     },
 
     fd_fdstat_get(fd, statPtr) {

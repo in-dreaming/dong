@@ -46,18 +46,35 @@ FT_Library getSharedFreeTypeLibrary();
 // 保护共享 FT_Library 以及共享 FT_Face 访问的全局互斥锁。
 dong::Mutex& getSharedFreeTypeMutex();
 
-// Register (or replace) raw TTF/OTF bytes in Dong's pinned memory font store under `virtual_path`.
-// The buffer stays pinned for the lifetime of any FT_New_Memory_Face opened against it.
+// Validate SFNT/TTC header, table directory bounds, and cmap subtables (formats 0/2/4/6/8/10/12/13/14)
+// so malformed or truncated subtables are rejected cleanly without triggering FreeType ft_longjmp traps.
+bool validateSfntCmapBytes(const uint8_t* data, size_t len);
+
+// Register (or replace) raw TTF/OTF bytes in Dong's refcounted memory font store under `virtual_path`.
+// Each opened FT_Face retains a shared_ptr to its byte buffer via FT_OPEN_STREAM so replacement
+// or eviction can never cause a use-after-free.
 bool registerMemoryFontBytes(const std::string& virtual_path, const uint8_t* data, size_t len);
+
+// Returns true if `virtual_path` is registered with byte-identical content.
+bool hasIdenticalMemoryFontBytes(const std::string& virtual_path, const uint8_t* data, size_t len);
+
+// Remove `virtual_path` from the memory font store and evict its cached faces.
+// Any live FT_Face already opened against the buffer retains its own shared_ptr ref until closed.
+void unregisterMemoryFontBytes(const std::string& virtual_path);
 
 // Returns true if `virtual_path` resolves to an in-memory font buffer (including built-in fallback).
 bool hasMemoryFontBytes(const std::string& virtual_path);
+
+// Open an FT_Face from memory store, embedded fallback, disk path, or DongFileSystem.
+// Reads VFS bytes outside getSharedFreeTypeMutex() to avoid holding the FT mutex across VFS I/O.
+// Caller MUST NOT hold getSharedFreeTypeMutex().
+FT_Error openFreeTypeFace(FT_Library lib, const std::string& font_path, FT_Face* out_face);
 
 // Open an FT_Face from memory store, embedded fallback, DongFileSystem, or disk path.
 // Caller MUST hold getSharedFreeTypeMutex().
 FT_Error openFreeTypeFaceLocked(FT_Library lib, const std::string& font_path, FT_Face* out_face);
 
-// Rasterize a glyph from a FreeType-backed font_path into alpha8 or RGBA8 pixels for host atlases.
+// Rasterize a glyph from a FreeType-backed font_path into alpha8 or straight RGBA8 pixels for host atlases.
 // Returns false for "host://" virtual fonts or invalid glyphs. When out_buf == nullptr, fills out_info
 // and returns true as a buffer-size query.
 bool rasterizeGlyphBitmapFromFontPath(const std::string& font_path,
@@ -93,6 +110,14 @@ public:
     FT_Face get() const noexcept { return face_; }
     explicit operator bool() const noexcept { return face_ != nullptr; }
     FT_Face operator->() const noexcept { return face_; }
+
+    // Release ownership of the referenced FT_Face; caller must eventually call
+    // FT_Done_Face while holding getSharedFreeTypeMutex().
+    FT_Face release() noexcept {
+        FT_Face f = face_;
+        face_ = nullptr;
+        return f;
+    }
 
     void reset() noexcept;
 

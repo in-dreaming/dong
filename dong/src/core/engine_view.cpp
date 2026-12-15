@@ -127,6 +127,7 @@ void EngineView::Impl::initCommon() {
         [this](const DOMNodePtr& node, const std::string& event_name) {
             dispatchAnimationDomEvent(node, event_name);
         });
+    last_font_generation_ = render::getFontRegistryGeneration();
     ctx.initialize();
 }
 
@@ -149,6 +150,32 @@ void EngineView::Impl::ensureScriptBridgeInitialized() {
     }
     script_bridge->initialize();
     script_bridge_initialized = true;
+}
+
+void EngineView::Impl::syncFontRegistryGenerationIfChanged() {
+    const uint64_t cur_gen = render::getFontRegistryGeneration();
+    if (cur_gen == last_font_generation_) {
+        return;
+    }
+    last_font_generation_ = cur_gen;
+    if (layout_engine) {
+        layout_engine->invalidateTextLayoutForFontChange();
+    }
+    if (dom_manager) {
+        if (auto root = dom_manager->getRoot()) {
+            std::function<void(const DOMNodePtr&)> markSubtreeDirty = [&](const DOMNodePtr& node) {
+                if (!node) return;
+                node->markLayoutDirty();
+                for (const auto& ch : node->getChildren()) {
+                    markSubtreeDirty(ch);
+                }
+            };
+            markSubtreeDirty(root);
+        }
+    }
+    cached_dom_display_items_.clear();
+    dom_display_list_valid_ = false;
+    invalidate(InvalidationKind::Layout, nullptr, "font_registry_changed");
 }
 
 void EngineView::Impl::invalidate(InvalidationKind kind, const DOMNodePtr& source, const char* reason) {
@@ -280,7 +307,9 @@ bool EngineView::Impl::loadHTML(const char* html_content) {
         if (!dom_manager->loadHTML(html_content)) return false;
     }
 
-    // Wire parsed CSS @font-face rules into Dong's Three-Tier FontResolver / memory font store.
+    // Reset pending remote @font-face deduplication so retries succeed across document reloads,
+    // then wire parsed CSS @font-face rules into Dong's Three-Tier FontResolver / memory font store.
+    render::resetPendingRemoteFontRequests();
     if (auto* se = dom_manager->getStyleEngine()) {
         const size_t sheet_count = se->stylesheetCount();
         for (size_t i = 0; i < sheet_count; ++i) {
@@ -291,6 +320,7 @@ bool EngineView::Impl::loadHTML(const char* html_content) {
             }
         }
     }
+    last_font_generation_ = render::getFontRegistryGeneration();
 
     open_select_element.reset();
     hovered_element.reset();
@@ -722,6 +752,7 @@ bool EngineView::Impl::tick() {
         style_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     { DONG_PROFILE_SCOPE_CAT("AdvanceAnimations", "tick"); tickAdvanceAnimations(current_time); }
+    syncFontRegistryGenerationIfChanged();
     double layout_ms = 0.0;
     {
         DONG_PROFILE_SCOPE_CAT("ComputeLayout", "tick");
@@ -985,6 +1016,11 @@ const dong_draw_cmd_t* EngineView::getDrawListCommands(uint32_t* out_count) {
         if (out_count) *out_count = 0;
         return nullptr;
     }
+    // Re-sync layout & display list if memory fonts or host text provider changed since last frame.
+    if (render::getFontRegistryGeneration() != impl_->last_font_generation_) {
+        impl_->syncFontRegistryGenerationIfChanged();
+        impl_->tickComputeLayoutIfNeeded();
+    }
     // Allow headless C ABI consumers (without setGPU) to emit draw lists on demand.
     if (!impl_->cached_cmd_list || impl_->commands_dirty_) {
         impl_->tickGenerateCommandsIfNeeded(true);
@@ -1033,7 +1069,11 @@ std::shared_ptr<DongContext> EngineView::getContext() const { return impl_ ? imp
 std::shared_ptr<world::WorldTextManager> EngineView::getWorldTextManager() const { return impl_ ? impl_->world_text_mgr : nullptr; }
 std::shared_ptr<world::DecalManager> EngineView::getDecalManager() const { return impl_ ? impl_->decal_mgr : nullptr; }
 std::shared_ptr<world::WorldOverlayManager> EngineView::getWorldOverlayManager() const { return impl_ ? impl_->world_overlay_mgr : nullptr; }
-void EngineView::invalidateCommands() { if (impl_) impl_->markNeedsRepaint(); }
+void EngineView::invalidateCommands() {
+    if (!impl_) return;
+    impl_->syncFontRegistryGenerationIfChanged();
+    impl_->markNeedsRepaint();
+}
 
 void EngineView::setViewName(const char* name) {
     if (impl_ && name) {

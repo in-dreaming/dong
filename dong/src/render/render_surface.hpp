@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cstdint>
 #include <memory>
@@ -55,10 +55,12 @@ public:
     Type getType() const override { return Type::CPU_BUFFER; }
     uint32_t getWidth() const override { return width_; }
     uint32_t getHeight() const override { return height_; }
-    uint32_t getStride() const override { return width_ * 4; } // RGBA
+    uint32_t getStride() const override {
+        return width_ > (UINT32_MAX / 4u) ? 0u : (width_ * 4u);
+    }
 
-    void* getCPUBuffer() override { return buffer_; }
-    const void* getCPUBuffer() const override { return buffer_; }
+    void* getCPUBuffer() override;
+    const void* getCPUBuffer() const override;
 
     void markDirty() override { is_dirty_ = true; }
     bool isDirty() const override { return is_dirty_; }
@@ -71,9 +73,11 @@ public:
     void resize(uint32_t new_width, uint32_t new_height);
 
 private:
+    uint8_t* ensureBuffer() const;
+
     uint32_t width_;
     uint32_t height_;
-    uint8_t* buffer_;
+    mutable uint8_t* buffer_;
     bool is_dirty_;
 };
 

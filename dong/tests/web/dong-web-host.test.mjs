@@ -356,9 +356,14 @@ test("WebGL2DrawListRenderer: renders all 11 2D commands, shared atlas (Canvas2D
   renderer.destroy(mock.exports);
 });
 
-test("Input & IME bridge: mouse, wheel normalization, cursor sync, keyboard, IME composition, touch, and cleanup", () => {
+test("Input & IME bridge: mouse button ABI, wheel notch scale, touch double-click guard, Tab/IME/mobile input, CSS-scaled coords, and cleanup", () => {
   const events = [];
+  let nowVal = 1000;
+  let imeFocused = 0;
   const target = {
+    width: 400,
+    height: 300,
+    dpr: 2,
     sendMouseMove: (x, y) => events.push(["mouse_move", x, y]),
     sendMouseButton: (b, p) => events.push(["mouse_button", b, p ? 1 : 0]),
     sendMouseWheel: (dx, dy) => events.push(["mouse_wheel", dx, dy]),
@@ -368,52 +373,100 @@ test("Input & IME bridge: mouse, wheel normalization, cursor sync, keyboard, IME
     getCursor: () => "pointer",
   };
 
-  const canvas = createFakeEventTarget();
-  const imeInput = createFakeEventTarget({ value: "" });
+  const canvas = createFakeEventTarget({
+    // CSS-scaled 2x (800x600 rect) over 400x300 logical viewport -> coords scale by 0.5!
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 800, height: 600 }),
+  });
+  const imeInput = createFakeEventTarget({
+    value: "",
+    focus() { imeFocused += 1; },
+  });
 
   const binding = attachInputIme({
     canvas,
     imeTarget: imeInput,
     target,
+    nowMs: () => nowVal,
   });
 
-  // Mouse move translates clientX/Y by canvas bounding rect & updates CSS cursor
-  canvas.dispatch("mousemove", { clientX: 60, clientY: 85 });
+  // Mouse move translates clientX/Y by bounding rect & CSS scale (110-10)*0.5=50, (150-20)*0.5=65
+  canvas.dispatch("mousemove", { clientX: 110, clientY: 150 });
   assert.deepEqual(events[0], ["mouse_move", 50, 65]);
   assert.equal(canvas.style.cursor, "pointer");
 
-  // Mouse button down/up
-  canvas.dispatch("mousedown", { clientX: 60, clientY: 85, button: 0 });
-  canvas.dispatch("mouseup", { clientX: 60, clientY: 85, button: 0 });
+  // Mouse buttons mapped to Dong ABI: DOM 0->1 (left), DOM 2->2 (right), DOM 1->3 (middle)
+  canvas.dispatch("mousedown", { clientX: 110, clientY: 150, button: 0 });
+  canvas.dispatch("mouseup", { clientX: 110, clientY: 150, button: 0 });
+  canvas.dispatch("mousedown", { clientX: 110, clientY: 150, button: 2 });
+  canvas.dispatch("mouseup", { clientX: 110, clientY: 150, button: 2 });
+  canvas.dispatch("mousedown", { clientX: 110, clientY: 150, button: 1 });
+  canvas.dispatch("mouseup", { clientX: 110, clientY: 150, button: 1 });
   assert.deepEqual(events.filter((e) => e[0] === "mouse_button"), [
-    ["mouse_button", 0, 1],
-    ["mouse_button", 0, 0],
+    ["mouse_button", 1, 1],
+    ["mouse_button", 1, 0],
+    ["mouse_button", 2, 1],
+    ["mouse_button", 2, 0],
+    ["mouse_button", 3, 1],
+    ["mouse_button", 3, 0],
   ]);
 
-  // Touch start/move/end maps cleanly to mouse move + button 0
+  // Touch start/end maps to button 1, focuses imeTarget, AND suppresses browser-synthesized mouse events for 500ms!
+  const focusBeforeTouch = imeFocused;
   canvas.dispatch("touchstart", { changedTouches: [{ identifier: 1, clientX: 30, clientY: 40 }] });
-  canvas.dispatch("touchend", { changedTouches: [{ identifier: 1, clientX: 35, clientY: 45 }] });
-  assert.equal(events.filter((e) => e[0] === "mouse_button").length, 4);
+  canvas.dispatch("touchend", { changedTouches: [{ identifier: 1, clientX: 50, clientY: 60 }] });
+  assert.equal(imeFocused, focusBeforeTouch + 1, "touchstart must focus imeTarget");
+  // Synthesized mousedown/mouseup 50ms later must be suppressed (no mobile double-click!)
+  nowVal += 50;
+  canvas.dispatch("mousedown", { clientX: 50, clientY: 60, button: 0 });
+  canvas.dispatch("mouseup", { clientX: 50, clientY: 60, button: 0 });
+  assert.equal(events.filter((e) => e[0] === "mouse_button").length, 8, "synthesized mouse events after touch must be suppressed");
+  // After 500ms guard expires, real mouse clicks work again
+  nowVal += 500;
+  canvas.dispatch("mousedown", { clientX: 50, clientY: 60, button: 0 });
+  assert.equal(events.filter((e) => e[0] === "mouse_button").length, 9);
 
-  // Wheel: DOM_DELTA_LINE (mode 1) scaled by 16px, positive deltaY = scroll down
+  // Wheel normalized to Dong notch units (kScrollSpeed=20px/notch):
+  // mode 1 (line): 3 * 0.8 = 2.4; mode 0 (pixel): 100 * 0.05 = 5; mode 2 (page): 1 * 20 = 20
   canvas.dispatch("wheel", { deltaX: 0, deltaY: 3, deltaMode: 1 });
-  const wheelEv = events.find((e) => e[0] === "mouse_wheel");
-  assert.deepEqual(wheelEv, ["mouse_wheel", 0, 48]);
+  canvas.dispatch("wheel", { deltaX: 20, deltaY: 100, deltaMode: 0 });
+  canvas.dispatch("wheel", { deltaX: 0, deltaY: 1, deltaMode: 2 });
+  const wheelEvs = events.filter((e) => e[0] === "mouse_wheel");
+  assert.ok(Math.abs(wheelEvs[0][2] - 2.4) < 1e-6);
+  assert.deepEqual(wheelEvs[1], ["mouse_wheel", 1, 5]);
+  assert.deepEqual(wheelEvs[2], ["mouse_wheel", 0, 20]);
 
-  // Keyboard mapping: Enter
+  // Keyboard mapping: Enter + Tab preventDefault() + Safari IME keyCode===229 / key==="Process" guard
   imeInput.dispatch("keydown", { key: "Enter", code: "Enter", ctrlKey: false, metaKey: false, altKey: false });
   imeInput.dispatch("keyup", { key: "Enter", code: "Enter" });
+  const tabPrevented = imeInput.dispatch("keydown", { key: "Tab", code: "Tab" });
+  assert.equal(tabPrevented, true, "Tab keydown must call preventDefault() to keep focus in canvas/IME proxy");
+  imeInput.dispatch("keydown", { key: "Enter", code: "Enter", keyCode: 229 });
+  imeInput.dispatch("keydown", { key: "Process", code: "Enter" });
   assert.deepEqual(events.filter((e) => e[0] === "key"), [
     ["key", 13, 1],
     ["key", 13, 0],
+    ["key", 9, 1],
   ]);
 
-  // IME CJK composition: compositionstart -> compositionupdate -> compositionend
+  // Desktop keydown + input into imeTarget must NOT double-insert, and clears imeTarget.value
+  imeInput.value = "x";
+  imeInput.dispatch("keydown", { key: "x", code: "KeyX" });
+  imeInput.dispatch("input", { data: "x", inputType: "insertText" });
+  assert.equal(imeInput.value, "", "imeTarget.value must be cleared after input");
+  // Mobile soft keyboard emits key==="Unidentified" + input event -> sends text via input fallback!
+  imeInput.value = "hi";
+  imeInput.dispatch("keydown", { key: "Unidentified" });
+  imeInput.dispatch("input", { data: "hi", inputType: "insertText" });
+  assert.equal(imeInput.value, "");
+
+  // IME CJK composition: compositionstart -> compositionupdate -> compositionend clears imeTarget.value
+  imeInput.value = "你好";
   imeInput.dispatch("compositionstart", { data: "" });
   imeInput.dispatch("compositionupdate", { data: "ni" });
-  // Printable keydown during composition must NOT double-insert text
   imeInput.dispatch("keydown", { key: "n", isComposing: true });
+  imeInput.dispatch("input", { data: "你好", isComposing: true, inputType: "insertCompositionText" });
   imeInput.dispatch("compositionend", { data: "你好" });
+  assert.equal(imeInput.value, "", "compositionend must clear imeTarget.value");
 
   assert.deepEqual(events.filter((e) => e[0] === "text_editing"), [
     ["text_editing", "", 0, 0],
@@ -421,6 +474,8 @@ test("Input & IME bridge: mouse, wheel normalization, cursor sync, keyboard, IME
     ["text_editing", "", 0, 0],
   ]);
   assert.deepEqual(events.filter((e) => e[0] === "text"), [
+    ["text", "x"],
+    ["text", "hi"],
     ["text", "你好"],
   ]);
 
@@ -428,6 +483,7 @@ test("Input & IME bridge: mouse, wheel normalization, cursor sync, keyboard, IME
   binding.detach();
   assert.equal(canvas.listenerCount("mousemove"), 0);
   assert.equal(imeInput.listenerCount("keydown"), 0);
+  assert.equal(imeInput.listenerCount("input"), 0);
   assert.equal(imeInput.listenerCount("compositionend"), 0);
 });
 
@@ -751,7 +807,15 @@ test("Regression (Blockers 4, 6, 7, 8): overlayMode UNPACK/clear/RBO save-restor
     renderbuffer: hostRbo,
     texture2D: hostTex,
     colorClearValue: [0.25, 0.5, 0.75, 1.0],
+    colorMask: [true, false, true, false],
     stencilClearValue: 9,
+    stencilFunc: 514,
+    stencilRef: 7,
+    stencilValueMask: 0x0f,
+    stencilMask: 0x0f,
+    stencilFail: 7682,
+    stencilPassDepthFail: 7683,
+    stencilPassDepthPass: 7680,
     unpackFlipY: true,
     unpackPremul: true,
     unpackAlignment: 4,
@@ -807,6 +871,7 @@ test("Regression (Blockers 4, 6, 7, 8): overlayMode UNPACK/clear/RBO save-restor
   mock.registerFreeTypeGlyph(1, 66, { w: 1200, h: 1200, bx: 0, by: 1000, isRgba: false, pixels: new Uint8Array(1200 * 1200).fill(210) });
 
   mock.setDrawCommands([
+    { type: DONG_DRAW_CMD.CLIP_PUSH, rect: { x: 0, y: 0, width: 400, height: 300 }, radius: 10 },
     { type: DONG_DRAW_CMD.LAYER_PUSH, rect: { x: 0, y: 0, width: 400, height: 300 }, opacity: 0.7 },
     { type: DONG_DRAW_CMD.IMAGE, rect: { x: 0, y: 0, width: 64, height: 64 }, imageId: 1, uv: [0, 0, 1, 1], opacity: 1 },
     // Two 1200x1200 glyphs in the SAME TEXT command -> second overflows 2048x2048 atlas -> triggers Blocker 6 mid-batch flush!
@@ -823,11 +888,16 @@ test("Regression (Blockers 4, 6, 7, 8): overlayMode UNPACK/clear/RBO save-restor
       ],
     },
     { type: DONG_DRAW_CMD.LAYER_POP },
+    { type: DONG_DRAW_CMD.CLIP_POP },
   ]);
 
   gl._uploadPixelStoreSnapshots.length = 0;
   gl._calls.length = 0;
+  gl._counts.blockedStencilClear = 0;
   app.tickAndRender();
+
+  // P1 #6: stencilMask(0xff) must be active before EVERY clear(STENCIL_BUFFER_BIT) (including _pushLayer after rounded CLIP_PUSH!)
+  assert.equal(gl._counts.blockedStencilClear, 0, "gl.clear(STENCIL_BUFFER_BIT) must never run while stencilMask === 0");
 
   // Verify every texSubImage2D ran with UNPACK_FLIP_Y=false, UNPACK_PREMULTIPLY_ALPHA=false, ALIGN=1
   const subUploads = gl._uploadPixelStoreSnapshots.filter((s) => s.op === "texSubImage2D");
@@ -843,7 +913,7 @@ test("Regression (Blockers 4, 6, 7, 8): overlayMode UNPACK/clear/RBO save-restor
   const flushBetween = gl._calls.slice(firstSubIdx + 1, secondSubIdx).some((c) => c[0] === "drawArraysInstanced");
   assert.equal(flushBetween, true, "atlas reset must flush active quad batch before overwriting atlas at (1,1)");
 
-  // Verify Blocker 8: overlayMode restored UNPACK_FLIP_Y, UNPACK_PREMULTIPLY, COLOR_CLEAR_VALUE, STENCIL_CLEAR_VALUE, RENDERBUFFER_BINDING
+  // Verify Blocker 8 & P2 #23: overlayMode restored ALL GL state including COLOR_WRITEMASK and STENCIL_*!
   assert.equal(gl._state.unpackFlipY, true);
   assert.equal(gl._state.unpackPremul, true);
   assert.equal(gl._state.unpackAlignment, 4);
@@ -851,6 +921,14 @@ test("Regression (Blockers 4, 6, 7, 8): overlayMode UNPACK/clear/RBO save-restor
   assert.equal(gl._state.texture2D, hostTex);
   assert.equal(gl._state.stencilClearValue, 9);
   assert.deepEqual(Array.from(gl._state.colorClearValue), [0.25, 0.5, 0.75, 1.0]);
+  assert.deepEqual(gl._state.colorMask, [true, false, true, false]);
+  assert.equal(gl._state.stencilFunc, 514);
+  assert.equal(gl._state.stencilRef, 7);
+  assert.equal(gl._state.stencilValueMask, 0x0f);
+  assert.equal(gl._state.stencilMask, 0x0f);
+  assert.equal(gl._state.stencilFail, 7682);
+  assert.equal(gl._state.stencilPassDepthFail, 7683);
+  assert.equal(gl._state.stencilPassDepthPass, 7680);
 
   // 2) Blocker 8: resizing viewport evicts and deletes stale-dimension FBOs from _fboPool!
   assert.equal(gl._counts.createFramebuffer, 1);
@@ -926,17 +1004,19 @@ test("Regression (Blockers 4, 6, 7, 8): overlayMode UNPACK/clear/RBO save-restor
   assert.equal(postDestroyCalls, 0, "no async callback may touch freed enginePtr after destroy()");
 });
 
-test("Regression (Blocker 9): dev-server.mjs malformed URI / null-byte / traversal / isolated clients / WS header & Ping+Close handling", async () => {
+test("Regression (Blocker 9 & P2 #20/#23): dev-server.mjs .wasm.br Brotli negotiation + Vary, >=126B & >=64KB WS frames, realpath symlink guard, RFC 6455 masking/1-byte Close/Connection:upgrade", async () => {
   const { startDongWebDevServer } = await import("../../examples/web/browser-demo/dev-server.mjs");
   const http = await import("node:http");
   const net = await import("node:net");
 
-  const rawGet = (port, rawPath) => new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, path: rawPath, method: "GET" }, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (c) => { body += c; });
-      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+  const rawGet = (port, rawPath, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: rawPath, method: "GET", headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const buf = Buffer.concat(chunks);
+        resolve({ status: res.statusCode, headers: res.headers, body: buf.toString("utf8"), raw: buf });
+      });
     });
     req.on("error", reject);
     req.end();
@@ -945,7 +1025,6 @@ test("Regression (Blocker 9): dev-server.mjs malformed URI / null-byte / travers
   const srvA = await startDongWebDevServer({ port: 0, host: "127.0.0.1" });
   const srvB = await startDongWebDevServer({ port: 0, host: "127.0.0.1" });
   const portA = srvA.server.address().port;
-  const portB = srvB.server.address().port;
   try {
     // 1. Malformed percent-encoding, null byte, backslash, and raw/encoded path traversal return 400 text/plain without crashing!
     for (const badPath of ["/%E0%A4%A", "/index.html%00.js", "/../../../etc/passwd", "/%2e%2e/%2e%2e/etc/passwd", "/packages/../../etc/passwd", "/a%5cb"]) {
@@ -961,7 +1040,28 @@ test("Regression (Blocker 9): dev-server.mjs malformed URI / null-byte / travers
     assert.match(String(r404.headers["content-type"] || ""), /text\/plain/);
     assert.equal(r404.body, "Not found");
 
-    // 3. Invalid WS upgrade headers (missing version 13) rejected with 400
+    // 3. Real `.wasm.br` Brotli negotiation + `Vary: Accept-Encoding` when zig-out/web/dong.wasm.br exists
+    const distBr = path.join(DONG_ROOT, "zig-out/web/dong.wasm.br");
+    if (fs.existsSync(distBr)) {
+      const rBr = await rawGet(portA, "/dist/dong.wasm", { "Accept-Encoding": "gzip, deflate, br" });
+      assert.equal(rBr.status, 200);
+      assert.equal(rBr.headers["content-type"], "application/wasm");
+      assert.equal(rBr.headers["content-encoding"], "br");
+      assert.equal(rBr.headers["vary"], "Accept-Encoding");
+      assert.equal(rBr.raw.length, fs.statSync(distBr).size);
+    }
+
+    // 4. Symlink escape outside root is rejected via fs.realpathSync containment check
+    const tmpSym = path.join(DONG_ROOT, "examples/web/browser-demo/__tmp_escape_symlink_test__");
+    try {
+      fs.symlinkSync("/etc/hosts", tmpSym);
+      const rSym = await rawGet(portA, "/__tmp_escape_symlink_test__");
+      assert.equal(rSym.status, 400, "symlink escaping served root must be rejected with 400");
+    } finally {
+      try { fs.unlinkSync(tmpSym); } catch {}
+    }
+
+    // 5. Invalid WS upgrade headers (wrong version 8 -> 400; missing Connection: upgrade -> never 101 & upgrade handler emits 400)
     const badWsResp = await new Promise((resolve, reject) => {
       const sock = net.createConnection(portA, "127.0.0.1", () => {
         sock.write("GET /hmr HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc\r\nSec-WebSocket-Version: 8\r\n\r\n");
@@ -973,16 +1073,46 @@ test("Regression (Blocker 9): dev-server.mjs malformed URI / null-byte / travers
     });
     assert.match(badWsResp, /HTTP\/1\.1 400 Bad Request/);
 
-    // 4. Isolated per-server WS clients + Ping -> Pong + Close handling
+    // Direct upgrade-event check for missing `Connection: upgrade` token
+    let directUpgradeOut = "";
+    let directDestroyed = false;
+    srvA.server.emit(
+      "upgrade",
+      { url: "/hmr", headers: { upgrade: "websocket", connection: "keep-alive", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" } },
+      { write(s) { directUpgradeOut += s; }, destroy() { directDestroyed = true; } },
+    );
+    assert.match(directUpgradeOut, /HTTP\/1\.1 400 Bad Request/);
+    assert.equal(directDestroyed, true);
+
+    // 6. Isolated per-server WS clients, >=126B (16-bit ext len) & >=64KB (64-bit ext len) server frames, Ping -> Pong, and invalid 1-byte Close -> 1002
+    const readOneServerFrame = (buf) => {
+      if (buf.length < 2) return null;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (buf.length < 4) return null;
+        len = buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return null;
+        len = Number(buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      if (buf.length < off + len) return null;
+      return { opcode: buf[0] & 0x0f, payload: buf.subarray(off, off + len), rest: buf.subarray(off + len) };
+    };
+
     await new Promise((resolve, reject) => {
       const sock = net.createConnection(portA, "127.0.0.1", () => {
         sock.write(
-          "GET /hmr HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+          "GET /hmr HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n" +
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         );
       });
       let buf = Buffer.alloc(0);
       let stage = 0;
+      const midPayload = Buffer.alloc(300, 0x41);
+      const bigPayload = Buffer.alloc(70000, 0x42);
       sock.on("data", (d) => {
         buf = Buffer.concat([buf, d]);
         if (stage === 0) {
@@ -992,31 +1122,192 @@ test("Regression (Blocker 9): dev-server.mjs malformed URI / null-byte / travers
             assert.equal(srvB.clients.size, 0, "clients set must be isolated per server instance");
             stage = 1;
             buf = buf.subarray(i + 4);
+            srvA.broadcastBinary(midPayload);
+            srvA.broadcastBinary(bigPayload);
+          }
+        }
+        while (stage >= 1) {
+          const fr = readOneServerFrame(buf);
+          if (!fr) break;
+          buf = fr.rest;
+          if (stage === 1) {
+            assert.equal(fr.opcode, 0x2);
+            assert.equal(fr.payload.length, 300);
+            stage = 2;
+          } else if (stage === 2) {
+            assert.equal(fr.opcode, 0x2);
+            assert.equal(fr.payload.length, 70000);
+            stage = 3;
             // Send masked Ping frame ("hi")
             const mask = Buffer.from([1, 2, 3, 4]);
             const p = Buffer.from("hi");
             for (let k = 0; k < p.length; k += 1) p[k] ^= mask[k & 3];
             sock.write(Buffer.concat([Buffer.from([0x89, 0x80 | p.length]), mask, p]));
+          } else if (stage === 3) {
+            assert.equal(fr.opcode, 0x0a, "expected Pong opcode 0xA");
+            assert.equal(fr.payload.toString("utf8"), "hi");
+            stage = 4;
+            // Send invalid 1-byte masked Close frame -> server must respond with 2-byte 1002 Protocol Error, NOT echo 1 byte!
+            sock.write(Buffer.from([0x88, 0x81, 0, 0, 0, 0, 0x55]));
+          } else if (stage === 4) {
+            assert.equal(fr.opcode, 0x08);
+            assert.equal(fr.payload.length, 2, "invalid 1-byte Close must produce 2-byte 1002 Close");
+            assert.equal(fr.payload.readUInt16BE(0), 1002);
+            sock.destroy();
+            resolve();
+            return;
           }
-        }
-        if (stage === 1 && buf.length >= 4) {
-          assert.equal(buf[0] & 0x0f, 0x0a, "expected Pong opcode 0xA");
-          assert.equal(buf.subarray(2, 4).toString("utf8"), "hi");
-          stage = 2;
-          buf = buf.subarray(4);
-          // Send masked Close frame
-          sock.write(Buffer.from([0x88, 0x80, 0, 0, 0, 0]));
-        } else if (stage === 2 && buf.length >= 2) {
-          assert.equal(buf[0] & 0x0f, 0x08, "expected echoed Close opcode 0x8");
-          sock.destroy();
-          resolve();
         }
       });
       sock.on("error", reject);
-      setTimeout(() => { sock.destroy(); reject(new Error("ws ping/close timeout")); }, 2000);
+      setTimeout(() => { sock.destroy(); reject(new Error("ws extended/ping/close timeout")); }, 3000);
+    });
+
+    // 7. Unmasked client frame violates RFC 6455 §5.1 -> server replies Close 1002 and disconnects
+    await new Promise((resolve, reject) => {
+      const sock = net.createConnection(portA, "127.0.0.1", () => {
+        sock.write(
+          "GET /hmr HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      let buf = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on("data", (d) => {
+        buf = Buffer.concat([buf, d]);
+        if (!upgraded) {
+          const i = buf.indexOf("\r\n\r\n");
+          if (i >= 0) {
+            upgraded = true;
+            buf = buf.subarray(i + 4);
+            // Send unmasked Ping (MASK bit = 0)
+            sock.write(Buffer.from([0x89, 0x02, 0x68, 0x69]));
+          }
+        }
+        if (upgraded) {
+          const fr = readOneServerFrame(buf);
+          if (fr) {
+            assert.equal(fr.opcode, 0x08);
+            assert.equal(fr.payload.readUInt16BE(0), 1002);
+            sock.destroy();
+            resolve();
+          }
+        }
+      });
+      sock.on("error", reject);
+      setTimeout(() => { sock.destroy(); reject(new Error("unmasked close timeout")); }, 2000);
     });
   } finally {
     await srvA.close();
     await srvB.close();
   }
+});
+
+test("Regressions (P0 #3, P1 #6, P1 #14, P2 #21, P2 #22): premultiplied _popLayer & canvas, stencil clear after clip, Response.clone fallback, initial canvas resize, shared env.memory, WASI clock/fd, and flipped UVs", async () => {
+  // 1) P0 #3, P1 #6, P2 #22: _popLayer premultiplied blend, flipped UVs preserved, and stencilMask=0xff before Frame 2 render() clear
+  const mock = createMockDongWasm();
+  const { memoryView } = createTsfgHost();
+  memoryView.attachMemory(mock.memory);
+  const gl = createMockWebGL2Context();
+  const renderer = new WebGL2DrawListRenderer(gl, { clearColor: [0, 0, 0, 0] });
+  const imgTex = { id: "flipped-img-tex" };
+  renderer.registerImageTexture(4, imgTex, 32, 32);
+
+  mock.setDrawCommands([
+    { type: DONG_DRAW_CMD.CLIP_PUSH, rect: { x: 0, y: 0, width: 200, height: 200 }, radius: 12 },
+    { type: DONG_DRAW_CMD.LAYER_PUSH, rect: { x: 0, y: 0, width: 200, height: 200 }, opacity: 0.6 },
+    { type: DONG_DRAW_CMD.IMAGE, rect: { x: 10, y: 10, width: 32, height: 32 }, imageId: 4, uv: [1, 0, 0, 1], opacity: 1 },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+    { type: DONG_DRAW_CMD.CLIP_POP },
+  ]);
+
+  gl._calls.length = 0;
+  gl._uploadedInstances.length = 0;
+  gl._counts.blockedStencilClear = 0;
+  renderer.render(mock.exports, memoryView, 0x1000, 400, 300, 1);
+  // Frame 2 render() clears stencil after Frame 1 ended with stencilMask=0 from rounded CLIP_POP
+  renderer.render(mock.exports, memoryView, 0x1000, 400, 300, 1);
+  assert.equal(gl._counts.blockedStencilClear, 0, "stencilMask must be 0xff before EVERY stencil clear");
+
+  // Verify premultiplied blend switch (ONE, ONE_MINUS_SRC_ALPHA) and restore (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) in _popLayer
+  const blendCalls = gl._calls.filter((c) => c[0] === "blendFuncSeparate");
+  const premulIdx = blendCalls.findIndex((c) => c[1] === gl.ONE && c[2] === gl.ONE_MINUS_SRC_ALPHA && c[3] === gl.ONE && c[4] === gl.ONE_MINUS_SRC_ALPHA);
+  assert.ok(premulIdx >= 0, "_popLayer must switch to premultiplied blend (ONE, ONE_MINUS_SRC_ALPHA)");
+  assert.deepEqual(blendCalls[premulIdx + 1], ["blendFuncSeparate", gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA], "_popLayer must restore straight-alpha blend");
+
+  // Verify _popLayer quad color is premultiplied (0.6, 0.6, 0.6, 0.6) and IMAGE quad preserved flipped UV [1, 0, 0, 1]
+  const allQuads = gl._uploadedInstances.flatMap((arr) => {
+    const out = [];
+    for (let i = 0; i < arr.length; i += 16) out.push(Array.from(arr.subarray(i, i + 16)));
+    return out;
+  });
+  const popLayerQuad = allQuads.find((q) => q[12] === 3 && Math.abs(q[4] - 0.6) < 1e-4 && Math.abs(q[7] - 0.6) < 1e-4);
+  assert.ok(popLayerQuad, "_popLayer composite quad must pass premultiplied opacity (op, op, op, op)");
+  const flippedImgQuad = allQuads.find((q) => q[12] === 3 && q[8] === 1 && q[9] === 0 && q[10] === 0 && q[11] === 1);
+  assert.ok(flippedImgQuad, "flipped image UVs [1, 0, 0, 1] must be preserved verbatim");
+  renderer.destroy(mock.exports);
+
+  // 2) P0 #3 & P1 #14: premultipliedAlpha:true, initial canvas.width/height resize on boot, shared env.memory, and Response non-wasm MIME fallback
+  const ctxOptsSeen = [];
+  const bootGl = createMockWebGL2Context();
+  const bootCanvas = createFakeEventTarget({
+    width: 300,
+    height: 150,
+    clientWidth: 400,
+    clientHeight: 300,
+    getContext(kind, opts) {
+      if (kind === "webgl2") {
+        ctxOptsSeen.push(opts);
+        return bootGl;
+      }
+      return null;
+    },
+  });
+  const sharedMem = new WebAssembly.Memory({ initial: 16 });
+  let seenImports = null;
+  const bootMock = createMockDongWasm();
+  const bootApp = await createDongWebApp({
+    wasm: (imports) => {
+      seenImports = imports;
+      return { exports: bootMock.exports };
+    },
+    memory: sharedMem,
+    canvas: bootCanvas,
+    dpr: 2,
+    bindInput: false,
+    env: { devicePixelRatio: 2 },
+  });
+  assert.equal(bootCanvas.width, 800, "initial non-overlay boot must resize canvas.width to logicalWidth * dpr");
+  assert.equal(bootCanvas.height, 600, "initial non-overlay boot must resize canvas.height to logicalHeight * dpr");
+  assert.equal(ctxOptsSeen[0]?.premultipliedAlpha, true, "WebGL2 context must request premultipliedAlpha: true");
+  assert.equal(seenImports?.env?.memory, sharedMem, "options.memory must be wired into importObject.env.memory");
+  bootApp.destroy();
+
+  // P1 #14: Response with non-application/wasm content-type (or failing instantiateStreaming) falls back cleanly via clone()!
+  // Minimal valid Wasm module (magic + version 1) that exports memory & minimal ABI functions?
+  // Test instantiateStreaming fallback directly using a real tiny valid Wasm module!
+  const minimalWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+  ]);
+  const respWrongMime = new Response(minimalWasm, {
+    status: 200,
+    headers: { "content-type": "application/octet-stream" },
+  });
+  // Expect clean error about missing exported linear memory (NOT TypeError: Body is unusable!)
+  await assert.rejects(
+    () => createDongWebApp({ wasm: respWrongMime, bindInput: false }),
+    /does not export linear memory/,
+  );
+
+  // 3) P2 #21: wasi-shim BigInt clock fallback without performance & negative fd rejected with WASI_EBADF (8)
+  const wasiMem = new WebAssembly.Memory({ initial: 1 });
+  const { memoryView: mv2 } = createTsfgHost({ memory: wasiMem });
+  const wasiNoPerf = createWasiShim(mv2, { env: {} });
+  assert.equal(wasiNoPerf.clock_time_get(1, 0n, 64), 0);
+  const tNs = mv2.dv().getBigUint64(64, true);
+  assert.ok(tNs > 0n && tNs % 1_000_000n === 0n, "Date.now() BigInt fallback must preserve exact ms*1_000_000n precision");
+  assert.equal(wasiNoPerf.fd_close(-1), 8);
+  assert.equal(wasiNoPerf.fd_seek(-1, 0n, 0, 80), 8);
+  assert.equal(wasiNoPerf.fd_read(-1, 0, 0, 96), 8);
+  assert.equal(wasiNoPerf.fd_fdstat_get(-1, 112), 8);
 });

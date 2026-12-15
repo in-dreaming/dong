@@ -99,6 +99,7 @@ struct CachedShapedParagraph {
     float descent_units = 0.0f;
     float line_height_units = 0.0f;
     uint32_t units_per_em = 0;
+    uint64_t font_generation = 0;
     bool valid = false;
 
     bool matches(const std::string& req_text,
@@ -131,6 +132,9 @@ public:
 
     // Update layout when DOM changes
     void markDirty(dom::DOMNodePtr node);
+
+    // Clear cached shaped paragraphs and mark persistent Yoga text leaves dirty after font updates.
+    void invalidateTextLayoutForFontChange();
 
     // Get the dirty region (union of all changed areas)
     const DirtyRect& getDirtyRect() const { return dirty_rect_; }
@@ -165,6 +169,7 @@ private:
     float last_layout_width_ = -1.0f;
     float last_layout_height_ = -1.0f;
     float last_root_font_size_ = -1.0f;
+    bool force_full_sync_ = false;
     std::weak_ptr<dom::DOMNode> last_root_dom_;
 
     // Anonymous block wrappers: maps an anonymous YGNode* to its inline-level DOM children.

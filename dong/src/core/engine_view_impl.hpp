@@ -286,6 +286,7 @@ struct EngineView::Impl {
     bool commands_regenerated_this_tick_ = false;
     bool video_uploaded_this_tick_ = false;
     uint32_t idle_frame_count_ = 0;
+    uint64_t last_font_generation_ = 0;
 
     static constexpr float kSelectOptionHeight = dom::kSelectOptionHeight;
 
@@ -298,6 +299,7 @@ struct EngineView::Impl {
 
     void initCommon();
     void ensureScriptBridgeInitialized();
+    void syncFontRegistryGenerationIfChanged();
     void invalidate(InvalidationKind kind, const dom::DOMNodePtr& source = nullptr, const char* reason = nullptr);
     void markNeedsRepaint();
     bool isPaintOnlyInvalidation() const;

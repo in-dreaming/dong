@@ -280,11 +280,12 @@ void Engine::calculateLayout(dom::DOMNodePtr root, float width, float height) {
             return false;
         };
 
-    if (!viewport_changed && !root_changed && !hasAnyDirtyNode(root)) {
+    if (!viewport_changed && !root_changed && !force_full_sync_ && !hasAnyDirtyNode(root)) {
         return;
     }
 
-    const bool full_sync = viewport_changed || root_changed;
+    const bool full_sync = viewport_changed || root_changed || force_full_sync_;
+    force_full_sync_ = false;
 
     // Synchronize the persistent incremental Yoga tree: only dirty/new subtrees are synced,
     // preserving Yoga's internal measurement cache across all clean subtrees.
@@ -720,6 +721,20 @@ void Engine::markDirty(dom::DOMNodePtr node) {
     const LayoutNode* layout = getLayout(node);
     if (layout && layout->yoga_node && YGNodeHasMeasureFunc(layout->yoga_node)) {
         YGNodeMarkDirty(layout->yoga_node);
+    }
+}
+
+void Engine::invalidateTextLayoutForFontChange() {
+    shaped_paragraphs_.clear();
+    force_full_sync_ = true;
+    for (auto& kv : layout_cache) {
+        if (!kv.second) continue;
+        if (kv.second->yoga_node && YGNodeHasMeasureFunc(kv.second->yoga_node)) {
+            YGNodeMarkDirty(kv.second->yoga_node);
+        }
+        if (auto owner = kv.second->owner.lock()) {
+            owner->markLayoutDirty();
+        }
     }
 }
 

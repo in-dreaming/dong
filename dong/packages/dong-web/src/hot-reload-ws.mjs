@@ -147,6 +147,9 @@ export function connectDongHotReload(options) {
     if (closed) return;
     ws = new WS(url);
     ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      options.onOpen?.();
+    };
     ws.onmessage = (evt) => {
       try {
         applyMessage(evt.data);
@@ -158,6 +161,7 @@ export function connectDongHotReload(options) {
       options.onError?.(err);
     };
     ws.onclose = () => {
+      options.onClose?.();
       if (!closed && reconnectMs > 0) {
         reconnectTimer = setTimeout(connect, reconnectMs);
       }

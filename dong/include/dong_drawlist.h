@@ -325,9 +325,9 @@ typedef struct dong_glyph_bitmap_info_t {
     int32_t  bearing_x;      /**< Horizontal bearing in pixels right of pen */
     int32_t  bearing_y;      /**< Vertical bearing in pixels above baseline */
     float    advance_x;      /**< Horizontal advance in pixels */
-    uint32_t is_rgba;        /**< 0 = 1-byte/px alpha8 mask, 1 = 4-byte/px RGBA8 color glyph */
+    uint32_t is_rgba;        /**< 0 = 1-byte/px alpha8 mask, 1 = 4-byte/px straight-alpha RGBA8 color glyph */
     uint32_t required_bytes; /**< Required output buffer size: width * height * (is_rgba ? 4 : 1) */
-    uint32_t reserved;       /**< Reserved padding (0) */
+    uint32_t reserved;       /**< Actual rasterized pixel size (0 = exact requested size, >0 = clamped/strike px used by FreeType) */
 } dong_glyph_bitmap_info_t;
 
 /**

@@ -70,10 +70,23 @@ function resolveContainedPath(rootDir, relSegments) {
   const root = path.resolve(rootDir);
   const candidate = path.resolve(root, relSegments);
   const rel = path.relative(root, candidate);
-  if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
-    return candidate;
+  if (rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel))) {
+    return null;
   }
-  return null;
+  try {
+    const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : root;
+    if (fs.existsSync(candidate)) {
+      const realCand = fs.realpathSync(candidate);
+      const realRel = path.relative(realRoot, realCand);
+      if (realRel !== "" && (realRel.startsWith("..") || path.isAbsolute(realRel))) {
+        return null;
+      }
+      return realCand;
+    }
+  } catch {
+    return null;
+  }
+  return candidate;
 }
 
 function parseArgs(argv) {
@@ -88,7 +101,7 @@ function parseArgs(argv) {
   return { port, host, watchDirs };
 }
 
-function resolveRequestFile(urlPath) {
+function resolveRequestTarget(urlPath) {
   let clean;
   try {
     clean = decodeURIComponent(String(urlPath || "/").split("?")[0]);
@@ -99,29 +112,50 @@ function resolveRequestFile(urlPath) {
     return null;
   }
   if (clean === "/" || clean === "/index.html") {
-    return path.join(__dirname, "index.html");
+    const fp = resolveContainedPath(__dirname, "index.html");
+    return fp ? { root: __dirname, filePath: fp } : null;
   }
   if (clean.startsWith("/dist/")) {
-    return resolveContainedPath(path.join(DONG_ROOT, "zig-out/web"), clean.slice("/dist/".length));
+    const root = path.join(DONG_ROOT, "zig-out/web");
+    const fp = resolveContainedPath(root, clean.slice("/dist/".length));
+    return fp ? { root, filePath: fp } : null;
   }
   if (clean.startsWith("/packages/")) {
-    return resolveContainedPath(path.join(DONG_ROOT, "packages"), clean.slice("/packages/".length));
+    const root = path.join(DONG_ROOT, "packages");
+    const fp = resolveContainedPath(root, clean.slice("/packages/".length));
+    return fp ? { root, filePath: fp } : null;
   }
   if (clean.startsWith("/examples/")) {
-    return resolveContainedPath(path.join(DONG_ROOT, "examples"), clean.slice("/examples/".length));
+    const root = path.join(DONG_ROOT, "examples");
+    const fp = resolveContainedPath(root, clean.slice("/examples/".length));
+    return fp ? { root, filePath: fp } : null;
   }
-  return resolveContainedPath(__dirname, clean.replace(/^\/+/, ""));
+  const fp = resolveContainedPath(__dirname, clean.replace(/^\/+/, ""));
+  return fp ? { root: __dirname, filePath: fp } : null;
 }
 
-/** Parses incoming RFC 6455 client frames (handles Ping -> Pong and Close -> Close echo). */
+/** Parses incoming RFC 6455 client frames (enforces client masking, control FIN/size, Ping->Pong, Close). */
 function attachWsFrameHandler(socket, clients) {
   let buf = Buffer.alloc(0);
+  const failProtocol = () => {
+    if (!socket.destroyed) socket.end(encodeWsFrame(0x8, Buffer.from([0x03, 0xea]))); // 1002 Protocol Error
+    clients.delete(socket);
+  };
   socket.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 2) {
+      const fin = (buf[0] & 0x80) !== 0;
+      const rsv = buf[0] & 0x70;
       const opcode = buf[0] & 0x0f;
       const masked = (buf[1] & 0x80) !== 0;
-      let payloadLen = buf[1] & 0x7f;
+      const rawLen = buf[1] & 0x7f;
+      const isControl = opcode >= 0x8;
+      // RFC 6455 §5.1 & §5.5: client frames must be masked, RSV must be 0, control frames must be FIN & <=125B.
+      if (!masked || rsv !== 0 || (isControl && (!fin || rawLen > 125))) {
+        failProtocol();
+        return;
+      }
+      let payloadLen = rawLen;
       let offset = 2;
       if (payloadLen === 126) {
         if (buf.length < 4) return;
@@ -137,18 +171,18 @@ function attachWsFrameHandler(socket, clients) {
         payloadLen = Number(bigLen);
         offset = 10;
       }
-      const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + payloadLen) return;
-      const mask = masked ? buf.subarray(offset, offset + 4) : null;
-      const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + payloadLen));
-      if (mask) {
-        for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
-      }
-      buf = buf.subarray(offset + maskLen + payloadLen);
+      if (buf.length < offset + 4 + payloadLen) return;
+      const mask = buf.subarray(offset, offset + 4);
+      const payload = Buffer.from(buf.subarray(offset + 4, offset + 4 + payloadLen));
+      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
+      buf = buf.subarray(offset + 4 + payloadLen);
 
       if (opcode === 0x8) {
-        // Close frame: echo Close and end cleanly
-        if (!socket.destroyed) socket.end(encodeWsFrame(0x8, payload.subarray(0, 2)));
+        // RFC 6455 §5.5.1: 1-byte Close payload is invalid -> reply 1002 Protocol Error.
+        const closePayload = payload.length === 1
+          ? Buffer.from([0x03, 0xea])
+          : (payload.length >= 2 ? payload.subarray(0, 2) : Buffer.alloc(0));
+        if (!socket.destroyed) socket.end(encodeWsFrame(0x8, closePayload));
         clients.delete(socket);
         return;
       }
@@ -188,32 +222,43 @@ export function startDongWebDevServer(options = {}) {
       "Cache-Control": "no-cache",
     };
 
-    const filePath = resolveRequestFile(req.url || "/");
-    if (!filePath) {
+    const target = resolveRequestTarget(req.url || "/");
+    if (!target) {
       res.writeHead(400, { ...commonHeaders, "Content-Type": "text/plain; charset=utf-8" });
       res.end("Bad request");
       return;
     }
+    const { root, filePath } = target;
 
     const acceptEnc = String(req.headers["accept-encoding"] || "");
     const ext = path.extname(filePath).toLowerCase();
 
     // Serve pre-compressed `.wasm.br` automatically when client supports Brotli!
-    if (ext === ".wasm" && acceptEnc.includes("br") && fs.existsSync(filePath + ".br")) {
-      const brBytes = fs.readFileSync(filePath + ".br");
-      res.writeHead(200, {
-        ...commonHeaders,
-        "Content-Type": "application/wasm",
-        "Content-Encoding": "br",
-        "Content-Length": brBytes.length,
-      });
-      res.end(brBytes);
-      return;
+    if (ext === ".wasm" && acceptEnc.includes("br")) {
+      const brPath = resolveContainedPath(root, path.relative(root, filePath + ".br"));
+      if (brPath && fs.existsSync(brPath) && fs.statSync(brPath).isFile()) {
+        const brBytes = fs.readFileSync(brPath);
+        res.writeHead(200, {
+          ...commonHeaders,
+          "Content-Type": "application/wasm",
+          "Content-Encoding": "br",
+          "Vary": "Accept-Encoding",
+          "Content-Length": brBytes.length,
+        });
+        res.end(brBytes);
+        return;
+      }
     }
 
     let resolved = filePath;
     if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-      resolved = path.join(resolved, "index.html");
+      const idxPath = resolveContainedPath(root, path.relative(root, path.join(resolved, "index.html")));
+      if (!idxPath) {
+        res.writeHead(400, { ...commonHeaders, "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Bad request");
+        return;
+      }
+      resolved = idxPath;
     }
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
       res.writeHead(404, { ...commonHeaders, "Content-Type": "text/plain; charset=utf-8" });
@@ -223,8 +268,10 @@ export function startDongWebDevServer(options = {}) {
 
     const bytes = fs.readFileSync(resolved);
     const resolvedExt = path.extname(resolved).toLowerCase();
+    const extraHeaders = resolvedExt === ".wasm" ? { "Vary": "Accept-Encoding" } : {};
     res.writeHead(200, {
       ...commonHeaders,
+      ...extraHeaders,
       "Content-Type": MIME_TYPES[resolvedExt] || "application/octet-stream",
       "Content-Length": bytes.length,
     });
@@ -234,9 +281,18 @@ export function startDongWebDevServer(options = {}) {
   server.on("upgrade", (req, socket) => {
     const urlPath = String(req.url || "").split("?")[0];
     const upgradeHdr = String(req.headers.upgrade || "").toLowerCase();
+    const connHdr = String(req.headers.connection || "").toLowerCase();
+    const hasUpgradeConn = connHdr.split(",").some((t) => t.trim() === "upgrade");
     const wsVersion = String(req.headers["sec-websocket-version"] || "");
     const key = req.headers["sec-websocket-key"];
-    if (urlPath !== "/hmr" || upgradeHdr !== "websocket" || wsVersion !== "13" || typeof key !== "string" || !key.trim()) {
+    if (
+      urlPath !== "/hmr" ||
+      upgradeHdr !== "websocket" ||
+      !hasUpgradeConn ||
+      wsVersion !== "13" ||
+      typeof key !== "string" ||
+      !key.trim()
+    ) {
       socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;

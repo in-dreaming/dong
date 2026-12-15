@@ -33,8 +33,23 @@ void registerCssFontFaceRule(const std::string& family,
 // Snapshot list of all currently registered memory font virtual paths ("mem://...").
 std::vector<std::string> getRegisteredMemoryFontPaths();
 
-// Clear FontResolver memoization cache (e.g. after registering new fonts or host text providers).
+// Monotonic generation counter bumped whenever memory fonts are registered/replaced
+// or the DongHostTextProvider changes. LayoutEngine & EngineView observe this to
+// invalidate cached shaped paragraphs and trigger relayout/repaint.
+uint64_t getFontRegistryGeneration() noexcept;
+uint64_t bumpFontRegistryGeneration() noexcept;
+
+// Clear FontResolver memoization cache and font-file property cache
+// (e.g. after registering new fonts or host text providers).
 void invalidateFontResolverCache();
+
+// Reset pending remote `@font-face` deduplication entries for fonts not yet registered,
+// allowing retries across document loads or after transient network failures.
+void resetPendingRemoteFontRequests();
+
+// Normalize CSS font-weight ("normal"/"bold"/100..900) and font-style ("italic"/"oblique").
+int normalizeCssFontWeight(const std::string& css_weight);
+bool isCssFontStyleItalic(const std::string& css_style);
 
 // Virtual host-rendered font path helpers ("host://<family>:<weight>:<italic>").
 bool isHostVirtualFontPath(std::string_view path);

@@ -88,17 +88,23 @@ async function boot() {
   const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
   let hmr = null;
   try {
+    statHmr.textContent = "hmr: connecting...";
     hmr = connectDongHotReload({
       url: `${wsProto}//${location.host}/hmr`,
       app,
+      onOpen: () => {
+        statHmr.textContent = "hmr: ready";
+      },
       onReload: (ev) => {
         statHmr.textContent = `hmr: ${ev.kind} ok`;
+      },
+      onClose: () => {
+        statHmr.textContent = "hmr: offline";
       },
       onError: () => {
         statHmr.textContent = "hmr: offline";
       },
     });
-    statHmr.textContent = "hmr: ready";
   } catch {
     statHmr.textContent = "hmr: disabled";
   }
@@ -117,6 +123,9 @@ async function boot() {
   let rafId = 0;
   function frame() {
     const { stats } = app.tickAndRender();
+    if (hmr?.hasPendingCommit) {
+      hmr.flushFrameEndCommit();
+    }
     if (stats) {
       statCmds.textContent = `cmds: ${stats.commandCount}`;
       statDraws.textContent = `draws: ${stats.drawCalls}`;

@@ -1,6 +1,7 @@
 #include "script_host_bridge.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -25,6 +26,17 @@ namespace {
 
 ScriptHostBridge::AsyncFetchHandler g_async_fetch_handler = nullptr;
 void* g_async_fetch_user_data = nullptr;
+
+std::atomic<uint32_t> g_next_async_fetch_view_id{1u};
+std::atomic<uint32_t> g_next_global_fetch_req_id{1u};
+
+uint32_t allocateNonZeroU32(std::atomic<uint32_t>& counter) {
+    uint32_t v = counter.fetch_add(1u, std::memory_order_relaxed);
+    while (v == 0u) {
+        v = counter.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return v;
+}
 
 std::string normalizeEventType(std::string_view type) {
     std::string out;
@@ -203,6 +215,7 @@ ScriptHostBridge::ScriptHostBridge(ScriptEngine* engine,
       event_dispatcher_(event_dispatcher),
       focus_manager_(focus_manager),
       script_start_time_(std::chrono::steady_clock::now()),
+      async_fetch_view_id_(allocateNonZeroU32(g_next_async_fetch_view_id)),
       fetch_state_(std::make_shared<FetchSharedState>()),
       scene_(scene_graph) {
     ensureRegistered();
@@ -212,8 +225,8 @@ ScriptHostBridge::~ScriptHostBridge() {
     if (fetch_state_) {
         dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
         fetch_state_->alive = false;
-        fetch_state_->pending_keys.clear();
-        fetch_state_->pending_module_by_req_id.clear();
+        fetch_state_->pending_by_host_req_id.clear();
+        fetch_state_->host_req_id_by_mod_key.clear();
         fetch_state_->completions.clear();
     }
     scene_.reset();
@@ -1717,10 +1730,16 @@ void ScriptHostBridge::startFetch(uint32_t req_id, const std::string& url) {
 
     const uint32_t mod_id = currentModuleId();
     const uint64_t fetch_key = makeModuleKey(mod_id, req_id);
+    const uint32_t host_req_id = allocateNonZeroU32(g_next_global_fetch_req_id);
     {
         dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
-        fetch_state_->pending_keys.insert(fetch_key);
-        fetch_state_->pending_module_by_req_id[req_id] = mod_id;
+        auto prev_it = fetch_state_->host_req_id_by_mod_key.find(fetch_key);
+        if (prev_it != fetch_state_->host_req_id_by_mod_key.end()) {
+            fetch_state_->pending_by_host_req_id.erase(prev_it->second);
+        }
+        fetch_state_->host_req_id_by_mod_key[fetch_key] = host_req_id;
+        fetch_state_->pending_by_host_req_id[host_req_id] =
+            PendingFetchRecord{req_id, mod_id, host_req_id};
     }
 
     std::string resource_root;
@@ -1730,23 +1749,41 @@ void ScriptHostBridge::startFetch(uint32_t req_id, const std::string& url) {
     const std::string norm_url = normalizeFetchUrl(url);
     auto shared = fetch_state_;
 
-    auto worker = [shared, req_id, mod_id, fetch_key, norm_url, resource_root]() {
+    auto worker = [shared, req_id, mod_id, fetch_key, host_req_id, norm_url, resource_root]() {
         dong::ResourceLoadResult res = dong::loadTextResource(norm_url, resource_root);
         dong::LockGuard<dong::Mutex> lock(shared->mutex);
         if (!shared->alive) return;
-        if (shared->pending_keys.find(fetch_key) == shared->pending_keys.end()) {
+        auto pit = shared->pending_by_host_req_id.find(host_req_id);
+        if (pit == shared->pending_by_host_req_id.end()) {
             return; // Aborted or reset while in flight
         }
-        shared->pending_keys.erase(fetch_key);
-        shared->pending_module_by_req_id.erase(req_id);
+        shared->pending_by_host_req_id.erase(pit);
+        auto mit = shared->host_req_id_by_mod_key.find(fetch_key);
+        if (mit != shared->host_req_id_by_mod_key.end() && mit->second == host_req_id) {
+            shared->host_req_id_by_mod_key.erase(mit);
+        }
         shared->completions.push_back(FetchCompletion{req_id, mod_id, std::move(res)});
     };
 
-    if (dong::isHttpUrl(norm_url)) {
-        if (g_async_fetch_handler &&
-            g_async_fetch_handler(view_id_, req_id, norm_url.data(), norm_url.size(), g_async_fetch_user_data)) {
-            return;
-        }
+    const bool is_http = dong::isHttpUrl(norm_url);
+#if defined(__wasm__)
+    // On Web/Minigames, route both http(s) and relative/app URLs (e.g. "/api/...") through
+    // the injected async host fetch handler, which checks VFS first then falls back to fetch().
+    const bool try_async_host =
+        g_async_fetch_handler != nullptr &&
+        norm_url.rfind("data:", 0) != 0 &&
+        norm_url.rfind("file://", 0) != 0;
+#else
+    const bool try_async_host = is_http && g_async_fetch_handler != nullptr;
+#endif
+
+    if (try_async_host &&
+        g_async_fetch_handler(async_fetch_view_id_, host_req_id, norm_url.data(), norm_url.size(),
+                              g_async_fetch_user_data)) {
+        return;
+    }
+
+    if (is_http) {
 #if !defined(__wasm__)
         std::thread(std::move(worker)).detach();
 #else
@@ -1762,11 +1799,19 @@ void ScriptHostBridge::abortFetch(uint32_t req_id) {
     const uint32_t mod_id = currentModuleId();
     const uint64_t fetch_key = makeModuleKey(mod_id, req_id);
     dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
-    fetch_state_->pending_module_by_req_id.erase(req_id);
-    if (fetch_state_->pending_keys.erase(fetch_key) == 0 && mod_id == 0u) {
-        for (auto it = fetch_state_->pending_keys.begin(); it != fetch_state_->pending_keys.end(); ) {
-            if (static_cast<uint32_t>(*it & 0xFFFFFFFFULL) == req_id) {
-                it = fetch_state_->pending_keys.erase(it);
+    auto mit = fetch_state_->host_req_id_by_mod_key.find(fetch_key);
+    if (mit != fetch_state_->host_req_id_by_mod_key.end()) {
+        fetch_state_->pending_by_host_req_id.erase(mit->second);
+        fetch_state_->host_req_id_by_mod_key.erase(mit);
+        return;
+    }
+    if (mod_id == 0u) {
+        for (auto it = fetch_state_->pending_by_host_req_id.begin();
+             it != fetch_state_->pending_by_host_req_id.end(); ) {
+            if (it->first == req_id || it->second.local_req_id == req_id) {
+                const uint64_t k = makeModuleKey(it->second.module_id, it->second.local_req_id);
+                fetch_state_->host_req_id_by_mod_key.erase(k);
+                it = fetch_state_->pending_by_host_req_id.erase(it);
             } else {
                 ++it;
             }
@@ -1783,27 +1828,32 @@ bool ScriptHostBridge::completeAsyncFetch(uint32_t req_id,
     dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
     if (!fetch_state_->alive) return false;
 
-    uint32_t mod_id = 0;
-    auto mod_it = fetch_state_->pending_module_by_req_id.find(req_id);
-    if (mod_it != fetch_state_->pending_module_by_req_id.end()) {
-        mod_id = mod_it->second;
-        fetch_state_->pending_module_by_req_id.erase(mod_it);
-    }
-
-    const uint64_t fetch_key = makeModuleKey(mod_id, req_id);
-    if (fetch_state_->pending_keys.erase(fetch_key) == 0) {
-        bool erased = false;
-        for (auto it = fetch_state_->pending_keys.begin(); it != fetch_state_->pending_keys.end(); ++it) {
-            if (static_cast<uint32_t>(*it & 0xFFFFFFFFULL) == req_id) {
-                mod_id = static_cast<uint32_t>(*it >> 32);
-                fetch_state_->pending_keys.erase(it);
-                erased = true;
+    PendingFetchRecord rec{};
+    auto pit = fetch_state_->pending_by_host_req_id.find(req_id);
+    if (pit != fetch_state_->pending_by_host_req_id.end()) {
+        rec = pit->second;
+        fetch_state_->pending_by_host_req_id.erase(pit);
+    } else {
+        // Fallback for callers that pass local_req_id directly (single-module native tests).
+        bool found = false;
+        for (auto it = fetch_state_->pending_by_host_req_id.begin();
+             it != fetch_state_->pending_by_host_req_id.end(); ++it) {
+            if (it->second.local_req_id == req_id) {
+                rec = it->second;
+                fetch_state_->pending_by_host_req_id.erase(it);
+                found = true;
                 break;
             }
         }
-        if (!erased) {
+        if (!found) {
             return false; // Unknown or aborted request
         }
+    }
+
+    const uint64_t fetch_key = makeModuleKey(rec.module_id, rec.local_req_id);
+    auto mit = fetch_state_->host_req_id_by_mod_key.find(fetch_key);
+    if (mit != fetch_state_->host_req_id_by_mod_key.end() && mit->second == rec.host_req_id) {
+        fetch_state_->host_req_id_by_mod_key.erase(mit);
     }
 
     dong::ResourceLoadResult res;
@@ -1819,7 +1869,7 @@ bool ScriptHostBridge::completeAsyncFetch(uint32_t req_id,
             ? ("HTTP " + std::to_string(status_code))
             : "Network error";
     }
-    fetch_state_->completions.push_back(FetchCompletion{req_id, mod_id, std::move(res)});
+    fetch_state_->completions.push_back(FetchCompletion{rec.local_req_id, rec.module_id, std::move(res)});
     return true;
 }
 
@@ -1848,8 +1898,8 @@ void ScriptHostBridge::processFetches() {
 void ScriptHostBridge::resetFetches() {
     if (!fetch_state_) return;
     dong::LockGuard<dong::Mutex> lock(fetch_state_->mutex);
-    fetch_state_->pending_keys.clear();
-    fetch_state_->pending_module_by_req_id.clear();
+    fetch_state_->pending_by_host_req_id.clear();
+    fetch_state_->host_req_id_by_mod_key.clear();
     fetch_state_->completions.clear();
 }
 

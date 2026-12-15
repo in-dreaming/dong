@@ -331,6 +331,12 @@ private:
         uint32_t module_id = 0;
     };
 
+    struct PendingFetchRecord {
+        uint32_t local_req_id = 0;
+        uint32_t module_id = 0;
+        uint32_t host_req_id = 0;
+    };
+
     struct FetchCompletion {
         uint32_t req_id = 0;
         uint32_t module_id = 0;
@@ -340,8 +346,8 @@ private:
     struct FetchSharedState {
         dong::Mutex mutex;
         bool alive = true;
-        std::unordered_set<uint64_t> pending_keys;
-        std::unordered_map<uint32_t, uint32_t> pending_module_by_req_id;
+        std::unordered_map<uint32_t, PendingFetchRecord> pending_by_host_req_id;
+        std::unordered_map<uint64_t, uint32_t> host_req_id_by_mod_key;
         std::vector<FetchCompletion> completions;
     };
 
@@ -370,6 +376,7 @@ private:
                               dom::Event& dom_event);
 
     uint32_t view_id_ = 0;
+    uint32_t async_fetch_view_id_ = 0;
     std::string view_name_;
 
     // Node ID bidirectional maps (weak_ptr guards against ABA address reuse)

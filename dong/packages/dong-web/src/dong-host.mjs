@@ -12,7 +12,7 @@ import {
   withWasmBytes,
   withWasmCString,
 } from "./tsfg-host.mjs";
-import { TextProvider } from "./text-provider.mjs";
+import { TextProvider, extractPrimaryFontFamily } from "./text-provider.mjs";
 
 export const DONG_WEB_ABI_VERSION = 1;
 export const DONG_DRAWLIST_ABI_VERSION = 1;
@@ -282,17 +282,18 @@ export function createDongHost(options) {
     if (!wasmExports) return -1;
     const raw = toUint8Array(bytes);
     if (raw.byteLength === 0) return -1;
+    const cleanFamily = extractPrimaryFontFamily(family);
     const weight = opts.weight ?? 400;
     const italic = opts.italic ? 1 : 0;
     let rc = -1;
     if (typeof wasmExports.dong_web_register_memory_font === "function") {
-      rc = withWasmBytes(wasmExports, memoryView, encodeUtf8(family), (famPtr, famLen) =>
+      rc = withWasmBytes(wasmExports, memoryView, encodeUtf8(cleanFamily), (famPtr, famLen) =>
         withWasmBytes(wasmExports, memoryView, raw, (dataPtr, dataLen) =>
           wasmExports.dong_web_register_memory_font(famPtr, famLen, weight | 0, italic | 0, dataPtr, dataLen) | 0,
         ),
       );
     } else if (typeof wasmExports.dong_font_register_memory === "function") {
-      rc = withWasmCString(wasmExports, memoryView, family, (famPtr) =>
+      rc = withWasmCString(wasmExports, memoryView, cleanFamily, (famPtr) =>
         withWasmBytes(wasmExports, memoryView, raw, (dataPtr, dataLen) =>
           wasmExports.dong_font_register_memory(famPtr, weight | 0, italic | 0, dataPtr, dataLen) | 0,
         ),
@@ -302,6 +303,9 @@ export function createDongHost(options) {
       if (enginePtr && typeof wasmExports.dong_engine_invalidate_commands === "function") {
         wasmExports.dong_engine_invalidate_commands(enginePtr >>> 0);
       }
+      if (typeof options.onFontRegistered === "function") {
+        options.onFontRegistered(cleanFamily, { weight: weight | 0, italic: italic !== 0 });
+      }
       if (typeof options.onRelayoutNeeded === "function") {
         options.onRelayoutNeeded();
       }
@@ -310,8 +314,8 @@ export function createDongHost(options) {
   }
 
   textProvider.setOnFontLoaded(({ family, weight, italic, bytes }) => {
-    if (!wasmExports || !enginePtr) return;
-    registerFontMemory(family, bytes, { weight, italic });
+    if (!wasmExports || !enginePtr) return -1;
+    return registerFontMemory(family, bytes, { weight, italic });
   });
 
   function completeFetch(reqId, status, bodyBytes) {
@@ -435,16 +439,18 @@ export function createDongHost(options) {
       return 1;
     },
 
-    request_font_load(famPtr, famLen, srcPtr, srcLen) {
-      const family = memoryView.readUtf8(famPtr >>> 0, famLen >>> 0);
+    request_font_load(famPtr, famLen, weight, italic, srcPtr, srcLen) {
+      const family = extractPrimaryFontFamily(memoryView.readUtf8(famPtr >>> 0, famLen >>> 0));
+      const w = (weight | 0) > 0 ? (weight | 0) : 400;
+      const it = (italic | 0) !== 0;
       const src = memoryView.readUtf8(srcPtr >>> 0, srcLen >>> 0);
       // Check VFS first for local @font-face files before network CDN.
       const localBytes = src ? readFile(src) : null;
       if (localBytes && localBytes.byteLength > 0) {
-        registerFontMemory(family, localBytes);
+        registerFontMemory(family, localBytes, { weight: w, italic: it });
         return;
       }
-      textProvider.requestFontLoad(family, src);
+      textProvider.requestFontLoad(family, src, w, it);
     },
   };
 

@@ -81,7 +81,7 @@ void main() {
   } else if (mode == 1) {
     vec2 p = (v_local - 0.5) * v_rect.zw;
     float dist = roundedBoxSdf(p, v_rect.zw, v_params.y);
-    float aa = max(fwidth(dist), 0.75);
+    float aa = max(fwidth(dist), 1e-4);
     float outerA = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
     float a = outerA;
     if (v_params.z > 0.0) {
@@ -173,7 +173,7 @@ void main() {
     float r = clamp(u_radius, 0.0, min(halfSize.x, halfSize.y));
     vec2 q = abs(p) - (halfSize - vec2(r));
     float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-    float aa = max(fwidth(dist), 0.75);
+    float aa = max(fwidth(dist), 1e-4);
     col.a *= 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
   }
   fragColor = col;
@@ -722,6 +722,7 @@ export class WebGL2DrawListRenderer {
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.STENCIL_TEST);
     gl.clearColor(0, 0, 0, 0);
+    gl.stencilMask(0xff);
     gl.clearStencil(0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     this.lastFrameStats.layerCount += 1;
@@ -747,9 +748,13 @@ export class WebGL2DrawListRenderer {
       gl.disable(gl.STENCIL_TEST);
     }
 
-    // Composite layer color attachment with flipped V ([0, 1, 1, 0]) and straight alpha opacity.
-    this._queueQuad(layer.fboEntry.tex, 0, 0, this._viewportW, this._viewportH, 1, 1, 1, layer.opacity, 0, 1, 1, 0, MODE_IMAGE, 0, 0, 0);
+    // FBO color attachment holds premultiplied RGB written under (SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA).
+    // Composite with premultiplied-source blend (ONE, ONE_MINUS_SRC_ALPHA) and premultiplied opacity (op, op, op, op).
+    const op = layer.opacity;
+    gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this._queueQuad(layer.fboEntry.tex, 0, 0, this._viewportW, this._viewportH, op, op, op, op, 0, 1, 1, 0, MODE_IMAGE, 0, 0, 0);
     this._flushBatch();
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     layer.fboEntry.inUse = false;
   }
 
@@ -868,6 +873,7 @@ export class WebGL2DrawListRenderer {
     const bearingX = dv.getInt32(this._rasterInfoPtr + 8, true);
     const bearingY = dv.getInt32(this._rasterInfoPtr + 12, true);
     const isRgba = dv.getUint32(this._rasterInfoPtr + 20, true) !== 0;
+    const actualRasterPx = dv.getUint32(this._rasterInfoPtr + 28, true);
     const byteCount = bw * bh * (isRgba ? 4 : 1);
     if (byteCount > this._rasterScratchCap) return null;
 
@@ -894,14 +900,19 @@ export class WebGL2DrawListRenderer {
 
     const uv = this._uploadAtlasRegion(bw, bh, rgba);
     if (!uv) return null;
+    const glyphScale = actualRasterPx > 0
+      ? actualRasterPx / quantizedPx
+      : (rasterPx < 4 || rasterPx > 256
+        ? Math.min(256, Math.max(4, Math.round(rasterPx))) / quantizedPx
+        : this.dpr);
     const entry = {
       empty: false,
       gen: this.atlas.generation,
       u0: uv.u0, v0: uv.v0, u1: uv.u1, v1: uv.v1,
-      width: bw / this.dpr,
-      height: bh / this.dpr,
-      bearingX: bearingX / this.dpr,
-      bearingY: bearingY / this.dpr,
+      width: bw / glyphScale,
+      height: bh / glyphScale,
+      bearingX: bearingX / glyphScale,
+      bearingY: bearingY / glyphScale,
       isRgba,
     };
     this.atlas.entries.set(key, entry);
@@ -1051,6 +1062,15 @@ export class WebGL2DrawListRenderer {
   }
 
   /**
+   * Invalidates font-path and glyph-atlas caches without evicting decoded image textures.
+   * Invoked when a memory/CDN font is registered or replaced at runtime.
+   */
+  invalidateFontCaches() {
+    this._fontPathCache.clear();
+    this.atlas.reset();
+  }
+
+  /**
    * Clears document-scoped `fontId` / `imageId` caches and deletes old image GL textures.
    * Must be invoked whenever `loadHtml()` replaces the document so reused IDs never collide.
    */
@@ -1127,6 +1147,7 @@ export class WebGL2DrawListRenderer {
         if (this.clearColor) {
           gl.disable(gl.SCISSOR_TEST);
           gl.colorMask(true, true, true, true);
+          gl.stencilMask(0xff);
           gl.clearColor(this.clearColor[0], this.clearColor[1], this.clearColor[2], this.clearColor[3]);
           gl.clearStencil(0);
           gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
@@ -1196,15 +1217,17 @@ export class WebGL2DrawListRenderer {
           case DONG_DRAW_CMD.IMAGE: {
             const tex = this._resolveImageTexture(exports, memoryView, enginePtr, cmd.imageId);
             if (!tex) break;
-            const u0 = cmd.uv[0];
-            const v0 = cmd.uv[1];
-            const u1 = cmd.uv[2] > cmd.uv[0] ? cmd.uv[2] : 1.0;
-            const v1 = cmd.uv[3] > cmd.uv[1] ? cmd.uv[3] : 1.0;
+            const emptyUv = cmd.uv[0] === 0 && cmd.uv[1] === 0 && cmd.uv[2] === 0 && cmd.uv[3] === 0;
+            const u0 = emptyUv ? 0.0 : cmd.uv[0];
+            const v0 = emptyUv ? 0.0 : cmd.uv[1];
+            const u1 = emptyUv ? 1.0 : cmd.uv[2];
+            const v1 = emptyUv ? 1.0 : cmd.uv[3];
             const hasTint = cmd.color.a > 0;
             const r = hasTint ? cmd.color.r : 1;
             const g = hasTint ? cmd.color.g : 1;
             const b = hasTint ? cmd.color.b : 1;
-            const a = (hasTint ? cmd.color.a : 1) * Math.max(0, Math.min(1, cmd.opacity > 0 || hasTint ? cmd.opacity : 1));
+            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+            const a = (hasTint ? cmd.color.a : 1) * imgOp;
             this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, r, g, b, a, u0, v0, u1, v1, MODE_IMAGE, 0, 0, 0);
             break;
           }

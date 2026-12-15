@@ -39,6 +39,10 @@ constexpr uint32_t kHostUnitsPerEm = 1000u;
 constexpr float kHostMeasureRefPx = 64.0f;
 
 size_t encodeUtf8Codepoint(uint32_t cp, char out[4]) {
+    if (cp >= 0xD800u && cp <= 0xDFFFu) {
+        out[0] = '?';
+        return 1;
+    }
     if (cp <= 0x7Fu) {
         out[0] = static_cast<char>(cp);
         return 1;
@@ -92,7 +96,7 @@ Utf8DecodeResult decodeUtf8At(const std::string& text, size_t byte_index) {
     }
 
     const uint8_t b0 = static_cast<uint8_t>(text[byte_index]);
-    if ((b0 & 0x80) == 0) {
+    if ((b0 & 0x80u) == 0u) {
         r.codepoint = b0;
         r.length = 1;
         r.ok = true;
@@ -101,15 +105,19 @@ Utf8DecodeResult decodeUtf8At(const std::string& text, size_t byte_index) {
 
     int needed = 0;
     uint32_t cp = 0;
-    if ((b0 & 0xE0) == 0xC0) {
+    uint32_t min_cp = 0;
+    if ((b0 & 0xE0u) == 0xC0u) {
         needed = 2;
-        cp = (b0 & 0x1F);
-    } else if ((b0 & 0xF0) == 0xE0) {
+        cp = (b0 & 0x1Fu);
+        min_cp = 0x80u;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
         needed = 3;
-        cp = (b0 & 0x0F);
-    } else if ((b0 & 0xF8) == 0xF0) {
+        cp = (b0 & 0x0Fu);
+        min_cp = 0x800u;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
         needed = 4;
-        cp = (b0 & 0x07);
+        cp = (b0 & 0x07u);
+        min_cp = 0x10000u;
     } else {
         // Invalid leading byte.
         r.length = 1;
@@ -124,11 +132,17 @@ Utf8DecodeResult decodeUtf8At(const std::string& text, size_t byte_index) {
 
     for (int i = 1; i < needed; ++i) {
         const uint8_t bx = static_cast<uint8_t>(text[byte_index + static_cast<size_t>(i)]);
-        if ((bx & 0xC0) != 0x80) {
+        if ((bx & 0xC0u) != 0x80u) {
             r.length = 1;
             return r;
         }
-        cp = (cp << 6) | (bx & 0x3F);
+        cp = (cp << 6) | (bx & 0x3Fu);
+    }
+
+    // Reject overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), and codepoints > U+10FFFF.
+    if (cp < min_cp || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+        r.length = 1;
+        return r;
     }
 
     r.codepoint = cp;
@@ -140,15 +154,6 @@ Utf8DecodeResult decodeUtf8At(const std::string& text, size_t byte_index) {
 uint32_t extractCodepoint(const std::string& text, size_t byte_index) {
     Utf8DecodeResult r = decodeUtf8At(text, byte_index);
     return r.ok ? r.codepoint : 0;
-}
-
-// Return a conservative byte length for stepping through a UTF-8 string.
-size_t utf8CharLen(uint8_t first_byte) {
-    if ((first_byte & 0x80) == 0) return 1;
-    if ((first_byte & 0xE0) == 0xC0) return 2;
-    if ((first_byte & 0xF0) == 0xE0) return 3;
-    if ((first_byte & 0xF8) == 0xF0) return 4;
-    return 1;
 }
 
 struct ShaperDebugFlags {
@@ -277,6 +282,7 @@ struct HostGlyphCacheKeyHash {
 };
 
 struct HostTextCache {
+    static constexpr size_t kMaxFontMetricsEntries = 512;
     static constexpr size_t kMaxGlyphEntries = 8192;
     std::unordered_map<std::string, HostFontMetricsEntry> font_metrics;
     std::unordered_map<HostGlyphCacheKey, float, HostGlyphCacheKeyHash> glyph_advances;
@@ -343,6 +349,9 @@ HostFontMetricsEntry getHostFontMetricsLocked(DongHostTextProvider* provider,
         } else {
             entry.line_height_units = (entry.ascent_units - entry.descent_units) * 1.15f;
         }
+    }
+    if (cache.font_metrics.size() >= HostTextCache::kMaxFontMetricsEntries) {
+        cache.font_metrics.clear();
     }
     cache.font_metrics.emplace(host_path, entry);
     return entry;
@@ -565,13 +574,22 @@ struct HbBufferHolder {
 };
 
 hb_buffer_t* getThreadLocalHbBuffer() {
-#if defined(__wasm__)
+#if DONG_SINGLE_THREADED_WASM
     static hb_buffer_t* s_buffer = nullptr;
     if (!s_buffer) {
         s_buffer = hb_buffer_create();
     }
     hb_buffer_reset(s_buffer);
     return s_buffer;
+#elif defined(__wasm__)
+    // Shared-memory wasm32-wasi with atomics: POD thread_local pointer avoids __cxa_thread_atexit
+    // while giving each worker thread its own HarfBuzz buffer.
+    static thread_local hb_buffer_t* tl_buffer = nullptr;
+    if (!tl_buffer) {
+        tl_buffer = hb_buffer_create();
+    }
+    hb_buffer_reset(tl_buffer);
+    return tl_buffer;
 #else
     thread_local HbBufferHolder tl_buffer;
     hb_buffer_t* buffer = tl_buffer.buffer;
@@ -996,9 +1014,10 @@ void shapeByFontSegments(const std::string& text,
     };
 
     while (i < text.size()) {
-        const size_t char_len = utf8CharLen(static_cast<uint8_t>(text[i]));
+        const Utf8DecodeResult dec = decodeUtf8At(text, i);
+        const size_t char_len = dec.length > 0 ? static_cast<size_t>(dec.length) : 1u;
         const size_t char_end = std::min(i + char_len, text.size());
-        const uint32_t codepoint = extractCodepoint(text, i);
+        const uint32_t codepoint = dec.ok ? dec.codepoint : 0u;
 
         FontChoice choice = chooser.choose(codepoint);
         if (choice.path != seg_choice.path) {
@@ -1128,7 +1147,9 @@ bool TextShaper::shape(const TextShapeRequest& request, ShapedText& out_text) {
         parseHostVirtualFontPath(primary_font_path, host_fallback_family, host_weight, host_italic);
     } else if (host_provider) {
         host_fallback_family = request.font_family.empty() ? "sans-serif" : request.font_family;
-        host_fallback_path = makeHostVirtualFontPath(host_fallback_family, 400, false);
+        host_weight = normalizeCssFontWeight(request.font_weight);
+        host_italic = isCssFontStyleItalic(request.font_style);
+        host_fallback_path = makeHostVirtualFontPath(host_fallback_family, host_weight, host_italic);
     }
 
     {

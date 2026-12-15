@@ -358,9 +358,11 @@ test("Scrubbed node:vm: WeChat full app (WebGL2 DrawList, Canvas2D CJK + FreeTyp
   });
 
   const instantiateCalls = [];
+  let capturedImports = null;
   const WXWebAssembly = {
     async instantiate(staticPath, imports) {
       instantiateCalls.push(staticPath);
+      capturedImports = imports;
       mock.bindHostImports(imports);
       return { instance: { exports: mock.exports } };
     },
@@ -368,6 +370,7 @@ test("Scrubbed node:vm: WeChat full app (WebGL2 DrawList, Canvas2D CJK + FreeTyp
 
   const { mod } = loadMinigameInScrubbedVm({ WXWebAssembly, wx });
   const hostViews = [];
+  let needsRenderCalls = 0;
   const app = await mod.createDongMinigameApp({
     wasmPath: "pkg/dong.wasm.br",
     width: 375,
@@ -375,12 +378,17 @@ test("Scrubbed node:vm: WeChat full app (WebGL2 DrawList, Canvas2D CJK + FreeTyp
     dpr: 2,
     cdnFallbackFontUrl: "https://cdn.example/fonts/fallback.ttf",
     onHostView: (info) => hostViews.push(info),
+    onNeedsRender: () => { needsRenderCalls += 1; },
   });
 
   assert.equal(app.platform, "wechat");
   assert.equal(app.mode, "single");
   assert.equal(app.dynamicNativeCode, false);
   assert.deepEqual(instantiateCalls, ["pkg/dong.wasm.br"]);
+
+  // Verify vertex shader compiled cleanly and bound attributes a,r,c,u,p -> 0..4 before linkProgram!
+  const bindCalls = wx._gl._calls.filter((c) => c[0] === "bindAttribLocation").map((c) => [c[2], c[3]]);
+  assert.deepEqual(bindCalls, [[0, "a"], [1, "r"], [2, "c"], [3, "u"], [4, "p"]]);
 
   // Fail-closed dynamic native patching (-100 CapabilityDenied)
   assert.deepEqual({ ...app.prepareNativePatch() }, {
@@ -394,21 +402,21 @@ test("Scrubbed node:vm: WeChat full app (WebGL2 DrawList, Canvas2D CJK + FreeTyp
     (err) => err.name === "WebCapabilityError" && err.reason === "CapabilityDenied" && err.code === -100,
   );
 
-  // Touch & Keyboard bridge
-  wx._emit("TouchStart", { touches: [{ clientX: 50, clientY: 80 }] });
-  wx._emit("TouchMove", { touches: [{ clientX: 55, clientY: 90 }] });
-  wx._emit("TouchEnd", { changedTouches: [{ clientX: 55, clientY: 90 }] });
+  // Touch & Keyboard bridge (P0 #2 button=1, P1 #8 real TouchEnd with empty touches:[])
+  wx._emit("TouchStart", { touches: [{ clientX: 50, clientY: 80 }], changedTouches: [{ clientX: 50, clientY: 80 }] });
+  wx._emit("TouchMove", { touches: [{ clientX: 55, clientY: 90 }], changedTouches: [{ clientX: 55, clientY: 90 }] });
+  wx._emit("TouchEnd", { touches: [], changedTouches: [{ clientX: 58, clientY: 92 }] });
   wx._emit("KeyboardInput", { value: "你好" });
   wx._emit("KeyboardConfirm", { value: "你好" });
 
   assert.deepEqual(mock.state.events.filter((e) => e[0] === "mouse_move"), [
     ["mouse_move", 50, 80],
     ["mouse_move", 55, 90],
-    ["mouse_move", 55, 90],
+    ["mouse_move", 58, 92],
   ]);
   assert.deepEqual(mock.state.events.filter((e) => e[0] === "mouse_button"), [
-    ["mouse_button", 0, 1],
-    ["mouse_button", 0, 0],
+    ["mouse_button", 1, 1],
+    ["mouse_button", 1, 0],
   ]);
   assert.deepEqual(mock.state.events.filter((e) => e[0] === "text_editing"), [["text_editing", "你好", 2, 0]]);
   assert.deepEqual(mock.state.events.filter((e) => e[0] === "text"), [["text", "你好"]]);
@@ -469,16 +477,23 @@ test("Scrubbed node:vm: WeChat full app (WebGL2 DrawList, Canvas2D CJK + FreeTyp
   assert.equal(hostViews.length, 1);
   assert.equal(hostViews[0].hostViewId, 12);
 
-  // Wait for wx.createImage onload -> sets dimensions -> second frame draws image quad
+  // Wait for wx.createImage onload -> sets dimensions, invokes onNeedsRender -> second frame draws image quad
+  const needsBeforeImg = needsRenderCalls;
   await new Promise((r) => setTimeout(r, 15));
   assert.deepEqual(mock.state.imageDims.get(5), { width: 128, height: 64 });
+  assert.ok(needsRenderCalls > needsBeforeImg, "im.onload must trigger onNeedsRender");
   const f2 = app.tickAndRender();
   assert.ok(f2.stats.instancedQuads > f1.stats.instancedQuads);
 
-  // Trigger tofu miss on Arabic codepoint U+0627 -> downloads CDN TTF & writes to FSManager local cache!
+  // Trigger real tofu miss on Arabic codepoint U+0627 -> downloads CDN TTF & writes to FSManager local cache!
   const famPtr = mock.writeCString("sans-serif");
-  assert.equal(mock.exports.dong_web_abi_version(), 1);
-  // Access dong_host via saved imports on mock -> test through a direct host call on a second probe:
+  assert.equal(capturedImports.dong_host.can_handle_codepoint(0x0627, famPtr, "sans-serif".length), 0);
+  await app.flushPending();
+  assert.equal(app.fontStats.tofuMisses, 1);
+  assert.equal(app.fontStats.cdnRequests, 1);
+  assert.equal(mock.state.registeredFonts.length, 1);
+  assert.equal(wx._fsFiles.size, 1, "Arabic tofu miss must download & persist CDN TTF to FSManager");
+
   app.destroy();
   assert.equal(wx._listeners.get("TouchStart").size, 0);
   assert.equal(wx._listeners.get("KeyboardConfirm").size, 0);
@@ -718,4 +733,232 @@ test("Regression (Blockers 3, 4, 5, 6, 7 & Non-blocker 6): memory.grow mid-glyph
   }
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(postDestroyWasmCalls, 0, "no late async callback may call into freed eng after destroy()");
+});
+
+test("Regressions (P0 #1/#2/#4/#5, P1 #8/#9/#10/#11/#12, P2 #16/#17/#18/#21/#22): shader compile/link guard, lCdn validation/retry/byteOffset, setTpakPublicKey guard, renderer parity, 6-arg request_font_load, DPR glyph key, offscreen 2D canvas, and resize canvas sync", async () => {
+  // 1) P0 #1: Mock GL rejects multi-var layout(location=...) shaders & mkGl throws on shader/program failure
+  const badGl = createMockWebGL2Context();
+  const origGetShaderParam = badGl.getShaderParameter;
+  badGl.getShaderParameter = () => false;
+  badGl.getShaderInfoLog = () => "simulated compile failure";
+  const mockBad = createMockDongWasm();
+  const wxBad = createMockMiniRuntime({ gl: badGl });
+  const { mod: modBad } = loadMinigameInScrubbedVm({
+    WXWebAssembly: { async instantiate(_p, imp) { mockBad.bindHostImports(imp); return { instance: { exports: mockBad.exports } }; } },
+    wx: wxBad,
+  });
+  await assert.rejects(
+    () => modBad.createDongMinigameApp({ wasmPath: "pkg/dong.wasm" }),
+    /simulated compile failure/,
+    "mkGl must throw when shader compilation fails",
+  );
+  badGl.getShaderParameter = origGetShaderParam;
+
+  // 2) Full P1 #9-#12 & P2 #16-#22 regression session
+  let reqStep = 0;
+  let rejectNextFont = false;
+  const goodTtf = new Uint8Array([0x00, 0x01, 0x00, 0x00, 0x10, 0x20, 0x30, 0x40]);
+  const mock = createMockDongWasm({
+    onRegisterFont: () => (rejectNextFont ? -1 : 0),
+  });
+  const base2d = createMockCanvas2D({
+    blankNonchar: true,
+    isSupported: (cp) => (cp >= 0x20 && cp <= 0x7e) || cp === 0x1f680,
+    isColorEmoji: (cp) => cp === 0x1f680,
+    measureOverride: (ch, px) => (ch === "f" ? { width: px * 0.5, actualBoundingBoxLeft: 4, actualBoundingBoxRight: px * 0.9 } : {}),
+  });
+  let offscreenCreated = 0;
+  let screenCanvasCreated = 0;
+  const gl = createMockWebGL2Context();
+  const mainScreenCanvas = {
+    width: 375,
+    height: 667,
+    getContext(kind) { return kind === "webgl2" ? gl : null; },
+  };
+  const wx = createMockMiniRuntime({
+    gl,
+    canvas2d: base2d,
+    onRequest(req) {
+      reqStep += 1;
+      if (reqStep === 1) {
+        // HTTP 404 with HTML body must NOT poison disk cache & must allow retry!
+        req.success({ statusCode: 404, data: new TextEncoder().encode("<html>404</html>").buffer });
+      } else if (reqStep === 2) {
+        // HTTP 200 with corrupt font rejected by rf() === -1 must NOT poison disk cache!
+        rejectNextFont = true;
+        req.success({ statusCode: 200, data: new Uint8Array([0xff, 0xff]).buffer });
+      } else {
+        // HTTP 200 with Uint8Array slice carrying non-zero byteOffset!
+        rejectNextFont = false;
+        const padded = new Uint8Array(16);
+        padded.set(goodTtf, 4);
+        req.success({ statusCode: 200, data: new Uint8Array(padded.buffer, 4, goodTtf.length) });
+      }
+    },
+  });
+  wx.createOffscreenCanvas = (opts) => {
+    offscreenCreated += 1;
+    assert.equal(opts.type, "2d");
+    return base2d;
+  };
+  wx.createCanvas = () => {
+    screenCanvasCreated += 1;
+    return mainScreenCanvas;
+  };
+
+  let capturedImports = null;
+  const { mod } = loadMinigameInScrubbedVm({
+    WXWebAssembly: {
+      async instantiate(_p, imp) {
+        capturedImports = imp;
+        mock.bindHostImports(imp);
+        return { instance: { exports: mock.exports } };
+      },
+    },
+    wx,
+  });
+
+  const app = await mod.createDongMinigameApp({
+    wasmPath: "pkg/dong.wasm",
+    width: 375,
+    height: 667,
+    dpr: 1,
+    cdnFallbackFontUrl: "https://cdn.example/retry.ttf",
+  });
+
+  // P1 #10: setTpakPublicKey rejects non-32B keys with RangeError
+  assert.throws(() => app.setTpakPublicKey(new Uint8Array(4)), RangeError);
+  assert.throws(() => app.setTpakPublicKey(new Uint8Array(0)), RangeError);
+  assert.equal(app.setTpakPublicKey(new Uint8Array(32).fill(7)), 0);
+
+  // P2 #21: WASI negative fd returns WASI_EBADF (8)
+  const scratch = mock.exports.dong_web_alloc(16);
+  assert.equal(capturedImports.wasi_snapshot_preview1.fd_close(-1), 8);
+  assert.equal(capturedImports.wasi_snapshot_preview1.fd_seek(-1, 0n, 0, scratch), 8);
+  assert.equal(capturedImports.wasi_snapshot_preview1.fd_read(-1, 0, 0, scratch), 8);
+
+  // P1 #12 & P2 #18: g2d prefers createOffscreenCanvas over createCanvas; control/zero-width/VS don't poison blocks
+  const famP = mock.writeCString(' "PingFang SC", sans-serif ');
+  for (const blankCp of [0x0000, 0x000c, 0x00ad, 0x200b, 0x200d, 0xfe0f, 0xfeff]) {
+    assert.equal(capturedImports.dong_host.can_handle_codepoint(blankCp, famP, ' "PingFang SC", sans-serif '.length), 1);
+  }
+  assert.equal(offscreenCreated, 1, "g2d must prefer wx.createOffscreenCanvas({ type: '2d' })");
+  assert.equal(screenCanvasCreated, 1, "g2d must not steal onscreen createCanvas");
+  // ASCII block 0 not poisoned by U+00AD
+  assert.equal(capturedImports.dong_host.can_handle_codepoint(0x41, famP, ' "PingFang SC", sans-serif '.length), 1);
+
+  // P1 #9: 6-arg request_font_load retries cleanly after 404 & corrupt font (-1), then persists sliced byteOffset bytes on 200!
+  const urlP = mock.writeCString("https://cdn.example/brand.ttf");
+  const badUrlP = mock.writeCString("javascript:alert(1)");
+  capturedImports.dong_host.request_font_load(famP, ' "PingFang SC", sans-serif '.length, 700, 1, badUrlP, "javascript:alert(1)".length);
+  await app.flushPending();
+  assert.equal(reqStep, 0, "javascript: font URL must be rejected");
+
+  // Attempt 1: HTTP 404 -> no disk write, dedup cleared
+  capturedImports.dong_host.request_font_load(famP, ' "PingFang SC", sans-serif '.length, 700, 1, urlP, "https://cdn.example/brand.ttf".length);
+  await app.flushPending();
+  assert.equal(reqStep, 1);
+  assert.equal(wx._fsFiles.size, 0, "HTTP 404 must never poison local disk cache");
+
+  // Attempt 2: HTTP 200 but rf() rejects corrupt bytes (-1) -> no disk write, dedup cleared
+  capturedImports.dong_host.request_font_load(famP, ' "PingFang SC", sans-serif '.length, 700, 1, urlP, "https://cdn.example/brand.ttf".length);
+  await app.flushPending();
+  assert.equal(reqStep, 2);
+  assert.equal(wx._fsFiles.size, 0, "corrupt font rejected by Wasm must never poison disk cache");
+
+  // Attempt 3: HTTP 200 valid font with non-zero byteOffset -> registered with weight=700, italic=1, primary family, and exact 8 bytes persisted!
+  capturedImports.dong_host.request_font_load(famP, ' "PingFang SC", sans-serif '.length, 700, 1, urlP, "https://cdn.example/brand.ttf".length);
+  await app.flushPending();
+  assert.equal(reqStep, 3);
+  assert.equal(mock.state.registeredFonts.length, 1);
+  assert.equal(mock.state.registeredFonts[0].family, "PingFang SC");
+  assert.equal(mock.state.registeredFonts[0].weight, 700);
+  assert.equal(mock.state.registeredFonts[0].italic, 1);
+  assert.deepEqual(Array.from(mock.state.registeredFonts[0].bytes), Array.from(goodTtf));
+  assert.equal(wx._fsFiles.size, 1);
+  const persisted = Array.from(wx._fsFiles.values())[0];
+  assert.deepEqual(Array.from(persisted), Array.from(goodTtf), "persisted disk font must respect Uint8Array byteOffset/byteLength");
+
+  // P1 #11, P2 #16, P2 #17, P2 #18, P2 #22:
+  // - opacity:0 image -> alpha=0 (not 1) + flipped UVs [1,0,0,1] preserved + im.onload restores TEXTURE_BINDING_2D
+  // - gradient inside LAYER_PUSH(0.5) carries lp=0.5 in quad alpha
+  // - host color emoji -> mode 5; whitespace skipped; italic overhanging 'f' uses actualBoundingBoxLeft/Right
+  // - FreeType actual_raster_px scaling & DPR in glyph cache key
+  // - clearColor clears on render() when not overlayMode; resize() syncs cv.width/height
+  mock.registerTextureInfo(9, "assets/flipped.png");
+  mock.registerFontPath(1, "host://Emoji:400:0");
+  mock.registerFontPath(2, "mem://Clamped:400:0");
+  mock.registerFreeTypeGlyph(2, 65, { w: 256, h: 256, bx: 0, by: 200, isRgba: false, actualRasterPx: 256, pixels: new Uint8Array(256 * 256).fill(255) });
+
+  mock.setDrawCommands([
+    { type: 12, rect: { x: 0, y: 0, width: 375, height: 667 }, opacity: 0.5 },
+    { type: 5, rect: { x: 0, y: 0, width: 100, height: 40 }, radius: 4, gradientAngle: 90, stops: [{ position: 0, color: { r: 1, g: 0, b: 0, a: 1 } }, { position: 1, color: { r: 0, g: 0, b: 1, a: 1 } }] },
+    { type: 13 },
+    { type: 2, rect: { x: 10, y: 10, width: 40, height: 40 }, imageId: 9, uv: [1, 0, 0, 1], opacity: 0 },
+    {
+      type: 3,
+      rect: { x: 0, y: 60, width: 300, height: 220 },
+      color: { r: 1, g: 1, b: 1, a: 1 },
+      textFontSize: 200,
+      textBaselineX: 10,
+      textBaselineY: 220,
+      glyphs: [
+        { glyphId: 0x20, penXUnits: 0, penYUnits: 0, fontId: 1, unitsPerEm: 1000 }, // whitespace skipped!
+        { glyphId: 0x1f680, penXUnits: 0, penYUnits: 0, fontId: 1, unitsPerEm: 1000 }, // color emoji -> mode 5!
+        { glyphId: 65, penXUnits: 500, penYUnits: 0, fontId: 2, unitsPerEm: 1000 }, // clamped 256px FreeType -> logical 200px!
+      ],
+    },
+  ]);
+
+  const prevTex = { id: "sentinel-tex" };
+  gl.bindTexture(gl.TEXTURE_2D, prevTex);
+  gl._calls.length = 0;
+  app.tickAndRender();
+  assert.ok(gl._calls.some((c) => c[0] === "clear" && (c[1] & gl.COLOR_BUFFER_BIT) !== 0), "non-overlay render must clear framebuffer");
+
+  // Wait for image 9 onload & verify TEXTURE_BINDING_2D restored
+  gl.bindTexture(gl.TEXTURE_2D, prevTex);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(gl._state.texture2D, prevTex, "im.onload must restore TEXTURE_BINDING_2D");
+
+  gl._uploadedInstances.length = 0;
+  const f2 = app.tickAndRender();
+  assert.equal(f2.stats.textGlyphs, 2, "whitespace glyph must be skipped, rendering only emoji + FreeType glyph");
+  const allQuads = gl._uploadedInstances.flatMap((arr) => {
+    const out = [];
+    for (let i = 0; i < arr.length; i += 16) out.push(Array.from(arr.subarray(i, i + 16)));
+    return out;
+  });
+  const gradQuad = allQuads.find((q) => q[12] === 7);
+  assert.ok(gradQuad && Math.abs(gradQuad[7] - 0.5) < 1e-4, `gradient quad must carry layer opacity 0.5, got ${gradQuad?.[7]}`);
+  const imgQuad = allQuads.find((q) => q[12] === 3);
+  assert.ok(imgQuad, "expected image quad on frame 2");
+  assert.equal(imgQuad[7], 0, "opacity:0 image must render with alpha 0, not 1");
+  assert.deepEqual(imgQuad.slice(8, 12), [1, 0, 0, 1], "flipped image UVs must be preserved");
+  const emojiQuad = allQuads.find((q) => q[12] === 5);
+  assert.ok(emojiQuad, "host color emoji must be detected as mode 5 (RGBA)");
+  const ftQuad = allQuads.find((q) => q[12] === 4);
+  assert.ok(ftQuad && Math.abs(ftQuad[2] - 200) < 0.01, `actual_raster_px must scale clamped glyph to ~200 logical px, got ${ftQuad?.[2]}`);
+
+  // P2 #17 & #18: resize() syncs cv.width/height and DPR change does NOT collide in glyph cache!
+  app.resize(500, 800, 2);
+  assert.equal(mainScreenCanvas.width, 1000);
+  assert.equal(mainScreenCanvas.height, 1600);
+  const uploadsBeforeDpr2 = gl._counts.texSubImage2D;
+  // Half font size (100px) at 2x DPR produces same raster pixel size 200px, but different DPR key -> must re-rasterize with dpr=2!
+  mock.setDrawCommands([
+    {
+      type: 3,
+      rect: { x: 0, y: 0, width: 200, height: 120 },
+      color: { r: 1, g: 1, b: 1, a: 1 },
+      textFontSize: 100,
+      textBaselineX: 0,
+      textBaselineY: 100,
+      glyphs: [{ glyphId: 65, penXUnits: 0, penYUnits: 0, fontId: 2, unitsPerEm: 1000 }],
+    },
+  ]);
+  app.tickAndRender();
+  assert.ok(gl._counts.texSubImage2D > uploadsBeforeDpr2, "glyph cache key must include DPR so (200px@1x) and (100px@2x) do not collide");
+
+  app.destroy();
 });

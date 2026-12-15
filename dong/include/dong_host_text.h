@@ -46,8 +46,10 @@ typedef struct DongHostTextProviderVTable {
     // locally so the host can fetch/cache it (e.g. IndexedDB / wx.getFileSystemManager)
     // and register the bytes via `dong_font_register_memory()`.
     void (*request_font_load)(DongHostTextProvider* provider,
-                              const char* family,
-                              const char* src_url);
+                              const char* family_utf8,
+                              int weight,
+                              int italic,
+                              const char* url_utf8);
 } DongHostTextProviderVTable;
 
 struct DongHostTextProvider {
@@ -83,12 +85,15 @@ static inline int dong_host_text_measure(DongHostTextProvider* provider,
 }
 
 static inline void dong_host_text_request_font(DongHostTextProvider* provider,
-                                               const char* family,
-                                               const char* src_url) {
-    if (!provider || !provider->vtable || !provider->vtable->request_font_load || !src_url) {
+                                               const char* family_utf8,
+                                               int weight,
+                                               int italic,
+                                               const char* url_utf8) {
+    if (!provider || !provider->vtable || !provider->vtable->request_font_load || !url_utf8) {
         return;
     }
-    provider->vtable->request_font_load(provider, family ? family : "", src_url);
+    provider->vtable->request_font_load(
+        provider, family_utf8 ? family_utf8 : "", weight, italic ? 1 : 0, url_utf8);
 }
 
 #ifdef __cplusplus

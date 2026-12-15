@@ -18,7 +18,33 @@ const DEFAULT_STORE_NAME = "fonts";
 const MAX_MEASURE_CACHE = 4096;
 
 function isAlwaysBlankWhitespace(cp) {
-  return cp === 0x20 || cp === 0x09 || cp === 0x0a || cp === 0x0d || cp === 0xa0 || cp === 0x3000;
+  return (
+    cp <= 0x20 ||
+    (cp >= 0x7f && cp <= 0xa0) ||
+    cp === 0xad ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
+    cp === 0x3000 ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0xfeff
+  );
+}
+
+/**
+ * Extracts the unquoted primary font family name from a CSS `font-family` stack
+ * (e.g. `'system-ui, "PingFang SC", sans-serif'` -> `'system-ui'`).
+ * @param {string} family
+ * @returns {string}
+ */
+export function extractPrimaryFontFamily(family) {
+  const raw = String(family || "").trim();
+  if (!raw) return "sans-serif";
+  for (const part of raw.split(",")) {
+    const clean = part.trim().replace(/^["']+|["']+$/g, "").trim();
+    if (clean) return clean;
+  }
+  return "sans-serif";
 }
 
 /**
@@ -108,6 +134,13 @@ class FontByteCache {
     if (!this._idb || typeof this._idb.open !== "function") return Promise.resolve(null);
     if (this._dbPromise) return this._dbPromise;
     this._dbPromise = new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => {
+        if (!settled) {
+          settled = true;
+          resolve(v);
+        }
+      };
       try {
         const req = this._idb.open(this._dbName, 1);
         req.onupgradeneeded = () => {
@@ -116,10 +149,11 @@ class FontByteCache {
             db.createObjectStore(DEFAULT_STORE_NAME);
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => done(req.result);
+        req.onerror = () => done(null);
+        req.onblocked = () => done(null);
       } catch {
-        resolve(null);
+        done(null);
       }
     });
     return this._dbPromise;
@@ -131,20 +165,29 @@ class FontByteCache {
     const db = await this._openDb();
     if (db) {
       const fromIdb = await new Promise((resolve) => {
+        let settled = false;
+        const done = (v) => {
+          if (!settled) {
+            settled = true;
+            resolve(v);
+          }
+        };
         try {
           const tx = db.transaction(DEFAULT_STORE_NAME, "readonly");
+          tx.onerror = () => done(null);
+          tx.onabort = () => done(null);
           const store = tx.objectStore(DEFAULT_STORE_NAME);
           const req = store.get(key);
           req.onsuccess = () => {
             const val = req.result;
-            if (val instanceof Uint8Array) resolve(val);
-            else if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
-            else if (ArrayBuffer.isView(val)) resolve(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
-            else resolve(null);
+            if (val instanceof Uint8Array) done(val);
+            else if (val instanceof ArrayBuffer) done(new Uint8Array(val));
+            else if (ArrayBuffer.isView(val)) done(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
+            else done(null);
           };
-          req.onerror = () => resolve(null);
+          req.onerror = () => done(null);
         } catch {
-          resolve(null);
+          done(null);
         }
       });
       if (fromIdb) {
@@ -174,14 +217,23 @@ class FontByteCache {
     const db = await this._openDb();
     if (db) {
       await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
         try {
           const tx = db.transaction(DEFAULT_STORE_NAME, "readwrite");
+          tx.oncomplete = done;
+          tx.onerror = done;
+          tx.onabort = done;
           const store = tx.objectStore(DEFAULT_STORE_NAME);
           const req = store.put(bytes, key);
-          req.onsuccess = () => resolve();
-          req.onerror = () => resolve();
+          req.onerror = done;
         } catch {
-          resolve();
+          done();
         }
       });
     }
@@ -203,9 +255,10 @@ export class TextProvider {
    * @param {(w: number, h: number) => any} [options.createCanvas]
    * @param {string | ((family: string, src?: string) => string | null) | null} [options.cdnFallbackFontUrl]
    * @param {typeof fetch | null} [options.fetch]
+   * @param {number} [options.fetchTimeoutMs]
    * @param {any} [options.indexedDB]
    * @param {any} [options.caches]
-   * @param {((info: { family: string, weight: number, italic: boolean, url: string, bytes: Uint8Array }) => void) | null} [options.onFontLoaded]
+   * @param {((info: { family: string, weight: number, italic: boolean, url: string, bytes: Uint8Array }) => number | void) | null} [options.onFontLoaded]
    * @param {number} [options.dpr]
    */
   constructor(options = {}) {
@@ -213,6 +266,7 @@ export class TextProvider {
     this._createCanvas = options.createCanvas || ((w, h) => defaultCreateCanvas(this._env, w, h));
     this._cdnFallbackFontUrl = options.cdnFallbackFontUrl ?? null;
     this._fetch = options.fetch !== undefined ? options.fetch : (typeof this._env.fetch === "function" ? this._env.fetch.bind(this._env) : null);
+    this._fetchTimeoutMs = options.fetchTimeoutMs !== undefined ? Math.max(0, Number(options.fetchTimeoutMs) || 0) : 15000;
     this._onFontLoaded = options.onFontLoaded || null;
     this._dpr = Math.max(1, Number(options.dpr) || 1);
     this._cache = new FontByteCache({
@@ -244,7 +298,7 @@ export class TextProvider {
     };
   }
 
-  /** @param {((info: { family: string, weight: number, italic: boolean, url: string, bytes: Uint8Array }) => void) | null} cb */
+  /** @param {((info: { family: string, weight: number, italic: boolean, url: string, bytes: Uint8Array }) => number | void) | null} cb */
   setOnFontLoaded(cb) {
     this._onFontLoaded = cb;
   }
@@ -292,7 +346,7 @@ export class TextProvider {
 
   _getTofuSignature(ctx, family) {
     if (this._tofuSignatures.has(family)) return this._tofuSignatures.get(family);
-    const sig = this._renderProbeSignature(ctx, family, "\uFFFF");
+    const sig = this._renderProbeSignature(ctx, family, "\u0378");
     this._tofuSignatures.set(family, sig);
     return sig;
   }
@@ -311,7 +365,7 @@ export class TextProvider {
     const fam = (family && family.trim()) ? family.trim() : "sans-serif";
     const ctx = this._ensureProbeCtx();
     if (!ctx || typeof ctx.getImageData !== "function") {
-      this._triggerCdnFallback(fam, "");
+      this._triggerCdnFallback(extractPrimaryFontFamily(fam), "");
       return false;
     }
     if (isAlwaysBlankWhitespace(cp)) return true;
@@ -340,7 +394,7 @@ export class TextProvider {
     this._blockCoverage.set(blockKey, covered);
     if (!covered) {
       this.stats.tofuDetections += 1;
-      this._triggerCdnFallback(fam, "");
+      this._triggerCdnFallback(extractPrimaryFontFamily(fam), "");
     }
     return covered;
   }
@@ -470,9 +524,14 @@ export class TextProvider {
   }
 
   _resolveFontUrl(family, src) {
-    if (src && /^(?:https?:\/\/|\/|\.\/|data:)/i.test(src)) return src;
+    const trimmed = typeof src === "string" ? src.trim() : "";
+    if (trimmed.length > 0) {
+      if (/^(?:javascript|vbscript):/i.test(trimmed)) return null;
+      return trimmed;
+    }
+    const primary = extractPrimaryFontFamily(family);
     if (typeof this._cdnFallbackFontUrl === "function") {
-      return this._cdnFallbackFontUrl(family, src);
+      return this._cdnFallbackFontUrl(primary, src);
     }
     if (typeof this._cdnFallbackFontUrl === "string" && this._cdnFallbackFontUrl.length > 0) {
       return this._cdnFallbackFontUrl;
@@ -481,9 +540,10 @@ export class TextProvider {
   }
 
   _triggerCdnFallback(family, src) {
-    const url = this._resolveFontUrl(family, src);
+    const primary = extractPrimaryFontFamily(family);
+    const url = this._resolveFontUrl(primary, src);
     if (!url) return null;
-    return this.requestFontLoad(family, url);
+    return this.requestFontLoad(primary, url);
   }
 
   /**
@@ -497,31 +557,64 @@ export class TextProvider {
    * @returns {Promise<Uint8Array | null>}
    */
   requestFontLoad(family, src, weight = 400, italic = false) {
-    const url = this._resolveFontUrl(family, src);
+    const primaryFamily = extractPrimaryFontFamily(family);
+    const url = this._resolveFontUrl(primaryFamily, src);
     if (!url) return Promise.resolve(null);
-    const key = `${family}|${weight}|${italic ? 1 : 0}|${url}`;
+    const normWeight = Number.isFinite(weight) && weight > 0 ? Math.round(weight) : 400;
+    const normItalic = Boolean(italic);
+    const key = `${primaryFamily}|${normWeight}|${normItalic ? 1 : 0}|${url}`;
     if (this._loadedUrls.has(key)) return Promise.resolve(null);
     if (this._pendingLoads.has(key)) return this._pendingLoads.get(key);
 
     const task = (async () => {
       try {
         let bytes = await this._cache.get(url);
+        let fromCache = false;
         if (bytes && bytes.byteLength > 0) {
           this.stats.cacheHits += 1;
+          fromCache = true;
         } else {
           if (!this._fetch) return null;
           this.stats.cdnFetchCount += 1;
-          const resp = await this._fetch(url);
-          if (!resp || !resp.ok) return null;
-          const ab = await resp.arrayBuffer();
-          bytes = new Uint8Array(ab);
-          if (bytes.byteLength === 0) return null;
+          const AC = this._env.AbortController || (typeof AbortController === "function" ? AbortController : null);
+          const ctrl = this._fetchTimeoutMs > 0 && AC ? new AC() : null;
+          let timer = null;
+          try {
+            const fetchPromise = (async () => {
+              const resp = ctrl ? await this._fetch(url, { signal: ctrl.signal }) : await this._fetch(url);
+              if (!resp || !resp.ok) return null;
+              const ab = await resp.arrayBuffer();
+              return new Uint8Array(ab);
+            })();
+            if (this._fetchTimeoutMs > 0) {
+              bytes = await Promise.race([
+                fetchPromise,
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => {
+                    ctrl?.abort();
+                    reject(new Error(`Font fetch timed out after ${this._fetchTimeoutMs}ms: ${url}`));
+                  }, this._fetchTimeoutMs);
+                }),
+              ]);
+            } else {
+              bytes = await fetchPromise;
+            }
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+          if (!bytes || bytes.byteLength === 0) return null;
+        }
+        let regRc;
+        if (typeof this._onFontLoaded === "function") {
+          regRc = this._onFontLoaded({ family: primaryFamily, weight: normWeight, italic: normItalic, url, bytes });
+        }
+        if (typeof regRc === "number" && regRc !== 0) {
+          return null;
+        }
+        if (!fromCache) {
           await this._cache.put(url, bytes);
         }
         this._loadedUrls.add(key);
-        if (typeof this._onFontLoaded === "function") {
-          this._onFontLoaded({ family, weight, italic, url, bytes });
-        }
         return bytes;
       } catch {
         return null;
