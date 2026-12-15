@@ -21,8 +21,8 @@ zig build examples           # Build all examples & tsfg UI apps to zig-out/bin
 zig build deps               # Build only third-party dependencies
 zig build tsfg-sdk           # Ensure/verify tsfg Binary SDK under third_party/tsfg_sdk
 zig build tsfg-bindgen       # Regenerate src/script/tsfg_host_bindings_gen.hpp from packages/dong-ui/src/host.ts
-zig build tsfg-ui            # Compile @dong/ui (dong_ui.tpkg), tsfg examples & tests (.tbc)
-zig build -Dtsfg-aot=true    # Also emit AOT hot-dll / hot-so native modules alongside .tbc
+zig build tsfg-ui            # Compile @dong/ui (dong_ui.tpkg), tsfg examples & tests (.tbc; works with -Dbackend=none)
+zig build -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable  # Also emit AOT hot-dll / hot-so (dev-hotreload | release-patchable | release-lto)
 zig build dong-core -Dbackend=none  # Platform-agnostic core library only (headless / libs-only)
 
 # Individual dependency builds (pure Zig)
@@ -48,8 +48,8 @@ zig build msdfgen            # Build msdfgen only
 
 # Development tools
 zig build run-html-test -- <html_file> [output.bmp] [width] [height] [--call-after-frame0 <export>[:args]]
-zig build run-core-unit-tests # Run all core C++ unit tests (CSS/Anim 8, Layout/Render 7, Core/HitTester 12)
-zig build run-tsfg-unit-tests # Run standalone C++ tsfg VM + AOT unit tests (20/20)
+zig build run-core-unit-tests # Run all core C++ unit tests (CSS/Anim 11, Layout/Render 13, Core/HitTester 19 = 43/43; supports -Dbackend=none)
+zig build run-tsfg-unit-tests -Dtsfg-aot=true # Run standalone C++ tsfg VM + AOT release-patchable unit tests (34/34; supports -Dbackend=none)
 zig build run-feature-tests   # Run feature tests (284/284)
 zig build precompile-shaders  # Precompile backends/gpu/shaders/*.slang via scripts/precompile_slang_shaders.py
 zig build render-all-tests    # Renders all HTML files in examples/data/tests/
@@ -243,7 +243,7 @@ dong_engine_send_mouse_wheel(dong_engine_t* engine, float delta_x, float delta_y
 dong_engine_send_key(dong_engine_t* engine, uint32_t key_code, int pressed);
 dong_engine_send_text(dong_engine_t* engine, const char* text);
 
-// tsfg Script Engine (VM .tbc & AOT .dll/.so modules)
+// tsfg Script Engine (VM .tbc & AOT release-patchable .dll/.so modules, @interpreted mixed-tier)
 dong_engine_load_tsfg_module(dong_engine_t* engine, const char* module_path);
 dong_engine_load_tsfg_bytecode(dong_engine_t* engine, const char* module_name, const uint8_t* ptr, size_t len);
 dong_engine_call_tsfg(dong_engine_t* engine, const char* export_name, const dong_script_arg_t* args, uint32_t argc, int64_t* out_i64_result);
@@ -252,6 +252,18 @@ dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
 dong_engine_get_last_tsfg_trap_info(dong_engine_t* engine, dong_tsfg_trap_info_t* out_info);
 dong_engine_get_last_tsfg_error(dong_engine_t* engine, char* out_buf, size_t out_cap, size_t* out_len);
 dong_engine_export_tsfg_profile_json(dong_engine_t* engine, char* out_buf, size_t out_cap, size_t* out_len);
+
+// tsfg ECP-0013/0014: signed .tpak live-patching, quiescent frame-end hot-reload, host allocator delegation
+dong_engine_set_tsfg_tpak_public_key(dong_engine_t* engine, const uint8_t pubkey32[32]);
+dong_engine_set_tsfg_tpak_base_hash(dong_engine_t* engine, const uint8_t base_hash32[32]);
+dong_engine_mount_tsfg_tpak(dong_engine_t* engine, const uint8_t* tpak_ptr, size_t tpak_len, uint64_t* out_epoch);
+dong_engine_mount_tsfg_tpak_file(dong_engine_t* engine, const char* tpak_path, uint64_t* out_epoch);
+dong_engine_rollback_tsfg_tpak(dong_engine_t* engine, uint64_t* out_epoch);
+dong_engine_get_tsfg_tpak_status(const dong_engine_t* engine, dong_tsfg_tpak_status_t* out_status);
+dong_engine_has_pending_tsfg_hot_reload(const dong_engine_t* engine);
+dong_engine_commit_pending_tsfg_hot_reload(dong_engine_t* engine, dong_tsfg_hot_reload_stats_t* out_stats);
+dong_engine_discard_pending_tsfg_hot_reload(dong_engine_t* engine);
+dong_engine_set_tsfg_allocator(dong_engine_t* engine, const dong_tsfg_allocator_t* allocator);
 ```
 
 ## Key Conventions
@@ -337,7 +349,7 @@ Orchestrated by Zig & CMake:
 - **HarfBuzz**: Text shaping (pure Zig)
 - **msdfgen**: Multi-channel signed distance field glyph generation (pure Zig)
 - **in-dreaming/gpu**: Cross-platform GPU abstraction + Slang shader compiler (`slang-rhi`, CMake)
-- **tsfg (v1.0.0-rc.3)**: Static TypeScript game script engine (precompiled Binary SDK: self-contained static `tsfg_runtime` with unified `TSFG_LOAD_AUTO_INIT` VM/AOT loader, `tsfg_val_helpers.h`, `ScratchByteWriter`/`scratchWrite*`, and native `tsfgc` with `.tpkg` linking & `tsfgc bindgen --lang cpp`)
+- **tsfg (v1.0.0-rc.3 + ECP-0013/0014)**: Static TypeScript game script engine (split precompiled Binary SDK + optional `tsfg-aot-toolchain-<platform>`: self-contained static `tsfg_runtime` with unified `TSFG_LOAD_AUTO_INIT` VM/AOT loader, `-Dtsfg-aot-profile=release-patchable`, signed `.tpak` live patching & rollback, frame-end quiescent batch hot-reload, `@interpreted` mixed-tier AOT↔VM, 0-ULP deterministic math, custom host allocator delegation, `tsfg_val_helpers.h`, `ScratchByteWriter`/`scratchWrite*`, and native `tsfgc` with `.tpkg` linking & `tsfgc bindgen --lang cpp`)
 - **lexbor**: Fast HTML parser (pure Zig)
 - **Yoga**: Flexbox layout engine (pure Zig)
 - **gpu_texture_compress**: BC7/ASTC texture compression & `stb_image`

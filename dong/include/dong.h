@@ -270,6 +270,103 @@ DONG_API dong_result_t dong_engine_set_host_event_callback(
     void* user_data);
 
 // =============================================================================
+// tsfg Signed `.tpak` Production Live-Patching (ECP-0013 / ECP-0014)
+// =============================================================================
+
+typedef struct dong_tsfg_tpak_status_t {
+    uint32_t has_public_key;
+    uint32_t has_base_hash;
+    uint32_t has_active_tpak;
+    uint32_t has_last_known_good;
+    uint64_t active_epoch;
+    uint64_t last_known_good_epoch;
+    uint32_t patched_fn_count;
+    uint32_t rollback_count;
+    uint32_t consecutive_traps;
+} dong_tsfg_tpak_status_t;
+
+// Pin (or clear with pubkey32 == NULL) the 32-byte Ed25519 public key used to verify `.tpak` archives.
+DONG_API dong_result_t dong_engine_set_tsfg_tpak_public_key(
+    dong_engine_t* engine,
+    const uint8_t pubkey32[32]);
+
+// Pin (or clear with base_hash32 == NULL) the 32-byte base build hash required by `.tpak` archives.
+DONG_API dong_result_t dong_engine_set_tsfg_tpak_base_hash(
+    dong_engine_t* engine,
+    const uint8_t base_hash32[32]);
+
+// Cold-mount a signed `.tpak` live-patch archive from memory (fail-closed without pinned public key).
+// Writes the newly active patch epoch to *out_epoch when non-NULL.
+DONG_API dong_result_t dong_engine_mount_tsfg_tpak(
+    dong_engine_t* engine,
+    const uint8_t* tpak_ptr,
+    size_t tpak_len,
+    uint64_t* out_epoch);
+
+// Cold-mount a signed `.tpak` live-patch archive from disk (relative to resource_root or absolute path).
+// Writes the newly active patch epoch to *out_epoch when non-NULL.
+DONG_API dong_result_t dong_engine_mount_tsfg_tpak_file(
+    dong_engine_t* engine,
+    const char* tpak_path,
+    uint64_t* out_epoch);
+
+// Atomically roll back the active `.tpak` to last-known-good (or unpatched base).
+// Writes the post-rollback active epoch (0 if restored to unpatched base) to *out_epoch when non-NULL.
+DONG_API dong_result_t dong_engine_rollback_tsfg_tpak(
+    dong_engine_t* engine,
+    uint64_t* out_epoch);
+
+// Query current `.tpak` live-patch status, epochs, and rollback/trap counters.
+DONG_API dong_result_t dong_engine_get_tsfg_tpak_status(
+    const dong_engine_t* engine,
+    dong_tsfg_tpak_status_t* out_status);
+
+// =============================================================================
+// tsfg Frame-End Quiescent Batch Hot-Reload Commit (ECP-0013)
+// =============================================================================
+
+typedef struct dong_tsfg_hot_reload_stats_t {
+    uint64_t batch_id;
+    uint32_t functions_swapped;
+    uint32_t modules_committed;
+    uint32_t rollback_count;
+} dong_tsfg_hot_reload_stats_t;
+
+// Query whether a staged tsfg hot-reload batch is pending commit (returns 1 if pending, 0 otherwise).
+// Steady-state O(1): single relaxed atomic flag load with zero locks and zero allocations.
+DONG_API int dong_engine_has_pending_tsfg_hot_reload(const dong_engine_t* engine);
+
+// Commit any staged tsfg hot-reload batch at a quiescent boundary.
+// Succeeds with zeroed stats when no batch is pending.
+DONG_API dong_result_t dong_engine_commit_pending_tsfg_hot_reload(
+    dong_engine_t* engine,
+    dong_tsfg_hot_reload_stats_t* out_stats);
+
+// Discard any staged uncommitted tsfg hot-reload batch cleanly.
+DONG_API dong_result_t dong_engine_discard_pending_tsfg_hot_reload(dong_engine_t* engine);
+
+// =============================================================================
+// tsfg Host Allocator Delegation (ECP-0014)
+// =============================================================================
+
+typedef void* (*dong_tsfg_alloc_fn)(void* user_data, size_t size, size_t alignment);
+typedef void* (*dong_tsfg_realloc_fn)(void* user_data, void* ptr, size_t old_size, size_t new_size, size_t alignment);
+typedef void  (*dong_tsfg_free_fn)(void* user_data, void* ptr, size_t size, size_t alignment);
+
+typedef struct dong_tsfg_allocator_t {
+    dong_tsfg_alloc_fn   alloc;
+    dong_tsfg_realloc_fn realloc; // optional; NULL falls back to alloc + memcpy + free
+    dong_tsfg_free_fn    free;
+    void*                user_data;
+} dong_tsfg_allocator_t;
+
+// Install (or clear with allocator == NULL to restore default) a custom host allocator
+// for the engine's tsfg script runtime. Must be called before scripts are loaded.
+DONG_API dong_result_t dong_engine_set_tsfg_allocator(
+    dong_engine_t* engine,
+    const dong_tsfg_allocator_t* allocator);
+
+// =============================================================================
 // Multi-View Shared Script Engine
 // =============================================================================
 

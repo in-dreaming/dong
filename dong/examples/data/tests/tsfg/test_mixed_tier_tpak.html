@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>tsfg Test: Mixed-Tier @interpreted, Deterministic Math &amp; Signed .tpak Live-Patch</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { padding: 20px; background: #0f172a; color: #f8fafc; font-family: Arial, sans-serif; }
+    .panel { margin: 8px 0; padding: 10px 14px; background: #1e293b; border-radius: 6px; }
+    #banner { font-size: 16px; color: #38bdf8; }
+    #math-out { font-size: 14px; color: #cbd5e1; }
+    #bonus-out { font-size: 16px; font-weight: bold; color: #fbbf24; }
+    #status { margin-top: 12px; font-size: 16px; font-weight: bold; color: #4ade80; }
+  </style>
+  <script type="application/tsfg" src="test_mixed_tier_tpak.tbc" data-aot="test_mixed_tier_tpak.dll"></script>
+</head>
+<body>
+  <div class="panel" id="banner">Pending</div>
+  <div class="panel" id="math-out">Math Pending</div>
+  <div class="panel" id="bonus-out">Bonus Pending</div>
+  <div id="status">Ready</div>
+</body>
+</html>

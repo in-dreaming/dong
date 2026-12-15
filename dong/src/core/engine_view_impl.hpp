@@ -400,6 +400,16 @@ struct EngineView::Impl {
     bool getLastTsfgTrapInfo(dong_tsfg_trap_info_t& out_info) const;
     std::string getLastTsfgError() const;
     std::string exportTsfgProfileJson() const;
+    bool setTsfgTpakPublicKey(const uint8_t* pubkey32);
+    bool setTsfgTpakBaseHash(const uint8_t* base_hash32);
+    bool mountTsfgTpak(const uint8_t* tpak_ptr, size_t tpak_len, uint64_t* out_epoch);
+    bool mountTsfgTpakFile(const char* tpak_path, uint64_t* out_epoch);
+    bool rollbackTsfgTpak(uint64_t* out_epoch);
+    bool getTsfgTpakStatus(dong_tsfg_tpak_status_t& out_status) const;
+    bool hasPendingTsfgHotReload() const;
+    bool commitPendingTsfgHotReload(dong_tsfg_hot_reload_stats_t* out_stats);
+    bool discardPendingTsfgHotReload();
+    bool setTsfgAllocator(const dong_tsfg_allocator_t* allocator);
 
     // ---- Input, hover, select, tooltip, IME & gamepad controller (input_controller.cpp) ----
     void resetCaretBlink();

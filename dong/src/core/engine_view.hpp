@@ -106,6 +106,18 @@ public:
     std::string exportTsfgProfileJson() const;
     void setHostEventCallback(dong_host_event_callback_t callback, void* user_data);
 
+    // tsfg Signed `.tpak`, Quiescent Batch Hot-Reload & Host Allocator Delegation
+    bool setTsfgTpakPublicKey(const uint8_t* pubkey32);
+    bool setTsfgTpakBaseHash(const uint8_t* base_hash32);
+    bool mountTsfgTpak(const uint8_t* tpak_ptr, size_t tpak_len, uint64_t* out_epoch);
+    bool mountTsfgTpakFile(const char* tpak_path, uint64_t* out_epoch);
+    bool rollbackTsfgTpak(uint64_t* out_epoch);
+    bool getTsfgTpakStatus(dong_tsfg_tpak_status_t& out_status) const;
+    bool hasPendingTsfgHotReload() const;
+    bool commitPendingTsfgHotReload(dong_tsfg_hot_reload_stats_t* out_stats);
+    bool discardPendingTsfgHotReload();
+    bool setTsfgAllocator(const dong_tsfg_allocator_t* allocator);
+
     // Set a name for this view (used by getView(name) in TypeScript).
     void setViewName(const char* name);
 

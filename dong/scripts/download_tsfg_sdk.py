@@ -16,12 +16,17 @@ Options:
     --platform PLATFORM        Target platform: windows-x64 | linux-x64 (auto-detected)
     --output DIR               Install directory (default: third_party/tsfg_sdk)
     --sha256 HEX               Override expected archive SHA-256 hex digest
+    --sha256sums PATH          Optional local SHA256SUMS.txt for SDK & AOT archives
     --local-zip PATH           Use a local SDK archive instead of downloading
+    --with-aot-toolchain       Also install companion tsfg-aot-toolchain-<platform>
+    --local-aot-toolchain PATH Use a local AOT toolchain archive (alias: --local-aot-zip)
     --verify-only              Verify an existing SDK installation without downloading
     --force                    Re-download and reinstall even if .installed.stamp matches
 
 Environment variables:
     TSFG_SDK_MIRROR_BASE       Optional mirror base URL (replaces GitHub releases base)
+    TSFG_SDK_LOCAL_ZIP         Optional local SDK archive path
+    TSFG_SDK_LOCAL_AOT_ZIP     Optional local AOT toolchain archive path
     GITHUB_TOKEN               Optional GitHub bearer token for authenticated downloads
 """
 
@@ -700,6 +705,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--local-aot-toolchain",
+        "--local-aot-zip",
+        dest="local_aot_toolchain",
         default=None,
         help="Use a local tsfg-aot-toolchain archive (.zip or .tar.gz) alongside the SDK",
     )
@@ -737,6 +744,12 @@ def main() -> int:
     asset_name = spec["asset"] or ""
     aot_asset_name = spec.get("aot_asset") or f"tsfg-aot-toolchain-{plat}{spec['archive_ext']}"
     local_zip = args.local_zip or os.environ.get("TSFG_SDK_LOCAL_ZIP", "").strip() or None
+    local_aot = (
+        args.local_aot_toolchain
+        or os.environ.get("TSFG_SDK_LOCAL_AOT_TOOLCHAIN", "").strip()
+        or os.environ.get("TSFG_SDK_LOCAL_AOT_ZIP", "").strip()
+        or None
+    )
 
     # Populate expected checksums from SHA256SUMS.txt before Mode 1/2 checks.
     if not expected_archive_sha and sums_map:
@@ -745,12 +758,12 @@ def main() -> int:
         elif asset_name in sums_map:
             expected_archive_sha = sums_map[asset_name]
 
-    want_aot = bool(args.with_aot_toolchain or args.local_aot_toolchain)
+    want_aot = bool(args.with_aot_toolchain or local_aot)
     aot_out_dir = output_dir.parent / f"tsfg-aot-toolchain-{plat}"
     expected_aot_sha: Optional[str] = None
     if sums_map:
-        if args.local_aot_toolchain and Path(args.local_aot_toolchain).name in sums_map:
-            expected_aot_sha = sums_map[Path(args.local_aot_toolchain).name]
+        if local_aot and Path(local_aot).name in sums_map:
+            expected_aot_sha = sums_map[Path(local_aot).name]
         elif aot_asset_name in sums_map:
             expected_aot_sha = sums_map[aot_asset_name]
 
@@ -913,8 +926,8 @@ def main() -> int:
             if aot_staging.exists():
                 shutil.rmtree(aot_staging)
             try:
-                if args.local_aot_toolchain:
-                    aot_archive = Path(args.local_aot_toolchain)
+                if local_aot:
+                    aot_archive = Path(local_aot)
                     if not aot_archive.is_file():
                         print(f"[tsfg-sdk] ERROR: Local AOT toolchain archive not found: {aot_archive}", file=sys.stderr)
                         return 1

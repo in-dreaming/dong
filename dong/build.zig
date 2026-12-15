@@ -152,6 +152,20 @@ fn linkSystemLib(c: *std.Build.Step.Compile, name: []const u8) void {
 
 const Backend = enum { gpu, none };
 
+const TsfgAotProfile = enum {
+    @"dev-hotreload",
+    @"release-patchable",
+    @"release-lto",
+};
+
+fn tsfgAotProfileToArg(profile: TsfgAotProfile) []const u8 {
+    return switch (profile) {
+        .@"dev-hotreload" => "dev-hotreload",
+        .@"release-patchable" => "release-patchable",
+        .@"release-lto" => "release-lto",
+    };
+}
+
 fn backendToCMake(backend: Backend) []const u8 {
     return switch (backend) {
         .gpu => "gpu",
@@ -167,6 +181,7 @@ const BuildOptions = struct {
     optimize_size: bool,
     package_only: bool,
     tsfg_aot: bool,
+    tsfg_aot_profile: TsfgAotProfile,
     python_exe: ?[]const u8,
 };
 
@@ -188,6 +203,11 @@ fn getBuildOptions(b: *std.Build, platform: PlatformInfo) BuildOptions {
     const optimize_size = b.option(bool, "optimize-size", "Optimize for binary size (LTO, /O1, no RTTI, etc.)") orelse false;
     const package_only = b.option(bool, "package-only", "Skip examples/apps (for Zig package consumers)") orelse false;
     const tsfg_aot = b.option(bool, "tsfg-aot", "Also compile tsfg UI modules to native AOT hot-dll/hot-so") orelse false;
+    const tsfg_aot_profile = b.option(
+        TsfgAotProfile,
+        "tsfg-aot-profile",
+        "tsfg AOT compilation profile: dev-hotreload | release-patchable (default) | release-lto",
+    ) orelse .@"release-patchable";
     const python_exe = b.option([]const u8, "python", "Path to Python 3 executable (overrides PYTHON_EXE)");
 
     return .{
@@ -198,6 +218,7 @@ fn getBuildOptions(b: *std.Build, platform: PlatformInfo) BuildOptions {
         .optimize_size = optimize_size,
         .package_only = package_only,
         .tsfg_aot = tsfg_aot,
+        .tsfg_aot_profile = tsfg_aot_profile,
         .python_exe = python_exe,
     };
 }
@@ -460,6 +481,160 @@ pub fn build(b: *std.Build) void {
         const package_zip_step = b.step("package-zip", "Package SDK (libs-only) to zip under <prefix>/dist/");
         package_zip_step.dependOn(&package_zip_cmd.step);
 
+        // Headless native desktop workflow (`-Dbackend=none`): expose `tsfg-ui`,
+        // `run-core-unit-tests`, and `run-tsfg-unit-tests` using pure-Zig test binaries
+        // while keeping default `zig build -Dbackend=none` and `dong-core` unchanged.
+        if (platform.is_native and platform.is_desktop and !options.libs_only and !options.package_only) {
+            const tsfg_ui_cmd = buildTsfgUi(
+                b,
+                host_is_windows,
+                options.python_exe,
+                config.python_exe,
+                tsfg_sdk_dir,
+                tsfg_sdk_step,
+                install_prefix,
+                options.tsfg_aot,
+                options.tsfg_aot_profile,
+            );
+            const tsfg_ui_step = b.step("tsfg-ui", "Compile @dong/ui (dong_ui.tpkg), tsfg examples, and tsfg tests");
+            tsfg_ui_step.dependOn(&tsfg_ui_cmd.step);
+
+            const tsfg_devtools_step = b.step("tsfg-devtools", "Build DevTools Overlay tsfg package (via tsfg-ui)");
+            tsfg_devtools_step.dependOn(tsfg_ui_step);
+
+            const tsfg_rpg_hud_step = b.step("tsfg-rpg-hud", "Build flagship tsfg-rpg-hud example (via tsfg-ui)");
+            tsfg_rpg_hud_step.dependOn(tsfg_ui_step);
+
+            const bin_dir = b.fmt("{s}/bin", .{install_prefix});
+            const exe_ext = if (platform.is_windows) ".exe" else "";
+
+            const install_css_anim_tests = buildCoreUnitTestExe(
+                b,
+                target,
+                optimize,
+                platform,
+                options.backend,
+                install_prefix,
+                tsfg_sdk_dir,
+                tsfg_sdk_step,
+                tsfg_bindgen_auto_step,
+                dong_core,
+                lexbor,
+                yoga,
+                freetype,
+                harfbuzz,
+                msdfgen,
+                "css_anim_unit_tests",
+                "tests/css_anim_unit_tests.cpp",
+            );
+            const install_layout_render_tests = buildCoreUnitTestExe(
+                b,
+                target,
+                optimize,
+                platform,
+                options.backend,
+                install_prefix,
+                tsfg_sdk_dir,
+                tsfg_sdk_step,
+                tsfg_bindgen_auto_step,
+                dong_core,
+                lexbor,
+                yoga,
+                freetype,
+                harfbuzz,
+                msdfgen,
+                "layout_render_unit_tests",
+                "tests/layout_render_unit_tests.cpp",
+            );
+            const install_core_hit_tests = buildCoreUnitTestExe(
+                b,
+                target,
+                optimize,
+                platform,
+                options.backend,
+                install_prefix,
+                tsfg_sdk_dir,
+                tsfg_sdk_step,
+                tsfg_bindgen_auto_step,
+                dong_core,
+                lexbor,
+                yoga,
+                freetype,
+                harfbuzz,
+                msdfgen,
+                "core_hit_test_unit_tests",
+                "tests/core_hit_test_unit_tests.cpp",
+            );
+            const install_tsfg_unit_tests = buildCoreUnitTestExe(
+                b,
+                target,
+                optimize,
+                platform,
+                options.backend,
+                install_prefix,
+                tsfg_sdk_dir,
+                tsfg_sdk_step,
+                tsfg_bindgen_auto_step,
+                dong_core,
+                lexbor,
+                yoga,
+                freetype,
+                harfbuzz,
+                msdfgen,
+                "tsfg_unit_tests",
+                "examples/tsfg_unit_tests.cpp",
+            );
+
+            const run_tsfg_unit_tests = b.addSystemCommand(&.{
+                b.fmt("{s}/tsfg_unit_tests{s}", .{ bin_dir, exe_ext }),
+            });
+            run_tsfg_unit_tests.step.dependOn(&install_tsfg_unit_tests.step);
+            run_tsfg_unit_tests.step.dependOn(tsfg_ui_step);
+            if (b.args) |args| {
+                run_tsfg_unit_tests.addArgs(args);
+            }
+            const run_tsfg_unit_tests_step = b.step("run-tsfg-unit-tests", "Run standalone tsfg C++ unit tests");
+            run_tsfg_unit_tests_step.dependOn(&run_tsfg_unit_tests.step);
+
+            const run_css_anim_tests = b.addSystemCommand(&.{
+                b.fmt("{s}/css_anim_unit_tests{s}", .{ bin_dir, exe_ext }),
+            });
+            run_css_anim_tests.step.dependOn(&install_css_anim_tests.step);
+            const run_css_anim_tests_step = b.step("run-css-anim-unit-tests", "Run CSS & Animation C++ unit tests");
+            run_css_anim_tests_step.dependOn(&run_css_anim_tests.step);
+
+            const run_layout_render_tests = b.addSystemCommand(&.{
+                b.fmt("{s}/layout_render_unit_tests{s}", .{ bin_dir, exe_ext }),
+            });
+            run_layout_render_tests.step.dependOn(&install_layout_render_tests.step);
+            const run_layout_render_tests_step = b.step("run-layout-render-unit-tests", "Run Layout & Render IR C++ unit tests");
+            run_layout_render_tests_step.dependOn(&run_layout_render_tests.step);
+
+            const run_core_hit_tests = b.addSystemCommand(&.{
+                b.fmt("{s}/core_hit_test_unit_tests{s}", .{ bin_dir, exe_ext }),
+            });
+            run_core_hit_tests.step.dependOn(&install_core_hit_tests.step);
+            const run_core_hit_tests_step = b.step("run-core-hit-test-unit-tests", "Run Core & HitTester C++ unit tests");
+            run_core_hit_tests_step.dependOn(&run_core_hit_tests.step);
+
+            const core_unit_1 = b.addSystemCommand(&.{
+                b.fmt("{s}/css_anim_unit_tests{s}", .{ bin_dir, exe_ext }),
+            });
+            core_unit_1.step.dependOn(&install_css_anim_tests.step);
+            const core_unit_2 = b.addSystemCommand(&.{
+                b.fmt("{s}/layout_render_unit_tests{s}", .{ bin_dir, exe_ext }),
+            });
+            core_unit_2.step.dependOn(&install_layout_render_tests.step);
+            core_unit_2.step.dependOn(&core_unit_1.step);
+            const core_unit_3 = b.addSystemCommand(&.{
+                b.fmt("{s}/core_hit_test_unit_tests{s}", .{ bin_dir, exe_ext }),
+            });
+            core_unit_3.step.dependOn(&install_core_hit_tests.step);
+            core_unit_3.step.dependOn(&core_unit_2.step);
+            const run_core_unit_tests_step = b.step("run-core-unit-tests", "Run all core C++ unit test suites (CSS/Anim, Layout/Render, Core/HitTester)");
+            run_core_unit_tests_step.dependOn(&core_unit_3.step);
+        }
+
         exportDongPackage(b, target, optimize, options.backend, dong_core);
         return;
     }
@@ -546,6 +721,7 @@ pub fn build(b: *std.Build) void {
         tsfg_sdk_step,
         install_prefix,
         options.tsfg_aot,
+        options.tsfg_aot_profile,
     );
     const tsfg_ui_step = b.step("tsfg-ui", "Compile @dong/ui (dong_ui.tpkg), tsfg examples, and tsfg tests");
     tsfg_ui_step.dependOn(&tsfg_ui_cmd.step);
@@ -1693,6 +1869,149 @@ fn buildDongCore(
 }
 
 // =============================================================================
+// Headless Pure-Zig C++ Unit Test Executable Builder (`-Dbackend=none`)
+// =============================================================================
+fn buildCoreUnitTestExe(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    platform: PlatformInfo,
+    backend: Backend,
+    install_prefix: []const u8,
+    tsfg_sdk_dir: []const u8,
+    tsfg_sdk_step: ?*std.Build.Step,
+    tsfg_bindgen_auto_step: ?*std.Build.Step,
+    dong_core_artifact: *std.Build.Step.InstallArtifact,
+    lexbor_artifact: *std.Build.Step.InstallArtifact,
+    yoga_artifact: *std.Build.Step.InstallArtifact,
+    freetype_artifact: *std.Build.Step.InstallArtifact,
+    harfbuzz_step: *std.Build.Step,
+    msdfgen_step: *std.Build.Step,
+    name: []const u8,
+    source_path: []const u8,
+) *std.Build.Step.InstallArtifact {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = createRootModule(b, target, optimize),
+    });
+
+    exe.root_module.addCSourceFiles(.{
+        .files = &.{source_path},
+        .flags = &.{
+            "-std=c++20",
+            "-DDONG_STATIC",
+        },
+    });
+
+    const io = b.graph.io;
+    exe.root_module.addIncludePath(b.path("include"));
+    exe.root_module.addIncludePath(b.path("src"));
+    const tsfg_inc_path = b.fmt("{s}/include", .{tsfg_sdk_dir});
+    if (std.fs.path.isAbsolute(tsfg_sdk_dir)) {
+        exe.root_module.addIncludePath(.{ .cwd_relative = tsfg_inc_path });
+    } else {
+        exe.root_module.addIncludePath(b.path(tsfg_inc_path));
+    }
+    exe.root_module.addIncludePath(b.path("third_party/lexbor/source"));
+    exe.root_module.addIncludePath(b.path("third_party/yoga"));
+    exe.root_module.addIncludePath(b.path("third_party/freetype/include"));
+    exe.root_module.addIncludePath(b.path("third_party/gpu_texture_compress/include"));
+    exe.root_module.addIncludePath(b.path("third_party/gpu_texture_compress/sdk/include"));
+    exe.root_module.addIncludePath(b.path("third_party/gpu_texture_compress/external/stb"));
+    if (fileExists(io, "third_party/harfbuzz/src/harfbuzz.cc")) {
+        exe.root_module.addIncludePath(b.path("third_party/harfbuzz/src"));
+    } else {
+        exe.root_module.addIncludePath(b.path("zig-out/harfbuzz/include/harfbuzz"));
+        exe.root_module.addIncludePath(b.path("zig-out/harfbuzz/include"));
+    }
+    exe.root_module.addIncludePath(b.path("zig-out/msdfgen/include"));
+    if (fileExists(io, "third_party/msdfgen/core/Contour.cpp")) {
+        exe.root_module.addIncludePath(b.path("third_party"));
+    }
+    exe.root_module.addCMacro("MSDFGEN_PUBLIC", "");
+    exe.root_module.addCMacro("MSDFGEN_EXT_PUBLIC", "");
+    if (backend == .none) {
+        exe.root_module.addCMacro("DONG_BACKEND_NONE", "1");
+    } else {
+        exe.root_module.addCMacro("DONG_BACKEND_GPU", "1");
+    }
+
+    // Link static archives in strict dependency order so POSIX single-pass archives
+    // resolve dong_core -> tsfg_runtime / harfbuzz / msdfgen / lexbor / yoga -> freetype.
+    const prefix = platform.lib_prefix;
+    const ext = platform.static_lib_ext;
+    exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/{s}dong_core{s}", .{ install_prefix, prefix, ext }) });
+
+    const tsfg_lib_path = b.fmt("{s}/lib/{s}tsfg_runtime{s}", .{ tsfg_sdk_dir, prefix, ext });
+    if (std.fs.path.isAbsolute(tsfg_sdk_dir)) {
+        exe.root_module.addObjectFile(.{ .cwd_relative = tsfg_lib_path });
+    } else {
+        exe.root_module.addObjectFile(b.path(tsfg_lib_path));
+    }
+
+    if (platform.is_windows) {
+        const hb_win_lib = if (platform.is_native and fileExists(io, "third_party/harfbuzz/src/harfbuzz.cc") and fileExists(io, "third_party/harfbuzz/CMakeLists.txt"))
+            "zig-out/lib/harfbuzz.lib"
+        else
+            b.fmt("{s}/lib/harfbuzz.lib", .{install_prefix});
+        exe.root_module.addObjectFile(.{ .cwd_relative = hb_win_lib });
+
+        const msdf_dir = if (platform.is_native and fileExists(io, "third_party/msdfgen/core/Contour.cpp"))
+            "zig-out/lib"
+        else
+            b.fmt("{s}/lib", .{install_prefix});
+        exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/msdfgen-core.lib", .{msdf_dir}) });
+        exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/msdfgen-ext.lib", .{msdf_dir}) });
+    } else {
+        exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/libharfbuzz.a", .{install_prefix}) });
+        exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/libmsdfgen.a", .{install_prefix}) });
+    }
+
+    exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/{s}lexbor_static{s}", .{ install_prefix, prefix, ext }) });
+    exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/{s}yogacore{s}", .{ install_prefix, prefix, ext }) });
+    exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/{s}freetype{s}", .{ install_prefix, prefix, ext }) });
+
+    linkLibCpp(exe);
+    linkLibC(exe);
+
+    if (platform.is_windows) {
+        exe.root_module.addCMacro("_CRT_SECURE_NO_WARNINGS", "");
+        exe.root_module.addCMacro("NOMINMAX", "");
+        linkSystemLib(exe, "kernel32");
+        linkSystemLib(exe, "ntdll");
+        linkSystemLib(exe, "bcrypt");
+        linkSystemLib(exe, "user32");
+        linkSystemLib(exe, "gdi32");
+        linkSystemLib(exe, "ole32");
+        linkSystemLib(exe, "shell32");
+        linkSystemLib(exe, "advapi32");
+        linkSystemLib(exe, "winhttp");
+    } else if (target.result.os.tag.isDarwin()) {
+        exe.root_module.linkFramework("CoreFoundation", .{});
+        exe.root_module.linkFramework("CoreText", .{});
+    } else if (platform.is_linux) {
+        linkSystemLib(exe, "pthread");
+        linkSystemLib(exe, "m");
+        linkSystemLib(exe, "dl");
+    }
+
+    if (tsfg_sdk_step) |step| {
+        exe.step.dependOn(step);
+    }
+    if (tsfg_bindgen_auto_step) |step| {
+        exe.step.dependOn(step);
+    }
+    exe.step.dependOn(&dong_core_artifact.step);
+    exe.step.dependOn(&lexbor_artifact.step);
+    exe.step.dependOn(&yoga_artifact.step);
+    exe.step.dependOn(&freetype_artifact.step);
+    exe.step.dependOn(harfbuzz_step);
+    exe.step.dependOn(msdfgen_step);
+
+    return b.addInstallArtifact(exe, .{});
+}
+
+// =============================================================================
 // Shared Python 3 Discovery Helper
 // =============================================================================
 fn psSingleQuote(allocator: std.mem.Allocator, value: []const u8) []const u8 {
@@ -1964,6 +2283,7 @@ fn buildTsfgUi(
     tsfg_sdk_step: ?*std.Build.Step,
     install_prefix: []const u8,
     tsfg_aot: bool,
+    tsfg_aot_profile: TsfgAotProfile,
 ) *std.Build.Step.Run {
     const tsfgc_path = if (host_is_windows)
         b.fmt("{s}/bin/tsfgc.exe", .{tsfg_sdk_dir})
@@ -1983,6 +2303,8 @@ fn buildTsfgUi(
             "--aot",
             "--mode",
             if (host_is_windows) "hot-dll" else "hot-so",
+            "--aot-profile",
+            tsfgAotProfileToArg(tsfg_aot_profile),
         }) catch unreachable;
     }
 

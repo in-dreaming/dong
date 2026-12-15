@@ -40,6 +40,10 @@ INTERNAL_DONG_EXPORTS = [
     "__dong_set_event_info",
 ]
 
+AOT_PROFILE_CHOICES = ["dev-hotreload", "release-patchable", "release-lto"]
+DEFAULT_AOT_PROFILE = "release-patchable"
+DETERMINISTIC_TPAK_SEED = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
 
 def inject_internal_dong_exports(source: str) -> str:
     """Auto-append unified @dong/ui lifecycle re-exports on app entry files."""
@@ -70,7 +74,7 @@ def inject_internal_dong_exports(source: str) -> str:
     return source.rstrip() + trailer
 
 
-def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
+def run_cmd_capture(cmd: list[str], cwd: Path | None = None) -> str:
     proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -87,21 +91,41 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
         if proc.stderr:
             sys.stderr.write(proc.stderr + "\n")
         raise RuntimeError(f"tsfgc failed with exit {proc.returncode}")
+    return proc.stdout
+
+
+def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
+    run_cmd_capture(cmd, cwd=cwd)
 
 
 def stage_project(
     proj_dir: Path,
     stage_dir: Path,
     dong_ui_tpkg: Path,
+    fallback_manifest_path: Path | None = None,
+    name_override: str | None = None,
+    inject_dong_exports: bool = True,
 ) -> tuple[str, Path]:
     manifest_path = proj_dir / "tsfg.project.json"
     if not manifest_path.is_file():
-        raise FileNotFoundError(f"Missing tsfg.project.json in {proj_dir}")
+        if fallback_manifest_path is not None and fallback_manifest_path.is_file():
+            manifest_path = fallback_manifest_path
+        else:
+            raise FileNotFoundError(f"Missing tsfg.project.json in {proj_dir}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if name_override:
+        manifest["name"] = name_override
     proj_name: str = manifest["name"]
     entry_file: str = manifest.get("entryFile", "src/main.ts")
 
-    # Wire native .tpkg dependency for `@dong/ui`
+    src_dir = proj_dir / "src"
+    ts_files = sorted(src_dir.rglob("*.ts"))
+    imports_dong_ui = any(
+        IMPORTS_DONG_UI_RE.search(ts_file.read_text(encoding="utf-8")) is not None
+        for ts_file in ts_files
+    )
+
+    # Wire native .tpkg dependency for `@dong/ui` (skip on surgical patches with zero `@dong/ui` imports)
     tpkg_abs = str(dong_ui_tpkg.resolve())
     raw_deps = manifest.get("dependencies")
     deps_list: list[dict[str, str]] = []
@@ -113,8 +137,12 @@ def stage_project(
         for dep_name, dep_path in raw_deps.items():
             if dep_name != "@dong/ui" and isinstance(dep_path, str):
                 deps_list.append({"name": dep_name, "path": dep_path})
-    deps_list.append({"name": "@dong/ui", "path": tpkg_abs})
-    manifest["dependencies"] = deps_list
+    if inject_dong_exports or imports_dong_ui:
+        deps_list.append({"name": "@dong/ui", "path": tpkg_abs})
+    if deps_list:
+        manifest["dependencies"] = deps_list
+    elif "dependencies" in manifest:
+        del manifest["dependencies"]
 
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
@@ -126,21 +154,197 @@ def stage_project(
         newline="\n",
     )
 
-    src_dir = proj_dir / "src"
     dst_src_dir = stage_dir / "src"
     dst_src_dir.mkdir(parents=True, exist_ok=True)
 
     entry_dst_resolved = (stage_dir / entry_file).resolve()
-    for ts_file in src_dir.rglob("*.ts"):
+    for ts_file in ts_files:
         rel = ts_file.relative_to(src_dir)
         dst_file = dst_src_dir / rel
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         content = ts_file.read_text(encoding="utf-8")
-        if dst_file.resolve() == entry_dst_resolved and IMPORTS_DONG_UI_RE.search(content) is not None:
+        if (
+            inject_dong_exports
+            and dst_file.resolve() == entry_dst_resolved
+            and IMPORTS_DONG_UI_RE.search(content) is not None
+        ):
             content = inject_internal_dong_exports(content)
         dst_file.write_text(content, encoding="utf-8", newline="\n")
 
     return proj_name, stage_dir / entry_file
+
+
+def compute_base_slot_map(tsfgc: Path, base_tbc: Path) -> str:
+    """
+    Build deterministic `--slot-map fn:slot:fid,...` sorted in ASCII lexicographical order
+    of exported function names (matching `aot-patch-redirect.cpp` std::map export ordering).
+    """
+    inspect_json = run_cmd_capture([str(tsfgc), "inspect", str(base_tbc)])
+    data = json.loads(inspect_json)
+    exported: list[tuple[str, int]] = []
+    for fn in data.get("functions", []):
+        if fn.get("isExported") and fn.get("name"):
+            exported.append((str(fn["name"]), int(fn["index"])))
+    exported.sort(key=lambda item: item[0])
+
+    seen_fids: set[int] = set()
+    mappings: list[str] = []
+    slot_idx = 0
+    for fn_name, fn_idx in exported:
+        if fn_idx in seen_fids:
+            continue
+        seen_fids.add(fn_idx)
+        mappings.append(f"{fn_name}:{slot_idx}:{fn_idx}")
+        slot_idx += 1
+    return ",".join(mappings)
+
+
+def compile_patch_tbc(
+    tsfgc: Path,
+    dong_ui_tpkg: Path,
+    base_proj_dir: Path,
+    patch_dir: Path,
+    patch_stage_dir: Path,
+    out_tbc_path: Path,
+    patch_name: str,
+    clean: bool,
+) -> Path:
+    """Stage and compile a companion patch project into an isolated output `.tbc`."""
+    patch_proj_name, staged_entry = stage_project(
+        patch_dir,
+        patch_stage_dir,
+        dong_ui_tpkg,
+        fallback_manifest_path=base_proj_dir / "tsfg.project.json",
+        name_override=patch_name,
+        inject_dong_exports=False,
+    )
+    run_cmd([str(tsfgc), "check", str(staged_entry)])
+
+    patch_build_out = patch_stage_dir / "_out"
+    if patch_build_out.exists():
+        shutil.rmtree(patch_build_out)
+    patch_build_out.mkdir(parents=True, exist_ok=True)
+
+    build_cmd = [str(tsfgc), "build", str(patch_stage_dir), "--out", str(patch_build_out)]
+    if clean:
+        build_cmd.append("--clean")
+    run_cmd(build_cmd)
+
+    built_tbc = patch_build_out / f"{patch_proj_name}.tbc"
+    if not built_tbc.is_file():
+        raise FileNotFoundError(f"Expected compiled patch bytecode missing: {built_tbc}")
+    shutil.copy2(built_tbc, out_tbc_path)
+    return out_tbc_path
+
+
+def build_tpak_patch_fixtures(
+    tsfgc: Path,
+    dong_ui_tpkg: Path,
+    stage_root: Path,
+    rel_tag: str,
+    proj_dir: Path,
+    proj_name: str,
+    out_dir: Path,
+    clean: bool,
+) -> bool:
+    """
+    When `<proj_dir>/patch_v2/src/main.ts` exists, deterministically compile & sign
+    `<proj_name>_v2.tbc`, `<proj_name>_v2.tpak` (epoch 1), `<proj_name>_v3.tpak` (epoch 2),
+    and raw 32-byte Ed25519 `<proj_name>.pubkey`, verifying each archive via `tsfgc verify-patch`.
+    """
+    patch_v2_dir = proj_dir / "patch_v2"
+    if not (patch_v2_dir / "src" / "main.ts").is_file():
+        return False
+
+    base_tbc = out_dir / f"{proj_name}.tbc"
+    base_tmeta = out_dir / f"{proj_name}.tmeta"
+    slot_map = compute_base_slot_map(tsfgc, base_tbc)
+
+    # 1. Compile patch_v2 -> <out_dir>/<proj_name>_v2.tbc
+    v2_tbc = compile_patch_tbc(
+        tsfgc=tsfgc,
+        dong_ui_tpkg=dong_ui_tpkg,
+        base_proj_dir=proj_dir,
+        patch_dir=patch_v2_dir,
+        patch_stage_dir=stage_root / f"{rel_tag}_patch_v2",
+        out_tbc_path=out_dir / f"{proj_name}_v2.tbc",
+        patch_name=f"{proj_name}_v2",
+        clean=clean,
+    )
+
+    # 2. Optional patch_v3 -> <out_dir>/<proj_name>_v3.tbc (otherwise reuse v2.tbc at epoch 2)
+    patch_v3_dir = proj_dir / "patch_v3"
+    if (patch_v3_dir / "src" / "main.ts").is_file():
+        v3_tbc = compile_patch_tbc(
+            tsfgc=tsfgc,
+            dong_ui_tpkg=dong_ui_tpkg,
+            base_proj_dir=proj_dir,
+            patch_dir=patch_v3_dir,
+            patch_stage_dir=stage_root / f"{rel_tag}_patch_v3",
+            out_tbc_path=out_dir / f"{proj_name}_v3.tbc",
+            patch_name=f"{proj_name}_v3",
+            clean=clean,
+        )
+    else:
+        v3_tbc = v2_tbc
+
+    # 3. Deterministic Ed25519 keypair + raw 32-byte <proj_name>.pubkey
+    key_dir = stage_root / f"{rel_tag}_tpak_keys"
+    key_dir.mkdir(parents=True, exist_ok=True)
+    priv_key_path = key_dir / f"{proj_name}.priv"
+    pub_hex_path = key_dir / f"{proj_name}.pub.hex"
+    run_cmd([
+        str(tsfgc),
+        "keygen",
+        "--seed",
+        DETERMINISTIC_TPAK_SEED,
+        "--out-priv",
+        str(priv_key_path),
+        "--out-pub",
+        str(pub_hex_path),
+    ])
+
+    pub_raw = bytes.fromhex(pub_hex_path.read_text(encoding="utf-8").strip())
+    if len(pub_raw) != 32:
+        raise RuntimeError(f"Expected 32-byte Ed25519 public key, got {len(pub_raw)} bytes")
+    pubkey_out = out_dir / f"{proj_name}.pubkey"
+    pubkey_out.write_bytes(pub_raw)
+
+    # 4. Pack & verify epoch 1 (_v2.tpak) and epoch 2 (_v3.tpak)
+    for epoch, src_tbc, dst_tpak in (
+        (1, v2_tbc, out_dir / f"{proj_name}_v2.tpak"),
+        (2, v3_tbc, out_dir / f"{proj_name}_v3.tpak"),
+    ):
+        pack_cmd = [
+            str(tsfgc),
+            "pack-patch",
+            "--tbc",
+            str(src_tbc),
+            "--signing-key",
+            str(priv_key_path),
+            "--epoch",
+            str(epoch),
+        ]
+        verify_cmd = [
+            str(tsfgc),
+            "verify-patch",
+            str(dst_tpak),
+            "--public-key",
+            str(pubkey_out),
+            "--min-epoch",
+            str(epoch - 1),
+        ]
+        if base_tmeta.is_file():
+            pack_cmd.extend(["--base-tmeta", str(base_tmeta)])
+            verify_cmd.extend(["--base-tmeta", str(base_tmeta)])
+        if slot_map:
+            pack_cmd.extend(["--slot-map", slot_map])
+        pack_cmd.extend(["-o", str(dst_tpak)])
+
+        run_cmd(pack_cmd)
+        run_cmd(verify_cmd)
+
+    return True
 
 
 def build_staged_app(
@@ -153,6 +357,7 @@ def build_staged_app(
     html_copies: list[tuple[Path, Path]],
     emit_aot: bool,
     aot_mode: str,
+    aot_profile: str,
     clean: bool,
 ) -> None:
     rel_tag = proj_dir.relative_to(dong_root).as_posix().replace("/", "_")
@@ -180,17 +385,33 @@ def build_staged_app(
             str(staged_entry),
             "--mode",
             aot_mode,
+            "--profile",
+            aot_profile,
             "--out",
             str(aot_out),
         ])
 
-    # 4. Copy associated HTML files
+    # 4. Optional deterministic signed `.tpak` patch fixtures (`patch_v2/` [+ optional `patch_v3/`])
+    built_tpak = build_tpak_patch_fixtures(
+        tsfgc=tsfgc,
+        dong_ui_tpkg=dong_ui_tpkg,
+        stage_root=stage_root,
+        rel_tag=rel_tag,
+        proj_dir=proj_dir,
+        proj_name=proj_name,
+        out_dir=out_dir,
+        clean=clean,
+    )
+
+    # 5. Copy associated HTML files
     for src_html, dst_html in html_copies:
         if src_html.is_file():
             dst_html.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_html, dst_html)
 
-    mode_str = f".tbc + .{('so' if aot_mode.endswith('so') else 'dll')}" if emit_aot else ".tbc"
+    mode_str = f".tbc + .{('so' if aot_mode.endswith('so') else 'dll')} ({aot_profile})" if emit_aot else ".tbc"
+    if built_tpak:
+        mode_str += " + .tpak/.pubkey"
     print(f"  [tsfg-ui] Built {proj_name} ({mode_str}) -> {out_dir}")
 
 
@@ -205,6 +426,12 @@ def main() -> int:
         default="hot-dll" if os.name == "nt" else "hot-so",
         choices=["hot-dll", "hot-so"],
         help="AOT shared library mode (default: hot-dll on Windows, hot-so on Linux)",
+    )
+    parser.add_argument(
+        "--aot-profile",
+        default=DEFAULT_AOT_PROFILE,
+        choices=AOT_PROFILE_CHOICES,
+        help=f"AOT compilation profile (default: {DEFAULT_AOT_PROFILE})",
     )
     parser.add_argument("--clean", action="store_true", help="Pass --clean to tsfgc build")
     parser.add_argument("--only", default="", help="Optional comma-separated filter of project names")
@@ -304,6 +531,7 @@ def main() -> int:
         "test_zero_gc_direct_draw",
         "test_multiview",
         "test_reentrant_unicode",
+        "test_mixed_tier_tpak",
     ]
     for name in tsfg_test_names:
         html_list = [(tsfg_tests_dir / f"{name}.html", bin_data / "tests" / "tsfg" / f"{name}.html")]
@@ -326,6 +554,7 @@ def main() -> int:
             html_copies=html_copies,
             emit_aot=args.aot,
             aot_mode=args.mode,
+            aot_profile=args.aot_profile,
             clean=args.clean,
         )
 

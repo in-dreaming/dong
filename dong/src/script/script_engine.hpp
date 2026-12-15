@@ -123,6 +123,31 @@ public:
     size_t loadedModuleCount() const { return modules_.size(); }
 
     // ========================================================================
+    // Signed `.tpak` Production Live-Patching (ECP-0013 / ECP-0014)
+    // ========================================================================
+
+    bool setTpakPublicKey(const uint8_t* pubkey32);
+    bool setTpakBaseHash(const uint8_t* base_hash32);
+    bool mountTpak(const uint8_t* tpak_ptr, size_t tpak_len, uint64_t* out_epoch = nullptr);
+    bool mountTpakFile(const std::string& tpak_path, uint64_t* out_epoch = nullptr);
+    bool rollbackTpak(uint64_t* out_epoch = nullptr);
+    bool getTpakStatus(dong_tsfg_tpak_status_t& out_status) const;
+
+    // ========================================================================
+    // Frame-End Quiescent Batch Hot-Reload Commit (ECP-0013)
+    // ========================================================================
+
+    bool hasPendingHotReload() const;
+    bool commitPendingHotReload(dong_tsfg_hot_reload_stats_t* out_stats = nullptr);
+    bool discardPendingHotReload();
+
+    // ========================================================================
+    // Host Allocator Delegation (ECP-0014)
+    // ========================================================================
+
+    bool setAllocator(const dong_tsfg_allocator_t* allocator);
+
+    // ========================================================================
     // Generated Host FFI Targets (`gen::DongHostBindings<ScriptEngine>`, tsfg_host_callbacks.cpp)
     // ========================================================================
 
@@ -161,6 +186,7 @@ private:
         std::string name;
     };
 
+    bool ensureHostCallbacksRegistered();
     bool initializeLoadedSlot(TsfgModuleSlot& slot, uint32_t module_id, uint32_t view_id);
     const LoadedModule* findModuleWithExport(uint32_t view_id,
                                              uint32_t preferred_module_id,
@@ -173,6 +199,9 @@ private:
 
     TsfgEngineHandle engine_ = nullptr;
     std::shared_ptr<bool> lifetime_token_ = std::make_shared<bool>(true);
+    bool host_callbacks_registered_ = false;
+    bool has_tpak_base_hash_ = false;
+    uint32_t hot_reload_rollback_count_ = 0u;
     uint32_t active_module_id_ = 0u;
     uint32_t next_module_id_ = 1u;
 

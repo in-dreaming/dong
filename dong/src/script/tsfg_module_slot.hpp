@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "dong.h"
@@ -54,7 +55,14 @@ public:
 
     void unload();
 
+    void setDefaultCallBudget(uint64_t fuel, uint32_t max_depth) {
+        default_fuel_budget_ = fuel;
+        default_max_depth_ = max_depth;
+    }
+
     bool isLoaded() const { return tier_ != TsfgModuleTier::None && module_ != nullptr; }
+    bool hasBoundRedirectTable() const { return bound_redirect_table_; }
+    void clearRedirectOwnership() { bound_redirect_table_ = false; }
     TsfgModuleTier tier() const { return tier_; }
     const std::string& name() const { return name_; }
     const std::string& sourcePath() const { return source_path_; }
@@ -74,7 +82,8 @@ public:
                     const TsfgVal* args,
                     uint32_t argc,
                     TsfgVal* out_val,
-                    bool log_missing = true);
+                    bool log_missing = true,
+                    bool is_top_level = true);
 
     // Last recorded trap/exception diagnostic from this module.
     int32_t lastTrapCode() const { return last_trap_code_; }
@@ -85,13 +94,25 @@ public:
 
 private:
     void recordLoadFailureDiagnostics(TsfgEngineHandle engine, const char* tier_tag);
+    void bindAotPatchRedirectTable(const std::string& dll_path);
+    void bindVmPatchRedirectTable(const uint8_t* bytes, size_t len);
 
     TsfgEngineHandle engine_ = nullptr;
     TsfgModuleHandle module_ = nullptr;
     TsfgModuleTier tier_ = TsfgModuleTier::None;
+    bool bound_redirect_table_ = false;
+    uint64_t default_fuel_budget_ = 500000u;
+    uint32_t default_max_depth_ = 64u;
     gen::DongScriptExports exports_{};
     std::string name_;
     std::string source_path_;
+
+    // VM `.tbc` synthetic PatchRedirectTable backing (enables identical `.tpak` slot
+    // validation, live-patch redirect, and rollback in VM mode alongside AOT release-patchable).
+    std::vector<std::string> vm_redirect_names_;
+    std::vector<void*> vm_redirect_table_;
+    std::vector<TsfgPatchRedirectEntry> vm_redirect_descriptors_;
+    std::unordered_map<std::string, uint32_t> vm_redirect_slot_by_name_;
 
     // Last invocation status
     int32_t last_trap_code_ = TSFG_TRAP_NONE;

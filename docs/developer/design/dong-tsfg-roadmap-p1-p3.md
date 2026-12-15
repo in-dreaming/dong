@@ -1,6 +1,6 @@
 # Dong × tsfg 演进方案设计（优先级 1 / 2 / 3）
 
-- **状态**：Proposed（基于 `dong` `dev` `9cc71e4` 与 `tsfg v1.0.0-rc.3`）
+- **状态**：Completed（P1–P3 里程碑基于 `dong` `dev` `c89268e` 落地；ECP-0013/0014 `tsfg` SDK 升级与验收见 §5）
 - **关联仓**：`dong`（本仓）与 `tsfg`（`tcfg/docs/plans/active/2026-12-v1-p2-p3-roadmap/plan.md`）
 - **外部引擎范围**：本阶段外部引擎集成仅面向 **Godot 4（4.3+ GDExtension）**。
 
@@ -312,3 +312,26 @@ flowchart TD
 1. **核心与引擎解耦**：Godot 集成严禁反向污染 `dong-core` 或 `tsfg_runtime`；所有 Godot 类型与 `godot-cpp` 头文件严格隔离在 `dong/integrations/godot/` 内。
 2. **ABI 演进兼容**：`tsfg` 的 `TSFGR05B` 行号调试段必须设计为向后兼容的可选段（v3 字节码可继续加载运行）；`DongDrawList` 若新增字段需遵循 `dong_drawlist.h` 的 `DONG_DRAWLIST_ABI_VERSION` 门禁。
 3. **验证先于优化**：Godot 集成先打通阶段 A（`CanvasItem`/`RenderingServer`）完成全功能交互与 `.pck` 打包闭环，再依据实测 Profile 决定阶段 B（`RenderingDevice` SPIR-V Uber Pass）的投入范围。
+
+---
+
+## 5. ECP-0013 / ECP-0014 `tsfg` SDK 升级与验收记录
+
+在完成 Priority 1–3 里程碑（`c89268e`）后，已将 `dong` 集成升级至包含 **ECP-0013 / ECP-0014** 生产能力的拆包 `tsfg` Binary SDK（主包 `third_party/tsfg_sdk/` + 可选 AOT 工具链扩展包 `third_party/tsfg-aot-toolchain-<platform>/`）：
+
+- **构建与打包管线**：
+  - `dong/build.zig` 新增 `-Dtsfg-aot-profile=<dev-hotreload|release-patchable|release-lto>`（默认 `release-patchable`），并完善 `-Dbackend=none` 原生桌面无头纯 Zig `tsfg-ui`、`run-core-unit-tests` 与 `run-tsfg-unit-tests` 步骤；
+  - `dong/scripts/download_tsfg_sdk.py` 支持 `--local-aot-zip` / `TSFG_SDK_LOCAL_AOT_ZIP` 拆包校验安装；
+  - `dong/packages/dong-ui/tools/compile_tsfg_apps.py` 支持 `--aot-profile` 与确定性签名 `.tpak` 补丁夹具编译验签（`tsfgc keygen` / `pack-patch` / `verify-patch`，补丁模块采用外科手术式导出且不注入 `@dong/ui` 内部 `__dong_*` 桩）。
+- **核心运行时与 C ABI（`include/dong.h` 保持 `DONG_API_VERSION 3` 向后兼容）**：
+  - **签名 `.tpak` 生产热更与回滚**：`dong_engine_set_tsfg_tpak_public_key`、`dong_engine_set_tsfg_tpak_base_hash`、`dong_engine_mount_tsfg_tpak`、`dong_engine_mount_tsfg_tpak_file`、`dong_engine_rollback_tsfg_tpak`、`dong_engine_get_tsfg_tpak_status`，自动绑定 AOT `release-patchable` 及 VM `.tbc` `PatchRedirectTable`；
+  - **帧末静默批量热更（Quiescent Batch Hot-Reload）**：`dong_engine_has_pending_tsfg_hot_reload`、`dong_engine_commit_pending_tsfg_hot_reload`、`dong_engine_discard_pending_tsfg_hot_reload`，并接入 `EngineView` 帧末 O(1) 原子快路径；
+  - **混合层级与确定性数学**：端到端验证 `@interpreted` AOT↔VM 跨层调用与纯软件 0-ULP IEEE-754 `Math.*` 双模逐位一致；
+  - **宿主分配器委托**：`dong_engine_set_tsfg_allocator`（延迟注册 `dong_host_*` 回调以保证脚本加载前零开销切换，全生命周期 0 泄漏）。
+- **无头全量验证结果（Linux x64 `-Dbackend=none`）**：
+  - `zig build tsfg-bindgen -Dbackend=none`：PASS；
+  - `zig build tsfg-ui -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable -Dbackend=none`：全部 18 个 UI / 测试目标（含 `test_mixed_tier_tpak` `.tbc` / `.so` / `.pubkey` / `_v2.tpak` / `_v3.tpak`）PASS；
+  - `zig build dong-core -Dbackend=none`：PASS；
+  - `zig build run-core-unit-tests -Dbackend=none`：**43/43 PASS**（CSS/Anim 11、Layout/Render 13、Core/HitTester 19）；
+  - `zig build run-tsfg-unit-tests -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable -Dbackend=none`：**34/34 PASS**（VM 17 + AOT `release-patchable` 17，含混合层级 `@interpreted` + 0-ULP 确定性数学、签名 `.tpak` 验签/挂载/防降级/回滚、自定义分配器 0 泄漏与帧末静默热更）。
+

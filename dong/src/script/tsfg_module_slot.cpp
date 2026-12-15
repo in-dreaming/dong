@@ -4,11 +4,23 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace dong::script {
 
 namespace {
+
+constexpr uint32_t kMaxPatchRedirectSlots = 256u;
 
 void copyCString(char* dst, size_t dst_cap, const char* src) {
     if (!dst || dst_cap == 0) return;
@@ -21,6 +33,154 @@ void copyCString(char* dst, size_t dst_cap, const char* src) {
         std::memcpy(dst, src, n);
     }
     dst[n] = '\0';
+}
+
+void* loadRedirectSlotAcquire(void* const* slot_addr) {
+#if defined(_MSC_VER)
+    return InterlockedCompareExchangePointer(
+        const_cast<void* volatile*>(slot_addr), nullptr, nullptr);
+#else
+    return __atomic_load_n(slot_addr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+struct TbcExportDesc {
+    std::string name;
+    uint32_t param_count = 0u;
+    uint64_t sig_hash = 0u;
+};
+
+struct ByteCursor {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0u;
+    size_t pos = 0u;
+
+    bool skip(size_t n) {
+        if (n > len - pos) return false;
+        pos += n;
+        return true;
+    }
+
+    bool readU8(uint8_t& out) {
+        if (1u > len - pos) return false;
+        out = ptr[pos++];
+        return true;
+    }
+
+    bool readU16(uint16_t& out) {
+        if (2u > len - pos) return false;
+        out = static_cast<uint16_t>(ptr[pos]) |
+              (static_cast<uint16_t>(ptr[pos + 1]) << 8);
+        pos += 2u;
+        return true;
+    }
+
+    bool readU32(uint32_t& out) {
+        if (4u > len - pos) return false;
+        out = static_cast<uint32_t>(ptr[pos]) |
+              (static_cast<uint32_t>(ptr[pos + 1]) << 8) |
+              (static_cast<uint32_t>(ptr[pos + 2]) << 16) |
+              (static_cast<uint32_t>(ptr[pos + 3]) << 24);
+        pos += 4u;
+        return true;
+    }
+
+    bool readU64(uint64_t& out) {
+        if (8u > len - pos) return false;
+        out = 0u;
+        for (size_t i = 0; i < 8u; ++i) {
+            out |= static_cast<uint64_t>(ptr[pos + i]) << (i * 8u);
+        }
+        pos += 8u;
+        return true;
+    }
+
+    bool readBytes(std::string& out, size_t n) {
+        if (n > len - pos) return false;
+        out.assign(reinterpret_cast<const char*>(ptr + pos), n);
+        pos += n;
+        return true;
+    }
+};
+
+// Extract exported function descriptors from verified TSFGR05B v3 bytecode in ASCII-sorted order
+// matching `aot-patch-redirect.cpp` (`std::map<std::string, ...>`).
+bool parseTbcExportDescriptors(const uint8_t* bytes,
+                               size_t len,
+                               std::vector<TbcExportDesc>& out) {
+    out.clear();
+    if (!bytes || len < 48u || std::memcmp(bytes, "TSFGR05B", 8) != 0) {
+        return false;
+    }
+
+    ByteCursor cur{bytes, len, 8u};
+    uint32_t wire_ver = 0u;
+    uint32_t total_len = 0u;
+    if (!cur.readU32(wire_ver) || !cur.readU32(total_len)) return false;
+    if (wire_ver < 3u || total_len > len) return false;
+    cur.len = total_len;
+    if (!cur.skip(32u)) return false; // sha256 digest
+
+    // Payload header: modId(32) + abiH(32) + schemaH(32) + codeVersion(8) + totalGlobals(2)
+    if (!cur.skip(32u + 32u + 32u + 8u + 2u)) return false;
+
+    uint16_t req_caps = 0u;
+    if (!cur.readU16(req_caps)) return false;
+    if (!cur.skip(static_cast<size_t>(req_caps) * 4u)) return false;
+
+    uint16_t f64_count = 0u;
+    if (!cur.readU16(f64_count)) return false;
+    if (!cur.skip(static_cast<size_t>(f64_count) * 8u)) return false;
+
+    uint16_t str_count = 0u;
+    if (!cur.readU16(str_count)) return false;
+    for (uint16_t i = 0; i < str_count; ++i) {
+        uint32_t u16_len = 0u;
+        if (!cur.readU32(u16_len)) return false;
+        if (!cur.skip(static_cast<size_t>(u16_len) * 2u)) return false;
+    }
+
+    // v3 type_table
+    uint16_t type_count = 0u;
+    if (!cur.readU16(type_count)) return false;
+    for (uint16_t i = 0; i < type_count; ++i) {
+        if (!cur.skip(4u + 1u + 2u + 2u)) return false;
+        uint16_t vtable_len = 0u;
+        if (!cur.readU16(vtable_len)) return false;
+        if (!cur.skip(static_cast<size_t>(vtable_len) * 4u)) return false;
+    }
+
+    uint16_t fn_count = 0u;
+    if (!cur.readU16(fn_count)) return false;
+    for (uint16_t i = 0; i < fn_count; ++i) {
+        if (!cur.skip(32u)) return false; // functionId
+        uint16_t param_count = 0u;
+        if (!cur.readU16(param_count)) return false;
+        if (!cur.skip(2u + 8u)) return false; // regCount + refRegMask
+        uint8_t is_exported = 0u;
+        uint16_t name_len = 0u;
+        if (!cur.readU8(is_exported) || !cur.readU16(name_len)) return false;
+        std::string fn_name;
+        if (!cur.readBytes(fn_name, name_len)) return false;
+        uint64_t sig_hash_u64 = 0u;
+        if (!cur.readU64(sig_hash_u64)) return false;
+        if (!cur.skip(24u + 32u + 32u)) return false; // remaining sigHash + effectHash + captureLayoutHash
+        uint16_t handler_count = 0u;
+        if (!cur.readU16(handler_count)) return false;
+        if (!cur.skip(static_cast<size_t>(handler_count) * 13u)) return false;
+        uint32_t op_count = 0u;
+        if (!cur.readU32(op_count)) return false;
+        if (!cur.skip(static_cast<size_t>(op_count) * 20u)) return false;
+
+        if (is_exported != 0u && !fn_name.empty()) {
+            out.push_back(TbcExportDesc{std::move(fn_name), static_cast<uint32_t>(param_count), sig_hash_u64});
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const TbcExportDesc& a, const TbcExportDesc& b) {
+        return a.name < b.name;
+    });
+    return !out.empty();
 }
 
 } // namespace
@@ -101,10 +261,20 @@ TsfgModuleSlot::~TsfgModuleSlot() {
 
 void TsfgModuleSlot::unload() {
     exports_.reset();
+    // Unbind PatchRedirectTable BEFORE unloading the shared library / freeing VM redirect backing
+    // so tsfg runtime restores slots while backing memory is still mapped.
+    if (bound_redirect_table_ && engine_) {
+        (void)tsfg_engine_bind_patch_redirect_table(engine_, nullptr, nullptr, 0u);
+        bound_redirect_table_ = false;
+    }
     if (module_ && engine_) {
         tsfg_engine_unload_module(engine_, module_);
         module_ = nullptr;
     }
+    vm_redirect_slot_by_name_.clear();
+    vm_redirect_descriptors_.clear();
+    vm_redirect_table_.clear();
+    vm_redirect_names_.clear();
     tier_ = TsfgModuleTier::None;
     engine_ = nullptr;
     name_.clear();
@@ -114,6 +284,125 @@ void TsfgModuleSlot::unload() {
     has_last_trap_info_ = false;
     last_trap_info_ = {};
     last_error_.clear();
+}
+
+void TsfgModuleSlot::bindAotPatchRedirectTable(const std::string& dll_path) {
+    if (!engine_ || dll_path.empty()) return;
+
+    using TablePtrFn = void** (*)();
+    using TableLenFn = uint32_t (*)();
+    using DescsPtrFn = const TsfgPatchRedirectEntry* (*)();
+
+    TablePtrFn get_table_ptr = nullptr;
+    TableLenFn get_table_len = nullptr;
+    DescsPtrFn get_descs_ptr = nullptr;
+
+    void** table_ptr = nullptr;
+    const TsfgPatchRedirectEntry* descs_ptr = nullptr;
+    uint32_t table_len = 0u;
+
+#if defined(_WIN32)
+    HMODULE hmod = GetModuleHandleA(dll_path.c_str());
+    if (!hmod) {
+        std::error_code ec;
+        const std::string fname = std::filesystem::path(dll_path).filename().string();
+        if (!fname.empty()) {
+            hmod = GetModuleHandleA(fname.c_str());
+        }
+    }
+    if (!hmod) return;
+
+    FARPROC raw_ptr = GetProcAddress(hmod, "tsfg_patch_redirect_table_ptr");
+    FARPROC raw_len = GetProcAddress(hmod, "tsfg_patch_redirect_table_len");
+    FARPROC raw_descs = GetProcAddress(hmod, "tsfg_patch_redirect_descriptors_ptr");
+    if (raw_ptr && raw_len && raw_descs) {
+        std::memcpy(&get_table_ptr, &raw_ptr, sizeof(get_table_ptr));
+        std::memcpy(&get_table_len, &raw_len, sizeof(get_table_len));
+        std::memcpy(&get_descs_ptr, &raw_descs, sizeof(get_descs_ptr));
+        table_ptr = get_table_ptr();
+        table_len = get_table_len();
+        descs_ptr = get_descs_ptr();
+    }
+#else
+    void* hmod = dlopen(dll_path.c_str(), RTLD_NOLOAD | RTLD_NOW);
+    if (!hmod) {
+        std::error_code ec;
+        const std::string canon = std::filesystem::weakly_canonical(dll_path, ec).string();
+        if (!ec && !canon.empty() && canon != dll_path) {
+            hmod = dlopen(canon.c_str(), RTLD_NOLOAD | RTLD_NOW);
+        }
+    }
+    if (!hmod) return;
+
+    void* raw_ptr = dlsym(hmod, "tsfg_patch_redirect_table_ptr");
+    void* raw_len = dlsym(hmod, "tsfg_patch_redirect_table_len");
+    void* raw_descs = dlsym(hmod, "tsfg_patch_redirect_descriptors_ptr");
+    if (raw_ptr && raw_len && raw_descs) {
+        std::memcpy(&get_table_ptr, &raw_ptr, sizeof(get_table_ptr));
+        std::memcpy(&get_table_len, &raw_len, sizeof(get_table_len));
+        std::memcpy(&get_descs_ptr, &raw_descs, sizeof(get_descs_ptr));
+        table_ptr = get_table_ptr();
+        table_len = get_table_len();
+        descs_ptr = get_descs_ptr();
+    }
+    // Always release the temporary RTLD_NOLOAD reference; tsfg_engine_load_hot_library_ex
+    // retains the library until tsfg_engine_unload_module.
+    dlclose(hmod);
+#endif
+
+    if (table_ptr && descs_ptr && table_len > 0u) {
+        const int32_t rc = tsfg_engine_bind_patch_redirect_table(
+            engine_, table_ptr, descs_ptr, table_len);
+        if (rc == TSFG_TPAK_OK) {
+            bound_redirect_table_ = true;
+            DONG_LOG_INFO("[tsfg] Bound AOT PatchRedirectTable (%u slots) for '%s'",
+                          table_len, name_.c_str());
+        } else {
+            DONG_LOG_WARN("[tsfg] tsfg_engine_bind_patch_redirect_table failed (rc=%d, slots=%u) for '%s'",
+                          rc, table_len, name_.c_str());
+        }
+    }
+}
+
+void TsfgModuleSlot::bindVmPatchRedirectTable(const uint8_t* bytes, size_t len) {
+    if (!engine_ || !bytes || len == 0u) return;
+
+    std::vector<TbcExportDesc> parsed;
+    if (!parseTbcExportDescriptors(bytes, len, parsed)) return;
+    if (parsed.empty() || parsed.size() > kMaxPatchRedirectSlots) return;
+
+    const uint32_t count = static_cast<uint32_t>(parsed.size());
+    vm_redirect_names_.clear();
+    vm_redirect_table_.assign(count, nullptr);
+    vm_redirect_descriptors_.clear();
+    vm_redirect_slot_by_name_.clear();
+
+    vm_redirect_names_.reserve(count);
+    vm_redirect_descriptors_.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        vm_redirect_names_.push_back(parsed[i].name);
+        vm_redirect_slot_by_name_[vm_redirect_names_.back()] = i;
+        TsfgPatchRedirectEntry ent{};
+        ent.fn_id = i;
+        ent.param_count = parsed[i].param_count;
+        ent.sig_hash = parsed[i].sig_hash;
+        ent.fn_name = vm_redirect_names_.back().c_str();
+        ent.original_fn_ptr = nullptr;
+        vm_redirect_descriptors_.push_back(ent);
+    }
+
+    const int32_t rc = tsfg_engine_bind_patch_redirect_table(
+        engine_, vm_redirect_table_.data(), vm_redirect_descriptors_.data(), count);
+    if (rc == TSFG_TPAK_OK) {
+        bound_redirect_table_ = true;
+        DONG_LOG_INFO("[tsfg] Bound VM PatchRedirectTable (%u slots) for '%s'",
+                      count, name_.c_str());
+    } else {
+        vm_redirect_slot_by_name_.clear();
+        vm_redirect_descriptors_.clear();
+        vm_redirect_table_.clear();
+        vm_redirect_names_.clear();
+    }
 }
 
 void TsfgModuleSlot::recordLoadFailureDiagnostics(TsfgEngineHandle engine, const char* tier_tag) {
@@ -181,6 +470,7 @@ bool TsfgModuleSlot::loadBytecode(TsfgEngineHandle engine,
     module_ = mh;
     tier_ = TsfgModuleTier::BytecodeVm;
     (void)exports_.bind(engine_, module_);
+    bindVmPatchRedirectTable(bytes, len);
 
     DONG_LOG_INFO("[tsfg] Loaded VM bytecode module '%s' (%zu bytes, %u/%u typed __dong_* exports)",
                   name_.c_str(), len, exports_.bound_count, gen::DongScriptExports::kExportCount);
@@ -212,6 +502,7 @@ bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
     module_ = mh;
     tier_ = TsfgModuleTier::AotSharedHost;
     (void)exports_.bind(engine_, module_);
+    bindAotPatchRedirectTable(dll_path);
 
     DONG_LOG_INFO("[tsfg] Loaded AOT shared-host module '%s' from '%s' (%u/%u typed __dong_* exports)",
                   name_.c_str(), dll_path.c_str(), exports_.bound_count, gen::DongScriptExports::kExportCount);
@@ -279,7 +570,8 @@ bool TsfgModuleSlot::callExport(const std::string& export_name,
                                 const TsfgVal* args,
                                 uint32_t argc,
                                 TsfgVal* out_val,
-                                bool log_missing) {
+                                bool log_missing,
+                                bool is_top_level) {
     last_trap_code_ = TSFG_TRAP_NONE;
     last_had_exception_ = false;
     has_last_trap_info_ = false;
@@ -302,7 +594,27 @@ bool TsfgModuleSlot::callExport(const std::string& export_name,
     }
 
     TsfgVal ret = tsfg_val_undef();
-    const int32_t rc = tsfg_module_call(module_, export_name.c_str(), args, argc, &ret);
+    int32_t rc = 0;
+    bool dispatched_via_tpak_redirect = false;
+    if (tier_ == TsfgModuleTier::BytecodeVm && !vm_redirect_slot_by_name_.empty()) {
+        auto it = vm_redirect_slot_by_name_.find(export_name);
+        if (it != vm_redirect_slot_by_name_.end() && it->second < vm_redirect_table_.size()) {
+            void* patched_ptr = loadRedirectSlotAcquire(&vm_redirect_table_[it->second]);
+            if (patched_ptr != nullptr) {
+                if (is_top_level) {
+                    tsfg_rt_reset_call(engine_, default_fuel_budget_, default_max_depth_);
+                }
+                TsfgHotNativeFn patched_fn = nullptr;
+                std::memcpy(&patched_fn, &patched_ptr, sizeof(patched_fn));
+                rc = tsfg_rt_call_hot_local(engine_, patched_fn, nullptr, args, argc, &ret);
+                dispatched_via_tpak_redirect = true;
+            }
+        }
+    }
+    if (!dispatched_via_tpak_redirect) {
+        rc = tsfg_module_call(module_, export_name.c_str(), args, argc, &ret);
+    }
+
     if (!finishTypedCall(export_name.c_str(), rc)) {
         return false;
     }

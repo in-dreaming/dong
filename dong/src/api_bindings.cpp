@@ -387,6 +387,105 @@ dong_result_t dong_engine_export_tsfg_profile_json(dong_engine_t* engine,
     return DONG_OK;
 }
 
+dong_result_t dong_engine_set_tsfg_tpak_public_key(dong_engine_t* engine,
+                                                   const uint8_t pubkey32[32]) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->setTsfgTpakPublicKey(pubkey32) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_set_tsfg_tpak_base_hash(dong_engine_t* engine,
+                                                  const uint8_t base_hash32[32]) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->setTsfgTpakBaseHash(base_hash32) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_mount_tsfg_tpak(dong_engine_t* engine,
+                                          const uint8_t* tpak_ptr,
+                                          size_t tpak_len,
+                                          uint64_t* out_epoch) {
+    if (out_epoch) *out_epoch = 0u;
+    auto* e = asEngine(engine);
+    if (!e || !e->view || !tpak_ptr || tpak_len == 0u) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->mountTsfgTpak(tpak_ptr, tpak_len, out_epoch) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_mount_tsfg_tpak_file(dong_engine_t* engine,
+                                               const char* tpak_path,
+                                               uint64_t* out_epoch) {
+    if (out_epoch) *out_epoch = 0u;
+    auto* e = asEngine(engine);
+    if (!e || !e->view || !tpak_path || !tpak_path[0]) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->mountTsfgTpakFile(tpak_path, out_epoch) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_rollback_tsfg_tpak(dong_engine_t* engine,
+                                             uint64_t* out_epoch) {
+    if (out_epoch) *out_epoch = 0u;
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->rollbackTsfgTpak(out_epoch) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_get_tsfg_tpak_status(const dong_engine_t* engine,
+                                               dong_tsfg_tpak_status_t* out_status) {
+    if (out_status) *out_status = {};
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view || !out_status) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->getTsfgTpakStatus(*out_status) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+int dong_engine_has_pending_tsfg_hot_reload(const dong_engine_t* engine) {
+    const auto* e = asEngineConst(engine);
+    if (!e || !e->view) {
+        return 0;
+    }
+    return e->view->hasPendingTsfgHotReload() ? 1 : 0;
+}
+
+dong_result_t dong_engine_commit_pending_tsfg_hot_reload(dong_engine_t* engine,
+                                                         dong_tsfg_hot_reload_stats_t* out_stats) {
+    if (out_stats) *out_stats = {};
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->commitPendingTsfgHotReload(out_stats) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_discard_pending_tsfg_hot_reload(dong_engine_t* engine) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->discardPendingTsfgHotReload() ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
+dong_result_t dong_engine_set_tsfg_allocator(dong_engine_t* engine,
+                                             const dong_tsfg_allocator_t* allocator) {
+    auto* e = asEngine(engine);
+    if (!e || !e->view) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    if (allocator && (!allocator->alloc || !allocator->free)) {
+        return DONG_ERR_INVALID_ARG;
+    }
+    return e->view->setTsfgAllocator(allocator) ? DONG_OK : DONG_ERR_INTERNAL;
+}
+
 const void* dong_engine_get_command_list(dong_engine_t* engine) {
     const auto* e = asEngineConst(engine);
     if (!e || !e->view) {

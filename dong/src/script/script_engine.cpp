@@ -91,6 +91,50 @@ struct ScopedActiveModule {
     ~ScopedActiveModule() { slot_ref = prev_id; }
 };
 
+const char* tpakErrorName(int32_t rc) {
+    switch (rc) {
+        case TSFG_TPAK_OK: return "ok";
+        case TSFG_TPAK_ERR_INVALID_ENG: return "tpak-invalid-engine";
+        case TSFG_TPAK_ERR_INVALID_ARG: return "tpak-invalid-arg";
+        case TSFG_TPAK_ERR_NO_PUBLIC_KEY: return "tpak-no-public-key";
+        case TSFG_TPAK_ERR_FORMAT: return "tpak-invalid-format";
+        case TSFG_TPAK_ERR_SIGNATURE: return "tpak-invalid-signature";
+        case TSFG_TPAK_ERR_BASE_HASH_MISMATCH: return "tpak-base-hash-mismatch";
+        case TSFG_TPAK_ERR_DOWNGRADE: return "tpak-downgrade-rejected";
+        case TSFG_TPAK_ERR_DIGEST_MISMATCH: return "tpak-digest-mismatch";
+        case TSFG_TPAK_ERR_VERIFY: return "tpak-bytecode-verify-failed";
+        case TSFG_TPAK_ERR_NOT_COLD_MOUNT: return "tpak-not-cold-mount";
+        case TSFG_TPAK_ERR_WX_FORBIDDEN: return "tpak-wx-forbidden";
+        case TSFG_TPAK_ERR_NO_ROLLBACK: return "tpak-no-rollback";
+        case TSFG_TPAK_ERR_OOM: return "tpak-oom";
+        case TSFG_TPAK_ERR_ABI_VERSION: return "tpak-abi-version-mismatch";
+        case TSFG_TPAK_ERR_SLOT_MISMATCH: return "tpak-slot-mismatch";
+        default: return "tpak-unknown-error";
+    }
+}
+
+const char* hotReloadErrorName(int32_t rc) {
+    switch (rc) {
+        case TSFG_HOT_RELOAD_OK: return "ok";
+        case TSFG_HOT_RELOAD_ERR_INVALID_ENG: return "hot-reload-invalid-engine";
+        case TSFG_HOT_RELOAD_ERR_INVALID_ARG: return "hot-reload-invalid-arg";
+        case TSFG_HOT_RELOAD_ERR_CONTRACT: return "hot-reload-contract-mismatch";
+        case TSFG_HOT_RELOAD_ERR_OOM: return "hot-reload-oom";
+        case TSFG_HOT_RELOAD_ERR_VERIFY: return "hot-reload-verify-failed";
+        case TSFG_HOT_RELOAD_ERR_STOPPED: return "hot-reload-stopped";
+        case TSFG_HOT_RELOAD_ERR_BUSY: return "hot-reload-busy";
+        case TSFG_HOT_RELOAD_ERR_MIGRATION: return "hot-reload-migration-failed";
+        default: return "hot-reload-unknown-error";
+    }
+}
+
+bool hasNonZeroHash32(const uint8_t hash[32]) {
+    for (size_t i = 0; i < 32u; ++i) {
+        if (hash[i] != 0u) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 ScriptEngine::ScriptEngine() {
@@ -125,9 +169,8 @@ ScriptEngine::ScriptEngine() {
         tsfg_engine_enable_profiling(engine_, 1u);
     }
 
-    if (!registerDongHostCallbacks(engine_)) {
-        DONG_LOG_WARN("[tsfg] Failed to register named dong_host_* FFI callbacks");
-    }
+    // Named `dong_host_*` FFI callbacks are registered lazily on first script load
+    // so `dong_engine_set_tsfg_allocator()` can switch allocators cleanly before scripts load.
 
     DONG_LOG_INFO("[tsfg] ScriptEngine initialized (abi=%u, heap=%lluMiB, arena=%lluKiB, fuel=%llu, depth=%u, preferAot=%d)",
                   abi_ver,
@@ -325,10 +368,22 @@ bool ScriptEngine::initializeLoadedSlot(TsfgModuleSlot& slot, uint32_t module_id
     return true;
 }
 
+bool ScriptEngine::ensureHostCallbacksRegistered() {
+    if (!engine_) return false;
+    if (host_callbacks_registered_) return true;
+    if (!registerDongHostCallbacks(engine_)) {
+        DONG_LOG_WARN("[tsfg] Failed to register named dong_host_* FFI callbacks");
+        return false;
+    }
+    host_callbacks_registered_ = true;
+    return true;
+}
+
 bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
                                       const std::string& module_path,
                                       const std::string& aot_path) {
     if (!engine_) return false;
+    (void)ensureHostCallbacksRegistered();
     namespace fs = std::filesystem;
     std::error_code ec;
 
@@ -368,9 +423,15 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         const uint32_t mod_id = next_module_id_++;
         ScopedActiveModule active_guard(active_module_id_, mod_id);
         auto slot = std::make_unique<TsfgModuleSlot>();
+        slot->setDefaultCallBudget(call_fuel_budget_, call_max_depth_);
         if (!slot->loadAotLibrary(engine_, chosen_aot, chosen_aot)) {
             recordSlotStatus(*slot);
             return false;
+        }
+        if (slot->hasBoundRedirectTable()) {
+            for (auto& m : modules_) {
+                if (m.slot) m.slot->clearRedirectOwnership();
+            }
         }
         TsfgModuleSlot* raw_slot = slot.get();
         modules_.push_back(LoadedModule{mod_id, view_id, std::move(slot)});
@@ -395,13 +456,20 @@ bool ScriptEngine::loadModuleFromBytecode(uint32_t view_id,
                                           const uint8_t* bytecode_ptr,
                                           size_t bytecode_len) {
     if (!engine_ || !bytecode_ptr || bytecode_len == 0) return false;
+    (void)ensureHostCallbacksRegistered();
 
     const uint32_t mod_id = next_module_id_++;
     ScopedActiveModule active_guard(active_module_id_, mod_id);
     auto slot = std::make_unique<TsfgModuleSlot>();
+    slot->setDefaultCallBudget(call_fuel_budget_, call_max_depth_);
     if (!slot->loadBytecode(engine_, module_name, bytecode_ptr, bytecode_len)) {
         recordSlotStatus(*slot);
         return false;
+    }
+    if (slot->hasBoundRedirectTable()) {
+        for (auto& m : modules_) {
+            if (m.slot) m.slot->clearRedirectOwnership();
+        }
     }
 
     TsfgModuleSlot* raw_slot = slot.get();
@@ -532,7 +600,7 @@ bool ScriptEngine::callExport(uint32_t view_id,
     }
 
     TsfgVal ret = tsfg_val_undef();
-    const bool ok = slot->callExport(export_name, n > 0 ? tsfg_args : nullptr, n, &ret);
+    const bool ok = slot->callExport(export_name, n > 0 ? tsfg_args : nullptr, n, &ret, true, is_top_level);
     recordSlotStatus(*slot);
     if (ok) {
         flushCommandsIfExported(*slot);
@@ -745,6 +813,223 @@ std::string ScriptEngine::exportProfileJson() const {
     std::string out(json_ptr, json_len);
     tsfg_engine_free_buffer(engine_, json_ptr, json_len);
     return out;
+}
+
+// ============================================================================
+// Signed `.tpak` Production Live-Patching (ECP-0013 / ECP-0014)
+// ============================================================================
+
+bool ScriptEngine::setTpakPublicKey(const uint8_t* pubkey32) {
+    if (!engine_) return false;
+    const int32_t rc = tsfg_engine_set_tpak_public_key(engine_, pubkey32);
+    if (rc != TSFG_TPAK_OK) {
+        last_error_ = tpakErrorName(rc);
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_set_tpak_public_key failed: rc=%d (%s)", rc, last_error_.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool ScriptEngine::setTpakBaseHash(const uint8_t* base_hash32) {
+    if (!engine_) return false;
+    const int32_t rc = tsfg_engine_set_tpak_base_hash(engine_, base_hash32);
+    if (rc != TSFG_TPAK_OK) {
+        last_error_ = tpakErrorName(rc);
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_set_tpak_base_hash failed: rc=%d (%s)", rc, last_error_.c_str());
+        return false;
+    }
+    has_tpak_base_hash_ = (base_hash32 != nullptr);
+    return true;
+}
+
+bool ScriptEngine::mountTpak(const uint8_t* tpak_ptr, size_t tpak_len, uint64_t* out_epoch) {
+    if (out_epoch) *out_epoch = 0u;
+    if (!engine_ || !tpak_ptr || tpak_len == 0u) {
+        last_error_ = "tpak-invalid-arg";
+        return false;
+    }
+
+    TsfgTpakStatus raw{};
+    raw.struct_size = sizeof(TsfgTpakStatus);
+    const int32_t rc = tsfg_engine_mount_tpak(engine_, tpak_ptr, tpak_len, &raw);
+    if (rc != TSFG_TPAK_OK) {
+        last_error_ = tpakErrorName(rc);
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_mount_tpak failed (%zu bytes): rc=%d (%s)",
+                       tpak_len, rc, last_error_.c_str());
+        return false;
+    }
+
+    (void)ensureHostCallbacksRegistered();
+    if (out_epoch) {
+        *out_epoch = raw.active_epoch;
+    }
+    DONG_LOG_INFO("[tsfg] Mounted signed .tpak archive (epoch=%llu, patched_fns=%u, redirect_slots=%u)",
+                  static_cast<unsigned long long>(raw.active_epoch),
+                  raw.active_entry_count,
+                  raw.active_redirect_slots);
+    return true;
+}
+
+bool ScriptEngine::mountTpakFile(const std::string& tpak_path, uint64_t* out_epoch) {
+    if (out_epoch) *out_epoch = 0u;
+    if (!engine_ || tpak_path.empty()) {
+        last_error_ = "tpak-invalid-arg";
+        return false;
+    }
+    std::vector<uint8_t> bytes;
+    if (!readBinaryFile(tpak_path, bytes)) {
+        last_error_ = "tpak-read-failed";
+        DONG_LOG_ERROR("[tsfg] Failed to read .tpak file: %s", tpak_path.c_str());
+        return false;
+    }
+    return mountTpak(bytes.data(), bytes.size(), out_epoch);
+}
+
+bool ScriptEngine::rollbackTpak(uint64_t* out_epoch) {
+    if (out_epoch) *out_epoch = 0u;
+    if (!engine_) {
+        last_error_ = "tpak-invalid-engine";
+        return false;
+    }
+
+    TsfgTpakStatus raw{};
+    raw.struct_size = sizeof(TsfgTpakStatus);
+    const int32_t rc = tsfg_engine_rollback_tpak(engine_, &raw);
+    if (rc != TSFG_TPAK_OK) {
+        last_error_ = tpakErrorName(rc);
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_rollback_tpak failed: rc=%d (%s)", rc, last_error_.c_str());
+        return false;
+    }
+
+    if (out_epoch) {
+        *out_epoch = raw.active_epoch;
+    }
+    DONG_LOG_INFO("[tsfg] Rolled back .tpak archive (active_tpak=%u, active_epoch=%llu, rollbacks=%u)",
+                  raw.has_active_tpak,
+                  static_cast<unsigned long long>(raw.active_epoch),
+                  raw.rollback_count);
+    return true;
+}
+
+bool ScriptEngine::getTpakStatus(dong_tsfg_tpak_status_t& out_status) const {
+    out_status = {};
+    if (!engine_) return false;
+
+    TsfgTpakStatus raw{};
+    raw.struct_size = sizeof(TsfgTpakStatus);
+    const int32_t rc = tsfg_engine_get_tpak_status(engine_, &raw);
+    if (rc != TSFG_TPAK_OK) {
+        return false;
+    }
+
+    out_status.has_public_key = raw.has_public_key;
+    out_status.has_base_hash = (has_tpak_base_hash_ || hasNonZeroHash32(raw.pinned_base_build_hash)) ? 1u : 0u;
+    out_status.has_active_tpak = raw.has_active_tpak;
+    out_status.has_last_known_good = raw.has_last_known_good;
+    out_status.active_epoch = raw.active_epoch;
+    out_status.last_known_good_epoch = raw.last_known_good_epoch;
+    out_status.patched_fn_count = raw.active_entry_count;
+    out_status.rollback_count = raw.rollback_count;
+    out_status.consecutive_traps = raw.crash_sentinel_traps;
+    return true;
+}
+
+// ============================================================================
+// Frame-End Quiescent Batch Hot-Reload Commit (ECP-0013)
+// ============================================================================
+
+bool ScriptEngine::hasPendingHotReload() const {
+    return engine_ != nullptr && tsfg_engine_has_pending_hot_reload(engine_) != 0;
+}
+
+bool ScriptEngine::commitPendingHotReload(dong_tsfg_hot_reload_stats_t* out_stats) {
+    if (out_stats) *out_stats = {};
+    if (!engine_) {
+        last_error_ = "hot-reload-invalid-engine";
+        return false;
+    }
+
+    TsfgHotReloadCommitStats raw{};
+    raw.struct_size = sizeof(TsfgHotReloadCommitStats);
+    const int32_t rc = tsfg_engine_commit_pending_hot_reload(engine_, &raw);
+    if (rc != TSFG_HOT_RELOAD_OK) {
+        if (rc == TSFG_HOT_RELOAD_ERR_MIGRATION || rc == TSFG_HOT_RELOAD_ERR_VERIFY ||
+            rc == TSFG_HOT_RELOAD_ERR_CONTRACT) {
+            ++hot_reload_rollback_count_;
+        }
+        last_error_ = hotReloadErrorName(rc);
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_commit_pending_hot_reload failed: rc=%d (%s)",
+                       rc, last_error_.c_str());
+        if (out_stats) {
+            out_stats->rollback_count = hot_reload_rollback_count_;
+        }
+        return false;
+    }
+
+    if (out_stats) {
+        out_stats->batch_id = raw.batch_id;
+        out_stats->functions_swapped = raw.functions_committed;
+        out_stats->modules_committed = raw.modules_committed;
+        out_stats->rollback_count = hot_reload_rollback_count_;
+    }
+    return true;
+}
+
+bool ScriptEngine::discardPendingHotReload() {
+    if (!engine_) {
+        last_error_ = "hot-reload-invalid-engine";
+        return false;
+    }
+    const int32_t rc = tsfg_engine_discard_pending_hot_reload(engine_);
+    if (rc != TSFG_HOT_RELOAD_OK) {
+        last_error_ = hotReloadErrorName(rc);
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_discard_pending_hot_reload failed: rc=%d (%s)",
+                       rc, last_error_.c_str());
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Host Allocator Delegation (ECP-0014)
+// ============================================================================
+
+bool ScriptEngine::setAllocator(const dong_tsfg_allocator_t* allocator) {
+    if (!engine_) {
+        last_error_ = "allocator-invalid-engine";
+        return false;
+    }
+
+    int32_t rc = 0;
+    if (allocator == nullptr) {
+        rc = tsfg_engine_set_allocator(engine_, nullptr);
+    } else {
+        if (!allocator->alloc || !allocator->free) {
+            last_error_ = "allocator-invalid-desc";
+            return false;
+        }
+        TsfgAllocatorDesc desc{};
+        desc.struct_size = sizeof(TsfgAllocatorDesc);
+        desc.reserved = 0u;
+        desc.user_data = allocator->user_data;
+        desc.alloc = allocator->alloc;
+        desc.realloc = allocator->realloc;
+        desc.free = allocator->free;
+        rc = tsfg_engine_set_allocator(engine_, &desc);
+    }
+
+    if (rc != 0) {
+        last_error_ = (rc == -3) ? "allocator-engine-busy"
+                    : (rc == -2) ? "allocator-invalid-desc"
+                    : (rc == -4) ? "allocator-oom"
+                                 : "allocator-invalid-engine";
+        DONG_LOG_ERROR("[tsfg] tsfg_engine_set_allocator failed: rc=%d (%s)", rc, last_error_.c_str());
+        return false;
+    }
+
+    DONG_LOG_INFO("[tsfg] %s custom host allocator for tsfg runtime",
+                  allocator ? "Installed" : "Restored default");
+    return true;
 }
 
 } // namespace dong::script

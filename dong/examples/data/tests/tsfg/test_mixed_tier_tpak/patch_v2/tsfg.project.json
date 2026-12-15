@@ -1,0 +1,8 @@
+{
+  "name": "test_mixed_tier_tpak_v2",
+  "version": "1.0.1",
+  "entries": ["src/main.ts"],
+  "entryFile": "src/main.ts",
+  "entryFunction": "getPatchableBonus",
+  "reflection": "full"
+}

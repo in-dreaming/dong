@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <malloc.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -39,6 +41,10 @@ static int64_t g_vm_layout_text_probe = 0;
 static int64_t g_vm_stateless_scratch_bytes = 0;
 static int64_t g_vm_rpg_hud_bytes = 0;
 static int64_t g_vm_devtools_sparkline_bytes = 0;
+static bool g_has_vm_mixed_tier_probe = false;
+static int64_t g_vm_mixed_tier_probe = 0;
+static bool g_has_vm_det_math_bits = false;
+static int64_t g_vm_det_math_bits = 0;
 
 static std::string queryLastTsfgError(dong_engine_t* engine) {
     size_t len = 0;
@@ -77,6 +83,48 @@ static std::string readTextFile(const fs::path& p) {
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
+}
+
+static bool readBinaryFileVec(const fs::path& p, std::vector<uint8_t>& out) {
+    out.clear();
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    const std::streamsize sz = in.tellg();
+    if (sz <= 0) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    return static_cast<bool>(in.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+static bool readEd25519Pubkey32(const fs::path& p, uint8_t out_key[32]) {
+    std::vector<uint8_t> raw;
+    if (!readBinaryFileVec(p, raw)) return false;
+    if (raw.size() == 32u) {
+        std::memcpy(out_key, raw.data(), 32u);
+        return true;
+    }
+    // Also tolerate 64-char ASCII hex (with optional trailing newline)
+    std::string hex;
+    hex.reserve(raw.size());
+    for (uint8_t ch : raw) {
+        if (ch != '\r' && ch != '\n' && ch != ' ' && ch != '\t') {
+            hex.push_back(static_cast<char>(ch));
+        }
+    }
+    if (hex.size() != 64u) return false;
+    auto hexNib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < 32u; ++i) {
+        const int hi = hexNib(hex[i * 2u]);
+        const int lo = hexNib(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out_key[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
 }
 
 static fs::path getExecutableDir() {
@@ -1110,6 +1158,403 @@ static void testP3HostEventAndSharedScriptLifetime(const char* mode, const fs::p
                  " sharedLifetime=" + std::to_string(shared_lifetime_ok ? 1 : 0));
 }
 
+// ---------------------------------------------------------------------------
+// 15. ECP-0013/0014: Mixed-Tier `@interpreted` AOT<->VM Execution + 0-ULP Det Math
+// ---------------------------------------------------------------------------
+static void testEcpMixedTierAndDetMath(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_mixed_tier_tpak.html", eng)) {
+        reportResult(mode, "ecp_mixed_tier_and_det_math", false, "engine init failed");
+        return;
+    }
+
+    dong_script_arg_t x_arg{};
+    x_arg.kind = DONG_SCRIPT_ARG_I32;
+    x_arg.i32_val = 12;
+
+    // First probe: formatMixedBanner(12, "ecp") -> "ecp:43#1" (len=8), gMixedCalls=1 -> 8113
+    int64_t probe1 = 0;
+    const dong_result_t p1_rc = dong_engine_call_tsfg(eng.handle, "computeMixedTierProbe", &x_arg, 1, &probe1);
+
+    // Second probe: proves shared module globals persist across AOT<->VM -> "ecp:43#2" -> 8213
+    int64_t probe2 = 0;
+    const dong_result_t p2_rc = dong_engine_call_tsfg(eng.handle, "computeMixedTierProbe", &x_arg, 1, &probe2);
+
+    // Direct call into exported `@interpreted` function (verifies direct AOT->VM export thunk)
+    dong_script_arg_t banner_args[2]{};
+    banner_args[0].kind = DONG_SCRIPT_ARG_I32;
+    banner_args[0].i32_val = 7;
+    banner_args[1].kind = DONG_SCRIPT_ARG_UTF8;
+    banner_args[1].utf8_str = "ui";
+    const dong_result_t direct_interp_rc = dong_engine_call_tsfg(
+        eng.handle, "formatMixedBanner", banner_args, 2, nullptr);
+
+    // Pure-software deterministic Math (sin, cos, atan2, pow, sqrt) exact IEEE-754 64-bit digest
+    int64_t math_bits = 0;
+    const dong_result_t math_rc = dong_engine_call_tsfg(
+        eng.handle, "computeDeterministicMathBits", nullptr, 0, &math_bits);
+
+    const dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    const int32_t last_trap = dong_engine_get_last_tsfg_trap(eng.handle);
+
+    bool cross_mode_probe_ok = true;
+    bool cross_mode_math_ok = true;
+    if (std::strcmp(mode, "VM") == 0) {
+        g_has_vm_mixed_tier_probe = (p1_rc == DONG_OK);
+        g_vm_mixed_tier_probe = probe1;
+        g_has_vm_det_math_bits = (math_rc == DONG_OK);
+        g_vm_det_math_bits = math_bits;
+    } else {
+        if (g_has_vm_mixed_tier_probe) {
+            cross_mode_probe_ok = (probe1 == g_vm_mixed_tier_probe);
+        }
+        if (g_has_vm_det_math_bits) {
+            cross_mode_math_ok = (math_bits == g_vm_det_math_bits);
+        }
+    }
+
+    const bool ok = (p1_rc == DONG_OK && probe1 == 8113 &&
+                     p2_rc == DONG_OK && probe2 == 8213 &&
+                     direct_interp_rc == DONG_OK &&
+                     math_rc == DONG_OK && math_bits != 0 &&
+                     cross_mode_probe_ok && cross_mode_math_ok &&
+                     tick_rc == DONG_OK && last_trap == kTsfgTrapNone);
+    char hex_buf[32];
+    snprintf(hex_buf, sizeof(hex_buf), "0x%016llx", static_cast<unsigned long long>(math_bits));
+    reportResult(mode, "ecp_mixed_tier_and_det_math", ok,
+                 "probe1=" + std::to_string((long long)probe1) +
+                 " probe2=" + std::to_string((long long)probe2) +
+                 " detMath=" + std::string(hex_buf) +
+                 " parity=" + std::to_string((cross_mode_probe_ok && cross_mode_math_ok) ? 1 : 0));
+}
+
+// ---------------------------------------------------------------------------
+// 16. ECP-0013/0014: Signed `.tpak` Live-Patch Fail-Closed Verify, Mount & Rollback
+// ---------------------------------------------------------------------------
+static void testEcpSignedTpakLivePatchAndRollback(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_mixed_tier_tpak.html", eng)) {
+        reportResult(mode, "ecp_signed_tpak_live_patch_and_rollback", false, "engine init failed");
+        return;
+    }
+
+    std::vector<uint8_t> tpak_bytes;
+    uint8_t pubkey32[32]{};
+    const fs::path tpak_path = test_dir / "test_mixed_tier_tpak_v2.tpak";
+    const fs::path pubkey_path = test_dir / "test_mixed_tier_tpak.pubkey";
+    if (!readBinaryFileVec(tpak_path, tpak_bytes) || !readEd25519Pubkey32(pubkey_path, pubkey32)) {
+        reportResult(mode, "ecp_signed_tpak_live_patch_and_rollback", false,
+                     "missing .tpak/.pubkey fixture under " + test_dir.string());
+        return;
+    }
+
+    dong_script_arg_t arg5{};
+    arg5.kind = DONG_SCRIPT_ARG_I32;
+    arg5.i32_val = 5;
+
+    // 1. Base behavior: getPatchableBonus(5) == 5 * 10 + 1 == 51
+    int64_t bonus_base = 0;
+    const dong_result_t base_rc = dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_base);
+
+    // 2. Fail closed without pinned public key
+    uint64_t no_key_epoch = 99u;
+    const dong_result_t no_key_rc = dong_engine_mount_tsfg_tpak(
+        eng.handle, tpak_bytes.data(), tpak_bytes.size(), &no_key_epoch);
+    dong_tsfg_tpak_status_t st_no_key{};
+    const dong_result_t st_nk_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_no_key);
+    int64_t bonus_after_nokey = 0;
+    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_after_nokey);
+    const bool fail_closed_nokey =
+        (no_key_rc != DONG_OK && st_nk_rc == DONG_OK &&
+         st_no_key.has_public_key == 0u && st_no_key.has_active_tpak == 0u &&
+         bonus_after_nokey == 51);
+
+    // 3. Pin Ed25519 public key and verify 1-byte tampered `.tpak` fails closed
+    const dong_result_t pin_rc = dong_engine_set_tsfg_tpak_public_key(eng.handle, pubkey32);
+    std::vector<uint8_t> tampered = tpak_bytes;
+    tampered[tampered.size() - 8u] ^= 0x01u;
+    uint64_t tamper_epoch = 99u;
+    const dong_result_t tamper_rc = dong_engine_mount_tsfg_tpak(
+        eng.handle, tampered.data(), tampered.size(), &tamper_epoch);
+    dong_tsfg_tpak_status_t st_tamper{};
+    (void)dong_engine_get_tsfg_tpak_status(eng.handle, &st_tamper);
+    int64_t bonus_after_tamper = 0;
+    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_after_tamper);
+    const bool fail_closed_tamper =
+        (pin_rc == DONG_OK && tamper_rc != DONG_OK &&
+         st_tamper.has_public_key == 1u && st_tamper.has_active_tpak == 0u &&
+         bonus_after_tamper == 51);
+
+    // 4. Verify mismatched base_hash fails closed, then clear base_hash
+    uint8_t wrong_hash[32];
+    std::memset(wrong_hash, 0xAA, sizeof(wrong_hash));
+    const dong_result_t pin_bh_rc = dong_engine_set_tsfg_tpak_base_hash(eng.handle, wrong_hash);
+    dong_tsfg_tpak_status_t st_bh{};
+    (void)dong_engine_get_tsfg_tpak_status(eng.handle, &st_bh);
+    const dong_result_t wrong_bh_mount_rc = dong_engine_mount_tsfg_tpak(
+        eng.handle, tpak_bytes.data(), tpak_bytes.size(), nullptr);
+    const dong_result_t clr_bh_rc = dong_engine_set_tsfg_tpak_base_hash(eng.handle, nullptr);
+    dong_tsfg_tpak_status_t st_bh_clr{};
+    (void)dong_engine_get_tsfg_tpak_status(eng.handle, &st_bh_clr);
+    const bool base_hash_guard_ok =
+        (pin_bh_rc == DONG_OK && st_bh.has_base_hash == 1u &&
+         wrong_bh_mount_rc != DONG_OK &&
+         clr_bh_rc == DONG_OK && st_bh_clr.has_base_hash == 0u);
+
+    // 5. Mount valid signed `.tpak` (epoch 1) and verify patched behavior (5 * 100 + 7 == 507)
+    uint64_t mounted_epoch = 0u;
+    const dong_result_t mount_rc = dong_engine_mount_tsfg_tpak(
+        eng.handle, tpak_bytes.data(), tpak_bytes.size(), &mounted_epoch);
+    dong_tsfg_tpak_status_t st_mounted{};
+    const dong_result_t st_m_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_mounted);
+    int64_t bonus_v2 = 0;
+    bool repeat_calls_ok = true;
+    for (int i = 0; i < 10; ++i) {
+        int64_t iter_bonus = 0;
+        if (dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &iter_bonus) != DONG_OK ||
+            iter_bonus != 507) {
+            repeat_calls_ok = false;
+            bonus_v2 = iter_bonus;
+            break;
+        }
+        bonus_v2 = iter_bonus;
+    }
+
+    // Exercise unpatched mixed-tier export + DOM flush + frame tick while `.tpak` is mounted:
+    // must succeed cleanly with ZERO traps and ZERO crash-sentinel increments.
+    dong_script_arg_t probe_arg{};
+    probe_arg.kind = DONG_SCRIPT_ARG_I32;
+    probe_arg.i32_val = 12;
+    int64_t probe_while_patched = 0;
+    const dong_result_t probe_patched_rc = dong_engine_call_tsfg(
+        eng.handle, "computeMixedTierProbe", &probe_arg, 1, &probe_while_patched);
+    const dong_result_t tick_patched_rc = dong_engine_tick(eng.handle);
+    const int32_t trap_while_patched = dong_engine_get_last_tsfg_trap(eng.handle);
+    dong_tsfg_tpak_status_t st_after_calls{};
+    const dong_result_t st_ac_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_after_calls);
+
+    // Anti-downgrade: re-mounting epoch 1 while epoch 1 is active must reject
+    const dong_result_t downgrade_rc = dong_engine_mount_tsfg_tpak(
+        eng.handle, tpak_bytes.data(), tpak_bytes.size(), nullptr);
+
+    const bool mount_ok =
+        (mount_rc == DONG_OK && mounted_epoch == 1u &&
+         st_m_rc == DONG_OK && st_mounted.has_active_tpak == 1u &&
+         st_mounted.active_epoch == 1u && st_mounted.patched_fn_count == 1u &&
+         repeat_calls_ok && bonus_v2 == 507 &&
+         probe_patched_rc == DONG_OK && probe_while_patched == 8113 &&
+         tick_patched_rc == DONG_OK &&
+         trap_while_patched == kTsfgTrapNone &&
+         st_ac_rc == DONG_OK && st_after_calls.consecutive_traps == 0u &&
+         downgrade_rc != DONG_OK);
+
+    // 6. Rollback to unpatched base and verify restoration (51)
+    uint64_t rb_epoch = 99u;
+    const dong_result_t rb_rc = dong_engine_rollback_tsfg_tpak(eng.handle, &rb_epoch);
+    dong_tsfg_tpak_status_t st_rb{};
+    const dong_result_t st_rb_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_rb);
+    int64_t bonus_restored = 0;
+    const dong_result_t rb_call_rc = dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_restored);
+
+    const bool rollback_ok =
+        (rb_rc == DONG_OK && rb_epoch == 0u &&
+         st_rb_rc == DONG_OK && st_rb.has_active_tpak == 0u &&
+         st_rb.active_epoch == 0u && st_rb.rollback_count >= 1u &&
+         st_rb.consecutive_traps == 0u &&
+         rb_call_rc == DONG_OK && bonus_restored == 51 &&
+         dong_engine_get_last_tsfg_trap(eng.handle) == kTsfgTrapNone);
+
+    // 7. File-based cold-mount via resource_root relative path + clean rollback
+    uint64_t file_epoch = 0u;
+    const dong_result_t file_mount_rc = dong_engine_mount_tsfg_tpak_file(
+        eng.handle, "test_mixed_tier_tpak_v2.tpak", &file_epoch);
+    int64_t bonus_file_v2 = 0;
+    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_file_v2);
+    const dong_result_t file_rb_rc = dong_engine_rollback_tsfg_tpak(eng.handle, nullptr);
+    int64_t bonus_file_restored = 0;
+    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_file_restored);
+    const bool file_mount_ok =
+        (file_mount_rc == DONG_OK && file_epoch == 1u && bonus_file_v2 == 507 &&
+         file_rb_rc == DONG_OK && bonus_file_restored == 51 &&
+         dong_engine_get_last_tsfg_trap(eng.handle) == kTsfgTrapNone);
+
+    const bool ok = (base_rc == DONG_OK && bonus_base == 51 &&
+                     fail_closed_nokey && fail_closed_tamper &&
+                     base_hash_guard_ok && mount_ok && rollback_ok && file_mount_ok);
+    reportResult(mode, "ecp_signed_tpak_live_patch_and_rollback", ok,
+                 "base=" + std::to_string((long long)bonus_base) +
+                 " v2=" + std::to_string((long long)bonus_v2) +
+                 " restored=" + std::to_string((long long)bonus_restored) +
+                 " patchedFns=" + std::to_string(st_mounted.patched_fn_count) +
+                 " traps=" + std::to_string(st_after_calls.consecutive_traps) +
+                 " rollbacks=" + std::to_string(st_rb.rollback_count));
+}
+
+// ---------------------------------------------------------------------------
+// 17. ECP-0013/0014: Custom Host Allocator Delegation (Zero Leak) & Quiescent Hot-Reload
+// ---------------------------------------------------------------------------
+static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs::path& test_dir) {
+    struct CountingAllocator {
+        std::atomic<uint64_t> alloc_calls{0};
+        std::atomic<uint64_t> realloc_calls{0};
+        std::atomic<uint64_t> free_calls{0};
+        std::atomic<int64_t> live_bytes{0};
+
+        static void* alignedAllocRaw(size_t size, size_t alignment) {
+            const size_t eff_size = std::max<size_t>(size, 1u);
+            size_t eff_align = sizeof(void*);
+            while (eff_align < alignment) {
+                eff_align <<= 1u;
+            }
+#if defined(_WIN32)
+            return _aligned_malloc(eff_size, eff_align);
+#else
+            void* p = nullptr;
+            if (posix_memalign(&p, eff_align, eff_size) != 0) {
+                return nullptr;
+            }
+            return p;
+#endif
+        }
+
+        static void alignedFreeRaw(void* ptr) {
+            if (!ptr) return;
+#if defined(_WIN32)
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+        }
+
+        static void* allocCb(void* ud, size_t size, size_t alignment) {
+            auto* self = static_cast<CountingAllocator*>(ud);
+            void* p = alignedAllocRaw(size, alignment);
+            if (!p) return nullptr;
+            self->alloc_calls.fetch_add(1u, std::memory_order_acq_rel);
+            self->live_bytes.fetch_add(static_cast<int64_t>(size), std::memory_order_acq_rel);
+            return p;
+        }
+
+        static void* reallocCb(void* ud, void* ptr, size_t old_size, size_t new_size, size_t alignment) {
+            auto* self = static_cast<CountingAllocator*>(ud);
+            if (!ptr) {
+                return allocCb(ud, new_size, alignment);
+            }
+            void* np = alignedAllocRaw(new_size, alignment);
+            if (!np) return nullptr;
+            const size_t copy_n = std::min(old_size, new_size);
+            if (copy_n > 0u) {
+                std::memcpy(np, ptr, copy_n);
+            }
+            alignedFreeRaw(ptr);
+            self->realloc_calls.fetch_add(1u, std::memory_order_acq_rel);
+            const int64_t delta = static_cast<int64_t>(new_size) - static_cast<int64_t>(old_size);
+            self->live_bytes.fetch_add(delta, std::memory_order_acq_rel);
+            return np;
+        }
+
+        static void freeCb(void* ud, void* ptr, size_t size, size_t /*alignment*/) {
+            if (!ptr) return;
+            auto* self = static_cast<CountingAllocator*>(ud);
+            alignedFreeRaw(ptr);
+            self->free_calls.fetch_add(1u, std::memory_order_acq_rel);
+            self->live_bytes.fetch_sub(static_cast<int64_t>(size), std::memory_order_acq_rel);
+        }
+    };
+
+    CountingAllocator tracker{};
+    bool invalid_alloc_reject_ok = false;
+    bool setup_and_run_ok = false;
+    bool busy_reject_ok = false;
+    bool hot_reload_idle_ok = false;
+
+    const std::string html = readTextFile(test_dir / "test_mixed_tier_tpak.html");
+    if (!html.empty()) {
+        dong_engine_desc_t desc{};
+        desc.api_version = DONG_API_VERSION;
+        desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
+        desc.width = 800;
+        desc.height = 600;
+
+        ScopedEngine eng;
+        if (dong_engine_create(&desc, &eng.handle) == DONG_OK && eng.handle != nullptr) {
+            // Invalid allocator descriptors (missing alloc or free) must return DONG_ERR_INVALID_ARG
+            dong_tsfg_allocator_t bad_no_alloc{};
+            bad_no_alloc.free = &CountingAllocator::freeCb;
+            bad_no_alloc.user_data = &tracker;
+            dong_tsfg_allocator_t bad_no_free{};
+            bad_no_free.alloc = &CountingAllocator::allocCb;
+            bad_no_free.user_data = &tracker;
+            const dong_result_t bad_alloc_rc = dong_engine_set_tsfg_allocator(eng.handle, &bad_no_alloc);
+            const dong_result_t bad_free_rc = dong_engine_set_tsfg_allocator(eng.handle, &bad_no_free);
+            invalid_alloc_reject_ok =
+                (bad_alloc_rc == DONG_ERR_INVALID_ARG && bad_free_rc == DONG_ERR_INVALID_ARG);
+
+            dong_tsfg_allocator_t alloc_desc{};
+            alloc_desc.alloc = &CountingAllocator::allocCb;
+            alloc_desc.realloc = &CountingAllocator::reallocCb;
+            alloc_desc.free = &CountingAllocator::freeCb;
+            alloc_desc.user_data = &tracker;
+
+            // Install custom allocator BEFORE loading scripts
+            const dong_result_t set_alloc_rc = dong_engine_set_tsfg_allocator(eng.handle, &alloc_desc);
+
+            // Verify idle quiescent hot-reload queries before load
+            const int pending_before = dong_engine_has_pending_tsfg_hot_reload(eng.handle);
+            dong_tsfg_hot_reload_stats_t idle_stats{};
+            const dong_result_t commit_idle_rc = dong_engine_commit_pending_tsfg_hot_reload(eng.handle, &idle_stats);
+            const dong_result_t discard_idle_rc = dong_engine_discard_pending_tsfg_hot_reload(eng.handle);
+
+            const dong_result_t root_rc = dong_engine_set_resource_root(eng.handle, test_dir.string().c_str());
+            const dong_result_t load_rc = dong_engine_load_html(eng.handle, html.c_str());
+
+            dong_script_arg_t arg5{};
+            arg5.kind = DONG_SCRIPT_ARG_I32;
+            arg5.i32_val = 5;
+            int64_t bonus = 0;
+            const dong_result_t call_rc = dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus);
+            const dong_result_t tick1_rc = dong_engine_tick(eng.handle);
+            const dong_result_t tick2_rc = dong_engine_tick(eng.handle);
+
+            // Switching allocator AFTER scripts are loaded must fail cleanly (engine busy)
+            const dong_result_t busy_rc = dong_engine_set_tsfg_allocator(eng.handle, nullptr);
+            busy_reject_ok = (busy_rc != DONG_OK);
+
+            // Verify clean post-tick quiescent hot-reload state
+            const int pending_after = dong_engine_has_pending_tsfg_hot_reload(eng.handle);
+            dong_tsfg_hot_reload_stats_t post_stats{};
+            const dong_result_t commit_post_rc = dong_engine_commit_pending_tsfg_hot_reload(eng.handle, &post_stats);
+            const dong_result_t discard_post_rc = dong_engine_discard_pending_tsfg_hot_reload(eng.handle);
+
+            setup_and_run_ok = (set_alloc_rc == DONG_OK && root_rc == DONG_OK && load_rc == DONG_OK &&
+                                call_rc == DONG_OK && bonus == 51 &&
+                                tick1_rc == DONG_OK && tick2_rc == DONG_OK);
+            hot_reload_idle_ok = (pending_before == 0 && commit_idle_rc == DONG_OK &&
+                                  idle_stats.batch_id == 0u && idle_stats.functions_swapped == 0u &&
+                                  idle_stats.modules_committed == 0u && discard_idle_rc == DONG_OK &&
+                                  pending_after == 0 && commit_post_rc == DONG_OK &&
+                                  post_stats.batch_id == 0u && discard_post_rc == DONG_OK);
+        }
+        // ScopedEngine destroyed here: all custom-allocated tsfg memory must be released cleanly!
+    }
+
+    const uint64_t allocs = tracker.alloc_calls.load(std::memory_order_acquire);
+    const uint64_t frees = tracker.free_calls.load(std::memory_order_acquire);
+    const uint64_t reallocs = tracker.realloc_calls.load(std::memory_order_acquire);
+    const int64_t live = tracker.live_bytes.load(std::memory_order_acquire);
+    const bool zero_leak_ok = (allocs > 0u && frees > 0u && allocs == frees && live == 0);
+
+    const bool ok = (invalid_alloc_reject_ok && setup_and_run_ok && busy_reject_ok &&
+                     hot_reload_idle_ok && zero_leak_ok);
+    reportResult(mode, "ecp_host_allocator_and_quiescent_hot_reload", ok,
+                 "allocs=" + std::to_string((unsigned long long)allocs) +
+                 " frees=" + std::to_string((unsigned long long)frees) +
+                 " reallocs=" + std::to_string((unsigned long long)reallocs) +
+                 " liveBytes=" + std::to_string((long long)live) +
+                 " invalidReject=" + std::to_string(invalid_alloc_reject_ok ? 1 : 0) +
+                 " busyReject=" + std::to_string(busy_reject_ok ? 1 : 0));
+}
+
 static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, const fs::path& test_dir) {
     printf("\n=== Running tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
     setEnvVar("DONG_TSFG_PREFER_AOT", prefer_aot_val);
@@ -1128,6 +1573,9 @@ static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, 
     testP1RpgHudVirtlistAndZeroGc(mode_label, test_dir);
     testP1DevtoolsOverlayModuleSmoke(mode_label, test_dir);
     testP3HostEventAndSharedScriptLifetime(mode_label, test_dir);
+    testEcpMixedTierAndDetMath(mode_label, test_dir);
+    testEcpSignedTpakLivePatchAndRollback(mode_label, test_dir);
+    testEcpHostAllocatorAndQuiescentHotReload(mode_label, test_dir);
 }
 
 } // namespace

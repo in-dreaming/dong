@@ -921,6 +921,40 @@ void EngineView::setHostEventCallback(dong_host_event_callback_t callback, void*
         impl_->script_bridge->setHostEventCallback(callback, user_data);
     }
 }
+bool EngineView::setTsfgTpakPublicKey(const uint8_t* pubkey32) {
+    return impl_ ? impl_->setTsfgTpakPublicKey(pubkey32) : false;
+}
+bool EngineView::setTsfgTpakBaseHash(const uint8_t* base_hash32) {
+    return impl_ ? impl_->setTsfgTpakBaseHash(base_hash32) : false;
+}
+bool EngineView::mountTsfgTpak(const uint8_t* tpak_ptr, size_t tpak_len, uint64_t* out_epoch) {
+    return impl_ ? impl_->mountTsfgTpak(tpak_ptr, tpak_len, out_epoch) : false;
+}
+bool EngineView::mountTsfgTpakFile(const char* tpak_path, uint64_t* out_epoch) {
+    return impl_ ? impl_->mountTsfgTpakFile(tpak_path, out_epoch) : false;
+}
+bool EngineView::rollbackTsfgTpak(uint64_t* out_epoch) {
+    return impl_ ? impl_->rollbackTsfgTpak(out_epoch) : false;
+}
+bool EngineView::getTsfgTpakStatus(dong_tsfg_tpak_status_t& out_status) const {
+    if (!impl_) {
+        out_status = {};
+        return false;
+    }
+    return impl_->getTsfgTpakStatus(out_status);
+}
+bool EngineView::hasPendingTsfgHotReload() const {
+    return impl_ ? impl_->hasPendingTsfgHotReload() : false;
+}
+bool EngineView::commitPendingTsfgHotReload(dong_tsfg_hot_reload_stats_t* out_stats) {
+    return impl_ ? impl_->commitPendingTsfgHotReload(out_stats) : false;
+}
+bool EngineView::discardPendingTsfgHotReload() {
+    return impl_ ? impl_->discardPendingTsfgHotReload() : false;
+}
+bool EngineView::setTsfgAllocator(const dong_tsfg_allocator_t* allocator) {
+    return impl_ ? impl_->setTsfgAllocator(allocator) : false;
+}
 
 const void* EngineView::getCommandList() const {
     return (impl_ && impl_->cached_cmd_list) ? impl_->cached_cmd_list.get() : nullptr;

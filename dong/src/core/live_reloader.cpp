@@ -159,7 +159,7 @@ void EngineView::Impl::pollLiveReloadTsfgModules() {
 
     const auto now = std::chrono::steady_clock::now();
     if (last_live_reload_poll_.time_since_epoch().count() != 0 &&
-        (now - last_live_reload_poll_) < std::chrono::milliseconds(250)) {
+        (now - last_live_reload_poll_) < std::chrono::milliseconds(80)) {
         return;
     }
     last_live_reload_poll_ = now;
@@ -229,6 +229,21 @@ void EngineView::Impl::tickProcessScriptTasks() {
     script_engine->dispatchFrame(script_bridge->getViewId(), last_delta_time_sec_ * 1000.0);
 
     flushStyleLayoutAfterScripts();
+
+    // Strictly quiescent frame-end batch hot-reload commit (ECP-0013):
+    // O(1) steady-state fast path via single relaxed atomic load when idle.
+    if (script_engine->hasPendingHotReload()) {
+        dong_tsfg_hot_reload_stats_t hr_stats{};
+        if (script_engine->commitPendingHotReload(&hr_stats)) {
+            DONG_LOG_INFO(
+                "[EngineView] Committed quiescent tsfg hot-reload batch=%llu (fns=%u, modules=%u, rollbacks=%u)",
+                static_cast<unsigned long long>(hr_stats.batch_id),
+                hr_stats.functions_swapped,
+                hr_stats.modules_committed,
+                hr_stats.rollback_count);
+            flushStyleLayoutAfterScripts();
+        }
+    }
 }
 
 void EngineView::Impl::flushStyleLayoutAfterScripts() {
@@ -406,6 +421,93 @@ std::string EngineView::Impl::getLastTsfgError() const {
 
 std::string EngineView::Impl::exportTsfgProfileJson() const {
     return script_engine ? script_engine->exportProfileJson() : std::string{};
+}
+
+bool EngineView::Impl::setTsfgTpakPublicKey(const uint8_t* pubkey32) {
+    return script_engine ? script_engine->setTpakPublicKey(pubkey32) : false;
+}
+
+bool EngineView::Impl::setTsfgTpakBaseHash(const uint8_t* base_hash32) {
+    return script_engine ? script_engine->setTpakBaseHash(base_hash32) : false;
+}
+
+bool EngineView::Impl::mountTsfgTpak(const uint8_t* tpak_ptr, size_t tpak_len, uint64_t* out_epoch) {
+    if (!script_engine) {
+        if (out_epoch) *out_epoch = 0u;
+        return false;
+    }
+    DONG_PROFILE_SCOPE_CAT("Script::mountTsfgTpak", "script");
+    return script_engine->mountTpak(tpak_ptr, tpak_len, out_epoch);
+}
+
+bool EngineView::Impl::mountTsfgTpakFile(const char* tpak_path, uint64_t* out_epoch) {
+    if (out_epoch) *out_epoch = 0u;
+    if (!script_engine || !tpak_path || !tpak_path[0]) {
+        return false;
+    }
+    DONG_PROFILE_SCOPE_CAT("Script::mountTsfgTpakFile", "script");
+    const std::string raw_path(tpak_path);
+    const std::string resolved = resolveScriptPath(raw_path, resource_root);
+
+    std::error_code ec;
+    if (!resolved.empty() && std::filesystem::exists(resolved, ec)) {
+        return script_engine->mountTpakFile(resolved, out_epoch);
+    }
+
+    std::string raw_bytes;
+    if (readTextFileFromPlatformFS(raw_path, resource_root, raw_bytes) && !raw_bytes.empty()) {
+        return script_engine->mountTpak(
+            reinterpret_cast<const uint8_t*>(raw_bytes.data()),
+            raw_bytes.size(),
+            out_epoch);
+    }
+    return script_engine->mountTpakFile(resolved.empty() ? raw_path : resolved, out_epoch);
+}
+
+bool EngineView::Impl::rollbackTsfgTpak(uint64_t* out_epoch) {
+    if (!script_engine) {
+        if (out_epoch) *out_epoch = 0u;
+        return false;
+    }
+    DONG_PROFILE_SCOPE_CAT("Script::rollbackTsfgTpak", "script");
+    return script_engine->rollbackTpak(out_epoch);
+}
+
+bool EngineView::Impl::getTsfgTpakStatus(dong_tsfg_tpak_status_t& out_status) const {
+    if (!script_engine) {
+        out_status = {};
+        return false;
+    }
+    return script_engine->getTpakStatus(out_status);
+}
+
+bool EngineView::Impl::hasPendingTsfgHotReload() const {
+    return script_engine ? script_engine->hasPendingHotReload() : false;
+}
+
+bool EngineView::Impl::commitPendingTsfgHotReload(dong_tsfg_hot_reload_stats_t* out_stats) {
+    if (!script_engine) {
+        if (out_stats) *out_stats = {};
+        return false;
+    }
+    DONG_PROFILE_SCOPE_CAT("Script::commitHotReload", "script");
+    dong_tsfg_hot_reload_stats_t local_stats{};
+    const bool ok = script_engine->commitPendingHotReload(&local_stats);
+    if (out_stats) {
+        *out_stats = local_stats;
+    }
+    if (ok && local_stats.batch_id != 0u) {
+        flushStyleLayoutAfterScripts();
+    }
+    return ok;
+}
+
+bool EngineView::Impl::discardPendingTsfgHotReload() {
+    return script_engine ? script_engine->discardPendingHotReload() : false;
+}
+
+bool EngineView::Impl::setTsfgAllocator(const dong_tsfg_allocator_t* allocator) {
+    return script_engine ? script_engine->setAllocator(allocator) : false;
 }
 
 } // namespace dong
