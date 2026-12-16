@@ -11,7 +11,13 @@
 #endif
 
 #if defined(__APPLE__)
+#if defined(__has_include)
+#if __has_include(<TargetConditionals.h>)
 #include <TargetConditionals.h>
+#endif
+#else
+#include <TargetConditionals.h>
+#endif
 #endif
 
 #if defined(__wasm__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
@@ -570,59 +576,74 @@ bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
                                     const std::string& dll_path,
                                     bool bind_redirect_table) {
     unload();
-#if DONG_TSFG_NO_DYNAMIC_AOT
+#if !DONG_TSFG_NO_DYNAMIC_AOT
+    if (tsfg_runtime_dynamic_native_code_allowed() != 0u) {
+        if (!engine || dll_path.empty()) {
+            last_error_ = "aot-invalid-arg";
+            DONG_LOG_ERROR("[tsfg] loadAotLibrary: invalid arguments for '%s'", module_name.c_str());
+            return false;
+        }
+
+        name_ = module_name;
+        source_path_ = dll_path;
+
+        tsfg_rt_clear_trap_if_idle(engine);
+        TsfgModuleHandle mh = tsfg_engine_load_hot_library_ex(engine, dll_path.c_str(), TSFG_LOAD_AUTO_INIT);
+        if (!mh) {
+            recordLoadFailureDiagnostics(engine, "AOT");
+            tsfg_rt_clear_trap_if_idle(engine);
+            DONG_LOG_ERROR("[tsfg] tsfg_engine_load_hot_library_ex failed for '%s'", dll_path.c_str());
+            name_.clear();
+            source_path_.clear();
+            return false;
+        }
+
+        engine_ = engine;
+        module_ = mh;
+        tier_ = TsfgModuleTier::AotSharedHost;
+        (void)exports_.bind(engine_, module_);
+        if (bind_redirect_table) {
+            bindAotPatchRedirectTable(dll_path);
+        }
+
+        DONG_LOG_INFO("[tsfg] Loaded AOT shared-host module '%s' from '%s' (%u/%u typed __dong_* exports)",
+                      name_.c_str(), dll_path.c_str(), exports_.bound_count, gen::DongScriptExports::kExportCount);
+        return true;
+    }
+#endif
     (void)dll_path;
     (void)bind_redirect_table;
-    if (engine) {
-        tsfg_rt_clear_trap_if_idle(engine);
-        tsfg_rt_set_trap(engine, TSFG_TRAP_CAPABILITY_DENIED);
-        name_ = module_name;
-        recordLoadFailureDiagnostics(engine, "AOT");
-        name_.clear();
-    } else {
-        last_trap_code_ = TSFG_TRAP_CAPABILITY_DENIED;
-    }
-    last_error_ =
+    const char* err_msg =
 #if defined(__wasm__)
         "dynamic-aot-unsupported-on-wasm";
-#else
+#elif defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
         "dynamic-aot-unsupported-on-ios";
-#endif
-    DONG_LOG_ERROR("[tsfg] Dynamic AOT shared libraries are unsupported on this platform ('%s'); use static AOT or .tbc",
-                   module_name.c_str());
-    return false;
 #else
-    if (!engine || dll_path.empty()) {
-        last_error_ = "aot-invalid-arg";
-        DONG_LOG_ERROR("[tsfg] loadAotLibrary: invalid arguments for '%s'", module_name.c_str());
-        return false;
-    }
-
-    name_ = module_name;
-    source_path_ = dll_path;
-
-    tsfg_rt_clear_trap_if_idle(engine);
-    TsfgModuleHandle mh = tsfg_engine_load_hot_library_ex(engine, dll_path.c_str(), TSFG_LOAD_AUTO_INIT);
-    if (!mh) {
-        recordLoadFailureDiagnostics(engine, "AOT");
-        DONG_LOG_ERROR("[tsfg] tsfg_engine_load_hot_library_ex failed for '%s'", dll_path.c_str());
-        name_.clear();
-        source_path_.clear();
-        return false;
-    }
-
-    engine_ = engine;
-    module_ = mh;
-    tier_ = TsfgModuleTier::AotSharedHost;
-    (void)exports_.bind(engine_, module_);
-    if (bind_redirect_table) {
-        bindAotPatchRedirectTable(dll_path);
-    }
-
-    DONG_LOG_INFO("[tsfg] Loaded AOT shared-host module '%s' from '%s' (%u/%u typed __dong_* exports)",
-                  name_.c_str(), dll_path.c_str(), exports_.bound_count, gen::DongScriptExports::kExportCount);
-    return true;
+        "dynamic-aot-capability-denied";
 #endif
+    const char* trap_name = tsfg_trap_code_name(TSFG_TRAP_CAPABILITY_DENIED);
+    if (!trap_name || !trap_name[0]) {
+        trap_name = "r01-t-capability-denied";
+    }
+    if (engine) {
+        // Ensure no stale trap remains armed on engine so subsequent flush/tick calls remain healthy.
+        tsfg_rt_clear_trap_if_idle(engine);
+    }
+    last_trap_code_ = TSFG_TRAP_CAPABILITY_DENIED;
+    last_had_exception_ = false;
+    has_last_trap_info_ = true;
+    last_trap_info_ = {};
+    last_trap_info_.trap_code = TSFG_TRAP_CAPABILITY_DENIED;
+    copyCString(last_trap_info_.trap_name, sizeof(last_trap_info_.trap_name), trap_name);
+    copyCString(last_trap_info_.function_name, sizeof(last_trap_info_.function_name), "tsfg_engine_load_hot_library");
+    copyCString(last_trap_info_.message, sizeof(last_trap_info_.message), err_msg);
+    last_error_ = err_msg;
+    DONG_LOG_ERROR("[tsfg] Dynamic AOT shared libraries are unsupported on this platform ('%s', trap=%d %s): %s; use static AOT or .tbc",
+                   module_name.c_str(),
+                   last_trap_info_.trap_code,
+                   last_trap_info_.trap_name,
+                   err_msg);
+    return false;
 }
 
 bool TsfgModuleSlot::loadStaticModule(TsfgEngineHandle engine,

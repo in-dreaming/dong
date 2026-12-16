@@ -22,6 +22,11 @@ elseif(UNIX)
     set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 endif()
 
+# Android 15+ (API 35+) 16 KB ELF page alignment across all shared targets (dong, dong_gpu_backend, dong_appcore, etc.)
+if(ANDROID)
+    add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+endif()
+
 # Graphics backend: gpu (in-dreaming/gpu + Slang, sole GPU backend) | none (core/headless)
 set(DONG_BACKEND "gpu" CACHE STRING "Graphics backend: gpu | none")
 set_property(CACHE DONG_BACKEND PROPERTY STRINGS gpu none)
@@ -77,24 +82,79 @@ set(MSDFGEN_PREFIX "${CMAKE_SOURCE_DIR}/zig-out/msdfgen")
 set(ZIG_OUT_PREFIX "${CMAKE_SOURCE_DIR}/zig-out")
 
 # =============================================================================
-# tsfg_runtime library (static, from prebuilt tsfg Binary SDK)
+# tsfg_runtime library (static, from prebuilt tsfg Binary SDK / runtime-targets)
 # =============================================================================
 set(TSFG_SDK_PATH "${CMAKE_SOURCE_DIR}/third_party/tsfg_sdk" CACHE PATH "Path to unpacked tsfg Binary SDK")
 get_filename_component(TSFG_SDK_PATH_ABS "${TSFG_SDK_PATH}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
 
 add_library(tsfg_runtime STATIC IMPORTED GLOBAL)
 if(WIN32)
-    # tsfg v1.0.0-rc.7 bundles compiler-rt builtins directly into tsfg_runtime.lib.
+    # tsfg v1.0.0-rc.8 bundles compiler-rt builtins directly into tsfg_runtime.lib.
+    set(TSFG_RUNTIME_LIB_PATH "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib")
     set_target_properties(tsfg_runtime PROPERTIES
-        IMPORTED_LOCATION "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib"
+        IMPORTED_LOCATION "${TSFG_RUNTIME_LIB_PATH}"
         INTERFACE_INCLUDE_DIRECTORIES "${TSFG_SDK_PATH_ABS}/include"
         INTERFACE_LINK_LIBRARIES "kernel32;ntdll;bcrypt"
     )
 else()
+    set(_tsfg_rt_target_id "")
+    if(ANDROID)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+            set(_tsfg_rt_target_id "android-arm64")
+        endif()
+    elseif(APPLE)
+        if(IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+            if(CMAKE_OSX_SYSROOT MATCHES "Simulator|iphonesimulator" OR (DEFINED IOS_SIMULATOR AND IOS_SIMULATOR))
+                set(_tsfg_rt_target_id "ios-arm64-sim")
+            elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+                set(_tsfg_rt_target_id "ios-arm64")
+            endif()
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+            set(_tsfg_rt_target_id "macos-arm64")
+        endif()
+    elseif(UNIX)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+            set(_tsfg_rt_target_id "linux-arm64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+            set(_tsfg_rt_target_id "linux-x64")
+        endif()
+    endif()
+
+    set(_tsfg_is_cross FALSE)
+    if(ANDROID OR IOS OR CMAKE_CROSSCOMPILING OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        set(_tsfg_is_cross TRUE)
+    elseif(CMAKE_HOST_SYSTEM_PROCESSOR AND CMAKE_SYSTEM_PROCESSOR
+           AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
+        set(_tsfg_is_cross TRUE)
+    endif()
+
+    set(TSFG_RUNTIME_LIB_PATH "${TSFG_SDK_PATH_ABS}/lib/libtsfg_runtime.a")
+    if(_tsfg_is_cross AND _tsfg_rt_target_id)
+        set(_tsfg_rt_primary "${TSFG_SDK_PATH_ABS}/runtime-targets/lib/${_tsfg_rt_target_id}/libtsfg_runtime.a")
+        set(_tsfg_rt_alt "${TSFG_SDK_PATH_ABS}/lib/${_tsfg_rt_target_id}/libtsfg_runtime.a")
+        if(NOT EXISTS "${_tsfg_rt_primary}" AND EXISTS "${_tsfg_rt_alt}")
+            set(TSFG_RUNTIME_LIB_PATH "${_tsfg_rt_alt}")
+        else()
+            set(TSFG_RUNTIME_LIB_PATH "${_tsfg_rt_primary}")
+        endif()
+    elseif(NOT EXISTS "${TSFG_RUNTIME_LIB_PATH}" AND _tsfg_rt_target_id)
+        set(_tsfg_rt_primary "${TSFG_SDK_PATH_ABS}/runtime-targets/lib/${_tsfg_rt_target_id}/libtsfg_runtime.a")
+        if(EXISTS "${_tsfg_rt_primary}")
+            set(TSFG_RUNTIME_LIB_PATH "${_tsfg_rt_primary}")
+        endif()
+    endif()
+
+    if(ANDROID)
+        # Android Bionic includes pthreads in libc and does not ship libpthread.so.
+        set(_tsfg_rt_link_libs "m;dl")
+    else()
+        set(_tsfg_rt_link_libs "pthread;m;dl")
+    endif()
+
     set_target_properties(tsfg_runtime PROPERTIES
-        IMPORTED_LOCATION "${TSFG_SDK_PATH_ABS}/lib/libtsfg_runtime.a"
+        IMPORTED_LOCATION "${TSFG_RUNTIME_LIB_PATH}"
         INTERFACE_INCLUDE_DIRECTORIES "${TSFG_SDK_PATH_ABS}/include"
-        INTERFACE_LINK_LIBRARIES "pthread;m;dl"
+        INTERFACE_LINK_LIBRARIES "${_tsfg_rt_link_libs}"
     )
 endif()
 
@@ -232,7 +292,7 @@ add_library(dong SHARED
     src/layout/display_contents.cpp
     src/layout/table_layout.cpp
     src/layout/grid_layout.cpp
-    # Script (tsfg v1.0.0-rc.7)
+    # Script (tsfg v1.0.0-rc.8)
     src/script/script_engine.cpp
     src/script/script_host_bridge.cpp
     src/script/script_host_scene.cpp
@@ -313,8 +373,6 @@ else()
             "-framework CoreFoundation"
             "-framework CoreText"
         )
-    elseif(ANDROID)
-        target_link_options(dong PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
     endif()
 endif()
 
@@ -398,7 +456,7 @@ if(BUILD_EXAMPLES AND DONG_BACKEND STREQUAL "gpu")
                 "-framework CoreGraphics"
                 "-framework CoreText"
             )
-        else()
+        elseif(NOT ANDROID)
             target_link_libraries(${target} PRIVATE stdc++)
         endif()
     endfunction()
@@ -521,7 +579,9 @@ function(add_dong_core_unit_test name source)
             INSTALL_RPATH "$ORIGIN/../lib:$ORIGIN"
             BUILD_WITH_INSTALL_RPATH ON
         )
-        target_link_libraries(${name} PRIVATE stdc++)
+        if(NOT ANDROID)
+            target_link_libraries(${name} PRIVATE stdc++)
+        endif()
     endif()
     install(TARGETS ${name} RUNTIME DESTINATION bin)
 endfunction()
@@ -547,10 +607,8 @@ endif()
 if(EXISTS "${TSFG_SDK_PATH_ABS}/include/tsfg_val_helpers.h")
     install(FILES "${TSFG_SDK_PATH_ABS}/include/tsfg_val_helpers.h" DESTINATION include)
 endif()
-if(WIN32 AND EXISTS "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib")
-    install(FILES "${TSFG_SDK_PATH_ABS}/lib/tsfg_runtime.lib" DESTINATION lib)
-elseif(NOT WIN32 AND EXISTS "${TSFG_SDK_PATH_ABS}/lib/libtsfg_runtime.a")
-    install(FILES "${TSFG_SDK_PATH_ABS}/lib/libtsfg_runtime.a" DESTINATION lib)
+if(DEFINED TSFG_RUNTIME_LIB_PATH AND EXISTS "${TSFG_RUNTIME_LIB_PATH}")
+    install(FILES "${TSFG_RUNTIME_LIB_PATH}" DESTINATION lib)
 endif()
 
 if(DONG_BACKEND STREQUAL "gpu")

@@ -9,7 +9,7 @@ const IoDir = std.Io.Dir;
 // tsfg Binary SDK Configuration
 // =============================================================================
 const TSFG_SDK_DEFAULT_DIR = "third_party/tsfg_sdk";
-const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.7";
+const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.8";
 
 // =============================================================================
 // Build Configuration (loaded from build.env)
@@ -102,7 +102,9 @@ fn getPlatformInfo(b: *std.Build, target: std.Build.ResolvedTarget) PlatformInfo
 
     const host_os = builtin.os.tag;
     const host_cpu = builtin.cpu.arch;
-    const is_native = (os_tag == host_os) and (cpu_arch == host_cpu);
+    const host_abi = builtin.abi;
+    const abi_matches_host = (abi == host_abi) or (is_windows and host_os == .windows and abi == .msvc);
+    const is_native = (os_tag == host_os) and (cpu_arch == host_cpu) and abi_matches_host;
 
     const arch_str = @tagName(cpu_arch);
     const os_str = @tagName(os_tag);
@@ -128,6 +130,126 @@ fn getPlatformInfo(b: *std.Build, target: std.Build.ResolvedTarget) PlatformInfo
 }
 
 // =============================================================================
+// Mobile SDK / Sysroot Wiring Helpers (ANDROID_NDK_PATH, IOS_SDK_PATH)
+// =============================================================================
+const MobileSdkPaths = struct {
+    sysroot: ?[]const u8 = null,
+    include_dir: ?[]const u8 = null,
+    arch_include_dir: ?[]const u8 = null,
+    framework_dir: ?[]const u8 = null,
+    lib_dir: ?[]const u8 = null,
+};
+
+var g_mobile_sdk_paths: MobileSdkPaths = .{};
+
+fn pathExistsAny(io: Io, path: []const u8) bool {
+    if (std.fs.path.isAbsolute(path)) {
+        IoDir.accessAbsolute(io, path, .{}) catch return false;
+        return true;
+    }
+    IoDir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+fn parseMajorMinorSemver(text: []const u8) ?std.SemanticVersion {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.SemanticVersion.parse(trimmed)) |ver| {
+        return ver;
+    } else |_| {}
+    var it = std.mem.splitScalar(u8, trimmed, '.');
+    const major_s = it.next() orelse return null;
+    const major = std.fmt.parseUnsigned(usize, major_s, 10) catch return null;
+    const minor = if (it.next()) |minor_s|
+        (std.fmt.parseUnsigned(usize, minor_s, 10) catch return null)
+    else
+        0;
+    return .{ .major = major, .minor = minor, .patch = 0 };
+}
+
+fn resolveEffectiveAndroidApi(target: std.Build.ResolvedTarget, fallback_api: u32) u32 {
+    const target_api = target.result.os.version_range.linux.android;
+    return if (target_api > 0) target_api else fallback_api;
+}
+
+fn configureMobileSdkPaths(
+    b: *std.Build,
+    io: Io,
+    target: std.Build.ResolvedTarget,
+    platform: PlatformInfo,
+    options: BuildOptions,
+    config: *const BuildConfig,
+) void {
+    g_mobile_sdk_paths = .{};
+    if (platform.is_android) {
+        const effective_api = resolveEffectiveAndroidApi(target, options.android_api_level);
+        const ndk_root = config.android_ndk_path orelse
+            b.graph.environ_map.get("ANDROID_NDK_PATH") orelse
+            b.graph.environ_map.get("ANDROID_NDK_HOME");
+        if (ndk_root) |ndk| {
+            const host_tags: []const []const u8 = switch (builtin.os.tag) {
+                .windows => &.{ "windows-x86_64", "windows-x64" },
+                .macos => &.{ "darwin-x86_64", "darwin-arm64" },
+                else => &.{ "linux-x86_64", "linux-aarch64" },
+            };
+            var resolved_sysroot: ?[]const u8 = null;
+            for (host_tags) |tag| {
+                const cand = b.fmt("{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ ndk, tag });
+                if (pathExistsAny(io, cand)) {
+                    resolved_sysroot = cand;
+                    break;
+                }
+            }
+            if (resolved_sysroot == null) {
+                const direct_inc = b.fmt("{s}/usr/include", .{ndk});
+                if (pathExistsAny(io, direct_inc)) {
+                    resolved_sysroot = ndk;
+                }
+            }
+            if (resolved_sysroot) |sysroot| {
+                if (b.sysroot == null) {
+                    b.sysroot = sysroot;
+                }
+                const ndk_triple: []const u8 = switch (target.result.cpu.arch) {
+                    .aarch64 => "aarch64-linux-android",
+                    .arm => "arm-linux-androideabi",
+                    .x86_64 => "x86_64-linux-android",
+                    .x86 => "i686-linux-android",
+                    else => platform.target_triple,
+                };
+                g_mobile_sdk_paths.sysroot = sysroot;
+                g_mobile_sdk_paths.include_dir = b.fmt("{s}/usr/include", .{sysroot});
+                g_mobile_sdk_paths.arch_include_dir = b.fmt("{s}/usr/include/{s}", .{ sysroot, ndk_triple });
+                g_mobile_sdk_paths.lib_dir = b.fmt("{s}/usr/lib/{s}/{}", .{ sysroot, ndk_triple, effective_api });
+                std.debug.print("  Android NDK sysroot: {s}\n", .{sysroot});
+            } else {
+                std.debug.print("Warning: ANDROID_NDK_PATH='{s}' has no toolchains/llvm/prebuilt/*/sysroot\n", .{ndk});
+            }
+        } else if (b.sysroot == null) {
+            std.debug.print("Note: set ANDROID_NDK_PATH (in build.env or env) or pass --sysroot for Android NDK headers.\n", .{});
+        }
+    } else if (platform.is_ios) {
+        const sdk_root = config.ios_sdk_path orelse b.graph.environ_map.get("IOS_SDK_PATH");
+        if (sdk_root) |sdk| {
+            if (pathExistsAny(io, sdk)) {
+                if (b.sysroot == null) {
+                    b.sysroot = sdk;
+                }
+                g_mobile_sdk_paths.sysroot = sdk;
+                g_mobile_sdk_paths.include_dir = b.fmt("{s}/usr/include", .{sdk});
+                g_mobile_sdk_paths.framework_dir = b.fmt("{s}/System/Library/Frameworks", .{sdk});
+                g_mobile_sdk_paths.lib_dir = b.fmt("{s}/usr/lib", .{sdk});
+                std.debug.print("  iOS SDK sysroot: {s}\n", .{sdk});
+            } else {
+                std.debug.print("Warning: IOS_SDK_PATH='{s}' not found on disk\n", .{sdk});
+            }
+        } else if (!builtin.os.tag.isDarwin() and b.sysroot == null) {
+            std.debug.print("Note: set IOS_SDK_PATH (in build.env or env) or pass --sysroot for iOS SDK headers/frameworks.\n", .{});
+        }
+    }
+}
+
+// =============================================================================
 // Build Options
 // =============================================================================
 fn createRootModule(
@@ -135,10 +257,25 @@ fn createRootModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
-    return b.createModule(.{
+    const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.cpu.arch != .wasm32) {
+        if (g_mobile_sdk_paths.include_dir) |inc| {
+            mod.addSystemIncludePath(.{ .cwd_relative = inc });
+        }
+        if (g_mobile_sdk_paths.arch_include_dir) |arch_inc| {
+            mod.addSystemIncludePath(.{ .cwd_relative = arch_inc });
+        }
+        if (g_mobile_sdk_paths.framework_dir) |fw| {
+            mod.addSystemFrameworkPath(.{ .cwd_relative = fw });
+        }
+        if (g_mobile_sdk_paths.lib_dir) |lib_dir| {
+            mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+        }
+    }
+    return mod;
 }
 
 fn linkLibC(c: *std.Build.Step.Compile) void {
@@ -206,9 +343,9 @@ fn resolveBackend(b: *std.Build, platform: PlatformInfo, libs_only: bool) Backen
 }
 
 fn getBuildOptions(b: *std.Build, platform: PlatformInfo) BuildOptions {
-    const android_api_level = b.option(u32, "android-api", "Android API level (default: 21)") orelse 21;
-    const ios_target = b.option([]const u8, "ios-target", "iOS deployment target (default: 12.0)") orelse "12.0";
-    const libs_only = b.option(bool, "libs-only", "Only build static libraries") orelse (platform.is_mobile or platform.is_wasm);
+    const android_api_level = b.option(u32, "android-api", "Android API level (default: 24)") orelse 24;
+    const ios_target = b.option([]const u8, "ios-target", "iOS deployment target (default: 16.0)") orelse "16.0";
+    const libs_only = b.option(bool, "libs-only", "Only build static libraries") orelse (platform.is_mobile or platform.is_wasm or !platform.is_native);
     const backend = resolveBackend(b, platform, libs_only);
     const optimize_size = b.option(bool, "optimize-size", "Optimize for binary size (LTO, /O1, no RTTI, etc.)") orelse false;
     const package_only = b.option(bool, "package-only", "Skip examples/apps (for Zig package consumers)") orelse false;
@@ -282,8 +419,23 @@ pub fn build(b: *std.Build) void {
         });
     }
 
-    const platform = getPlatformInfo(b, target);
+    var platform = getPlatformInfo(b, target);
     const options = getBuildOptions(b, platform);
+
+    // Apply -Dandroid-api (default 24) and -Dios-target (default 16.0) when not pinned in -Dtarget.
+    if (platform.is_android and target.query.android_api_level == null) {
+        var q = target.query;
+        q.android_api_level = options.android_api_level;
+        target = b.resolveTargetQuery(q);
+        platform = getPlatformInfo(b, target);
+    } else if (platform.is_ios and target.query.os_version_min == null) {
+        if (parseMajorMinorSemver(options.ios_deployment_target)) |ios_ver| {
+            var q = target.query;
+            q.os_version_min = .{ .semver = ios_ver };
+            target = b.resolveTargetQuery(q);
+            platform = getPlatformInfo(b, target);
+        }
+    }
 
     const io = b.graph.io;
     var config = loadBuildConfig(b.allocator, io);
@@ -291,10 +443,25 @@ pub fn build(b: *std.Build) void {
     std.debug.print("Building for: {s} (native: {})\n", .{ platform.target_triple, platform.is_native });
     std.debug.print("  Backend: {s}\n", .{backendToCMake(options.backend)});
     if (platform.is_android) {
-        std.debug.print("  Android API level: {}\n", .{options.android_api_level});
+        std.debug.print("  Android API level: {}\n", .{resolveEffectiveAndroidApi(target, options.android_api_level)});
     }
     if (platform.is_ios) {
         std.debug.print("  iOS deployment target: {s}\n", .{options.ios_deployment_target});
+    }
+    configureMobileSdkPaths(b, io, target, platform, options, &config);
+
+    if (platform.is_linux and !platform.is_native and target.result.abi.isGnu()) {
+        if (target.result.os.versionRange().gnuLibCVersion()) |glibc_ver| {
+            const min_glibc = std.SemanticVersion{ .major = 2, .minor = 36, .patch = 0 };
+            if (glibc_ver.order(min_glibc) == .lt) {
+                std.debug.print(
+                    "Warning: cross-targeting Linux GNU with glibc {}.{}.{} (< 2.36), while prebuilt " ++
+                        "tsfg-runtime-targets Linux GNU archives require GLIBC 2.36. Pass -Dtarget={s}-linux-gnu.2.36 " ++
+                        "(e.g. aarch64-linux-gnu.2.36 / x86_64-linux-gnu.2.36) to avoid undefined GLIBC_2.36 link errors.\n",
+                    .{ glibc_ver.major, glibc_ver.minor, glibc_ver.patch, @tagName(target.result.cpu.arch) },
+                );
+            }
+        }
     }
 
     // ==========================================================================
@@ -322,7 +489,7 @@ pub fn build(b: *std.Build) void {
         config.python_exe,
         config.tsfg_sdk_version,
         tsfg_sdk_dir,
-        options.with_runtime_targets,
+        options.with_runtime_targets or tsfg_rt_info.needs_runtime_targets,
         need_aot_toolchain,
     );
     const tsfg_sdk_named_step = b.step("tsfg-sdk", "Ensure tsfg Binary SDK is downloaded and verified");
@@ -2019,7 +2186,7 @@ fn createDongCoreLib(
             "src/layout/sticky_positioning.cpp",
             "src/layout/table_layout.cpp",
             "src/layout/grid_layout.cpp",
-            // Script (tsfg v1.0.0-rc.7)
+            // Script (tsfg v1.0.0-rc.8)
             "src/script/script_engine.cpp",
             "src/script/script_host_bridge.cpp",
             "src/script/script_host_scene.cpp",
@@ -2140,8 +2307,12 @@ fn createDongCoreLib(
         linkSystemLib(dong_core, "advapi32");
         linkSystemLib(dong_core, "winhttp");
     } else if (target.result.os.tag.isDarwin()) {
-        dong_core.root_module.linkFramework("CoreFoundation", .{});
-        dong_core.root_module.linkFramework("CoreText", .{});
+        // Static libdong_core.a only needs Apple framework linkage when building on a Darwin host
+        // or when an explicit Apple SDK/sysroot is provided.
+        if (builtin.os.tag.isDarwin() or b.sysroot != null) {
+            dong_core.root_module.linkFramework("CoreFoundation", .{});
+            dong_core.root_module.linkFramework("CoreText", .{});
+        }
     } else if (platform.is_linux) {
         linkSystemLib(dong_core, "pthread");
         linkSystemLib(dong_core, "m");
@@ -2607,8 +2778,8 @@ fn resolveTsfgRuntimeTargetId(
     }
     if (platform.is_ohos and cpu_arch == .aarch64) return "ohos-arm64";
     if (platform.is_macos and cpu_arch == .aarch64) return "macos-arm64";
-    if (platform.is_linux and cpu_arch == .aarch64) return "linux-arm64";
-    if (platform.is_linux and cpu_arch == .x86_64) return "linux-x64";
+    if (platform.is_linux and target.result.abi.isGnu() and cpu_arch == .aarch64) return "linux-arm64";
+    if (platform.is_linux and target.result.abi.isGnu() and cpu_arch == .x86_64) return "linux-x64";
     return null;
 }
 
@@ -3209,6 +3380,21 @@ fn addWebBuildStep(
         cmd.addFileArg(web_exe.getEmittedBin());
         break :blk cmd;
     } else blk: {
+        const host_objcopy_candidates: []const u8 = comptime blk_obj: {
+            if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+                break :blk_obj "  \"$sdk_parent/tsfg-aot-toolchain-linux-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-x64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-macos-arm64/toolchain/llvm/bin/llvm-objcopy\" ";
+            } else if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
+                break :blk_obj "  \"$sdk_parent/tsfg-aot-toolchain-macos-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-x64/toolchain/llvm/bin/llvm-objcopy\" ";
+            } else {
+                break :blk_obj "  \"$sdk_parent/tsfg-aot-toolchain-linux-x64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    "  \"$sdk_parent/tsfg-aot-toolchain-macos-arm64/toolchain/llvm/bin/llvm-objcopy\" ";
+            }
+        };
         const cmd = b.addSystemCommand(&.{
             "sh",
             "-c",
@@ -3222,9 +3408,7 @@ fn addWebBuildStep(
                     "sdk_parent=\"$(dirname \"$sdk_dir\")\"; " ++
                     "objcopy=\"\"; " ++
                     "for c in " ++
-                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-x64/toolchain/llvm/bin/llvm-objcopy\" " ++
-                    "  \"$sdk_parent/tsfg-aot-toolchain-linux-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
-                    "  \"$sdk_parent/tsfg-aot-toolchain-macos-arm64/toolchain/llvm/bin/llvm-objcopy\" " ++
+                    host_objcopy_candidates ++
                     "  \"$sdk_dir/toolchain/llvm/bin/llvm-objcopy\" " ++
                     "  \"${{HOME:-}}/.cache/tsfg-tools/llvm/bin/llvm-objcopy\"; do " ++
                     "  if [ -x \"$c\" ]; then objcopy=\"$c\"; break; fi; " ++

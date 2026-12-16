@@ -12,6 +12,16 @@
 #include <limits>
 
 #if defined(__APPLE__) && defined(__MACH__)
+#if defined(__has_include)
+#if __has_include(<CoreText/CoreText.h>) && __has_include(<CoreFoundation/CoreFoundation.h>)
+#define DONG_HAS_APPLE_CORETEXT 1
+#endif
+#else
+#define DONG_HAS_APPLE_CORETEXT 1
+#endif
+#endif
+
+#if defined(DONG_HAS_APPLE_CORETEXT)
 #include <CoreText/CoreText.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <sys/param.h> // for PATH_MAX
@@ -104,7 +114,7 @@ std::vector<FontMatch> findSystemFonts(const std::string& family_name, int weigh
         return matches;
     }
     
-#if defined(__APPLE__) && defined(__MACH__)
+#if defined(DONG_HAS_APPLE_CORETEXT)
     // macOS implementation using CoreText
     CFStringRef family_name_cf = CFStringCreateWithCString(
         kCFAllocatorDefault,

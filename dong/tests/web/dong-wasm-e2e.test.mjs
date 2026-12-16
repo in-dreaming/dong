@@ -643,3 +643,57 @@ test("Real Wasm E2E: strict Minigame node:vm sandbox (codeGeneration disabled) o
   await runMinigamePlatform("wechat");
   await runMinigamePlatform("douyin");
 });
+
+test("Real Wasm E2E: dynamic AOT (.so/.dll/.dylib) load fails closed with trap 17 (r01-t-capability-denied) and recovers cleanly", async () => {
+  assert.ok(fs.existsSync(WASM_AOT_PATH), `missing ${WASM_AOT_PATH}`);
+  assert.ok(fs.existsSync(WASM_VM_PATH), `missing ${WASM_VM_PATH}`);
+
+  const tpakDir = path.join(DATA_DIR, "tests/tsfg");
+  const validHtml = fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak.html"), "utf8");
+  const validTbc = new Uint8Array(fs.readFileSync(path.join(tpakDir, "test_mixed_tier_tpak.tbc")));
+
+  async function verifyDynamicAotRejection(wasmPath, isAot) {
+    const gl = createMockWebGL2Context();
+    const canvas2d = createMockCanvas2D();
+    const app = await createDongWebApp({
+      wasm: new Uint8Array(fs.readFileSync(wasmPath)),
+      canvas: makeWebCanvas(gl, canvas2d, 640, 480),
+      gl,
+      width: 640,
+      height: 480,
+      dpr: 1,
+      bindInput: false,
+      files: isAot ? {} : { "test_mixed_tier_tpak.tbc": validTbc },
+      env: {
+        devicePixelRatio: 1,
+        OffscreenCanvas: function MockOffscreen(w, h) { canvas2d.width = w; canvas2d.height = h; return canvas2d; },
+      },
+    });
+    try {
+      for (const libName of ["forbidden_dynamic.so", "forbidden_dynamic.dll", "forbidden_dynamic.dylib"]) {
+        const html = `<html><body><script type="application/tsfg" src="${libName}"></script><p>denied</p></body></html>`;
+        assert.equal(app.loadHtml(html), 0);
+        const trap = app.getLastTrap();
+        assert.equal(trap.code, 17, `expected trap 17 for ${libName} (${isAot ? "AOT" : "VM"}), got ${trap.code}`);
+        assert.equal(trap.name, "r01-t-capability-denied", `expected r01-t-capability-denied for ${libName}`);
+
+        // Must NOT leave a stale trap armed on engine: subsequent tickAndRender succeeds cleanly!
+        const frame = app.tickAndRender();
+        assert.equal(frame.status, 0, `tickAndRender after ${libName} rejection must succeed`);
+      }
+
+      // Clean recovery: loading & executing a valid static-AOT / .tbc module succeeds with trap cleared.
+      assert.equal(app.loadHtml(validHtml), 0);
+      assert.equal(app.tickAndRender().status, 0);
+      const det = app.callTsfg("computeDeterministicMathBits");
+      assert.equal(det.status, 0);
+      assert.equal(det.value, EXPECTED_DET_MATH);
+      assert.equal(app.getLastTrap().code, 0, "trap must be cleared after healthy module execution");
+    } finally {
+      app.destroy();
+    }
+  }
+
+  await verifyDynamicAotRejection(WASM_AOT_PATH, true);
+  await verifyDynamicAotRejection(WASM_VM_PATH, false);
+});

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Unified @dong/ui Host Bridge (tsfg v1.0.0-rc.3).
+// Unified @dong/ui Host Bridge (tsfg v1.0.0-rc.8).
 // Single-transport direct `declare function dong_host_*` FFI (source of truth for `tsfgc bindgen`)
 // + binary batch command encoder matching tsfg_cmd_protocol.h identically across VM (.tbc) and AOT (hot-dll).
 

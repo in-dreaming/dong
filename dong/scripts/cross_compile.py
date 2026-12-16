@@ -8,8 +8,8 @@ Usage:
     python scripts/cross_compile.py [target] [--clean]
 
 Targets:
-    linux-x64       Linux x86_64 (glibc)
-    linux-arm64     Linux aarch64 (glibc)
+    linux-x64       Linux x86_64 (glibc 2.36)
+    linux-arm64     Linux aarch64 (glibc 2.36)
     linux-musl-x64  Linux x86_64 (musl, static)
     linux-musl-arm64 Linux aarch64 (musl, static)
 
@@ -26,14 +26,14 @@ from pathlib import Path
 # Target configurations
 TARGETS = {
     "linux-x64": {
-        "triple": "x86_64-linux-gnu",
+        "triple": "x86_64-linux-gnu.2.36",
         "output": "zig-out-linux-x64",
-        "description": "Linux x86_64 (glibc)",
+        "description": "Linux x86_64 (glibc 2.36)",
     },
     "linux-arm64": {
-        "triple": "aarch64-linux-gnu",
+        "triple": "aarch64-linux-gnu.2.36",
         "output": "zig-out-linux-arm64",
-        "description": "Linux ARM64 (glibc)",
+        "description": "Linux ARM64 (glibc 2.36)",
     },
     "linux-musl-x64": {
         "triple": "x86_64-linux-musl",

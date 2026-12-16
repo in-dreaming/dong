@@ -19,7 +19,13 @@
 #include <fstream>
 #endif
 #if defined(__APPLE__)
+#if defined(__has_include)
+#if __has_include(<TargetConditionals.h>)
 #include <TargetConditionals.h>
+#endif
+#else
+#include <TargetConditionals.h>
+#endif
 #endif
 
 namespace dong::script {
@@ -163,11 +169,11 @@ bool moduleNamesMatch(const std::string& loaded_name, const std::string& query) 
     return sa == sb;
 }
 
-#if !defined(__wasm__)
 bool isNativeLibraryPath(const std::string& path) {
     return endsWithCI(path, ".dll") || endsWithCI(path, ".so") || endsWithCI(path, ".dylib");
 }
 
+#if !defined(__wasm__)
 constexpr const char* kHostNativeLibExt =
 #if defined(_WIN32)
     ".dll";
@@ -597,14 +603,16 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         }
     }
 
+    // 2. Decide between AOT shared-host library and `.tbc` VM bytecode.
+    // Always route explicit native shared-library paths (`.dll`/`.so`/`.dylib`) through
+    // `loadAotLibrary` (including on wasm32/iOS, where it fails closed with trap 17).
+    std::string chosen_aot;
 #if !defined(__wasm__)
     namespace fs = std::filesystem;
     std::error_code ec;
 
-    // 2. Decide between AOT shared-host library and `.tbc` VM bytecode.
     // On Linux/macOS, HTML tags may specify `data-aot="foo.dll"`; automatically probe
     // replacing the extension with the host platform shared-library extension (.dll/.dylib/.so).
-    std::string chosen_aot;
     auto probeHostAotPath = [&](const std::string& base_path) -> std::string {
         if (base_path.empty()) return {};
         if (fs::exists(base_path, ec)) return base_path;
@@ -615,11 +623,20 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         ec.clear();
         return {};
     };
+#else
+    (void)aot_path;
+#endif
 
     if (isNativeLibraryPath(module_path)) {
+#if !defined(__wasm__)
         std::string probed = probeHostAotPath(module_path);
         chosen_aot = !probed.empty() ? std::move(probed) : module_path;
-    } else if (prefer_aot_) {
+#else
+        chosen_aot = module_path;
+#endif
+    }
+#if !defined(__wasm__)
+    else if (prefer_aot_) {
 #if !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
         if (!aot_path.empty()) {
             chosen_aot = probeHostAotPath(aot_path);
@@ -634,6 +651,7 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         }
 #endif
     }
+#endif
 
     if (!chosen_aot.empty()) {
         const uint32_t mod_id = next_module_id_++;
@@ -660,9 +678,6 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         }
         return true;
     }
-#else
-    (void)aot_path;
-#endif
 
     // 3. Fallback to `.tbc` VM bytecode via readBinaryFile (uses DongFileSystem on wasm32).
     if (module_path.empty()) {

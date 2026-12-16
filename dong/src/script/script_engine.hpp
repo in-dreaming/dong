@@ -20,7 +20,7 @@ namespace dong::script {
 class ScriptHostBridge;
 struct DongUiEventInfo;
 
-// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.7`.
+// Single-engine static TypeScript runtime built exclusively on `tsfg v1.0.0-rc.8`.
 // Owns one `TsfgEngineHandle` (GenGc heap + ValueArena + HotReloadRuntime + named host FFI)
 // and may be shared across multiple `EngineView` instances (`dong_engine_create_shared_script`).
 class ScriptEngine {

@@ -6,7 +6,7 @@ This file is the single source of truth for AI coding agents working in this rep
 
 ## Project Overview
 
-**Dong** is a GPU-accelerated HTML/CSS rendering engine written in C++20, designed for embedding in games and interactive applications. It provides a complete web-like UI system with DOM, CSS styling, layout (Yoga), TypeScript scripting (**tsfg v1.0.0-rc.7** VM `.tbc` + AOT native `hot-dll`/`hot-so` + multi-module static AOT `.o`), and hardware-accelerated rendering via **`in-dreaming/gpu` + Slang** (Desktop) or WebGL2 DrawList reactor (`zig build web`, Browser & WeChat/Douyin Minigames).
+**Dong** is a GPU-accelerated HTML/CSS rendering engine written in C++20, designed for embedding in games and interactive applications. It provides a complete web-like UI system with DOM, CSS styling, layout (Yoga), TypeScript scripting (**tsfg v1.0.0-rc.8** VM `.tbc` + AOT native `hot-dll`/`hot-so` + multi-module static AOT `.o`), and hardware-accelerated rendering via **`in-dreaming/gpu` + Slang** (Desktop) or WebGL2 DrawList reactor (`zig build web`, Browser & WeChat/Douyin Minigames).
 
 ## Build System
 
@@ -64,11 +64,11 @@ zig build render-all-tests    # Renders all HTML files in examples/data/tests/
 The build system supports cross-compilation to multiple platforms from Windows:
 
 ```bash
-# Linux x64 (glibc)
-zig build -Dtarget=x86_64-linux-gnu -Dlibs-only=true -p zig-out-linux-x64 deps
+# Linux x64 (glibc 2.36, matches tsfg-runtime-targets GLIBC 2.36 baseline)
+zig build -Dtarget=x86_64-linux-gnu.2.36 -Dlibs-only=true -p zig-out-linux-x64 deps
 
-# Linux ARM64 (glibc)
-zig build -Dtarget=aarch64-linux-gnu -Dlibs-only=true -p zig-out-linux-arm64 deps
+# Linux ARM64 (glibc 2.36, matches tsfg-runtime-targets GLIBC 2.36 baseline)
+zig build -Dtarget=aarch64-linux-gnu.2.36 -Dlibs-only=true -p zig-out-linux-arm64 deps
 
 # Linux x64 (musl, fully static)
 zig build -Dtarget=x86_64-linux-musl -Dlibs-only=true -p zig-out-linux-musl-x64 deps
@@ -122,8 +122,8 @@ Copy `build.env.example` to `build.env` and configure paths (e.g. `VULKAN_SDK_PA
 # Build platform-agnostic Dong Core with pure Zig
 zig build dong-core -Dbackend=none
 
-# Cross-compile Dong Core to Linux ARM64
-zig build -Dtarget=aarch64-linux-gnu -Dbackend=none dong-core
+# Cross-compile Dong Core to Linux ARM64 (glibc 2.36)
+zig build -Dtarget=aarch64-linux-gnu.2.36 -Dbackend=none dong-core
 ```
 
 ## Architecture
@@ -356,7 +356,7 @@ Orchestrated by Zig & CMake:
 - **HarfBuzz**: Text shaping (pure Zig)
 - **msdfgen**: Multi-channel signed distance field glyph generation (pure Zig)
 - **in-dreaming/gpu**: Cross-platform GPU abstraction + Slang shader compiler (`slang-rhi`, CMake)
-- **tsfg (v1.0.0-rc.7 + ECP-0013/0014)**: Static TypeScript game script engine (split precompiled Binary SDK for `linux-x64`/`linux-arm64` + optional `tsfg-aot-toolchain-<platform>` + cross-platform `tsfg-runtime-targets-1.0.0` matrix incl. `linux-arm64`, `macos-arm64`, `android-arm64`, `ios-arm64`, `ios-arm64-sim`, `ohos-arm64`, `wasm32-web-{single,shared}`: self-contained static `tsfg_runtime` with unified `TSFG_LOAD_AUTO_INIT` VM/AOT/static-AOT loader `tsfg_engine_load_static_hot_module_ex`, `-Dtsfg-aot-profile=release-patchable`, signed `.tpak` live patching & rollback, frame-end quiescent batch hot-reload, `@interpreted` mixed-tier AOT↔VM, 0-ULP deterministic math, custom host allocator delegation, `tsfg_val_helpers.h`, `ScratchByteWriter`/`scratchWrite*`, and native `tsfgc` with `.tpkg` linking, `--mode static-obj --static-module <slug>`, & `tsfgc bindgen --lang cpp`)
+- **tsfg (v1.0.0-rc.8 + ECP-0013/0014)**: Static TypeScript game script engine (split precompiled Binary SDK for `linux-x64`/`linux-arm64` + optional `tsfg-aot-toolchain-<platform>` + cross-platform `tsfg-runtime-targets-1.0.0` matrix incl. `linux-arm64`, `macos-arm64`, `android-arm64`, `ios-arm64`, `ios-arm64-sim`, `ohos-arm64`, `wasm32-web-{single,shared}`: self-contained static `tsfg_runtime` with unified `TSFG_LOAD_AUTO_INIT` VM/AOT/static-AOT loader `tsfg_engine_load_static_hot_module_ex`, `-Dtsfg-aot-profile=release-patchable`, signed `.tpak` live patching & rollback, frame-end quiescent batch hot-reload, `@interpreted` mixed-tier AOT↔VM, 0-ULP deterministic math, custom host allocator delegation, `tsfg_val_helpers.h`, `ScratchByteWriter`/`scratchWrite*`, and native `tsfgc` with `.tpkg` linking, `--mode static-obj --static-module <slug>`, & `tsfgc bindgen --lang cpp`)
 - **lexbor**: Fast HTML parser (pure Zig)
 - **Yoga**: Flexbox layout engine (pure Zig)
 - **gpu_texture_compress**: BC7/ASTC texture compression & `stb_image`

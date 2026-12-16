@@ -50,7 +50,7 @@ target_compile_definitions(dong_appcore PRIVATE
 
 target_link_libraries(dong_appcore PUBLIC dong dong_gpu_backend)
 
-if(UNIX AND NOT APPLE)
+if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(dong_appcore PRIVATE stdc++)
 endif()
 

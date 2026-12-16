@@ -17,6 +17,7 @@ Invoked by `zig build tsfg-ui` (and standalone during development) to:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -383,54 +384,114 @@ SUPPORTED_TARGETS = (
     "native",
     "wasm32-web",
     "linux-x86_64-gnu",
-    "linux-x64",
     "linux-aarch64-gnu",
-    "linux-arm64",
     "macos-arm64",
     "android-arm64",
     "ios-arm64",
     "ios-arm64-sim",
     "windows-x86_64-msvc",
-    "windows-x64",
 )
 
 STATIC_ONLY_TARGETS = frozenset({"wasm32-web", "ios-arm64", "ios-arm64-sim"})
 
 
 def normalize_tsfgc_target(target: str) -> str:
-    """Normalize user/dong target aliases to tsfgc CLI --target identifiers."""
+    """Normalize user/dong target aliases & raw LLVM/Zig triples to canonical tsfgc --target IDs."""
     t = target.strip().lower()
     aliases = {
+        "native": "native",
         "linux-x64": "linux-x86_64-gnu",
+        "linux-x86_64": "linux-x86_64-gnu",
+        "x86_64-linux-gnu": "linux-x86_64-gnu",
+        "x86_64-unknown-linux-gnu": "linux-x86_64-gnu",
+        "linux-arm64": "linux-aarch64-gnu",
+        "linux-aarch64": "linux-aarch64-gnu",
+        "aarch64-linux-gnu": "linux-aarch64-gnu",
+        "aarch64-unknown-linux-gnu": "linux-aarch64-gnu",
         "windows-x64": "windows-x86_64-msvc",
+        "win64": "windows-x86_64-msvc",
+        "x86_64-windows-msvc": "windows-x86_64-msvc",
+        "x86_64-pc-windows-msvc": "windows-x86_64-msvc",
+        "macos-arm64": "macos-arm64",
+        "darwin-arm64": "macos-arm64",
+        "aarch64-macos": "macos-arm64",
+        "aarch64-apple-darwin": "macos-arm64",
+        "arm64-apple-darwin": "macos-arm64",
+        "aarch64-apple-macosx": "macos-arm64",
+        "arm64-apple-macosx": "macos-arm64",
+        "android-arm64": "android-arm64",
+        "aarch64-linux-android": "android-arm64",
+        "arm64-linux-android": "android-arm64",
+        "ios-arm64": "ios-arm64",
+        "aarch64-ios": "ios-arm64",
+        "aarch64-apple-ios": "ios-arm64",
+        "arm64-apple-ios": "ios-arm64",
+        "ios-arm64-sim": "ios-arm64-sim",
+        "aarch64-ios-simulator": "ios-arm64-sim",
+        "aarch64-apple-ios-simulator": "ios-arm64-sim",
+        "arm64-apple-ios-simulator": "ios-arm64-sim",
+        "wasm32-web": "wasm32-web",
+        "wasm32-web-single": "wasm32-web",
+        "wasm32-web-shared": "wasm32-web",
+        "wasm32-wasi": "wasm32-web",
+        "wasm32-freestanding": "wasm32-web",
     }
-    return aliases.get(t, t)
+    if t in aliases:
+        return aliases[t]
+    if t.startswith(("x86_64-linux-gnu.", "x86_64-unknown-linux-gnu.")):
+        return "linux-x86_64-gnu"
+    if t.startswith(("aarch64-linux-gnu.", "aarch64-unknown-linux-gnu.")):
+        return "linux-aarch64-gnu"
+    if t.startswith(("aarch64-linux-android", "arm64-linux-android")):
+        return "android-arm64"
+    if t.startswith(("aarch64-apple-ios", "arm64-apple-ios", "aarch64-ios")):
+        if "simulator" in t or t.endswith("-sim"):
+            return "ios-arm64-sim"
+        return "ios-arm64"
+    if t.startswith(("aarch64-apple-macosx", "arm64-apple-macosx", "aarch64-apple-darwin", "arm64-apple-darwin", "aarch64-macos")):
+        return "macos-arm64"
+    return t
 
 
 def is_static_only_target(target: str) -> bool:
     return normalize_tsfgc_target(target) in STATIC_ONLY_TARGETS
 
 
-def resolve_desktop_aot_ext(aot_mode: str, target: str) -> str:
-    """Resolve host/target shared library extension (.dll | .dylib | .so) for desktop AOT."""
-    t_lower = target.lower()
-    if aot_mode == "hot-dll" or "windows" in t_lower:
-        return "dll"
-    if (
-        aot_mode == "hot-dylib"
-        or "macos" in t_lower
-        or "darwin" in t_lower
-        or (target == "native" and sys.platform == "darwin")
-    ):
-        return "dylib"
-    return "so"
+def resolve_effective_aot_mode_and_ext(aot_mode: str, tsfgc_target: str) -> tuple[str, str]:
+    """
+    Resolve effective (tsfgc_aot_mode, file_ext) for dynamic AOT.
+    When cross-compiling (tsfgc_target != 'native'), derive mode & extension from tsfgc_target
+    so host defaults (--mode hot-so on Linux or hot-dll on Windows) never bleed into cross builds.
+    """
+    if tsfgc_target != "native":
+        if "windows" in tsfgc_target:
+            return "hot-dll", "dll"
+        if "macos" in tsfgc_target or "darwin" in tsfgc_target:
+            return "hot-dylib", "dylib"
+        return "hot-so", "so"
 
-
-def normalize_tsfgc_aot_mode(aot_mode: str) -> str:
-    """Map compile_tsfg_apps.py --mode to tsfgc CLI --mode (hot-dll | hot-so)."""
+    if aot_mode == "hot-dll":
+        return "hot-dll", "dll"
     if aot_mode == "hot-dylib":
-        return "hot-so"
-    return aot_mode
+        return "hot-dylib", "dylib"
+    return "hot-so", "so"
+
+
+def read_sdk_fingerprint(tsfgc: Path) -> dict[str, str]:
+    """Read SDK version, contractSetId, and manifest_sha256 from sdk-manifest.json for cache freshness."""
+    sdk_manifest = tsfgc.parent.parent / "sdk-manifest.json"
+    fp: dict[str, str] = {"version": "", "contractSetId": "", "manifest_sha256": ""}
+    if sdk_manifest.is_file():
+        try:
+            raw_bytes = sdk_manifest.read_bytes()
+            data = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(data, dict):
+                fp["version"] = str(data.get("version") or data.get("sdkVersion") or "")
+                fp["contractSetId"] = str(data.get("contractSetId") or "")
+            fp["manifest_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+        except Exception:
+            pass
+    return fp
 
 
 def extract_aot_path_from_build_stdout(stdout_s: str) -> Path | None:
@@ -568,18 +629,17 @@ def build_staged_app(
     # 1. Static check (auto-discovers tsfg.project.json & links dong_ui.tpkg)
     run_cmd([str(tsfgc), "check", str(staged_entry)])
 
-    # 2. Bytecode + metadata build (using single-pass `--emit tbc,hot-so/hot-dll` on native desktop when available)
+    # 2. Bytecode + metadata build (using single-pass `--emit tbc,hot-so/hot-dll/hot-dylib` on native desktop when available)
     tbc_out = out_dir / f"{proj_name}.tbc"
     used_single_pass = False
     tsfgc_target = normalize_tsfgc_target(target)
     static_only_target = is_static_only_target(tsfgc_target)
-    desktop_aot_ext = resolve_desktop_aot_ext(aot_mode, tsfgc_target)
-    tsfgc_aot_mode = normalize_tsfgc_aot_mode(aot_mode)
+    tsfgc_aot_mode, desktop_aot_ext = resolve_effective_aot_mode_and_ext(aot_mode, tsfgc_target)
     if (
         emit_aot
         and not static_aot
         and tsfgc_target == "native"
-        and aot_mode in ("hot-so", "hot-dll", "hot-dylib")
+        and tsfgc_aot_mode in ("hot-so", "hot-dll", "hot-dylib")
     ):
         aot_out = out_dir / f"{proj_name}.{desktop_aot_ext}"
         prefixed_ext = out_dir / f"lib{proj_name}.{desktop_aot_ext}"
@@ -764,7 +824,8 @@ def main() -> int:
         default="native",
         help=(
             "Compilation target (native | wasm32-web | linux-x86_64-gnu | linux-aarch64-gnu | "
-            "linux-arm64 | macos-arm64 | android-arm64 | ios-arm64 | ios-arm64-sim | windows-x86_64-msvc)"
+            "linux-arm64 | macos-arm64 | android-arm64 | ios-arm64 | ios-arm64-sim | "
+            "windows-x86_64-msvc | or matching LLVM/Zig triple)"
         ),
     )
     parser.add_argument(
@@ -799,10 +860,19 @@ def main() -> int:
     args = parser.parse_args()
 
     tsfgc_target = normalize_tsfgc_target(args.target)
-    if args.aot and not args.static_aot and tsfgc_target in ("ios-arm64", "ios-arm64-sim"):
+    if tsfgc_target not in SUPPORTED_TARGETS:
         sys.stderr.write(
-            f"[compile_tsfg_apps] Dynamic AOT (--aot) is unsupported on '{args.target}'; "
-            "use --static-aot to emit static-obj .o archives (or omit --aot for .tbc).\n"
+            f"[compile_tsfg_apps] Unsupported --target '{args.target}' "
+            f"(normalized: '{tsfgc_target}'). Supported canonical targets: "
+            f"{', '.join(SUPPORTED_TARGETS)}\n"
+        )
+        return 1
+
+    if args.aot and tsfgc_target in STATIC_ONLY_TARGETS:
+        sys.stderr.write(
+            f"[compile_tsfg_apps] Dynamic AOT (--aot) is unsupported on static-only target "
+            f"'{args.target}' (canonical: '{tsfgc_target}'); use --static-aot to emit static-obj "
+            ".o archives (or omit --aot for .tbc).\n"
         )
         return 1
 
@@ -817,9 +887,11 @@ def main() -> int:
     dong_ui_dir = dong_root / "packages" / "dong-ui"
     dong_ui_src = dong_ui_dir / "src"
     stage_root = out_prefix / "tmp" / "tsfg-stage"
+    dong_ui_cache_dir = out_prefix / "tmp" / "tsfg-cache" / "dong-ui"
     bin_data = out_prefix / "bin" / "data"
     share_dong = out_prefix / "share" / "dong"
     dong_ui_tpkg = share_dong / "dong_ui.tpkg"
+    dong_ui_stamp = share_dong / ".dong_ui_sdk_stamp.json"
 
     static_out_dir: Path | None = None
     if args.static_aot:
@@ -848,15 +920,24 @@ def main() -> int:
 
     # 1. Build official @dong/ui package (dong_ui.tpkg with embedded sourceModules)
     need_rebuild_dong_ui = not only_filter or "dong_ui" in only_filter or not dong_ui_tpkg.is_file()
-    sdk_manifest = tsfgc.parent.parent / "sdk-manifest.json"
-    expected_csid: str | None = None
-    if sdk_manifest.is_file():
-        try:
-            expected_csid = json.loads(sdk_manifest.read_text(encoding="utf-8")).get("contractSetId")
-        except Exception:
-            expected_csid = None
+    expected_fp = read_sdk_fingerprint(tsfgc)
+    expected_csid = expected_fp["contractSetId"] or None
     force_clean_dong_ui = bool(args.clean)
-    if not need_rebuild_dong_ui and expected_csid and dong_ui_tpkg.is_file():
+
+    stamped_fp: dict[str, str] | None = None
+    if dong_ui_stamp.is_file():
+        try:
+            loaded = json.loads(dong_ui_stamp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                stamped_fp = {k: str(loaded.get(k) or "") for k in ("version", "contractSetId", "manifest_sha256")}
+        except Exception:
+            stamped_fp = None
+
+    if any(expected_fp.values()) and stamped_fp != expected_fp:
+        need_rebuild_dong_ui = True
+        force_clean_dong_ui = True
+
+    if not need_rebuild_dong_ui and dong_ui_tpkg.is_file():
         ok_v, out_v, _ = try_run_cmd([str(tsfgc), "pkg", "verify", str(dong_ui_tpkg)])
         actual_csid = None
         if ok_v:
@@ -864,27 +945,58 @@ def main() -> int:
                 actual_csid = (json.loads(out_v).get("package") or {}).get("contractSetId")
             except Exception:
                 actual_csid = None
-        if not ok_v or (actual_csid and actual_csid != expected_csid):
+        if not ok_v or (expected_csid and actual_csid and actual_csid != expected_csid):
             need_rebuild_dong_ui = True
             force_clean_dong_ui = True
 
     if need_rebuild_dong_ui:
         share_dong.mkdir(parents=True, exist_ok=True)
+        dong_ui_cache_dir.mkdir(parents=True, exist_ok=True)
         run_cmd([str(tsfgc), "check", str(dong_ui_src / "index.ts")])
-        pkg_cmd = [str(tsfgc), "build", str(dong_ui_dir), "--out", str(share_dong)]
+        pkg_cmd = [
+            str(tsfgc),
+            "build",
+            str(dong_ui_dir),
+            "--out",
+            str(share_dong),
+            "--cache",
+            str(dong_ui_cache_dir),
+        ]
         if force_clean_dong_ui:
             pkg_cmd.append("--clean")
         run_cmd(pkg_cmd)
-        verify_out = run_cmd_capture([str(tsfgc), "pkg", "verify", str(dong_ui_tpkg)])
-        if not force_clean_dong_ui and expected_csid:
+
+        ok_v, verify_out, verify_err = try_run_cmd([str(tsfgc), "pkg", "verify", str(dong_ui_tpkg)])
+        actual_csid = None
+        if ok_v:
             try:
                 actual_csid = (json.loads(verify_out).get("package") or {}).get("contractSetId")
-                if actual_csid and actual_csid != expected_csid:
-                    print("  [tsfg-ui] Detected stale @dong/ui cache after SDK upgrade; rebuilding cleanly...")
-                    run_cmd([str(tsfgc), "build", str(dong_ui_dir), "--out", str(share_dong), "--clean"])
-                    run_cmd([str(tsfgc), "pkg", "verify", str(dong_ui_tpkg)])
             except Exception:
-                pass
+                actual_csid = None
+
+        csid_mismatch = bool(expected_csid and actual_csid and actual_csid != expected_csid)
+        if not ok_v or csid_mismatch:
+            if not force_clean_dong_ui:
+                print("  [tsfg-ui] Detected stale @dong/ui cache; rebuilding cleanly...")
+                run_cmd([
+                    str(tsfgc),
+                    "build",
+                    str(dong_ui_dir),
+                    "--out",
+                    str(share_dong),
+                    "--cache",
+                    str(dong_ui_cache_dir),
+                    "--clean",
+                ])
+                run_cmd([str(tsfgc), "pkg", "verify", str(dong_ui_tpkg)])
+            else:
+                if verify_out:
+                    sys.stderr.write(verify_out + "\n")
+                if verify_err:
+                    sys.stderr.write(verify_err + "\n")
+                raise RuntimeError("tsfgc pkg verify failed on freshly rebuilt dong_ui.tpkg")
+
+        dong_ui_stamp.write_text(json.dumps(expected_fp, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"  [tsfg-ui] Built & verified dong_ui.tpkg -> {share_dong}")
 
     # 2. Collect all app, support, and regression test targets
@@ -980,7 +1092,7 @@ def main() -> int:
             aot_mode=args.mode,
             aot_profile=args.aot_profile,
             clean=args.clean,
-            target=args.target,
+            target=tsfgc_target,
             web_threading=args.web_threading,
             static_aot=args.static_aot,
             static_out_dir=static_out_dir,
@@ -1024,7 +1136,7 @@ def main() -> int:
         (static_out_dir / "static_modules_manifest.json").write_text(
             json.dumps(
                 {
-                    "target": args.target,
+                    "target": tsfgc_target,
                     "web_threading": args.web_threading,
                     "aot_profile": args.aot_profile,
                     "modules": manifest_entries,

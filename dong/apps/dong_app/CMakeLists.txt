@@ -19,7 +19,7 @@ elseif(APPLE)
         "-framework CoreGraphics"
         "-framework CoreText"
     )
-else()
+elseif(NOT ANDROID)
     target_link_libraries(dong_app PRIVATE stdc++)
 endif()
 

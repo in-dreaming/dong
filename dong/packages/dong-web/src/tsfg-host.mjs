@@ -28,6 +28,7 @@ export const TSFG_TRAP_NAMES = Object.freeze({
   14: "r01-t-remainder-zero",
   15: "r01-t-shift-count",
   16: "r01-t-invalid-utf8",
+  17: "r01-t-capability-denied",
 });
 
 const HAS_SHARED_ARRAY_BUFFER = typeof SharedArrayBuffer !== "undefined";

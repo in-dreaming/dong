@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <dong.h>
+#include <tsfg_runtime.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -31,9 +32,10 @@ namespace fs = std::filesystem;
 namespace {
 
 // Matches TsfgTrapCode in tsfg_runtime.h
-constexpr int32_t kTsfgTrapNone   = 0;
-constexpr int32_t kTsfgTrapFuel   = 1;
-constexpr int32_t kTsfgTrapBounds = 4;
+constexpr int32_t kTsfgTrapNone             = 0;
+constexpr int32_t kTsfgTrapFuel             = 1;
+constexpr int32_t kTsfgTrapBounds           = 4;
+constexpr int32_t kTsfgTrapCapabilityDenied = 17;
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -1555,6 +1557,82 @@ static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs
                  " busyReject=" + std::to_string(busy_reject_ok ? 1 : 0));
 }
 
+// ---------------------------------------------------------------------------
+// 18. Trap 17 (TSFG_TRAP_CAPABILITY_DENIED) & Dynamic-AOT Rejection Recovery
+// ---------------------------------------------------------------------------
+static void testCapabilityDeniedTrapAndDynamicAotCheck(const char* mode, const fs::path& test_dir) {
+    const uint32_t dyn_allowed = tsfg_runtime_dynamic_native_code_allowed();
+#if defined(__wasm__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    const uint32_t expected_dyn_allowed = 0u;
+#else
+    const uint32_t expected_dyn_allowed = 1u;
+#endif
+    const char* trap17_name = tsfg_trap_code_name(kTsfgTrapCapabilityDenied);
+    const bool name_ok = (trap17_name != nullptr && std::strcmp(trap17_name, "r01-t-capability-denied") == 0);
+    const bool cap_query_ok = (dyn_allowed == expected_dyn_allowed);
+
+    // Verify raw tsfg_runtime trap 17 recording + tsfg_rt_clear_trap_if_idle cleanup.
+    bool raw_trap17_ok = false;
+    TsfgEngineHandle raw_eng = tsfg_engine_create(4u * 1024u * 1024u, 256u * 1024u, 1u);
+    if (raw_eng) {
+        tsfg_rt_clear_trap_if_idle(raw_eng);
+        tsfg_rt_set_trap(raw_eng, TSFG_TRAP_CAPABILITY_DENIED);
+        const int32_t armed = tsfg_rt_get_trap(raw_eng);
+        TsfgTrapInfo raw_info{};
+        const int32_t got_info = tsfg_engine_get_last_trap_info(raw_eng, &raw_info);
+        tsfg_rt_clear_trap_if_idle(raw_eng);
+        const int32_t after_clear = tsfg_rt_get_trap(raw_eng);
+        tsfg_engine_destroy(raw_eng);
+        raw_trap17_ok = (armed == kTsfgTrapCapabilityDenied &&
+                         got_info != 0 &&
+                         raw_info.trap_code == kTsfgTrapCapabilityDenied &&
+                         raw_info.trap_name != nullptr &&
+                         std::strcmp(raw_info.trap_name, "r01-t-capability-denied") == 0 &&
+                         after_clear == kTsfgTrapNone);
+    }
+
+    // Verify dong_engine dynamic-AOT rejection/failure leaves engine healthy & recoverable.
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_fuel_trap.html", eng)) {
+        reportResult(mode, "capability_denied_trap17_and_dynamic_aot_recovery", false, "engine init failed");
+        return;
+    }
+
+    const dong_result_t bad_load_rc =
+        dong_engine_load_tsfg_module(eng.handle, "/nonexistent/capability_denied_probe.so");
+    const int32_t load_trap = dong_engine_get_last_tsfg_trap(eng.handle);
+    dong_tsfg_trap_info_t load_info{};
+    const int has_load_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &load_info);
+    const std::string load_err = queryLastTsfgError(eng.handle);
+
+    bool diag_ok = (bad_load_rc != DONG_OK && !load_err.empty());
+    if (dyn_allowed == 0u) {
+        diag_ok = diag_ok &&
+                  load_trap == kTsfgTrapCapabilityDenied &&
+                  has_load_info == 1 &&
+                  load_info.trap_code == kTsfgTrapCapabilityDenied &&
+                  std::strcmp(load_info.trap_name, "r01-t-capability-denied") == 0 &&
+                  std::strcmp(load_info.function_name, "tsfg_engine_load_hot_library") == 0 &&
+                  load_err == std::string(load_info.message);
+    }
+
+    int64_t rec = 0;
+    const dong_result_t rec_rc =
+        dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec);
+    const int32_t trap_after_rec = dong_engine_get_last_tsfg_trap(eng.handle);
+    const dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    const bool recovery_ok = (rec_rc == DONG_OK && rec == 1 &&
+                              trap_after_rec == kTsfgTrapNone && tick_rc == DONG_OK);
+
+    const bool ok = (name_ok && cap_query_ok && raw_trap17_ok && diag_ok && recovery_ok);
+    reportResult(mode, "capability_denied_trap17_and_dynamic_aot_recovery", ok,
+                 "dynAllowed=" + std::to_string(dyn_allowed) +
+                 " rawTrap17=" + std::to_string(raw_trap17_ok ? 1 : 0) +
+                 " loadTrap=" + std::to_string(load_trap) +
+                 " err='" + load_err + "'" +
+                 " rec=" + std::to_string((long long)rec));
+}
+
 static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, const fs::path& test_dir) {
     printf("\n=== Running tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
     setEnvVar("DONG_TSFG_PREFER_AOT", prefer_aot_val);
@@ -1576,6 +1654,7 @@ static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, 
     testEcpMixedTierAndDetMath(mode_label, test_dir);
     testEcpSignedTpakLivePatchAndRollback(mode_label, test_dir);
     testEcpHostAllocatorAndQuiescentHotReload(mode_label, test_dir);
+    testCapabilityDeniedTrapAndDynamicAotCheck(mode_label, test_dir);
 }
 
 } // namespace
