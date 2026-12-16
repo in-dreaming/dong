@@ -1,0 +1,138 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dong Web — 3D HTML Screens Simple Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #070b14;
+      color: #e2e8f0;
+      font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    #stage-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+      cursor: crosshair;
+    }
+    .topbar {
+      position: fixed;
+      top: 12px;
+      left: 14px;
+      right: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      pointer-events: none;
+      z-index: 10;
+    }
+    .chip-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      border-radius: 10px;
+      background: rgba(11, 17, 30, 0.84);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      backdrop-filter: blur(8px);
+      pointer-events: auto;
+      font-size: 12px;
+    }
+    .brand {
+      font-weight: 700;
+      color: #38bdf8;
+      margin-right: 4px;
+    }
+    .stat {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: #cbd5e1;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(30, 41, 59, 0.75);
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid #334155;
+      border-radius: 7px;
+      padding: 5px 10px;
+      background: #1e293b;
+      color: #e2e8f0;
+      font-size: 12px;
+      font-weight: 600;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    button:hover {
+      border-color: #38bdf8;
+      background: #27364f;
+    }
+    button.active {
+      background: linear-gradient(135deg, #0284c7, #6366f1);
+      border-color: transparent;
+      color: #ffffff;
+    }
+    .help-hint {
+      position: fixed;
+      left: 14px;
+      bottom: 12px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: rgba(11, 17, 30, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      font-size: 11px;
+      color: #94a3b8;
+      pointer-events: none;
+      z-index: 10;
+    }
+    #loading-mask {
+      position: fixed;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      background: radial-gradient(circle at 50% 35%, #162238 0%, #070b14 70%);
+      z-index: 20;
+      font-size: 14px;
+      color: #94a3b8;
+    }
+    #loading-mask.hidden {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage-canvas" tabindex="0"></canvas>
+
+  <div class="topbar">
+    <div class="chip-bar">
+      <span class="brand">Dong Web 3D Screens</span>
+      <span id="stat-fps" class="stat">FPS: -</span>
+      <span id="stat-screens" class="stat">Screens: -</span>
+      <span id="stat-hover" class="stat">Hover: none</span>
+    </div>
+    <div class="chip-bar">
+      <button id="btn-cam-gallery" class="active" type="button">展廊视角</button>
+      <button id="btn-cam-overview" type="button">俯瞰全景</button>
+      <button id="btn-cam-closeup" type="button">近景交互</button>
+      <button id="btn-layout" type="button">切换地板平铺</button>
+      <button id="btn-hud" class="active" type="button">2D HUD</button>
+    </div>
+  </div>
+
+  <div class="help-hint">
+    右键拖拽：旋转视角 · WASD / QE：移动升降 · Shift：加速 · 左键：直接点击/悬停交互 3D HTML 屏幕 · 滚轮：滚动悬停屏幕或推进视角
+  </div>
+
+  <div id="loading-mask">正在加载 dong.wasm 与 3D 多屏 HTML 引擎...</div>
+
+  <script type="module" src="./main.mjs"></script>
+</body>
+</html>

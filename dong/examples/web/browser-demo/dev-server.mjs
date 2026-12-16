@@ -362,6 +362,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   startDongWebDevServer(args).then(() => {
     console.log(`Dong Web dev server listening at http://${args.host}:${args.port}/`);
     console.log(`  Browser Demo:      http://${args.host}:${args.port}/`);
+    console.log(`  3D Screens Simple: http://${args.host}:${args.port}/examples/web/3d-screens-simple/`);
     console.log(`  3D HUD Overlay:    http://${args.host}:${args.port}/examples/web/threejs-hud-overlay/`);
     console.log(`  HMR WebSocket:     ws://${args.host}:${args.port}/hmr`);
   });
