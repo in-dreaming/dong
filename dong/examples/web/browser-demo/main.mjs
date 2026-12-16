@@ -46,7 +46,7 @@ const DEMO_HTML = `<!DOCTYPE html>
   <div class="card">
     <h1>Dong Web — 浏览器 Wasm + WebGL2</h1>
     <p>三层字体管线：零延迟内置 ASCII + 0-KB 宿主系统 CJK + 自动 CDN 回退；支持 .tbc / .tpak 纯数据热更新。</p>
-    <div class="badge">WebGL2 Instanced DrawList · tsfg v1.0.0-rc.5</div>
+    <div class="badge">WebGL2 Instanced DrawList · tsfg v1.0.0-rc.7</div>
   </div>
 </body>
 </html>`;

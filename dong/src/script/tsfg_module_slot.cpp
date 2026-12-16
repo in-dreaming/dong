@@ -10,12 +10,22 @@
 #include <fstream>
 #endif
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__wasm__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#define DONG_TSFG_NO_DYNAMIC_AOT 1
+#else
+#define DONG_TSFG_NO_DYNAMIC_AOT 0
+#endif
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif !defined(__wasm__)
+#elif !DONG_TSFG_NO_DYNAMIC_AOT
 #include <dlfcn.h>
 #endif
 
@@ -314,7 +324,7 @@ void TsfgModuleSlot::unload() {
 }
 
 void TsfgModuleSlot::bindAotPatchRedirectTable(const std::string& dll_path) {
-#if defined(__wasm__)
+#if DONG_TSFG_NO_DYNAMIC_AOT
     (void)dll_path;
     return;
 #else
@@ -560,12 +570,26 @@ bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
                                     const std::string& dll_path,
                                     bool bind_redirect_table) {
     unload();
-#if defined(__wasm__)
-    (void)engine;
+#if DONG_TSFG_NO_DYNAMIC_AOT
     (void)dll_path;
     (void)bind_redirect_table;
-    last_error_ = "dynamic-aot-unsupported-on-wasm";
-    DONG_LOG_ERROR("[tsfg] Dynamic AOT shared libraries are unsupported on wasm32 ('%s')", module_name.c_str());
+    if (engine) {
+        tsfg_rt_clear_trap_if_idle(engine);
+        tsfg_rt_set_trap(engine, TSFG_TRAP_CAPABILITY_DENIED);
+        name_ = module_name;
+        recordLoadFailureDiagnostics(engine, "AOT");
+        name_.clear();
+    } else {
+        last_trap_code_ = TSFG_TRAP_CAPABILITY_DENIED;
+    }
+    last_error_ =
+#if defined(__wasm__)
+        "dynamic-aot-unsupported-on-wasm";
+#else
+        "dynamic-aot-unsupported-on-ios";
+#endif
+    DONG_LOG_ERROR("[tsfg] Dynamic AOT shared libraries are unsupported on this platform ('%s'); use static AOT or .tbc",
+                   module_name.c_str());
     return false;
 #else
     if (!engine || dll_path.empty()) {

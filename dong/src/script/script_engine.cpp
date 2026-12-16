@@ -18,6 +18,9 @@
 #include <filesystem>
 #include <fstream>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace dong::script {
 
@@ -617,6 +620,7 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
         std::string probed = probeHostAotPath(module_path);
         chosen_aot = !probed.empty() ? std::move(probed) : module_path;
     } else if (prefer_aot_) {
+#if !(defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
         if (!aot_path.empty()) {
             chosen_aot = probeHostAotPath(aot_path);
         }
@@ -628,6 +632,7 @@ bool ScriptEngine::loadModuleFromFile(uint32_t view_id,
             }
             ec.clear();
         }
+#endif
     }
 
     if (!chosen_aot.empty()) {

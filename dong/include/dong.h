@@ -244,7 +244,8 @@ DONG_API dong_result_t dong_engine_call_tsfg(
 DONG_API uint64_t dong_engine_get_gc_alloc_count(dong_engine_t* engine);
 
 // Query the last TsfgTrapCode recorded by the engine's tsfg runtime (0 = TSFG_TRAP_NONE,
-// 1 = TSFG_TRAP_FUEL, 2 = TSFG_TRAP_DEPTH, 3 = TSFG_TRAP_DIVIDE_ZERO, 4 = TSFG_TRAP_BOUNDS, ...).
+// 1 = TSFG_TRAP_FUEL, 2 = TSFG_TRAP_DEPTH, 3 = TSFG_TRAP_DIVIDE_ZERO, 4 = TSFG_TRAP_BOUNDS, ...,
+// 17 = TSFG_TRAP_CAPABILITY_DENIED).
 DONG_API int32_t dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
 
 // Rich diagnostics for the last tsfg runtime trap (populated from tsfg_engine_get_last_trap_info).

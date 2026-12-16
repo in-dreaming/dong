@@ -1,6 +1,6 @@
 # 脚本 API 参考（tsfg & `@dong/ui`）
 
-Dong 使用 **`tsfg v1.0.0-rc.3`** 静态 TypeScript 引擎作为唯一脚本运行时，支持开发态字节码 VM（`.tbc`）与发布态 AOT 原生动态库（`hot-dll` / `hot-so`）统一单通道执行，并通过官方标准库 **`@dong/ui`**（`dong_ui.tpkg`，内嵌源码模块原生链接）与 `tsfgc bindgen --lang cpp` 自动生成的 C++ 宿主绑定层提供强类型 DOM、响应式信号、Scene Graph 与零拷贝零 GC Direct Draw API。
+Dong 使用 **`tsfg v1.0.0-rc.7`** 静态 TypeScript 引擎作为唯一脚本运行时，支持开发态字节码 VM（`.tbc`）与发布态 AOT 原生动态库（`hot-dll` / `hot-so`）统一单通道执行，并通过官方标准库 **`@dong/ui`**（`dong_ui.tpkg`，内嵌源码模块原生链接）与 `tsfgc bindgen --lang cpp` 自动生成的 C++ 宿主绑定层提供强类型 DOM、响应式信号、Scene Graph 与零拷贝零 GC Direct Draw API。
 
 ## 1. 在 HTML 中加载 tsfg 模块
 

@@ -9,7 +9,7 @@ const IoDir = std.Io.Dir;
 // tsfg Binary SDK Configuration
 // =============================================================================
 const TSFG_SDK_DEFAULT_DIR = "third_party/tsfg_sdk";
-const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.6";
+const TSFG_SDK_DEFAULT_VERSION = "v1.0.0-rc.7";
 
 // =============================================================================
 // Build Configuration (loaded from build.env)
@@ -2019,7 +2019,7 @@ fn createDongCoreLib(
             "src/layout/sticky_positioning.cpp",
             "src/layout/table_layout.cpp",
             "src/layout/grid_layout.cpp",
-            // Script (tsfg v1.0.0-rc.6)
+            // Script (tsfg v1.0.0-rc.7)
             "src/script/script_engine.cpp",
             "src/script/script_host_bridge.cpp",
             "src/script/script_host_scene.cpp",
@@ -2602,7 +2602,9 @@ fn resolveTsfgRuntimeTargetId(
         return if (web_threading == .shared) "wasm32-web-shared" else "wasm32-web-single";
     }
     if (platform.is_android and cpu_arch == .aarch64) return "android-arm64";
-    if (platform.is_ios and cpu_arch == .aarch64) return "ios-arm64";
+    if (platform.is_ios and cpu_arch == .aarch64) {
+        return if (target.result.abi == .simulator) "ios-arm64-sim" else "ios-arm64";
+    }
     if (platform.is_ohos and cpu_arch == .aarch64) return "ohos-arm64";
     if (platform.is_macos and cpu_arch == .aarch64) return "macos-arm64";
     if (platform.is_linux and cpu_arch == .aarch64) return "linux-arm64";

@@ -12,7 +12,7 @@ Usage:
     python scripts/download_tsfg_sdk.py [options]
 
 Options:
-    --version VERSION          Release tag (default: v1.0.0-rc.6)
+    --version VERSION          Release tag (default: v1.0.0-rc.7)
     --platform PLATFORM        Target platform: windows-x64 | linux-x64 | linux-arm64 | macos-arm64
     --output DIR               Install directory (default: third_party/tsfg_sdk)
     --sha256 HEX               Override expected archive SHA-256 hex digest
@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 TSFG_REPO = "xuelongling/tsfg"
-DEFAULT_VERSION = "v1.0.0-rc.6"
+DEFAULT_VERSION = "v1.0.0-rc.7"
 DEFAULT_OUTPUT = "third_party/tsfg_sdk"
 DEFAULT_RUNTIME_TARGETS_ASSET = "tsfg-runtime-targets-1.0.0.tar.gz"
 GITHUB_RELEASE_BASE = "https://github.com"
@@ -62,6 +62,50 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 # Locked release checksums & asset names per (version, platform).
 KNOWN_RELEASES: Dict[Tuple[str, str], Dict[str, Any]] = {
+    ("v1.0.0-rc.7", "linux-x64"): {
+        "asset": "tsfg-sdk-linux-x64.tar.gz",
+        "aot_asset": "tsfg-aot-toolchain-linux-x64.tar.gz",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".tar.gz",
+        "archive_sha256": "e55cfb57f12062adfc5e4fb02cb69af93fe46baebdd71c4df56cb8dcd2566b32",
+        "manifest_sha256": "936700eba186006860c239c6b97166fd13832880ab661bba8b34736dfc27a9ce",
+        "aot_sha256": "85418abf47df69842fa87487f982c21cae9788b64d761683be0faeb24eecb44a",
+        "runtime_targets_sha256": "caa2ab3cd20e16ee2f7989745d7a578b6662c73121c5d5bab384c77f46ce8d7a",
+        "published": True,
+    },
+    ("v1.0.0-rc.7", "linux-arm64"): {
+        "asset": "tsfg-sdk-linux-arm64.tar.gz",
+        "aot_asset": "tsfg-aot-toolchain-linux-arm64.tar.gz",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".tar.gz",
+        "archive_sha256": "427f2e5a66c6681c895310e34d8ee83780b35d8c257afa841523cb51feb4b89e",
+        "manifest_sha256": "960736fb6b3fb1bba3bff10bad13938c27d512287070747705b629ba553472d1",
+        "aot_sha256": "cefd5ac52661c328765ad975ee6d29712fc4ffbe36c36fb5cdd2cbc26490e555",
+        "runtime_targets_sha256": "caa2ab3cd20e16ee2f7989745d7a578b6662c73121c5d5bab384c77f46ce8d7a",
+        "published": True,
+    },
+    ("v1.0.0-rc.7", "windows-x64"): {
+        "asset": "tsfg-sdk-windows-x64.zip",
+        "aot_asset": "tsfg-aot-toolchain-windows-x64.zip",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".zip",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+        "aot_sha256": None,
+        "runtime_targets_sha256": "caa2ab3cd20e16ee2f7989745d7a578b6662c73121c5d5bab384c77f46ce8d7a",
+        "published": False,
+    },
+    ("v1.0.0-rc.7", "macos-arm64"): {
+        "asset": "tsfg-sdk-macos-arm64.tar.gz",
+        "aot_asset": "tsfg-aot-toolchain-macos-arm64.tar.gz",
+        "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
+        "archive_ext": ".tar.gz",
+        "archive_sha256": None,
+        "manifest_sha256": None,
+        "aot_sha256": None,
+        "runtime_targets_sha256": "caa2ab3cd20e16ee2f7989745d7a578b6662c73121c5d5bab384c77f46ce8d7a",
+        "published": False,
+    },
     ("v1.0.0-rc.6", "linux-x64"): {
         "asset": "tsfg-sdk-linux-x64.tar.gz",
         "aot_asset": "tsfg-aot-toolchain-linux-x64.tar.gz",
@@ -224,7 +268,7 @@ def format_unpublished_platform_error(version: str, plat: str, asset_kind: str) 
         )
     else:
         lines.append(
-            "    3) Or pin TSFG_SDK_VERSION=v1.0.0-rc.3 (windows-x64) / use a Linux x64 host or mirror (TSFG_SDK_MIRROR_BASE)"
+            "    3) Or pin TSFG_SDK_VERSION=v1.0.0-rc.3 (windows-x64) / use a Linux x64 or ARM64 host or mirror (TSFG_SDK_MIRROR_BASE)"
         )
     return "\n".join(lines)
 
