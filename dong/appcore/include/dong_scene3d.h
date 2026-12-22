@@ -184,6 +184,13 @@ DONG_APPCORE_API void dong_scene3d_set_resource_root(dong_scene3d_t* scene, cons
 // max_per_row: maximum screens per row (default 5)
 DONG_APPCORE_API void dong_scene3d_arrange_screens(dong_scene3d_t* scene, float spacing_x, float spacing_y, int max_per_row);
 
+// Dump the rendered 3D world + HUD frame to a PNG (.png) or BMP (.bmp) file.
+// Returns non-zero on success, 0 on failure.
+DONG_APPCORE_API int dong_scene3d_dump_frame(dong_scene3d_t* scene, const char* path);
+
+// Get the index of the currently hovered 3D screen, or -1 if none.
+DONG_APPCORE_API int dong_scene3d_get_hovered_screen_index(dong_scene3d_t* scene);
+
 #ifdef __cplusplus
 }
 #endif

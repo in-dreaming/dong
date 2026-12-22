@@ -1,66 +1,160 @@
 /**
- * Dong Engine - 3D HTML Screens Demo (floor layout + Preact + curated cases)
+ * Dong v2 - 3D HTML Gallery (Pure C11, AppCore v2 + Native C ABI DOM HUD)
  *
- * Features:
- *   - Preact bundles + engine feature tests laid on the XZ floor (pitch)
- *   - Vertical HTML "billboards" as zone titles
- *   - First-person camera (WASD + mouse); optional overview camera preset
- *   - HUD overlay with FPS / help
+ * Zero SDL3, zero QuickJS, zero legacy dong.h.
+ *
+ * Showcases 4 curated zones (16 real HTML/CSS panels + 4 glowing zone title
+ * billboards = 20 live 3D screens) plus a live HUD overlay driven directly via
+ * the zero-marshal `dong_dom_*` / `dong_style_*` C ABI.
  *
  * Controls:
  *   - Right mouse + mouse: Look around
  *   - WASD: Move forward/back/left/right
  *   - Space/E: Up, Ctrl/Q: Down
  *   - Shift: Sprint
- *   - Left click: Interact with HTML screens
- *   - F1/H: Toggle help panel
+ *   - Left click / Scroll: Interact with HTML screens
+ *   - F1 / H: Toggle help panel (via native dong_style_* C ABI)
  *   - ESC: Exit
+ *
+ * Usage:
+ *   3d_screens_simple [--width W] [--height H] [--headless] [--frames N]
+ *                     [--dump <file.png|bmp>] [--dump-dir <dir>]
+ *                     [--camera x,y,z,yaw,pitch]
  */
+
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "dong_app.h"
 #include "dong_math.h"
 #include "dong_scene3d.h"
 #include "dong_overlay.h"
-#include "dong.h"
-#if !defined(DONG_BACKEND_GPU)
-#include <SDL3/SDL.h>
-#endif
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+#include "dong_view_v2.h"
+#include "dong_tsfg_abi.h"
 
-#if defined(DONG_BACKEND_GPU) && defined(_WIN32)
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#endif
-
-#if defined(DONG_BACKEND_GPU)
-#define DONG_KEY_F1 0x70
-#define DONG_KEY_H 'h'
 #else
-#define DONG_KEY_F1 SDLK_F1
-#define DONG_KEY_H SDLK_H
+#include <unistd.h>
 #endif
 
 static dong_scene3d_t* g_scene = NULL;
+static dong_app_t* g_app = NULL;
 static int g_toggle_help_requested = 0;
+
+static DongStringView make_sv(const char* s) {
+    DongStringView sv;
+    sv.ptr = s;
+    sv.len = s ? strlen(s) : 0u;
+    return sv;
+}
 
 static void on_app_event(void* user_data, const dong_app_event_t* event) {
     (void)user_data;
     if (g_scene) {
         dong_scene3d_process_event(g_scene, event);
     }
-    if (event && event->type == DONG_APP_EVENT_KEY && event->key.pressed) {
-        if (event->key.key_code == DONG_KEY_F1 || event->key.key_code == DONG_KEY_H) {
+    if (event && event->type == DONG_APP_EVENT_KEY && event->key.pressed && !event->key.repeat) {
+        if (event->key.key_code == DONG_APP_KEY_F1 ||
+            event->key.key_code == 'h' ||
+            event->key.key_code == 'H') {
             g_toggle_help_requested = 1;
+        } else if (event->key.key_code == DONG_APP_KEY_ESCAPE && g_app) {
+            dong_app_quit(g_app);
         }
     }
 }
 
+/* ============================================================================
+ * Inline Dong v2 Showcase Card (Zone 1, Panel 1)
+ * ============================================================================ */
+
+static const char DONG_V2_SHOWCASE_HTML[] =
+    "<!DOCTYPE html>\n"
+    "<html>\n"
+    "<head>\n"
+    "<meta charset=\"utf-8\">\n"
+    "<style>\n"
+    "  * { box-sizing: border-box; margin: 0; padding: 0; }\n"
+    "  body {\n"
+    "    width: 800px; height: 540px; padding: 24px;\n"
+    "    font-family: sans-serif; color: #f8fafc;\n"
+    "    background: linear-gradient(135deg, #0b1120 0%, #172554 55%, #311042 100%);\n"
+    "    display: flex; flex-direction: column; gap: 16px;\n"
+    "  }\n"
+    "  .hero {\n"
+    "    padding: 18px 22px;\n"
+    "    border-radius: 26px 8px 26px 8px;\n"
+    "    background: radial-gradient(circle at 20% 25%, #2563eb, #0f172a 85%);\n"
+    "    border: 2px solid rgba(56, 189, 248, 0.55);\n"
+    "    box-shadow: inset 0 0 28px rgba(56, 189, 248, 0.35), 0 12px 24px rgba(0, 0, 0, 0.45);\n"
+    "  }\n"
+    "  .hero h1 { font-size: 32px; color: #e0f2fe; margin-bottom: 6px; }\n"
+    "  .hero p { font-size: 16px; color: #bae6fd; }\n"
+    "  .grid {\n"
+    "    display: grid;\n"
+    "    grid-template-columns: 1fr 1fr;\n"
+    "    grid-template-rows: 1fr 1fr;\n"
+    "    gap: 14px;\n"
+    "    flex: 1;\n"
+    "  }\n"
+    "  .card {\n"
+    "    padding: 16px 18px;\n"
+    "    border-radius: 18px 6px 18px 6px;\n"
+    "    background: rgba(15, 23, 42, 0.72);\n"
+    "    border: 1px solid rgba(148, 163, 184, 0.35);\n"
+    "    box-shadow: inset 0 2px 14px rgba(15, 23, 42, 0.9);\n"
+    "  }\n"
+    "  .card-a { background: linear-gradient(145deg, rgba(14, 165, 233, 0.28), rgba(15, 23, 42, 0.85)); border-color: #38bdf8; }\n"
+    "  .card-b { background: linear-gradient(145deg, rgba(16, 185, 129, 0.28), rgba(15, 23, 42, 0.85)); border-color: #34d399; }\n"
+    "  .card-c { background: linear-gradient(145deg, rgba(245, 158, 11, 0.28), rgba(15, 23, 42, 0.85)); border-color: #fbbf24; }\n"
+    "  .card-d { background: linear-gradient(145deg, rgba(217, 70, 239, 0.28), rgba(15, 23, 42, 0.85)); border-color: #e879f9; }\n"
+    "  .card h2 { font-size: 20px; margin-bottom: 6px; color: #ffffff; }\n"
+    "  .card p { font-size: 14px; color: #cbd5e1; line-height: 1.4; }\n"
+    "</style>\n"
+    "</head>\n"
+    "<body>\n"
+    "  <div class=\"hero\">\n"
+    "    <h1>Dong v2 Engine \xF0\x9F\x9A\x80 \xE6\xB8\xB2\xE6\x9F\x93\xE5\xBC\x95\xE6\x93\x8E</h1>\n"
+    "    <p>Vulkan + Slug Vector Text + Taffy CSS Grid/Flex + Zero-Marshal C ABI \xE2\x9C\xA8</p>\n"
+    "  </div>\n"
+    "  <div class=\"grid\">\n"
+    "    <div class=\"card card-a\">\n"
+    "      <h2>CSS Grid &amp; Flex</h2>\n"
+    "      <p>Taffy 0.17 layout with track sizing, gaps, and asymmetric rounded cards.</p>\n"
+    "    </div>\n"
+    "    <div class=\"card card-b\">\n"
+    "      <h2>Slug Vector Text</h2>\n"
+    "      <p>\xE4\xB8\xAD\xE6\x96\x87\xE6\x8E\x92\xE7\x89\x88 + Latin + Color Emoji \xF0\x9F\x8E\xA8 \xF0\x9F\x94\xA5 \xF0\x9F\x98\x80</p>\n"
+    "    </div>\n"
+    "    <div class=\"card card-c\">\n"
+    "      <h2>Gradients &amp; Shadows</h2>\n"
+    "      <p>Linear &amp; radial gradients, inset box-shadows, and analytical SDF AA.</p>\n"
+    "    </div>\n"
+    "    <div class=\"card card-d\">\n"
+    "      <h2>Zero-QuickJS HUD</h2>\n"
+    "      <p>Direct native C11 DOM/style mutation via dong_tsfg_abi.h (0 JS runtime).</p>\n"
+    "    </div>\n"
+    "  </div>\n"
+    "</body>\n"
+    "</html>\n";
+
+/* ============================================================================
+ * Curated 4-Zone Gallery Definitions (16 floor panels + 4 zone billboards)
+ * ============================================================================ */
+
 typedef struct {
-    const char* html_file;
+    const char* html_file;     /* NULL for inline html_content */
+    const char* html_content;  /* Used when html_file == NULL */
+    const char* label;         /* Log label */
     uint32_t rt_width;
     uint32_t rt_height;
     float screen_width;
@@ -69,72 +163,93 @@ typedef struct {
 
 typedef struct {
     const char* zone_title;
+    const char* zone_subtitle;
+    const char* accent_hex;
+    const char* glow_rgba;
     int panel_count;
     const FloorPanel* panels;
 } ZoneRow;
 
-static const FloorPanel k_preact[] = {
-    {"preact-counter/index.html", 960, 640, 4.5f, 2.8f},
-    {"preact-game-ui/index.html", 960, 640, 4.5f, 2.8f},
-    {"preact-todo-classic/index.html", 960, 640, 4.5f, 2.8f},
-    {"preact-ui-components/index.html", 960, 640, 4.5f, 2.8f},
+static const FloorPanel k_zone_layout[] = {
+    {NULL, DONG_V2_SHOWCASE_HTML, "inline:dong_v2_showcase", 800, 540, 3.85f, 2.60f},
+    {"tests/test_grid_basic.html", NULL, "tests/test_grid_basic.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_aspect_ratio_flex.html", NULL, "tests/test_aspect_ratio_flex.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_display_contents_layout.html", NULL, "tests/test_display_contents_layout.html", 800, 540, 3.85f, 2.60f},
 };
 
-static const FloorPanel k_scripts[] = {
-    {"feature_test.html", 960, 640, 4.2f, 2.6f},
-    {"screen1_script.html", 800, 1280, 3.2f, 5.0f},
-    {"screen2_script.html", 960, 640, 4.2f, 2.6f},
+static const FloorPanel k_zone_typography[] = {
+    {"tests/text_wrap_test.html", NULL, "tests/text_wrap_test.html", 800, 540, 3.85f, 2.60f},
+    {"tests/chinese_font_sizes_test.html", NULL, "tests/chinese_font_sizes_test.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_colr_emoji.html", NULL, "tests/test_colr_emoji.html", 800, 540, 3.85f, 2.60f},
+    {"tests/font_style_test.html", NULL, "tests/font_style_test.html", 800, 540, 3.85f, 2.60f},
 };
 
-static const FloorPanel k_forms[] = {
-    {"tests/test_select_keyboard.html", 960, 640, 4.2f, 2.6f},
-    {"tests/test_form_element_bindings.html", 960, 640, 4.2f, 2.6f},
-    {"tests/test_textarea_element_bindings.html", 960, 640, 4.2f, 2.6f},
+static const FloorPanel k_zone_scroll_ui[] = {
+    {"tests/test_sticky_scroll_top.html", NULL, "tests/test_sticky_scroll_top.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_sticky_nested.html", NULL, "tests/test_sticky_nested.html", 800, 540, 3.85f, 2.60f},
+    {"gamelikeui/game_ui_offline.html", NULL, "gamelikeui/game_ui_offline.html", 960, 600, 4.00f, 2.50f},
+    {"dong-ui/demo.html", NULL, "dong-ui/demo.html", 800, 540, 3.85f, 2.60f},
 };
 
-static const FloorPanel k_layout[] = {
-    {"tests/test_sticky_scroll_top.html", 960, 640, 4.2f, 2.6f},
-    {"tests/test_display_contents_layout.html", 960, 640, 4.2f, 2.6f},
-    {"tests/test_aspect_ratio_flex.html", 960, 640, 4.2f, 2.6f},
-};
-
-static const FloorPanel k_text[] = {
-    {"tests/text_wrap_test.html", 960, 640, 4.2f, 2.6f},
-    {"pretext/test_text_flow_directdraw.html", 960, 640, 4.2f, 2.6f},
-    {"tests/test_colr_emoji.html", 960, 640, 4.2f, 2.6f},
-    {"tests/test_colr_v0_emoji.html", 960, 640, 4.2f, 2.6f},
-};
-
-static const FloorPanel k_video[] = {
-    {"video/video_play_test.html", 960, 640, 4.0f, 2.5f},
-    {"video/video_test.html", 960, 640, 4.0f, 2.5f},
-    {"video/video_events_test.html", 960, 640, 4.0f, 2.5f},
-    {"video/video_acceptance.html", 960, 640, 4.0f, 2.5f},
-    {"video/video_js_api_smoke_test.html", 960, 640, 4.0f, 2.5f},
+static const FloorPanel k_zone_effects[] = {
+    {"tests/image_test.html", NULL, "tests/image_test.html", 800, 540, 3.85f, 2.60f},
+    {"tests/text_shadow_test.html", NULL, "tests/text_shadow_test.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_border_radius_percent.html", NULL, "tests/test_border_radius_percent.html", 800, 540, 3.85f, 2.60f},
+    {"tests/outline_test.html", NULL, "tests/outline_test.html", 800, 540, 3.85f, 2.60f},
 };
 
 static const ZoneRow ZONE_ROWS[] = {
-    {"Preact", (int)(sizeof(k_preact) / sizeof(k_preact[0])), k_preact},
-    {"Scripts / DOM", (int)(sizeof(k_scripts) / sizeof(k_scripts[0])), k_scripts},
-    {"Forms", (int)(sizeof(k_forms) / sizeof(k_forms[0])), k_forms},
-    {"Layout / CSS", (int)(sizeof(k_layout) / sizeof(k_layout[0])), k_layout},
-    {"Text / Emoji", (int)(sizeof(k_text) / sizeof(k_text[0])), k_text},
-    {"Video", (int)(sizeof(k_video) / sizeof(k_video[0])), k_video},
+    {
+        "CSS Grid / Flex",
+        "ZONE 01",
+        "#38bdf8",
+        "rgba(56, 189, 248, 0.45)",
+        (int)(sizeof(k_zone_layout) / sizeof(k_zone_layout[0])),
+        k_zone_layout
+    },
+    {
+        "Typography / Slug",
+        "ZONE 02",
+        "#34d399",
+        "rgba(52, 211, 153, 0.45)",
+        (int)(sizeof(k_zone_typography) / sizeof(k_zone_typography[0])),
+        k_zone_typography
+    },
+    {
+        "Scroll / Game UI",
+        "ZONE 03",
+        "#fbbf24",
+        "rgba(251, 191, 36, 0.45)",
+        (int)(sizeof(k_zone_scroll_ui) / sizeof(k_zone_scroll_ui[0])),
+        k_zone_scroll_ui
+    },
+    {
+        "Images / Effects",
+        "ZONE 04",
+        "#e879f9",
+        "rgba(232, 121, 249, 0.45)",
+        (int)(sizeof(k_zone_effects) / sizeof(k_zone_effects[0])),
+        k_zone_effects
+    },
 };
 
 static const int NUM_ZONE_ROWS = (int)(sizeof(ZONE_ROWS) / sizeof(ZONE_ROWS[0]));
 
+/* ============================================================================
+ * Portable Data Root Discovery (Zero SDL)
+ * ============================================================================ */
+
 static int is_data_dir(const char* dir) {
     if (!dir || !dir[0]) return 0;
-    char test[1024];
-    snprintf(test, sizeof(test), "%s/screen1_script.html", dir);
-    FILE* f = fopen(test, "r");
+    char probe[1024];
+    snprintf(probe, sizeof(probe), "%s/tests/test_grid_basic.html", dir);
+    FILE* f = fopen(probe, "r");
     if (f) {
         fclose(f);
         return 1;
     }
-    snprintf(test, sizeof(test), "%s/preact-counter/index.html", dir);
-    f = fopen(test, "r");
+    snprintf(probe, sizeof(probe), "%s/hud.html", dir);
+    f = fopen(probe, "r");
     if (f) {
         fclose(f);
         return 1;
@@ -145,8 +260,7 @@ static int is_data_dir(const char* dir) {
 static void try_set_data_path(const char* candidate, char* out, size_t out_size) {
     if (!candidate || !candidate[0] || out[0]) return;
     if (!is_data_dir(candidate)) return;
-    strncpy(out, candidate, out_size - 1);
-    out[out_size - 1] = 0;
+    snprintf(out, out_size, "%s", candidate);
     printf("[Scene3D] Found data directory: %s\n", out);
 }
 
@@ -157,28 +271,44 @@ static void try_set_data_path_from_base(const char* base, const char* suffix, ch
     try_set_data_path(candidate, out, out_size);
 }
 
-#if defined(DONG_BACKEND_GPU) && defined(_WIN32)
 static void get_exe_dir(char* out, size_t out_size) {
     if (!out || out_size == 0) return;
-    out[0] = 0;
+    out[0] = '\0';
+#if defined(_WIN32)
     DWORD n = GetModuleFileNameA(NULL, out, (DWORD)out_size);
-    if (n == 0 || n >= out_size) return;
+    if (n == 0 || n >= out_size) {
+        out[0] = '\0';
+        return;
+    }
     for (int i = (int)n - 1; i >= 0; --i) {
         if (out[i] == '\\' || out[i] == '/') {
-            out[i] = 0;
+            out[i] = '\0';
             return;
         }
     }
-}
+#else
+    ssize_t n = readlink("/proc/self/exe", out, out_size - 1);
+    if (n <= 0) {
+        out[0] = '\0';
+        return;
+    }
+    out[n] = '\0';
+    for (ssize_t i = n - 1; i >= 0; --i) {
+        if (out[i] == '/') {
+            out[i] = '\0';
+            return;
+        }
+    }
 #endif
+}
 
 static const char* get_data_path(void) {
     static char path[1024] = {0};
-    if (path[0] == 0) {
+    if (path[0] == '\0') {
         const char* env_root = getenv("DONG_DATA_ROOT");
         try_set_data_path(env_root, path, sizeof(path));
 
-        const char* candidates[] = {
+        static const char* const candidates[] = {
             "data",
             "../data",
             "examples/data",
@@ -187,174 +317,288 @@ static const char* get_data_path(void) {
             "dong/examples/data",
             "../dong/examples/data",
         };
-        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
             try_set_data_path(candidates[i], path, sizeof(path));
         }
 
-#if defined(DONG_BACKEND_GPU) && defined(_WIN32)
-        {
-            char base[1024];
-            get_exe_dir(base, sizeof(base));
-            if (base[0]) {
-                try_set_data_path_from_base(base, "/data", path, sizeof(path));
-                try_set_data_path_from_base(base, "/../data", path, sizeof(path));
-                try_set_data_path_from_base(base, "/../examples/data", path, sizeof(path));
-                try_set_data_path_from_base(base, "/../../examples/data", path, sizeof(path));
+        if (path[0] == '\0') {
+            char exe_dir[1024];
+            get_exe_dir(exe_dir, sizeof(exe_dir));
+            if (exe_dir[0]) {
+                try_set_data_path_from_base(exe_dir, "/data", path, sizeof(path));
+                try_set_data_path_from_base(exe_dir, "/../data", path, sizeof(path));
+                try_set_data_path_from_base(exe_dir, "/../examples/data", path, sizeof(path));
+                try_set_data_path_from_base(exe_dir, "/../../examples/data", path, sizeof(path));
             }
         }
-#else
-        const char* base = SDL_GetBasePath();
-        if (base) {
-            try_set_data_path_from_base(base, "data", path, sizeof(path));
-            try_set_data_path_from_base(base, "../data", path, sizeof(path));
-            try_set_data_path_from_base(base, "../examples/data", path, sizeof(path));
-            try_set_data_path_from_base(base, "../../examples/data", path, sizeof(path));
-        }
-#endif
 
-        if (path[0] == 0) {
-            strcpy(path, "data");
+        if (path[0] == '\0') {
+            snprintf(path, sizeof(path), "examples/data");
         }
     }
     return path;
 }
 
-static void ensure_script_timeout_env(void) {
-    if (getenv("DONG_SCRIPT_TIMEOUT_MS") && getenv("DONG_SCRIPT_TIMEOUT_MS")[0]) {
-        return;
-    }
+static void set_env_var(const char* key, const char* value) {
+    if (!key || !value) return;
 #if defined(_WIN32)
-    _putenv_s("DONG_SCRIPT_TIMEOUT_MS", "10000");
+    _putenv_s(key, value);
 #else
-    setenv("DONG_SCRIPT_TIMEOUT_MS", "10000", 0);
+    setenv(key, value, 1);
 #endif
 }
 
-// 物理 swapchain 路径 MSAA（Scene3D 在 scene3d.c 中解析到 swapchain）；未设置时可由此默认开启
-static void ensure_scene3d_msaa_env(void) {
-    if (getenv("DONG_SCENE3D_MSAA") && getenv("DONG_SCENE3D_MSAA")[0]) {
-        return;
-    }
-#if defined(_WIN32)
-    _putenv_s("DONG_SCENE3D_MSAA", "4");
-#else
-    setenv("DONG_SCENE3D_MSAA", "4", 0);
-#endif
-}
+/* ============================================================================
+ * Native Zero-QuickJS HUD Control via dong_dom_* / dong_style_* C ABI
+ * ============================================================================ */
 
 static const char* FALLBACK_HUD =
-    "<html><body style='background:transparent;font-family:Arial;'>"
-    "<div id='fps' style='position:absolute;top:12px;left:12px;color:#00ff88;font-size:18px;text-shadow:1px 1px 0 rgba(0,0,0,0.9);'>"
-    "FPS: <span id='fps-value' style='color:#ffff00;font-weight:bold;background:rgba(0,0,0,0.5);padding:2px 6px;border-radius:3px;'>0</span>"
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
+    "* { margin: 0; padding: 0; box-sizing: border-box; }"
+    "body { background: transparent; color: #ffffff; font-family: sans-serif; width: 100%; height: 100%; }"
+    "#fps { position: absolute; top: 12px; left: 12px; color: #00ff88; font-size: 18px; font-weight: bold; }"
+    "#fps-value { color: #ffff00; font-weight: bold; background: rgba(0,0,0,0.65); padding: 2px 8px; border-radius: 4px; }"
+    "#help-panel { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);"
+    "  background: rgba(10, 15, 30, 0.9); border: 2px solid rgba(56, 189, 248, 0.7);"
+    "  border-radius: 12px; padding: 22px 30px; min-width: 320px; display: none; }"
+    "#help-panel.visible { display: block; }"
+    "#help-panel h2 { color: #7dd3fc; margin-bottom: 12px; font-size: 20px; }"
+    "#help-panel p { color: #e2e8f0; font-size: 14px; margin-bottom: 6px; }"
+    "#help-hint { position: absolute; bottom: 12px; left: 12px; font-size: 14px; color: #e2e8f0;"
+    "  background: rgba(0,0,0,0.6); padding: 6px 12px; border-radius: 4px; }"
+    "</style></head><body>"
+    "<div id=\"fps\">FPS: <span id=\"fps-value\">0</span></div>"
+    "<div id=\"help-panel\">"
+    "  <h2>Dong v2 Gallery Controls</h2>"
+    "  <p>RMB + Mouse: Look around</p>"
+    "  <p>WASD / QE / Space / Ctrl: Fly camera (Shift = Sprint)</p>"
+    "  <p>LMB / Wheel: Interact with 3D HTML panels</p>"
+    "  <p>F1 / H: Toggle help | ESC: Exit</p>"
     "</div>"
-    "<div id='help-hint' style='position:absolute;bottom:12px;left:12px;font-size:14px;color:white;text-shadow:1px 1px 0 rgba(0,0,0,0.9);background:rgba(0,0,0,0.5);padding:6px 12px;border-radius:4px;'>"
-    "Press F1 or H for help"
-    "</div>"
-    "<script>function toggleHelp(){}</script>"
+    "<div id=\"help-hint\">Press F1 or H for help</div>"
     "</body></html>";
 
-int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
+static void hud_update_fps_cabi(dong_overlay_t* hud, int fps_int) {
+    if (!hud) return;
+    DongView* view = dong_overlay_get_view(hud);
+    if (!view) return;
 
-    ensure_script_timeout_env();
-    ensure_scene3d_msaa_env();
+    DongNodeHandle fps_elem = DONG_NODE_HANDLE_INVALID;
+    if (dong_dom_query_id_str(view, make_sv("fps-value"), &fps_elem) != DONG_RESULT_OK) {
+        return;
+    }
+
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", fps_int);
+    DongStringView text_sv = make_sv(buf);
+
+    DongNodeHandle text_node = DONG_NODE_HANDLE_INVALID;
+    if (dong_dom_get_first_child(view, fps_elem, &text_node) == DONG_RESULT_OK &&
+        text_node.generation != 0u) {
+        (void)dong_dom_set_text(view, text_node, text_sv);
+    } else if (dong_dom_create_text(view, text_sv, &text_node) == DONG_RESULT_OK) {
+        (void)dong_dom_append_child(view, fps_elem, text_node);
+    }
+    dong_view_v2_mark_dirty(view);
+}
+
+static void hud_set_help_visible_cabi(dong_overlay_t* hud, int visible) {
+    if (!hud) return;
+    DongView* view = dong_overlay_get_view(hud);
+    if (!view) return;
+
+    DongAtomId visible_atom = DONG_ATOM_INVALID;
+    if (dong_atom_intern(view, make_sv("visible"), &visible_atom) == DONG_RESULT_OK) {
+        DongNodeHandle panel = DONG_NODE_HANDLE_INVALID;
+        if (dong_dom_query_id_str(view, make_sv("help-panel"), &panel) == DONG_RESULT_OK) {
+            if (visible) {
+                (void)dong_style_add_class_atom(view, panel, visible_atom);
+            } else {
+                (void)dong_style_remove_class_atom(view, panel, visible_atom);
+            }
+        }
+    }
+
+    DongNodeHandle hint = DONG_NODE_HANDLE_INVALID;
+    if (dong_dom_query_id_str(view, make_sv("help-hint"), &hint) == DONG_RESULT_OK) {
+        (void)dong_style_set_enum(
+            view, hint, DONG_PROP_DISPLAY,
+            visible ? (uint16_t)DONG_DISPLAY_NONE : (uint16_t)DONG_DISPLAY_BLOCK);
+    }
+
+    dong_view_v2_mark_dirty(view);
+}
+
+static void print_usage(void) {
+    fprintf(stderr,
+            "Usage: 3d_screens_simple [--width W] [--height H] [--headless] [--frames N]\n"
+            "                         [--dump <file.png|bmp>] [--dump-dir <dir>]\n"
+            "                         [--camera x,y,z,yaw,pitch]\n");
+}
+
+int main(int argc, char* argv[]) {
+    uint32_t win_width = 1600;
+    uint32_t win_height = 900;
+    int headless = 0;
+    int auto_quit_frames = 0;
+    const char* dump_file = NULL;
+    const char* dump_dir = NULL;
+
+    float cam_x = 0.0f;
+    float cam_y = 6.0f;
+    float cam_z = 12.8f;
+    float cam_yaw = -DONG_PI;
+    float cam_pitch = -0.36f;
+
+    const char* aq_env = getenv("DONG_AUTO_QUIT");
+    if (aq_env && aq_env[0]) {
+        auto_quit_frames = atoi(aq_env);
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) win_width = (uint32_t)v;
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) win_height = (uint32_t)v;
+        } else if (strcmp(argv[i], "--headless") == 0) {
+            headless = 1;
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            auto_quit_frames = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+            dump_file = argv[++i];
+        } else if (strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
+            dump_dir = argv[++i];
+        } else if (strcmp(argv[i], "--camera") == 0 && i + 1 < argc) {
+            float cx, cy, cz, cyaw, cpitch;
+            if (sscanf(argv[++i], "%f,%f,%f,%f,%f", &cx, &cy, &cz, &cyaw, &cpitch) == 5) {
+                cam_x = cx;
+                cam_y = cy;
+                cam_z = cz;
+                cam_yaw = cyaw;
+                cam_pitch = cpitch;
+            } else {
+                fprintf(stderr, "[Scene3D] Invalid --camera format (expected x,y,z,yaw,pitch)\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage();
+            return 0;
+        } else {
+            fprintf(stderr, "[Scene3D] Unknown option: %s\n", argv[i]);
+            print_usage();
+            return 1;
+        }
+    }
+
+    if (dump_dir && dump_dir[0]) {
+        set_env_var("DONG_GPU_DUMP_WORLD_DIR", dump_dir);
+    }
 
     int total_floor = 0;
-    for (int r = 0; r < NUM_ZONE_ROWS; r++) {
+    for (int r = 0; r < NUM_ZONE_ROWS; ++r) {
         total_floor += ZONE_ROWS[r].panel_count;
     }
 
-    printf("=== Dong 3D Floor Gallery (Preact + curated tests) ===\n");
-#if defined(DONG_BACKEND_GPU)
-    printf("[Dong] backend=gpu (native in-dreaming/gpu Scene3D)\n");
-#endif
-    printf("Zones: %d, floor panels: %d (+ %d title billboards)\n", NUM_ZONE_ROWS, total_floor, NUM_ZONE_ROWS);
+    printf("=== Dong v2 3D HTML Gallery ===\n");
+    printf("Zones: %d, floor panels: %d (+ %d glowing zone billboards = %d live 3D screens)\n",
+           NUM_ZONE_ROWS, total_floor, NUM_ZONE_ROWS, total_floor + NUM_ZONE_ROWS);
     printf("Controls: RMB+Mouse=Look, WASD=Move, Space/E=Up, Ctrl/Q=Down, Shift=Sprint, F1/H=Help, ESC=Exit\n");
 
     dong_app_config_t config = {0};
-    config.title = "Dong 3D Floor Gallery";
-    config.width = 2000;
-    config.height = 1000;
-    config.enable_dong = 1;
+    config.title = "Dong v2 3D HTML Gallery";
+    config.width = win_width;
+    config.height = win_height;
     config.resizable = 1;
+    config.enable_dong = 1;
+    config.vsync = 1;
+    config.headless = headless;
 
     dong_app_t* app = dong_app_create(&config);
     if (!app) {
-        fprintf(stderr, "Failed to create application\n");
+        fprintf(stderr, "[Scene3D] Failed to create application\n");
         return 1;
     }
+    g_app = app;
 
     dong_scene3d_t* scene = dong_scene3d_create(app);
     if (!scene) {
-        fprintf(stderr, "Failed to create 3D scene\n");
+        fprintf(stderr, "[Scene3D] Failed to create 3D scene\n");
         dong_app_destroy(app);
         return 1;
     }
     g_scene = scene;
 
-    dong_app_set_event_callback(app, on_app_event, NULL);
+    dong_app_set_event_callback(app, on_app_event, app);
     dong_app_enable_text_input(app, 1);
 
     const char* data_path = get_data_path();
     dong_scene3d_set_resource_root(scene, data_path);
 
-    const float floor_y = 1.2f;
-    const float row_step_z = 7.5f;
-    const float col_spacing = 5.8f;
+    /* Gallery layout tuned for overview camera (0, 7.5, 15), yaw=-pi, pitch=-0.38 */
+    const float floor_y = 1.35f;
+    const float row_step_z = 5.8f;
+    const float col_spacing = 4.3f;
     const float first_row_z = 1.0f;
-    const float label_x = -14.0f;
-    const float label_y = 3.5f;
-    // Easel-style tilt: -60° from horizontal (30° from vertical, angled toward viewer)
-    const float floor_pitch = -DONG_PI * 0.333f;
+    const float panel_start_x = -5.0f;
+    const float label_x = -9.6f;
+    const float label_y = 2.25f;
+    const float floor_pitch = -DONG_PI * 0.28f;
 
     int screen_index = 0;
 
-    for (int row = 0; row < NUM_ZONE_ROWS; row++) {
+    for (int row = 0; row < NUM_ZONE_ROWS; ++row) {
         const ZoneRow* zr = &ZONE_ROWS[row];
-        float row_z = first_row_z - (float)row * row_step_z;
+        const float row_z = first_row_z - (float)row * row_step_z;
 
+        /* Glowing zone title billboard on the left of each zone row */
         {
-            char label_html[512];
+            char label_html[1024];
             snprintf(label_html, sizeof(label_html),
-                "<html><head><meta charset=\"utf-8\"/></head>"
-                "<body style=\"margin:0;background:#1a1a2e;color:#e8e8f0;"
-                "font:bold 128px sans-serif;display:flex;align-items:center;justify-content:center;height:100%%;\">"
-                "%s</body></html>",
-                zr->zone_title);
+                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/></head>"
+                "<body style=\"margin:0;width:720px;height:220px;padding:18px 24px;"
+                "box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;"
+                "background:linear-gradient(135deg,#0f172a 0%%,#1e293b 100%%);"
+                "border:3px solid %s;border-left:12px solid %s;border-radius:16px;"
+                "box-shadow:inset 0 0 28px %s;\">"
+                "<div style=\"font-family:sans-serif;font-size:24px;font-weight:bold;"
+                "color:%s;letter-spacing:2px;margin-bottom:8px;\">%s</div>"
+                "<div style=\"font-family:sans-serif;font-size:52px;font-weight:bold;"
+                "color:#f8fafc;\">%s</div>"
+                "</body></html>",
+                zr->accent_hex, zr->accent_hex, zr->glow_rgba,
+                zr->accent_hex, zr->zone_subtitle, zr->zone_title);
 
             dong_screen3d_config_t lcfg = {0};
             lcfg.html_content = label_html;
-            lcfg.width = 1024;
-            lcfg.height = 320;
+            lcfg.width = 720;
+            lcfg.height = 220;
             lcfg.pos_x = label_x;
             lcfg.pos_y = label_y;
             lcfg.pos_z = row_z;
-            lcfg.yaw = 0.0f;
+            lcfg.yaw = 0.20f;
             lcfg.pitch = 0.0f;
             lcfg.screen_width = 3.2f;
-            lcfg.screen_height = 0.85f;
+            lcfg.screen_height = 0.98f;
 
             dong_screen3d_t* lab = dong_scene3d_add_screen(scene, &lcfg);
             if (lab) {
-                printf("  [%d] ZONE \"%s\" label @ (%.1f,%.1f,%.1f) yaw=0 pitch=0\n",
+                printf("  [%2d] ZONE \"%s\" billboard @ (%.1f, %.1f, %.1f)\n",
                        screen_index++, zr->zone_title, label_x, label_y, row_z);
             } else {
-                printf("[Scene3D] Warning: failed zone label \"%s\"\n", zr->zone_title);
+                fprintf(stderr, "[Scene3D] Warning: failed zone billboard \"%s\"\n", zr->zone_title);
             }
         }
 
-        int n = zr->panel_count;
-        float row_width = (n > 1) ? (float)(n - 1) * col_spacing : 0.0f;
-        float start_x = -row_width * 0.5f;
-
-        for (int i = 0; i < n; i++) {
-            const FloorPanel* p = &zr->panels[i];
+        for (int col = 0; col < zr->panel_count; ++col) {
+            const FloorPanel* p = &zr->panels[col];
             dong_screen3d_config_t scfg = {0};
             scfg.html_file = p->html_file;
+            scfg.html_content = p->html_content;
             scfg.width = p->rt_width;
             scfg.height = p->rt_height;
-            scfg.pos_x = start_x + (float)i * col_spacing;
+            scfg.pos_x = panel_start_x + (float)col * col_spacing;
             scfg.pos_y = floor_y;
             scfg.pos_z = row_z;
             scfg.yaw = 0.0f;
@@ -364,58 +608,43 @@ int main(int argc, char* argv[]) {
 
             dong_screen3d_t* scr = dong_scene3d_add_screen(scene, &scfg);
             if (scr) {
-                printf("  [%d] floor \"%s\" [%s] @ (%.1f,%.1f,%.1f) yaw=0 pitch=-pi/2 w=%.2f h=%.2f\n",
-                       screen_index++, zr->zone_title, p->html_file,
-                       scfg.pos_x, scfg.pos_y, scfg.pos_z, p->screen_width, p->screen_height);
+                printf("  [%2d] panel \"%s\" [%s] (%ux%u) @ (%.1f, %.1f, %.1f)\n",
+                       screen_index++, zr->zone_title, p->label,
+                       p->rt_width, p->rt_height,
+                       scfg.pos_x, scfg.pos_y, scfg.pos_z);
             } else {
-                printf("[Scene3D] Warning: failed screen %s\n", p->html_file);
+                fprintf(stderr, "[Scene3D] Warning: failed panel %s\n", p->label);
             }
         }
     }
 
-    dong_scene3d_set_camera_position(scene, 0.0f, 5.0f, 16.0f);
-    dong_scene3d_set_camera_rotation(scene, -DONG_PI, -0.35f);
+    dong_scene3d_set_camera_position(scene, cam_x, cam_y, cam_z);
+    dong_scene3d_set_camera_rotation(scene, cam_yaw, cam_pitch);
 
-    {
-        const char* tr_env = getenv("DONG_TEXT_RENDERER");
-        if (tr_env) {
-            dong_text_renderer_mode_t mode = DONG_TEXT_RENDERER_AUTO;
-            if (strcmp(tr_env, "slug") == 0 || strcmp(tr_env, "Slug") == 0 || strcmp(tr_env, "SLUG") == 0) {
-                mode = DONG_TEXT_RENDERER_SLUG;
-            } else if (strcmp(tr_env, "msdf") == 0 || strcmp(tr_env, "Msdf") == 0 || strcmp(tr_env, "MSDF") == 0) {
-                mode = DONG_TEXT_RENDERER_MSDF;
-            }
-            for (int i = 0; i < dong_scene3d_get_screen_count(scene); i++) {
-                dong_screen3d_t* scr = dong_scene3d_get_screen(scene, i);
-                dong_engine_t* eng = (dong_engine_t*)dong_screen3d_get_view(scr);
-                if (eng) {
-                    dong_engine_set_text_renderer_mode(eng, mode);
-                }
-            }
-            printf("[Scene3D] Text renderer: %s (from DONG_TEXT_RENDERER='%s')\n",
-                   mode == DONG_TEXT_RENDERER_SLUG ? "Slug" :
-                   mode == DONG_TEXT_RENDERER_MSDF ? "MSDF" : "Auto", tr_env);
-        }
-    }
-
-    printf("Created 3D scene with %d screens (resource root: %s)\n", dong_scene3d_get_screen_count(scene), data_path);
+    printf("Created 3D gallery with %d live screens (resource root: %s, %s)\n",
+           dong_scene3d_get_screen_count(scene), data_path,
+           dong_app_is_headless(app) ? "headless" : "windowed");
 
     dong_overlay_t* hud = dong_scene3d_add_overlay_file(scene, "hud.html", 0, 0);
     if (!hud) {
         hud = dong_scene3d_add_overlay(scene, FALLBACK_HUD, 0, 0);
         if (hud) {
-            printf("[HUD] Using fallback HUD\n");
+            printf("[HUD] Loaded fallback HUD (C ABI DOM control)\n");
         }
     } else {
-        printf("[HUD] Loaded hud.html\n");
+        printf("[HUD] Loaded hud.html (C ABI DOM control)\n");
     }
 
+    if (dong_app_is_headless(app) && auto_quit_frames <= 0) {
+        auto_quit_frames = 1;
+    }
+
+    int help_visible = 0;
     int frame_count = 0;
     float fps_timer = 0.0f;
-    float fps = 0.0f;
-    const char* aq_env = getenv("DONG_AUTO_QUIT");
-    int auto_quit_frames = aq_env ? atoi(aq_env) : 0;
     int total_frames = 0;
+    int dumped = 0;
+    int exit_code = 0;
 
     while (dong_app_is_running(app)) {
         if (!dong_app_poll_events(app)) {
@@ -426,42 +655,47 @@ int main(int argc, char* argv[]) {
 
         if (g_toggle_help_requested) {
             g_toggle_help_requested = 0;
-            if (hud) {
-                dong_overlay_eval_script(hud, "if(typeof toggleHelp==='function')toggleHelp();");
-            }
+            help_visible = !help_visible;
+            hud_set_help_visible_cabi(hud, help_visible);
         }
 
         frame_count++;
         fps_timer += dt;
         if (fps_timer >= 1.0f) {
-            fps = (float)frame_count / fps_timer;
+            float fps = (float)frame_count / fps_timer;
             frame_count = 0;
             fps_timer = 0.0f;
-
-            if (hud) {
-                char js[256];
-                snprintf(js, sizeof(js),
-                    "var e=document.getElementById('fps-value');if(e)e.textContent='%d';",
-                    (int)fps);
-                dong_overlay_eval_script(hud, js);
-            }
+            hud_update_fps_cabi(hud, (int)(fps + 0.5f));
             printf("[FPS] %.1f\n", fps);
             fflush(stdout);
         }
 
         dong_scene3d_update(scene, dt);
         dong_scene3d_render(scene);
+        total_frames++;
 
-        if (auto_quit_frames > 0 && ++total_frames >= auto_quit_frames) {
-            printf("[Scene3D] Auto-quit after %d frames (DONG_AUTO_QUIT)\n", total_frames);
+        if (dump_file && !dumped && (auto_quit_frames <= 0 || total_frames >= auto_quit_frames)) {
+            if (dong_scene3d_dump_frame(scene, dump_file)) {
+                printf("[Scene3D] Dumped frame %d -> %s\n", total_frames, dump_file);
+            } else {
+                fprintf(stderr, "[Scene3D] Failed to dump frame -> %s\n", dump_file);
+                exit_code = 1;
+            }
+            dumped = 1;
+        }
+
+        if (auto_quit_frames > 0 && total_frames >= auto_quit_frames) {
+            printf("[Scene3D] Auto-quit after %d frames\n", total_frames);
             break;
         }
     }
 
     printf("Shutting down...\n");
+    g_scene = NULL;
+    g_app = NULL;
     dong_scene3d_destroy(scene);
     dong_app_destroy(app);
 
-    printf("=== 3D Floor Gallery Complete ===\n");
-    return 0;
+    printf("=== Dong v2 3D HTML Gallery Complete ===\n");
+    return exit_code;
 }

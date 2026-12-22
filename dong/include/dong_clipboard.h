@@ -1,6 +1,8 @@
 #ifndef DONG_CLIPBOARD_H
 #define DONG_CLIPBOARD_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif

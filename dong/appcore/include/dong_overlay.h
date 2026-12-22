@@ -94,9 +94,11 @@ DONG_APPCORE_API void dong_overlay_set_opacity(dong_overlay_t* overlay, float op
 // Enable/disable the overlay (disabled overlays don't render or receive input).
 DONG_APPCORE_API void dong_overlay_set_enabled(dong_overlay_t* overlay, int enabled);
 
-// Get overlay texture (for custom rendering).
-// Returns SDL_GPUTexture* cast to void*.
+// Get overlay texture handle (opaque uint64_t handle cast to void* in v2).
 DONG_APPCORE_API void* dong_overlay_get_texture(dong_overlay_t* overlay);
+
+// Get the underlying DongView* for direct v2 DOM/style mutations (zero QuickJS).
+DONG_APPCORE_API DongView* dong_overlay_get_view(dong_overlay_t* overlay);
 
 #ifdef __cplusplus
 }

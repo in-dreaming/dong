@@ -15,6 +15,7 @@
 
 | 文档 | 说明 |
 |------|------|
+| [arch/architecture-modernization-plan.md](./arch/architecture-modernization-plan.md) | 底层架构现代化与极致瘦身执行方案（Slang 离线预编译 / tsfg 直连 / Taffy / HarfBuzz+Slug） |
 | [arch/react-reconciler-spec.md](./arch/react-reconciler-spec.md) | React Host Config 完整映射 |
 | [arch/text-rendering-spec.md](./arch/text-rendering-spec.md) | MSDF/Slug 实现细节 |
 | [arch/libraries-and-legacy.md](./arch/libraries-and-legacy.md) | 库分层与 legacy API |

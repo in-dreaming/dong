@@ -168,15 +168,33 @@ BandBuildResult buildBands(const std::vector<QuadraticBezier>& curves,
     sortBandCurves(vbands, curve_boxes, false);
 
     // Build band texels: [hband_headers][vband_headers][hband_data...][vband_data...]
-    uint32_t header_count = result.hband_count + result.vband_count;
-    uint32_t total_data = 0;
+    const uint32_t header_count = static_cast<uint32_t>(result.hband_count) +
+                                  static_cast<uint32_t>(result.vband_count);
+    uint64_t total_data = 0;
     for (const auto& b : hbands) total_data += b.curve_count;
     for (const auto& b : vbands) total_data += b.curve_count;
+    if (static_cast<uint64_t>(header_count) + total_data > 0xFFFFu ||
+        curve_tex_base_y > 0xFFFFu) {
+        return BandBuildResult{};
+    }
 
-    result.texels.resize(header_count + total_data);
+    result.texels.resize(static_cast<size_t>(header_count) + static_cast<size_t>(total_data));
 
     // Write headers and data
     uint32_t data_offset = header_count;
+
+    auto resolveCurveCoord = [&](uint32_t texel_offset, uint16_t& out_x, uint16_t& out_y) -> bool {
+        const uint64_t gx64 = static_cast<uint64_t>(curve_tex_base_x) + texel_offset;
+        const uint64_t gy64 = static_cast<uint64_t>(curve_tex_base_y) + (gx64 / kMaxCurveTextureWidth);
+        const uint64_t rx = gx64 % kMaxCurveTextureWidth;
+        // Two-texel quadratic curve entries must not straddle a row boundary.
+        if (rx + 1u >= kMaxCurveTextureWidth || gy64 > 0xFFFFu) {
+            return false;
+        }
+        out_x = static_cast<uint16_t>(rx);
+        out_y = static_cast<uint16_t>(gy64);
+        return true;
+    };
 
     // Horizontal bands (header at indices 0..hband_count-1)
     for (uint16_t b = 0; b < result.hband_count; b++) {
@@ -184,16 +202,12 @@ BandBuildResult buildBands(const std::vector<QuadraticBezier>& curves,
         result.texels[b].u[1] = static_cast<uint16_t>(data_offset);
 
         for (uint32_t ci : hbands[b].curve_indices) {
-            uint32_t texel_offset = curve_encode.curve_texel_offsets[ci];
-            // Convert local texel offset to global curve texture coordinates
-            uint32_t gx = curve_tex_base_x + texel_offset;
-            uint32_t gy = curve_tex_base_y;
-            // Handle row wrapping
-            gy += gx / kMaxCurveTextureWidth;
-            gx = gx % kMaxCurveTextureWidth;
-
-            result.texels[data_offset].u[0] = static_cast<uint16_t>(gx);
-            result.texels[data_offset].u[1] = static_cast<uint16_t>(gy);
+            uint16_t gx = 0, gy = 0;
+            if (!resolveCurveCoord(curve_encode.curve_texel_offsets[ci], gx, gy)) {
+                return BandBuildResult{};
+            }
+            result.texels[data_offset].u[0] = gx;
+            result.texels[data_offset].u[1] = gy;
             data_offset++;
         }
     }
@@ -205,14 +219,12 @@ BandBuildResult buildBands(const std::vector<QuadraticBezier>& curves,
         result.texels[header_idx].u[1] = static_cast<uint16_t>(data_offset);
 
         for (uint32_t ci : vbands[b].curve_indices) {
-            uint32_t texel_offset = curve_encode.curve_texel_offsets[ci];
-            uint32_t gx = curve_tex_base_x + texel_offset;
-            uint32_t gy = curve_tex_base_y;
-            gy += gx / kMaxCurveTextureWidth;
-            gx = gx % kMaxCurveTextureWidth;
-
-            result.texels[data_offset].u[0] = static_cast<uint16_t>(gx);
-            result.texels[data_offset].u[1] = static_cast<uint16_t>(gy);
+            uint16_t gx = 0, gy = 0;
+            if (!resolveCurveCoord(curve_encode.curve_texel_offsets[ci], gx, gy)) {
+                return BandBuildResult{};
+            }
+            result.texels[data_offset].u[0] = gx;
+            result.texels[data_offset].u[1] = gy;
             data_offset++;
         }
     }

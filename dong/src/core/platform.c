@@ -3,6 +3,7 @@
 
 #include "dong_platform.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -180,11 +181,12 @@ static DongHttpResult default_http_get(DongHttpClient* client, const char* url,
                                        DongHttpResponse* out) {
     (void)client;
     if (!url || !out) return DONG_HTTP_ERR_INVALID_URL;
+    memset(out, 0, sizeof(*out));
 
     // Convert URL to wide string
     int wlen = MultiByteToWideChar(CP_UTF8, 0, url, -1, NULL, 0);
     if (wlen <= 0) return DONG_HTTP_ERR_INVALID_URL;
-    wchar_t* wurl = (wchar_t*)malloc(wlen * sizeof(wchar_t));
+    wchar_t* wurl = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
     if (!wurl) return DONG_HTTP_ERR_NETWORK;
     MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, wlen);
 
@@ -225,8 +227,11 @@ static DongHttpResult default_http_get(DongHttpClient* client, const char* url,
 
     // Read status code
     DWORD status = 0, sz = sizeof(status);
-    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
+        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+        return DONG_HTTP_ERR_NETWORK;
+    }
     out->status_code = (int)status;
 
     // Read body
@@ -235,15 +240,31 @@ static DongHttpResult default_http_get(DongHttpClient* client, const char* url,
     if (!buf) { WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return DONG_HTTP_ERR_NETWORK; }
     for (;;) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
-        if (total + avail + 1 > cap) {
-            cap = (total + avail + 1) * 2;
-            char* tmp = (char*)realloc(buf, cap);
+        if (!WinHttpQueryDataAvailable(req, &avail)) {
+            free(buf); WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+            return DONG_HTTP_ERR_NETWORK;
+        }
+        if (avail == 0) break;
+        if ((size_t)avail > SIZE_MAX - 1u - total) {
+            free(buf); WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+            return DONG_HTTP_ERR_NETWORK;
+        }
+        const size_t needed = total + (size_t)avail + 1u;
+        if (needed > cap) {
+            size_t next_cap = cap;
+            while (next_cap < needed) {
+                next_cap = (next_cap > SIZE_MAX / 2u) ? needed : next_cap * 2u;
+            }
+            char* tmp = (char*)realloc(buf, next_cap);
             if (!tmp) { free(buf); WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return DONG_HTTP_ERR_NETWORK; }
             buf = tmp;
+            cap = next_cap;
         }
         DWORD nread = 0;
-        WinHttpReadData(req, buf + total, avail, &nread);
+        if (!WinHttpReadData(req, buf + total, avail, &nread)) {
+            free(buf); WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
+            return DONG_HTTP_ERR_NETWORK;
+        }
         total += nread;
     }
     buf[total] = '\0';
@@ -299,18 +320,33 @@ static DongHttpClient g_default_http = {
 // =============================================================================
 
 typedef struct DongPlatformImpl {
-    DongGPUDriver* gpu_driver;
-    DongSurfaceFactory* surface_factory;
-    DongFileSystem* file_system;
-    DongLogger* logger;
-    DongImageDecoder* image_decoder;
-    DongClipboard* clipboard;
-    DongHttpClient* http_client;
+    _Atomic(DongGPUDriver*) gpu_driver;
+    _Atomic(DongSurfaceFactory*) surface_factory;
+    _Atomic(DongFileSystem*) file_system;
+    _Atomic(DongLogger*) logger;
+    _Atomic(DongImageDecoder*) image_decoder;
+    _Atomic(DongClipboard*) clipboard;
+    _Atomic(DongHttpClient*) http_client;
 } DongPlatformImpl;
 
 // Global singleton storage
-static DongPlatformImpl g_platform_instance = {0};
-static int g_platform_initialized = 0;
+static DongPlatformImpl g_platform_instance;
+static atomic_flag g_platform_lock = ATOMIC_FLAG_INIT;
+static atomic_int g_platform_initialized = 0;
+
+static inline void platform_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_platform_lock, memory_order_acquire)) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        __asm__ volatile("yield");
+#endif
+    }
+}
+
+static inline void platform_unlock(void) {
+    atomic_flag_clear_explicit(&g_platform_lock, memory_order_release);
+}
 
 // Cast impl to opaque type
 static inline DongPlatform* impl_to_platform(DongPlatformImpl* impl) {
@@ -325,9 +361,13 @@ static void platform_init_defaults(DongPlatformImpl* impl) {
     if (!impl) {
         return;
     }
-    impl->file_system = &g_default_fs;
-    impl->logger = &g_default_logger;
-    impl->http_client = &g_default_http;
+    atomic_store_explicit(&impl->gpu_driver, NULL, memory_order_release);
+    atomic_store_explicit(&impl->surface_factory, NULL, memory_order_release);
+    atomic_store_explicit(&impl->file_system, &g_default_fs, memory_order_release);
+    atomic_store_explicit(&impl->logger, &g_default_logger, memory_order_release);
+    atomic_store_explicit(&impl->image_decoder, NULL, memory_order_release);
+    atomic_store_explicit(&impl->clipboard, NULL, memory_order_release);
+    atomic_store_explicit(&impl->http_client, &g_default_http, memory_order_release);
 }
 
 // =============================================================================
@@ -335,102 +375,107 @@ static void platform_init_defaults(DongPlatformImpl* impl) {
 // =============================================================================
 
 DONG_PLATFORM_API DongPlatform* dong_platform_get(void) {
-    if (!g_platform_initialized) {
-        memset(&g_platform_instance, 0, sizeof(g_platform_instance));
-        platform_init_defaults(&g_platform_instance);
-        g_platform_initialized = 1;
+    if (!atomic_load_explicit(&g_platform_initialized, memory_order_acquire)) {
+        platform_lock();
+        if (!atomic_load_explicit(&g_platform_initialized, memory_order_relaxed)) {
+            platform_init_defaults(&g_platform_instance);
+            atomic_store_explicit(&g_platform_initialized, 1, memory_order_release);
+        }
+        platform_unlock();
     }
     return impl_to_platform(&g_platform_instance);
 }
 
 DONG_PLATFORM_API void dong_platform_reset(void) {
-    memset(&g_platform_instance, 0, sizeof(g_platform_instance));
+    platform_lock();
     platform_init_defaults(&g_platform_instance);
-    g_platform_initialized = 0;
+    // Keep initialized=1 so concurrent dong_platform_get() cannot re-run defaults over a racing set_*.
+    atomic_store_explicit(&g_platform_initialized, 1, memory_order_release);
+    platform_unlock();
 }
 
 DONG_PLATFORM_API void dong_platform_set_gpu_driver(DongPlatform* platform, DongGPUDriver* driver) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    impl->gpu_driver = driver;
+    atomic_store_explicit(&impl->gpu_driver, driver, memory_order_release);
 }
 
 DONG_PLATFORM_API void dong_platform_set_surface_factory(DongPlatform* platform, DongSurfaceFactory* factory) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    impl->surface_factory = factory;
+    atomic_store_explicit(&impl->surface_factory, factory, memory_order_release);
 }
 
 DONG_PLATFORM_API void dong_platform_set_file_system(DongPlatform* platform, DongFileSystem* fs) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    impl->file_system = fs ? fs : &g_default_fs;
+    atomic_store_explicit(&impl->file_system, fs ? fs : &g_default_fs, memory_order_release);
 }
 
 DONG_PLATFORM_API void dong_platform_set_logger(DongPlatform* platform, DongLogger* logger) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    impl->logger = logger ? logger : &g_default_logger;
+    atomic_store_explicit(&impl->logger, logger ? logger : &g_default_logger, memory_order_release);
 }
 
 DONG_PLATFORM_API void dong_platform_set_image_decoder(DongPlatform* platform, DongImageDecoder* decoder) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    impl->image_decoder = decoder;
+    atomic_store_explicit(&impl->image_decoder, decoder, memory_order_release);
 }
 
 DONG_PLATFORM_API DongGPUDriver* dong_platform_get_gpu_driver(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    return impl->gpu_driver;
+    return atomic_load_explicit(&impl->gpu_driver, memory_order_acquire);
 }
 
 DONG_PLATFORM_API DongSurfaceFactory* dong_platform_get_surface_factory(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    return impl->surface_factory;
+    return atomic_load_explicit(&impl->surface_factory, memory_order_acquire);
 }
 
 DONG_PLATFORM_API DongFileSystem* dong_platform_get_file_system(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    return impl->file_system;
+    return atomic_load_explicit(&impl->file_system, memory_order_acquire);
 }
 
 DONG_PLATFORM_API DongLogger* dong_platform_get_logger(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    return impl->logger;
+    return atomic_load_explicit(&impl->logger, memory_order_acquire);
 }
 
 DONG_PLATFORM_API DongImageDecoder* dong_platform_get_image_decoder(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    return impl->image_decoder;
+    return atomic_load_explicit(&impl->image_decoder, memory_order_acquire);
 }
 
 DONG_PLATFORM_API void dong_platform_set_clipboard(DongPlatform* platform, DongClipboard* clipboard) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    impl->clipboard = clipboard;
+    atomic_store_explicit(&impl->clipboard, clipboard, memory_order_release);
 }
 
 DONG_PLATFORM_API DongClipboard* dong_platform_get_clipboard(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    return impl->clipboard;
+    return atomic_load_explicit(&impl->clipboard, memory_order_acquire);
 }
 
 DONG_PLATFORM_API void dong_platform_set_http_client(DongPlatform* platform, DongHttpClient* client) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    impl->http_client = client ? client : &g_default_http;
+    atomic_store_explicit(&impl->http_client, client ? client : &g_default_http, memory_order_release);
 }
 
 DONG_PLATFORM_API DongHttpClient* dong_platform_get_http_client(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
-    return impl->http_client;
+    return atomic_load_explicit(&impl->http_client, memory_order_acquire);
 }
 
 #ifdef __cplusplus

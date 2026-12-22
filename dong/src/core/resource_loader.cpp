@@ -25,12 +25,8 @@ static ResourceLoadResult loadFromFileSystem(const std::string& path,
 
     std::string resolved = path;
     if (!resource_root.empty() && !isAbsolutePath(path)) {
-        try {
-            namespace fs = std::filesystem;
-            resolved = (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
-        } catch (...) {
-            resolved = path;
-        }
+        namespace fs = std::filesystem;
+        resolved = (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
     }
 
     DongPlatform* platform = dong_platform_get();

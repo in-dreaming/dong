@@ -46,3 +46,9 @@ tmp/
 tmp_check/
 dump_2d/
 dong/third_party/harfbuzz/build-zig/
+.codebuddy/
+*.pyc
+*.backup
+*.backup.*
+*.working
+*.fixed

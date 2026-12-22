@@ -1,3 +1,4 @@
+.zig-cache/
 zig-cache/
 zig-out/
 zig-out-*/
@@ -32,3 +33,6 @@ third_party/*/build-zig/
 
 # DXC binaries (auto-downloaded during build)
 third_party/dxc/
+
+# Rust FFI build artifacts
+deps/taffy_ffi/target/
