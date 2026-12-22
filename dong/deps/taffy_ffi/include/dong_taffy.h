@@ -328,6 +328,12 @@ typedef void (*DongTaffyMeasureFn)(
     DongTaffyAvailableSpaceKind h_kind,
     DongTaffySize* out_size);
 
+/* Optional leaf baseline callback returning alphabetic first-line baseline Y (px from top), or < 0 / NAN if none. */
+typedef float (*DongTaffyBaselineFn)(
+    void* node_context,
+    float measured_width,
+    float measured_height);
+
 /* ABI layout checks. */
 #if defined(__cplusplus)
 #  define DONG_TAFFY_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -359,6 +365,7 @@ DONG_TAFFY_API void dong_taffy_destroy(DongTaffyTree* tree);
 DONG_TAFFY_API void dong_taffy_clear(DongTaffyTree* tree);
 DONG_TAFFY_API void dong_taffy_set_rounding(DongTaffyTree* tree, int enabled);
 DONG_TAFFY_API void dong_taffy_set_measure_fn(DongTaffyTree* tree, DongTaffyMeasureFn measure_fn);
+DONG_TAFFY_API void dong_taffy_set_baseline_fn(DongTaffyTree* tree, DongTaffyBaselineFn baseline_fn);
 DONG_TAFFY_API size_t dong_taffy_total_node_count(const DongTaffyTree* tree);
 
 /* --- Node management --- */

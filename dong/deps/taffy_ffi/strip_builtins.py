@@ -20,10 +20,19 @@ from pathlib import Path
 
 ALLOWED_UNDEFINED_SYMBOLS = frozenset({
     "__chkstk",
+    "___chkstk_ms",
     "_fltused",
+    "__linear_memory",
+    "__stack_pointer",
+    "__indirect_function_table",
+    "__wasm_call_ctors",
     "abort",
     "bcmp",
     "calloc",
+    "ceilf",
+    "copysignf",
+    "fabsf",
+    "floorf",
     "fmodf",
     "free",
     "malloc",
@@ -32,7 +41,34 @@ ALLOWED_UNDEFINED_SYMBOLS = frozenset({
     "memmove",
     "memset",
     "realloc",
+    "roundf",
+    "sqrtf",
+    "truncf",
 })
+
+
+def resolve_binutil(env_var: str, names: list[str]) -> str:
+    val = os.environ.get(env_var)
+    if val:
+        return val
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    # Common Windows LLVM / VS Build Tools fallback locations
+    if os.name == "nt":
+        candidates = [
+            Path(r"E:\env\vs2022buildtools\VC\Tools\Llvm\x64\bin"),
+            Path(r"C:\Program Files\LLVM\bin"),
+            Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"),
+            Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin"),
+        ]
+        for base in candidates:
+            for name in names:
+                exe = base / (name if name.endswith(".exe") else f"{name}.exe")
+                if exe.is_file():
+                    return str(exe)
+    return names[0]
 
 
 def run_tool(cmd: list[str]) -> str:
@@ -138,12 +174,12 @@ def main() -> int:
     )
     parser.add_argument(
         "--ar",
-        default=os.environ.get("AR") or shutil.which("ar") or "ar",
+        default=resolve_binutil("AR", ["llvm-ar", "ar"]),
         help="ar executable",
     )
     parser.add_argument(
         "--nm",
-        default=os.environ.get("NM") or shutil.which("nm") or "nm",
+        default=resolve_binutil("NM", ["llvm-nm", "nm"]),
         help="nm executable",
     )
     args = parser.parse_args()

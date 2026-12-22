@@ -8,42 +8,58 @@
 
 export const DONG_KEY = Object.freeze({
   UNKNOWN: 0,
-  BACKSPACE: 8,
-  TAB: 9,
-  ENTER: 13,
-  ESCAPE: 27,
-  SPACE: 32,
-  DELETE: 127,
-  INSERT: 0x100,
-  HOME: 0x101,
-  END: 0x102,
-  PAGE_UP: 0x103,
-  PAGE_DOWN: 0x104,
-  LEFT: 0x105,
-  RIGHT: 0x106,
-  UP: 0x107,
-  DOWN: 0x108,
-  KP_ENTER: 0x109,
-  F1: 0x110,
-  F2: 0x111,
-  F3: 0x112,
-  F4: 0x113,
-  F5: 0x114,
-  F6: 0x115,
-  F7: 0x116,
-  F8: 0x117,
-  F9: 0x118,
-  F10: 0x119,
-  F11: 0x11a,
-  F12: 0x11b,
-  LEFT_CTRL: 0x120,
-  LEFT_SHIFT: 0x121,
-  LEFT_ALT: 0x122,
-  LEFT_META: 0x123,
-  RIGHT_CTRL: 0x124,
-  RIGHT_SHIFT: 0x125,
-  RIGHT_ALT: 0x126,
-  RIGHT_META: 0x127,
+  A: 0x04,
+  Z: 0x1d,
+  DIGIT_1: 0x1e,
+  DIGIT_0: 0x27,
+  ENTER: 0x28,
+  ESCAPE: 0x29,
+  BACKSPACE: 0x2a,
+  TAB: 0x2b,
+  SPACE: 0x2c,
+  MINUS: 0x2d,
+  EQUAL: 0x2e,
+  LBRACKET: 0x2f,
+  RBRACKET: 0x30,
+  BACKSLASH: 0x31,
+  SEMICOLON: 0x33,
+  APOSTROPHE: 0x34,
+  GRAVE: 0x35,
+  COMMA: 0x36,
+  PERIOD: 0x37,
+  SLASH: 0x38,
+  CAPS_LOCK: 0x39,
+  F1: 0x3a,
+  F2: 0x3b,
+  F3: 0x3c,
+  F4: 0x3d,
+  F5: 0x3e,
+  F6: 0x3f,
+  F7: 0x40,
+  F8: 0x41,
+  F9: 0x42,
+  F10: 0x43,
+  F11: 0x44,
+  F12: 0x45,
+  INSERT: 0x49,
+  HOME: 0x4a,
+  PAGE_UP: 0x4b,
+  DELETE: 0x4c,
+  END: 0x4d,
+  PAGE_DOWN: 0x4e,
+  RIGHT: 0x4f,
+  LEFT: 0x50,
+  DOWN: 0x51,
+  UP: 0x52,
+  KP_ENTER: 0x28,
+  LEFT_CTRL: 0xe0,
+  LEFT_SHIFT: 0xe1,
+  LEFT_ALT: 0xe2,
+  LEFT_META: 0xe3,
+  RIGHT_CTRL: 0xe4,
+  RIGHT_SHIFT: 0xe5,
+  RIGHT_ALT: 0xe6,
+  RIGHT_META: 0xe7,
 });
 
 const CODE_MAP = Object.freeze({
@@ -125,32 +141,32 @@ export function mapDomKeyToDong(evt) {
   }
   if (key.length === 1) {
     const ch = key.charCodeAt(0);
-    if (ch >= 0x41 && ch <= 0x5a) return ch + 32; // A-Z -> lowercase a-z per dong.h
-    if (ch >= 0x21 && ch <= 0x7e) return ch;
+    if (ch >= 0x41 && ch <= 0x5a) return DONG_KEY.A + (ch - 0x41);
+    if (ch >= 0x61 && ch <= 0x7a) return DONG_KEY.A + (ch - 0x61);
+    if (ch >= 0x31 && ch <= 0x39) return DONG_KEY.DIGIT_1 + (ch - 0x31);
+    if (ch === 0x30) return DONG_KEY.DIGIT_0;
   }
   return DONG_KEY.UNKNOWN;
 }
 
 /**
- * Maps DOM `MouseEvent.button` (`0`=left, `1`=middle, `2`=right) to Dong's input ABI
- * (`1`=left/primary, `2`=right/contextmenu, `3`=middle).
+ * Maps DOM `MouseEvent.button` (`0`=left, `1`=middle, `2`=right) to Dong v2's W3C 0-based button ABI.
  * @param {number} button
  * @returns {number}
  */
 export function mapDomMouseButtonToDong(button) {
   const b = button | 0;
-  return b === 0 ? 1 : b === 2 ? 2 : b === 1 ? 3 : b;
+  return b >= 0 && b <= 4 ? b : 0;
 }
 
 /**
- * Normalizes a DOM `WheelEvent` delta into Dong's scroll notch units (`deltaY > 0` = scroll down).
- * Dong's `InputController` multiplies by `kScrollSpeed = 20.0f` px/notch.
+ * Normalizes a DOM `WheelEvent` delta into logical CSS pixels (`deltaY > 0` = scroll down).
  * @param {{ deltaX?: number, deltaY?: number, deltaMode?: number }} evt
  * @returns {{ deltaX: number, deltaY: number }}
  */
 export function normalizeWheelDelta(evt) {
   const mode = evt.deltaMode | 0;
-  const scale = mode === 1 ? 0.8 : mode === 2 ? 20 : 0.05;
+  const scale = mode === 1 ? 16 : mode === 2 ? 400 : 1;
   return {
     deltaX: (Number(evt.deltaX) || 0) * scale,
     deltaY: (Number(evt.deltaY) || 0) * scale,

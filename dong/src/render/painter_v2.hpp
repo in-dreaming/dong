@@ -56,6 +56,23 @@ struct ImageMetaV2 {
     uint32_t tint_premul_rgba8 = 0xFFFFFFFFu;
     bool has_custom_rect = false;
     RectF custom_rect{};
+    bool repeat_x = false;
+    bool repeat_y = false;
+    float tile_w = 0.0f;
+    float tile_h = 0.0f;
+    float tile_origin_x = 0.0f;
+    float tile_origin_y = 0.0f;
+};
+
+struct VideoMetaV2 {
+    bool has_frame = false;
+    VideoFrameMetaV2 frame{};
+    bool has_custom_rect = false;
+    RectF custom_rect{};
+    uint32_t tint_premul_rgba8 = 0xFFFFFFFFu;
+    bool has_controls = false;
+    bool paused = true;
+    float progress_01 = 0.0f;
 };
 
 using LayoutLookupFn = bool (*)(void* ctx, DongNodeHandle node, LayoutBoxV2& out_box);
@@ -69,6 +86,14 @@ using ResolveImageFn = bool (*)(void* ctx,
                                 DongNodeHandle node,
                                 const dom::ComputedStyleCore& style,
                                 ImageMetaV2& out_image);
+
+using ResolveVideoFn = bool (*)(void* ctx,
+                                DongNodeHandle node,
+                                const dom::ComputedStyleCore& style,
+                                const LayoutBoxV2& box,
+                                VideoMetaV2& out_video);
+
+using EmitTopLayerFn = void (*)(void* ctx, DrawListEmitterV2& emitter);
 
 using TextHashLookupFn = bool (*)(void* ctx,
                                   DongNodeHandle node,
@@ -90,6 +115,14 @@ using EmitTextExtrasFn = void (*)(void* ctx,
                                   float origin_y,
                                   DrawListEmitterV2& emitter);
 
+using EmitElementExtrasFn = void (*)(void* ctx,
+                                     DongNodeHandle elem_node,
+                                     const dom::ElementData& elem,
+                                     const dom::ComputedStyleCore& style,
+                                     const LayoutBoxV2& box,
+                                     RectF shifted_bounds,
+                                     DrawListEmitterV2& emitter);
+
 struct PainterV2Input {
     const dom::DOMArena* arena = nullptr;
     const dom::ComputedStyleCore* styles = nullptr;
@@ -108,6 +141,12 @@ struct PainterV2Input {
     RectF viewport{0.0f, 0.0f, 800.0f, 600.0f};
     float root_scroll_x = 0.0f;
     float root_scroll_y = 0.0f;
+    bool draw_overlay_scrollbars = false;
+    bool use_stacking_order = false;
+    // Optional modal <dialog> node promoted to the top layer (skipped during normal tree paint).
+    DongNodeHandle top_layer_dialog = DONG_NODE_HANDLE_INVALID;
+    // Optional backdrop color for modal <dialog>::backdrop (0 = default rgba(0,0,0,0.5)).
+    uint32_t top_layer_backdrop_rgba8 = 0u;
 
     // Decoupled callbacks (each with its own context pointer).
     LayoutLookupFn layout_lookup = nullptr;
@@ -119,6 +158,9 @@ struct PainterV2Input {
     ResolveImageFn resolve_image = nullptr;
     void* image_ctx = nullptr;
 
+    ResolveVideoFn resolve_video = nullptr;
+    void* video_ctx = nullptr;
+
     TextHashLookupFn text_hash_lookup = nullptr;
     void* text_hash_ctx = nullptr;
 
@@ -127,6 +169,12 @@ struct PainterV2Input {
 
     EmitTextExtrasFn emit_text_extras = nullptr;
     void* text_extras_ctx = nullptr;
+
+    EmitElementExtrasFn emit_element_extras = nullptr;
+    void* element_extras_ctx = nullptr;
+
+    EmitTopLayerFn emit_top_layer = nullptr;
+    void* top_layer_ctx = nullptr;
 };
 
 struct PainterNodeScrollSlot {
@@ -173,6 +221,8 @@ private:
         RectF viewport{};
         float scroll_x = 0.0f;
         float scroll_y = 0.0f;
+        float acc_scroll_dx = 0.0f;
+        float acc_scroll_dy = 0.0f;
     };
 
     struct ContainingBlock {
@@ -227,6 +277,28 @@ private:
                         DrawListEmitterV2& emitter,
                         DisplayListV2& out_list,
                         PainterV2Output& out_info);
+
+    void paintStackingContext(const PainterV2Input& input,
+                              DongNodeHandle node,
+                              const ContainingBlock& cb,
+                              const ScrollFrame& sf,
+                              float inherited_sticky_dx,
+                              float inherited_sticky_dy,
+                              bool is_root_sc,
+                              bool is_real_sc,
+                              DrawListEmitterV2& emitter,
+                              DisplayListV2& out_list,
+                              PainterV2Output& out_info);
+
+    void paintInFlowChildren(const PainterV2Input& input,
+                             DongNodeHandle parent,
+                             const ContainingBlock& cb,
+                             const ScrollFrame& sf,
+                             float inherited_sticky_dx,
+                             float inherited_sticky_dy,
+                             DrawListEmitterV2& emitter,
+                             DisplayListV2& out_list,
+                             PainterV2Output& out_info);
 
     void paintOrdered(const PainterV2Input& input,
                       DrawListEmitterV2& emitter,

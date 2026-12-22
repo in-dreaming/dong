@@ -47,7 +47,7 @@ public:
     DongResult attachView(DongView* view);
     DongResult detachView(DongView* view);
 
-    DongRenderTargetV2 createTarget(uint32_t width, uint32_t height);
+    DongRenderTargetV2 createTarget(uint32_t width, uint32_t height, bool enable_mipmaps = false);
     void destroyTarget(DongRenderTargetV2 target);
 
     DongResult renderView(DongView* view,
@@ -66,10 +66,26 @@ public:
     DongResult savePng(DongRenderTargetV2 target, const char* path);
 
 private:
+    struct VideoGpuEntry {
+        uint32_t video_id = 0;
+        gpu_backend::v2::DongGpuHandleV2 planes[3] = {
+            gpu_backend::v2::kInvalidGpuHandleV2,
+            gpu_backend::v2::kInvalidGpuHandleV2,
+            gpu_backend::v2::kInvalidGpuHandleV2,
+        };
+        uint32_t width = 0;
+        uint32_t height = 0;
+        DongVideoPlaneFormat format = DONG_VIDEO_FORMAT_UNKNOWN;
+        uint64_t uploaded_serial = 0;
+    };
+
     struct ViewRenderState {
         render::ParagraphLayoutCache text_cache;
         std::unordered_map<uint32_t, uint64_t> text_hash_by_slot;
         std::unordered_map<uint32_t, float> text_avail_by_slot;
+        std::unordered_map<uint32_t, float> text_baseline_by_slot;
+        std::unordered_map<uint32_t, VideoGpuEntry> video_gpu_by_slot;
+        uint64_t synced_font_faces_epoch = UINT64_MAX;
     };
 
     struct TargetEntry {
@@ -118,6 +134,7 @@ private:
     static constexpr uint32_t kFirstStandaloneResourceId = 3u;
 
     void initFonts();
+    void syncViewFontFaces(DongView* view, ViewRenderState& vstate);
     render::FontHandle resolveFontHandle(const dom::ComputedStyleCore& style,
                                          const dom::AtomTable& atoms);
     bool loadOrLookupImage(DongView* view,
@@ -125,11 +142,17 @@ private:
                            render::ImageInfo& out_info,
                            uint32_t& out_resource_id);
     void flushPendingAtlasAndImageUploads();
+    void uploadViewVideoFrames(DongView* view, ViewRenderState& vstate);
+    void destroyVideoGpuEntry(VideoGpuEntry& entry);
     void emitCanvasBackground(const DongViewV2& view_impl,
                               uint32_t vp_w,
                               uint32_t vp_h,
                               render::v2::DrawListEmitterV2& emitter);
+    void emitSceneNodes(const DongViewV2& view_impl,
+                        render::v2::DrawListEmitterV2& emitter);
     void emitDirectDrawQuads(const DongViewV2& view_impl,
+                             render::v2::DrawListEmitterV2& emitter);
+    void emitDirectDrawTexts(const DongViewV2& view_impl,
                              render::v2::DrawListEmitterV2& emitter);
 
     static void measureTrampoline(void* user_data,
@@ -143,6 +166,11 @@ private:
                                   uint32_t h_kind,
                                   float* out_width,
                                   float* out_height);
+    static float baselineTrampoline(void* user_data,
+                                    DongView* view,
+                                    DongNodeHandle node,
+                                    float measured_w,
+                                    float measured_h);
 
     static bool layoutLookupCb(void* ctx,
                                DongNodeHandle node,
@@ -151,6 +179,15 @@ private:
                                DongNodeHandle node,
                                const dom::ComputedStyleCore& style,
                                render::v2::ImageMetaV2& out_image);
+    static bool resolveVideoCb(void* ctx,
+                               DongNodeHandle node,
+                               const dom::ComputedStyleCore& style,
+                               const render::v2::LayoutBoxV2& box,
+                               render::v2::VideoMetaV2& out_video);
+    static void emitTopLayerCb(void* ctx, render::v2::DrawListEmitterV2& emitter);
+    static bool resolveVideoPlanesCb(void* user_data,
+                                     uint32_t video_id,
+                                     gpu_backend::v2::DongGpuHandleV2 out_planes[3]);
     static bool textHashLookupCb(void* ctx,
                                  DongNodeHandle node,
                                  uint64_t& out_hash,
@@ -168,6 +205,13 @@ private:
                                  float origin_x,
                                  float origin_y,
                                  render::v2::DrawListEmitterV2& emitter);
+    static void emitElementExtrasCb(void* ctx,
+                                    DongNodeHandle elem_node,
+                                    const dom::ElementData& elem,
+                                    const dom::ComputedStyleCore& style,
+                                    const render::v2::LayoutBoxV2& box,
+                                    render::v2::RectF shifted_bounds,
+                                    render::v2::DrawListEmitterV2& emitter);
     static gpu_backend::v2::DongGpuHandleV2 resolveTextureCb(void* user_data,
                                                              uint32_t resource_id);
 
@@ -184,6 +228,7 @@ private:
     render::FontResolverV2 font_resolver_;
     render::FontHandle default_font_handle_ = render::kInvalidFontHandle;
     std::unordered_map<FontKey, render::FontHandle, FontKeyHash> font_handle_cache_;
+    std::unordered_map<std::string, uint8_t> loaded_font_faces_;
 
     render::ColorEmojiAtlasV2 emoji_atlas_;
     render::ImageAtlasV2 image_atlas_;
@@ -194,6 +239,15 @@ private:
 
     std::unordered_map<uint64_t, StandaloneTexEntry> standalone_by_img_;
     std::unordered_map<uint32_t, gpu_backend::v2::DongGpuHandleV2> res_id_to_gpu_tex_;
+    struct VideoPlanesRecord {
+        gpu_backend::v2::DongGpuHandleV2 planes[3] = {
+            gpu_backend::v2::kInvalidGpuHandleV2,
+            gpu_backend::v2::kInvalidGpuHandleV2,
+            gpu_backend::v2::kInvalidGpuHandleV2,
+        };
+    };
+    std::unordered_map<uint32_t, VideoPlanesRecord> video_id_to_planes_;
+    uint32_t next_video_id_ = 1u;
     std::unordered_map<std::string, uint8_t> missing_image_cache_;
     std::vector<PendingStandaloneUpload> pending_standalone_uploads_;
     uint32_t next_standalone_res_id_ = kFirstStandaloneResourceId;

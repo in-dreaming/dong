@@ -569,8 +569,11 @@ void testVulkanRenderContextMultiView() {
     CHECK(pixels[card_px] > 150 && pixels[card_px + 1] > 150 && pixels[card_px + 2] > 150);
 
     // Save BMP and PNG and verify file signatures + non-trivial size
-    const std::string bmp_path = "/tmp/dong_v2_render_ctx_test.bmp";
-    const std::string png_path = "/tmp/dong_v2_render_ctx_test.png";
+    const std::string bmp_path = (std::filesystem::temp_directory_path() / "dong_v2_render_ctx_test.bmp").string();
+    const std::string png_path = (std::filesystem::temp_directory_path() / "dong_v2_render_ctx_test.png").string();
+    const std::string img_png_path = (std::filesystem::temp_directory_path() / "dong_v2_image_test.png").string();
+    const std::string dui_png_path = (std::filesystem::temp_directory_path() / "dong_v2_dong_ui.png").string();
+    const std::string hud_png_path = (std::filesystem::temp_directory_path() / "dong_v2_hud.png").string();
     CHECK(dong_render_ctx_v2_save_bmp(ctx, rt1, bmp_path.c_str()) == DONG_RESULT_OK);
     CHECK(dong_render_ctx_v2_save_png(ctx, rt1, png_path.c_str()) == DONG_RESULT_OK);
 
@@ -605,7 +608,7 @@ void testVulkanRenderContextMultiView() {
         const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         CHECK(dong_render_ctx_v2_render_view(ctx, v2, rt2, white, DONG_TRUE, &st2) == DONG_RESULT_OK);
         CHECK(st2.image_draws >= 2);
-        CHECK(dong_render_ctx_v2_save_png(ctx, rt2, "/tmp/dong_v2_image_test.png") == DONG_RESULT_OK);
+        CHECK(dong_render_ctx_v2_save_png(ctx, rt2, img_png_path.c_str()) == DONG_RESULT_OK);
         std::printf("      View2 (image_test.html): uber=%u slug=%u image_draws=%u\n",
                     st2.uber_draws, st2.slug_draws, st2.image_draws);
         dong_render_ctx_v2_destroy_target(ctx, rt2);
@@ -635,7 +638,7 @@ void testVulkanRenderContextMultiView() {
         CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt3, dui_px.data(), dui_px.size(), &dw, &dh) ==
               DONG_RESULT_OK);
         CHECK(dui_px[0] == 0x0A && dui_px[1] == 0x0A && dui_px[2] == 0x1A && dui_px[3] == 0xFF);
-        CHECK(dong_render_ctx_v2_save_png(ctx, rt3, "/tmp/dong_v2_dong_ui.png") == DONG_RESULT_OK);
+        CHECK(dong_render_ctx_v2_save_png(ctx, rt3, dui_png_path.c_str()) == DONG_RESULT_OK);
         std::printf("      View3 (dong-ui/demo.html): uber=%u slug=%u bg=#%02x%02x%02x\n",
                     st3.uber_draws, st3.slug_draws, dui_px[0], dui_px[1], dui_px[2]);
         dong_render_ctx_v2_destroy_target(ctx, rt3);
@@ -664,7 +667,7 @@ void testVulkanRenderContextMultiView() {
         // Center of HUD (when help-panel is display:none) must be fully transparent (alpha == 0)!
         const size_t mid = (300u * 800u + 400u) * 4u;
         CHECK(hud_px[mid + 3] == 0);
-        CHECK(dong_render_ctx_v2_save_png(ctx, rt4, "/tmp/dong_v2_hud.png") == DONG_RESULT_OK);
+        CHECK(dong_render_ctx_v2_save_png(ctx, rt4, hud_png_path.c_str()) == DONG_RESULT_OK);
         std::printf("      View4 (hud.html): uber=%u slug=%u center_alpha=%u\n",
                     st4.uber_draws, st4.slug_draws, hud_px[mid + 3]);
         dong_render_ctx_v2_destroy_target(ctx, rt4);
@@ -676,6 +679,12 @@ void testVulkanRenderContextMultiView() {
     dong_render_ctx_v2_detach_view(ctx, v1);
     dong_view_v2_destroy(v1);
     dong_render_ctx_v2_destroy(ctx);
+    std::error_code rm_ec;
+    std::filesystem::remove(bmp_path, rm_ec);
+    std::filesystem::remove(png_path, rm_ec);
+    std::filesystem::remove(img_png_path, rm_ec);
+    std::filesystem::remove(dui_png_path, rm_ec);
+    std::filesystem::remove(hud_png_path, rm_ec);
 }
 
 } // namespace

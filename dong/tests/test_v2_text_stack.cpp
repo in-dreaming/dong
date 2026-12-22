@@ -60,8 +60,8 @@ int main() {
     CHECK(faces > 0, "Expected system fonts indexed");
 
     const ResolvedFont latin_rf = resolver.resolve("sans-serif", 400, false);
-    const ResolvedFont cjk_rf = resolver.resolve("'Noto Sans CJK SC', sans-serif", 400, false);
-    const ResolvedFont emoji_rf = resolver.findFallbackForCodepoint(0x1F600u, "sans-serif", 400, false);
+    const ResolvedFont cjk_rf = resolver.findFallbackForCodepoint(0x6E38u, "sans-serif", 400, false);
+    const ResolvedFont emoji_rf = resolver.findFallbackForCodepoint(0x1F600u, "emoji", 400, false);
 
     CHECK(latin_rf.valid(), "Failed to resolve sans-serif");
     CHECK(cjk_rf.valid(), "Failed to resolve Noto Sans CJK SC");
@@ -140,8 +140,11 @@ int main() {
 
     CHECK(emit1.slug_glyphs_emitted > 8 && slug_instances.size() == emit1.slug_glyphs_emitted,
           "Expected >8 Slug glyph instances, got %u", emit1.slug_glyphs_emitted);
-    CHECK(emit1.emoji_glyphs_emitted == 1 && emoji_draws.size() == 1,
-          "Expected exactly 1 CBDT emoji draw (U+1F600), got %u", emit1.emoji_glyphs_emitted);
+    const bool uses_cbdt = (emit1.emoji_glyphs_emitted == 1 && emoji_draws.size() == 1);
+    const bool uses_colr = (emit1.colr_layers_emitted >= 1);
+    CHECK(uses_cbdt || uses_colr,
+          "Expected U+1F600 routed to CBDT emoji draw or COLRv0 layers (emoji=%u colr=%u)",
+          emit1.emoji_glyphs_emitted, emit1.colr_layers_emitted);
 
     const DirtyRowRange curve_dirty1 = text_system.getCurveDirtyRange();
     const DirtyRowRange band_dirty1 = text_system.getBandDirtyRange();
@@ -169,9 +172,16 @@ int main() {
                     entry.x, entry.y, entry.width, entry.height,
                     entry.u0, entry.v0, entry.u1, entry.v1);
     }
-    CHECK(emoji_packed == 1 && emoji_atlas.isAllocated(), "Expected 1 emoji packed lazily");
+    if (uses_cbdt) {
+        CHECK(emoji_packed == 1 && emoji_atlas.isAllocated(), "Expected 1 emoji packed lazily");
+        const EmojiDirtyRange emoji_dirty1 = emoji_atlas.getDirtyRange();
+        CHECK(!emoji_dirty1.empty(), "Expected non-empty Emoji dirty row range on Frame 1");
+    } else {
+        // COLRv0 vector emoji renders purely through Slug curves -> ColorEmojiAtlas stays 0 B!
+        CHECK(!emoji_atlas.isAllocated(), "COLRv0 emoji must keep ColorEmojiAtlas unallocated (0 B)");
+    }
+
     const EmojiDirtyRange emoji_dirty1 = emoji_atlas.getDirtyRange();
-    CHECK(!emoji_dirty1.empty(), "Expected non-empty Emoji dirty row range on Frame 1");
 
     std::printf("  [Frame1] lines=%zu shaping_passes=%zu slug=%u emoji=%u "
                 "curve_dirty=[%u,%u) band_dirty=[%u,%u) emoji_dirty=[%u,%u)\n",

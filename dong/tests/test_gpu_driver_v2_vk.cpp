@@ -9,12 +9,14 @@
 
 #include "../backends/gpu/dong_gpu_vk_ops_v2.hpp"
 #include "../backends/gpu/gpu_driver_v2.hpp"
+#include "../src/render/font_resolver_v2.hpp"
 #include "../src/render/render_ir_v2.hpp"
 #include "../src/render/slug/slug_text_system_v2.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <vector>
 
@@ -122,8 +124,12 @@ int main() {
 
     // Prepare real HarfBuzz-lean + SlugTextSystemV2 fonts (English + CJK)
     SlugTextSystemV2 text_sys;
-    const FontHandle h_latin = text_sys.registerFontFile("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0);
-    const FontHandle h_cjk = text_sys.registerFontFile("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2);
+    FontResolverV2 resolver(text_sys.registry());
+    resolver.ensureSystemFontsScanned();
+    const ResolvedFont latin_rf = resolver.resolve("sans-serif", 400, false);
+    const ResolvedFont cjk_rf = resolver.findFallbackForCodepoint(0x6E38u, "sans-serif", 400, false);
+    const FontHandle h_latin = text_sys.registerFontFile(latin_rf.path, latin_rf.face_index);
+    const FontHandle h_cjk = text_sys.registerFontFile(cjk_rf.path, cjk_rf.face_index);
     CHECK(h_latin != kInvalidFontHandle && h_cjk != kInvalidFontHandle);
     text_sys.addFallbackFont(h_cjk);
 
@@ -212,7 +218,8 @@ int main() {
     CHECK(rw == kW && rh == kH);
 
     // Save optional BMP & compute checksum, then verify pixels.
-    writeBmp("/tmp/dong_v2_vk_check.bmp", rgba, kW, kH);
+    const std::string bmp_path = (std::filesystem::temp_directory_path() / "dong_v2_vk_check.bmp").string();
+    writeBmp(bmp_path.c_str(), rgba, kW, kH);
     std::printf("Readback FNV-1a-32: 0x%08X\n", fnv1a32(rgba));
 
     // (1) Solid red
@@ -283,7 +290,7 @@ int main() {
            live.pipelines == 0 && live.framebuffers == 0 && live.staging_buffers == 0);
     vk.shutdown();
 
-    std::remove("/tmp/dong_v2_vk_check.bmp");
+    std::remove(bmp_path.c_str());
     std::puts("PASS: all test_gpu_driver_v2_vk assertions succeeded");
     return 0;
 }

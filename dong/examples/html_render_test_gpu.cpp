@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "dong_render_v2.h"
+#include "dong_script_v2.h"
 #include "dong_view_v2.h"
 
 namespace fs = std::filesystem;
@@ -135,6 +136,7 @@ void printUsage() {
         "  Single-file mode:\n"
         "    html_render_test <html_file> [output.bmp|output.png] [width] [height]\n"
         "                     [--frames N] [--frame-ms MS] [--transparent] [--software]\n"
+        "                     [--call-after-frame0 <export>[:arg1,arg2,...]]\n"
         "\n"
         "  Batch mode:\n"
         "    html_render_test --batch <html_dir> <out_dir> [width] [height]\n"
@@ -184,7 +186,53 @@ struct SingleOptions {
     uint32_t frame_ms = 0;
     bool transparent = false;
     bool prefer_software = false;
+    std::string call_after_frame0;
 };
+
+static bool invokeCallSpec(DongScriptEngineV2* script, const std::string& spec) {
+    if (!script || spec.empty()) return false;
+    const size_t colon = spec.find(':');
+    const std::string fn = (colon == std::string::npos) ? spec : spec.substr(0, colon);
+    std::vector<DongScriptArgV2> args;
+    std::vector<std::string> str_storage;
+    if (colon != std::string::npos) {
+        std::string rest = spec.substr(colon + 1);
+        size_t pos = 0;
+        while (pos <= rest.size()) {
+            size_t comma = rest.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? rest.substr(pos) : rest.substr(pos, comma - pos);
+            if (!tok.empty()) {
+                char* end = nullptr;
+                const long long iv = std::strtoll(tok.c_str(), &end, 10);
+                DongScriptArgV2 a{};
+                if (end && *end == '\0') {
+                    a.type = DONG_SCRIPT_ARG_I32;
+                    a.value.i32 = static_cast<int32_t>(iv);
+                } else {
+                    str_storage.push_back(tok);
+                    a.type = DONG_SCRIPT_ARG_STRING;
+                    a.value.str = nullptr;
+                }
+                args.push_back(a);
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        size_t si = 0;
+        for (auto& a : args) {
+            if (a.type == DONG_SCRIPT_ARG_STRING && si < str_storage.size()) {
+                a.value.str = str_storage[si++].c_str();
+            }
+        }
+    }
+    int64_t ret = 0;
+    const DongResult rc = dong_script_v2_call(
+        script, fn.c_str(), args.empty() ? nullptr : args.data(),
+        static_cast<uint32_t>(args.size()), &ret);
+    std::fprintf(stderr, "[html_render_test] call-after-frame0 %s -> rc=%d ret=%lld\n",
+                 spec.c_str(), static_cast<int>(rc), static_cast<long long>(ret));
+    return rc == DONG_RESULT_OK;
+}
 
 struct BatchOptions {
     std::string html_dir;
@@ -260,6 +308,11 @@ int runSingleMode(const SingleOptions& opt) {
         return 1;
     }
 
+    DongScriptEngineV2* script = dong_script_v2_create(view, "main");
+    if (script) {
+        (void)dong_script_v2_load_scripts_from_view(script, view);
+    }
+
     const float clear_color[4] = {
         opt.transparent ? 0.0f : 1.0f,
         opt.transparent ? 0.0f : 1.0f,
@@ -296,6 +349,14 @@ int runSingleMode(const SingleOptions& opt) {
     int exit_code = 0;
 
     for (uint32_t f = 0; f < total_frames; ++f) {
+        const float dt_ms = opt.frame_ms > 0u ? static_cast<float>(opt.frame_ms) : 16.0f;
+        (void)dong_view_v2_tick(view, (f == 0u) ? 0.0 : (static_cast<double>(dt_ms) * 1e-3));
+        if (script) {
+            if (f == 1u && !opt.call_after_frame0.empty()) {
+                (void)invokeCallSpec(script, opt.call_after_frame0);
+            }
+            (void)dong_script_v2_tick_view(script, view, dt_ms);
+        }
         DongRenderFrameStatsV2 stats{};
         const DongResult rr = dong_render_ctx_v2_render_view(
             ctx, view, target, clear_color, DONG_TRUE, &stats);
@@ -341,6 +402,9 @@ int runSingleMode(const SingleOptions& opt) {
         }
     }
 
+    if (script) {
+        dong_script_v2_destroy(script);
+    }
     (void)dong_render_ctx_v2_detach_view(ctx, view);
     dong_view_v2_destroy(view);
     dong_render_ctx_v2_destroy_target(ctx, target);
@@ -611,6 +675,9 @@ int main(int argc, char** argv) {
             opt.transparent = true;
         } else if (std::strcmp(argv[i], "--software") == 0) {
             opt.prefer_software = true;
+        } else if (std::strcmp(argv[i], "--call-after-frame0") == 0 && i + 1 < argc) {
+            opt.call_after_frame0 = argv[++i];
+            if (opt.frames < 2u) opt.frames = 2u;
         } else if (argv[i][0] == '-') {
             std::fprintf(stderr, "ERROR: unknown option '%s'\n", argv[i]);
             printUsage();

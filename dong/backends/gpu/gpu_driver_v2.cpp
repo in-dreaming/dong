@@ -145,7 +145,9 @@ bool GpuDriverV2::init(const DongGpuOpsV2& ops, const GpuDriverV2Config& config)
         !initRing(slug_ring_, cfg_.slug_instance_ring_bytes, DongGpuBufferUsageV2::Storage, "dong_slug_ring") ||
         !initRing(stop_ring_, cfg_.gradient_stop_ring_bytes, DongGpuBufferUsageV2::Storage, "dong_stop_ring") ||
         !initRing(nine_slice_ring_, cfg_.nine_slice_ring_bytes, DongGpuBufferUsageV2::Storage, "dong_nineslice_ring") ||
-        !initRing(clip_ring_, cfg_.clip_ring_bytes, DongGpuBufferUsageV2::Storage, "dong_clip_ring")) {
+        !initRing(clip_ring_, cfg_.clip_ring_bytes, DongGpuBufferUsageV2::Storage, "dong_clip_ring") ||
+        !initRing(video_ring_, cfg_.video_instance_ring_bytes, DongGpuBufferUsageV2::Storage, "dong_video_ring") ||
+        !initRing(filter_uniform_ring_, cfg_.filter_uniform_ring_bytes, DongGpuBufferUsageV2::Uniform, "dong_filter_ring")) {
         shutdown();
         return false;
     }
@@ -182,6 +184,8 @@ void GpuDriverV2::shutdown() {
         destroyRing(stop_ring_);
         destroyRing(nine_slice_ring_);
         destroyRing(clip_ring_);
+        destroyRing(video_ring_);
+        destroyRing(filter_uniform_ring_);
 
         if (dummy_stop_buf_) { ops_.destroy_buffer(ops_.user_data, dummy_stop_buf_); dummy_stop_buf_ = kInvalidGpuHandleV2; }
         if (dummy_nine_slice_buf_) { ops_.destroy_buffer(ops_.user_data, dummy_nine_slice_buf_); dummy_nine_slice_buf_ = kInvalidGpuHandleV2; }
@@ -212,6 +216,8 @@ void GpuDriverV2::shutdown() {
     if (ops_.destroy_pipeline) {
         if (uber_pipeline_) { ops_.destroy_pipeline(ops_.user_data, uber_pipeline_); uber_pipeline_ = kInvalidGpuHandleV2; }
         if (slug_pipeline_) { ops_.destroy_pipeline(ops_.user_data, slug_pipeline_); slug_pipeline_ = kInvalidGpuHandleV2; }
+        if (video_yuv_pipeline_) { ops_.destroy_pipeline(ops_.user_data, video_yuv_pipeline_); video_yuv_pipeline_ = kInvalidGpuHandleV2; }
+        if (filter_blur_pipeline_) { ops_.destroy_pipeline(ops_.user_data, filter_blur_pipeline_); filter_blur_pipeline_ = kInvalidGpuHandleV2; }
     }
 
     slug_curve_tex_w_ = slug_curve_tex_h_ = 0u;
@@ -219,6 +225,8 @@ void GpuDriverV2::shutdown() {
     last_slug_epoch_ = 0u;
     uber_shader_ = nullptr;
     slug_shader_ = nullptr;
+    video_yuv_shader_ = nullptr;
+    filter_blur_shader_ = nullptr;
     image_atlas_tex_ = kInvalidGpuHandleV2;
     last_submitted_fence_ = 0u;
     initialized_ = false;
@@ -268,7 +276,51 @@ bool GpuDriverV2::createPipelines() {
     slug_desc.color_format = cfg_.color_format;
     slug_desc.triangle_strip = true;
     slug_pipeline_ = ops_.create_pipeline(ops_.user_data, &slug_desc);
-    return slug_pipeline_ != kInvalidGpuHandleV2;
+    if (!slug_pipeline_) {
+        return false;
+    }
+
+    // Optional embedded v2 shaders for video YUV and separable blur/color-matrix filters.
+    video_yuv_shader_ = embedded_shaders::findShader("video_yuv_v2.slang");
+    if (video_yuv_shader_) {
+        const auto v_vs = embedded_shaders::findBlob(
+            video_yuv_shader_, "vsMain", embedded_shaders::ShaderStage::Vertex, cfg_.shader_target);
+        const auto v_fs = embedded_shaders::findBlob(
+            video_yuv_shader_, "fsMain", embedded_shaders::ShaderStage::Fragment, cfg_.shader_target);
+        if (v_vs.data && v_fs.data) {
+            DongGpuPipelineDescV2 vdesc{};
+            vdesc.name = "video_yuv_v2";
+            vdesc.vs_code = v_vs;
+            vdesc.fs_code = v_fs;
+            vdesc.bindings = video_yuv_shader_->bindings;
+            vdesc.binding_count = video_yuv_shader_->binding_count;
+            vdesc.blend_mode = DongGpuBlendModeV2::PremulAlpha;
+            vdesc.color_format = cfg_.color_format;
+            vdesc.triangle_strip = true;
+            video_yuv_pipeline_ = ops_.create_pipeline(ops_.user_data, &vdesc);
+        }
+    }
+
+    filter_blur_shader_ = embedded_shaders::findShader("filter_blur_v2.slang");
+    if (filter_blur_shader_) {
+        const auto f_vs = embedded_shaders::findBlob(
+            filter_blur_shader_, "vsMain", embedded_shaders::ShaderStage::Vertex, cfg_.shader_target);
+        const auto f_fs = embedded_shaders::findBlob(
+            filter_blur_shader_, "fsMain", embedded_shaders::ShaderStage::Fragment, cfg_.shader_target);
+        if (f_vs.data && f_fs.data) {
+            DongGpuPipelineDescV2 fdesc{};
+            fdesc.name = "filter_blur_v2";
+            fdesc.vs_code = f_vs;
+            fdesc.fs_code = f_fs;
+            fdesc.bindings = filter_blur_shader_->bindings;
+            fdesc.binding_count = filter_blur_shader_->binding_count;
+            fdesc.blend_mode = DongGpuBlendModeV2::PremulAlpha;
+            fdesc.color_format = cfg_.color_format;
+            fdesc.triangle_strip = true;
+            filter_blur_pipeline_ = ops_.create_pipeline(ops_.user_data, &fdesc);
+        }
+    }
+    return true;
 }
 
 bool GpuDriverV2::initRing(RingBuffer& ring, size_t initial_bytes, DongGpuBufferUsageV2 usage, const char* name) {
@@ -383,6 +435,8 @@ void GpuDriverV2::reapCompleted() {
     reapRing(stop_ring_, completed);
     reapRing(nine_slice_ring_, completed);
     reapRing(clip_ring_, completed);
+    reapRing(video_ring_, completed);
+    reapRing(filter_uniform_ring_, completed);
 
     size_t write_buf = 0;
     for (size_t i = 0; i < retired_buffers_.size(); ++i) {
@@ -594,6 +648,9 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
     size_t slug_batch_count = 0;
     size_t slug_total_bytes = 0;
     size_t layer_count = 0;
+    size_t video_draw_count = 0;
+    size_t video_total_bytes = 0;
+    size_t filter_uniform_count = 0;
 
     for (const auto& cmd : stream.commands) {
         if (cmd.kind == render::v2::GPUCommandKindV2::UberQuadBatch && cmd.count > 0) {
@@ -612,15 +669,30 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
             }
         } else if (cmd.kind == render::v2::GPUCommandKindV2::BeginLayer) {
             ++layer_count;
+            if (cmd.reserved != render::v2::kNoFilterIndexU16 && cmd.reserved < stream.filters.size()) {
+                filter_uniform_count += 2u;
+            }
+        } else if (cmd.kind == render::v2::GPUCommandKindV2::VideoYuvDraw && cmd.count > 0) {
+            if (cmd.offset < stream.video_instances.size()) {
+                video_total_bytes += alignUp(sizeof(DongVideoYuvInstanceV2), align);
+                ++video_draw_count;
+            }
+        } else if (cmd.kind == render::v2::GPUCommandKindV2::BackdropFilter) {
+            if (cmd.offset < stream.backdrop_filters.size()) {
+                filter_uniform_count += 2u;
+            }
         }
     }
 
     const size_t composite_uber_bytes = layer_count * alignUp(sizeof(DongUberQuadInstanceV2), align);
     uber_total_bytes += composite_uber_bytes;
 
-    const bool has_draws = (uber_batch_count > 0) || (slug_batch_count > 0) || (layer_count > 0);
+    const bool has_draws = (uber_batch_count > 0) || (slug_batch_count > 0) ||
+                           (layer_count > 0) || (video_draw_count > 0);
     const size_t uniform_stride = alignUp(sizeof(DongGpuUniformsV2), align);
     const size_t uniform_total_bytes = has_draws ? (1u + layer_count) * uniform_stride : 0u;
+    const size_t filter_uniform_stride = alignUp(sizeof(DongFilterUniformsV2), align);
+    const size_t filter_uniform_total_bytes = filter_uniform_count * filter_uniform_stride;
 
     RingAllocation uniform_alloc{};
     RingAllocation uber_alloc{};
@@ -628,6 +700,8 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
     RingAllocation stop_alloc{};
     RingAllocation nine_slice_alloc{};
     RingAllocation clip_alloc{};
+    RingAllocation video_alloc{};
+    RingAllocation filter_uniform_alloc{};
 
     auto rollbackAll = [&]() {
         if (copy_open) {
@@ -640,6 +714,8 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
         rollbackRingFence(stop_ring_, temp_tag);
         rollbackRingFence(nine_slice_ring_, temp_tag);
         rollbackRingFence(clip_ring_, temp_tag);
+        rollbackRingFence(video_ring_, temp_tag);
+        rollbackRingFence(filter_uniform_ring_, temp_tag);
     };
 
     // Allocate all ring slices before opening the CopyPass so failure can roll back cleanly.
@@ -669,6 +745,14 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
         const size_t b = stream.clips.size() * sizeof(DongClipRectV2);
         clip_alloc = allocateFromRing(clip_ring_, b, align, temp_tag);
         if (!clip_alloc.handle) { rollbackAll(); return false; }
+    }
+    if (video_total_bytes > 0) {
+        video_alloc = allocateFromRing(video_ring_, video_total_bytes, align, temp_tag);
+        if (!video_alloc.handle) { rollbackAll(); return false; }
+    }
+    if (filter_uniform_total_bytes > 0) {
+        filter_uniform_alloc = allocateFromRing(filter_uniform_ring_, filter_uniform_total_bytes, align, temp_tag);
+        if (!filter_uniform_alloc.handle) { rollbackAll(); return false; }
     }
 
     if (stop_alloc.handle) {
@@ -706,6 +790,81 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
     size_t uber_cursor = uber_alloc.offset;
     size_t slug_cursor = slug_alloc.offset;
     size_t uniform_cursor = uniform_alloc.offset;
+    size_t video_cursor = video_alloc.offset;
+    size_t filter_uniform_cursor = filter_uniform_alloc.offset;
+
+    auto fillFilterUniforms = [](const render::v2::FilterEffectV2& fe,
+                                 uint32_t vp_w, uint32_t vp_h,
+                                 const render::v2::RectF& rect,
+                                 const render::v2::CornerRadiiV2& radii,
+                                 const float clip_rect[4],
+                                 const float clip_radii[4],
+                                 float opacity,
+                                 uint32_t extra_flags,
+                                 DongFilterUniformsV2& out_p1,
+                                 DongFilterUniformsV2& out_p2) {
+        const float fw = static_cast<float>(vp_w > 0 ? vp_w : 1u);
+        const float fh = static_cast<float>(vp_h > 0 ? vp_h : 1u);
+        const float u0 = std::clamp(rect.x / fw, 0.0f, 1.0f);
+        const float v0 = std::clamp(rect.y / fh, 0.0f, 1.0f);
+        const float u1 = std::clamp((rect.x + rect.w) / fw, 0.0f, 1.0f);
+        const float v1 = std::clamp((rect.y + rect.h) / fh, 0.0f, 1.0f);
+
+        // Pass 1: horizontal blur over full viewport RT (no rounded mask / color matrix yet)
+        out_p1 = {};
+        out_p1.viewport[0] = fw;
+        out_p1.viewport[1] = fh;
+        out_p1.viewport[2] = 1.0f / fw;
+        out_p1.viewport[3] = 1.0f / fh;
+        out_p1.rect[0] = 0.0f;
+        out_p1.rect[1] = 0.0f;
+        out_p1.rect[2] = fw;
+        out_p1.rect[3] = fh;
+        out_p1.uv_rect[0] = 0.0f;
+        out_p1.uv_rect[1] = 0.0f;
+        out_p1.uv_rect[2] = 1.0f;
+        out_p1.uv_rect[3] = 1.0f;
+        out_p1.blur_dir_sigma[0] = 1.0f / fw;
+        out_p1.blur_dir_sigma[1] = 0.0f;
+        out_p1.blur_dir_sigma[2] = fe.blur_radius;
+        out_p1.blur_dir_sigma[3] = 0.0f;
+        out_p1.color_row0[0] = 1.0f;
+        out_p1.color_row1[1] = 1.0f;
+        out_p1.color_row2[2] = 1.0f;
+        out_p1.color_offset[3] = 1.0f;
+
+        // Pass 2: vertical blur + color matrix + rounded SDF mask + clip onto target RT
+        out_p2 = {};
+        out_p2.viewport[0] = fw;
+        out_p2.viewport[1] = fh;
+        out_p2.viewport[2] = 1.0f / fw;
+        out_p2.viewport[3] = 1.0f / fh;
+        out_p2.rect[0] = rect.x;
+        out_p2.rect[1] = rect.y;
+        out_p2.rect[2] = rect.w;
+        out_p2.rect[3] = rect.h;
+        out_p2.uv_rect[0] = u0;
+        out_p2.uv_rect[1] = v0;
+        out_p2.uv_rect[2] = u1;
+        out_p2.uv_rect[3] = v1;
+        out_p2.radii[0] = radii.tl;
+        out_p2.radii[1] = radii.tr;
+        out_p2.radii[2] = radii.br;
+        out_p2.radii[3] = radii.bl;
+        if (clip_rect) std::memcpy(out_p2.clip_rect, clip_rect, sizeof(out_p2.clip_rect));
+        if (clip_radii) std::memcpy(out_p2.clip_radii, clip_radii, sizeof(out_p2.clip_radii));
+        out_p2.blur_dir_sigma[0] = 0.0f;
+        out_p2.blur_dir_sigma[1] = 1.0f / fh;
+        out_p2.blur_dir_sigma[2] = fe.blur_radius;
+        const bool need_cm = fe.has_color_matrix || (opacity < 0.999f);
+        uint32_t f2 = extra_flags | (need_cm ? DONG_FILTER_FLAG_APPLY_COLOR_MTX : 0u);
+        out_p2.blur_dir_sigma[3] = static_cast<float>(f2);
+        std::memcpy(out_p2.color_row0, fe.color_row0, sizeof(out_p2.color_row0));
+        std::memcpy(out_p2.color_row1, fe.color_row1, sizeof(out_p2.color_row1));
+        std::memcpy(out_p2.color_row2, fe.color_row2, sizeof(out_p2.color_row2));
+        std::memcpy(out_p2.color_offset, fe.color_offset, sizeof(out_p2.color_offset));
+        out_p2.color_offset[3] *= opacity;
+    };
 
     if (has_draws) {
         ensureCopyPass(copy_open);
@@ -787,7 +946,55 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
             last_stats_.buffer_bytes_uploaded += sizeof(quad);
             layer.composite_uber_offset = uber_cursor;
             uber_cursor += alignUp(sizeof(quad), align);
+
+            if (cmd.reserved != render::v2::kNoFilterIndexU16 && cmd.reserved < stream.filters.size() &&
+                filter_uniform_alloc.handle) {
+                const auto& fe = stream.filters[cmd.reserved];
+                const float* cr = (cmd.offset != DONG_NO_CLIP_INDEX && cmd.offset < stream.clips.size())
+                                      ? stream.clips[cmd.offset].rect : nullptr;
+                const float* cra = (cmd.offset != DONG_NO_CLIP_INDEX && cmd.offset < stream.clips.size())
+                                       ? stream.clips[cmd.offset].radii : nullptr;
+                DongFilterUniformsV2 fp1{}, fp2{};
+                fillFilterUniforms(fe, layer.width, layer.height,
+                                   render::v2::RectF{0.0f, 0.0f, static_cast<float>(layer.width), static_cast<float>(layer.height)},
+                                   render::v2::CornerRadiiV2{}, cr, cra, layer.opacity, 0u, fp1, fp2);
+                ensureCopyPass(copy_open);
+                ops_.upload_buffer_region(ops_.user_data, filter_uniform_alloc.handle, filter_uniform_cursor, &fp1, sizeof(fp1));
+                layer.filter_pass1_offset = filter_uniform_cursor;
+                filter_uniform_cursor += filter_uniform_stride;
+                ops_.upload_buffer_region(ops_.user_data, filter_uniform_alloc.handle, filter_uniform_cursor, &fp2, sizeof(fp2));
+                layer.filter_pass2_offset = filter_uniform_cursor;
+                filter_uniform_cursor += filter_uniform_stride;
+                last_stats_.buffer_bytes_uploaded += sizeof(fp1) + sizeof(fp2);
+                layer.has_filter = true;
+                layer.filter_has_blur = (fe.blur_radius > 0.05f);
+            }
             layer_meta.push_back(layer);
+        } else if (cmd.kind == render::v2::GPUCommandKindV2::VideoYuvDraw && cmd.count > 0 &&
+                   cmd.offset < stream.video_instances.size() && video_alloc.handle) {
+            ensureCopyPass(copy_open);
+            ops_.upload_buffer_region(ops_.user_data, video_alloc.handle, video_cursor,
+                                      &stream.video_instances[cmd.offset], sizeof(DongVideoYuvInstanceV2));
+            last_stats_.buffer_bytes_uploaded += sizeof(DongVideoYuvInstanceV2);
+            cmd_slices[i] = {video_cursor, sizeof(DongVideoYuvInstanceV2), 1u};
+            video_cursor += alignUp(sizeof(DongVideoYuvInstanceV2), align);
+        } else if (cmd.kind == render::v2::GPUCommandKindV2::BackdropFilter &&
+                   cmd.offset < stream.backdrop_filters.size() && filter_uniform_alloc.handle) {
+            const auto& bf = stream.backdrop_filters[cmd.offset];
+            if (bf.filter_index < stream.filters.size()) {
+                const auto& fe = stream.filters[bf.filter_index];
+                DongFilterUniformsV2 fp1{}, fp2{};
+                fillFilterUniforms(fe, viewport_w, viewport_h, bf.rect, bf.radii,
+                                   bf.clip_rect, bf.clip_radii, 1.0f, bf.flags, fp1, fp2);
+                ensureCopyPass(copy_open);
+                ops_.upload_buffer_region(ops_.user_data, filter_uniform_alloc.handle, filter_uniform_cursor, &fp1, sizeof(fp1));
+                const size_t p1_off = filter_uniform_cursor;
+                filter_uniform_cursor += filter_uniform_stride;
+                ops_.upload_buffer_region(ops_.user_data, filter_uniform_alloc.handle, filter_uniform_cursor, &fp2, sizeof(fp2));
+                filter_uniform_cursor += filter_uniform_stride;
+                last_stats_.buffer_bytes_uploaded += sizeof(fp1) + sizeof(fp2);
+                cmd_slices[i] = {p1_off, filter_uniform_stride, fe.blur_radius > 0.05f ? 2u : 1u};
+            }
         }
     }
 
@@ -976,6 +1183,49 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
                     pass_open = false;
                 }
                 const RtFrame& parent = rt_stack.back();
+                if (finished.layer_info.has_filter && filter_blur_pipeline_ && filter_uniform_alloc.handle) {
+                    DongGpuHandleV2 composite_src = finished.rt;
+                    if (finished.layer_info.filter_has_blur) {
+                        const size_t tmp_idx = acquireLayerRt(finished.w, finished.h);
+                        if (tmp_idx != SIZE_MAX) {
+                            used_pool_rts.push_back(tmp_idx);
+                            DongGpuHandleV2 tmp_rt = layer_rt_pool_[tmp_idx].handle;
+                            ops_.begin_render_pass(ops_.user_data, tmp_rt, kTransparent, true, finished.w, finished.h);
+                            ++last_stats_.render_passes;
+                            ops_.set_scissor(ops_.user_data, nullptr);
+                            DongGpuBindingV2 b1[3] = {
+                                {0u, 0u, embedded_shaders::BindingKind::ConstantBuffer, filter_uniform_alloc.handle, finished.layer_info.filter_pass1_offset, sizeof(DongFilterUniformsV2)},
+                                {1u, 0u, embedded_shaders::BindingKind::Texture, finished.rt, 0u, 0u},
+                                {2u, 0u, embedded_shaders::BindingKind::Sampler, atlas_sampler_, 0u, 0u},
+                            };
+                            DongGpuDrawDescV2 d1{};
+                            d1.pipeline = filter_blur_pipeline_;
+                            d1.bindings = b1;
+                            d1.binding_count = 3u;
+                            d1.vertex_count = 4u;
+                            d1.instance_count = 1u;
+                            ops_.draw_instanced(ops_.user_data, &d1);
+                            ops_.end_render_pass(ops_.user_data);
+                            composite_src = tmp_rt;
+                        }
+                    }
+                    openPassIfNeeded(parent, false, kTransparent);
+                    DongGpuBindingV2 b2[3] = {
+                        {0u, 0u, embedded_shaders::BindingKind::ConstantBuffer, filter_uniform_alloc.handle, finished.layer_info.filter_pass2_offset, sizeof(DongFilterUniformsV2)},
+                        {1u, 0u, embedded_shaders::BindingKind::Texture, composite_src, 0u, 0u},
+                        {2u, 0u, embedded_shaders::BindingKind::Sampler, atlas_sampler_, 0u, 0u},
+                    };
+                    DongGpuDrawDescV2 d2{};
+                    d2.pipeline = filter_blur_pipeline_;
+                    d2.bindings = b2;
+                    d2.binding_count = 3u;
+                    d2.vertex_count = 4u;
+                    d2.instance_count = 1u;
+                    ops_.draw_instanced(ops_.user_data, &d2);
+                    ++last_stats_.layer_composites;
+                    break;
+                }
+
                 openPassIfNeeded(parent, false, kTransparent);
 
                 DongGpuBindingV2 bindings[6] = {
@@ -1009,6 +1259,97 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
                 }
                 ++last_stats_.host_views;
                 break;
+
+            case render::v2::GPUCommandKindV2::VideoYuvDraw: {
+                const auto& slice = cmd_slices[i];
+                if (slice.count == 0 || !video_yuv_pipeline_ || !resolve_video_fn_) break;
+                DongGpuHandleV2 planes[3] = {kInvalidGpuHandleV2, kInvalidGpuHandleV2, kInvalidGpuHandleV2};
+                if (!resolve_video_fn_(resolve_video_user_, cmd.resource_id, planes) || !planes[0]) {
+                    break;
+                }
+                const DongGpuHandleV2 tex_y = planes[0];
+                const DongGpuHandleV2 tex_u = planes[1] ? planes[1] : white_atlas_tex_;
+                const DongGpuHandleV2 tex_v = planes[2] ? planes[2] : white_atlas_tex_;
+                openPassIfNeeded(active, false, kTransparent);
+
+                DongGpuBindingV2 bindings[6] = {
+                    {0u, 0u, embedded_shaders::BindingKind::ConstantBuffer, uniform_alloc.handle, active.uniform_offset, sizeof(DongGpuUniformsV2)},
+                    {1u, 0u, embedded_shaders::BindingKind::Buffer, video_alloc.handle, slice.offset, slice.size},
+                    {2u, 0u, embedded_shaders::BindingKind::Texture, tex_y, 0u, 0u},
+                    {3u, 0u, embedded_shaders::BindingKind::Texture, tex_u, 0u, 0u},
+                    {4u, 0u, embedded_shaders::BindingKind::Texture, tex_v, 0u, 0u},
+                    {5u, 0u, embedded_shaders::BindingKind::Sampler, atlas_sampler_, 0u, 0u},
+                };
+                DongGpuDrawDescV2 draw{};
+                draw.pipeline = video_yuv_pipeline_;
+                draw.bindings = bindings;
+                draw.binding_count = 6u;
+                draw.vertex_count = 4u;
+                draw.instance_count = 1u;
+                draw.first_instance = 0u;
+                ops_.draw_instanced(ops_.user_data, &draw);
+                ++last_stats_.uber_draws;
+                break;
+            }
+
+            case render::v2::GPUCommandKindV2::BackdropFilter: {
+                const auto& slice = cmd_slices[i];
+                if (slice.count == 0 || !filter_blur_pipeline_ || !ops_.copy_texture_subrect ||
+                    !filter_uniform_alloc.handle || !active.rt) {
+                    break;
+                }
+                if (pass_open) {
+                    ops_.end_render_pass(ops_.user_data);
+                    pass_open = false;
+                }
+                const size_t snap_idx = acquireLayerRt(active.w, active.h);
+                if (snap_idx == SIZE_MAX) break;
+                used_pool_rts.push_back(snap_idx);
+                DongGpuHandleV2 snap_rt = layer_rt_pool_[snap_idx].handle;
+                ops_.copy_texture_subrect(ops_.user_data, active.rt, 0u, 0u, snap_rt, 0u, 0u, active.w, active.h);
+
+                DongGpuHandleV2 pass2_src = snap_rt;
+                if (slice.count == 2u) {
+                    const size_t tmp_idx = acquireLayerRt(active.w, active.h);
+                    if (tmp_idx != SIZE_MAX) {
+                        used_pool_rts.push_back(tmp_idx);
+                        DongGpuHandleV2 tmp_rt = layer_rt_pool_[tmp_idx].handle;
+                        ops_.begin_render_pass(ops_.user_data, tmp_rt, kTransparent, true, active.w, active.h);
+                        ++last_stats_.render_passes;
+                        ops_.set_scissor(ops_.user_data, nullptr);
+                        DongGpuBindingV2 b1[3] = {
+                            {0u, 0u, embedded_shaders::BindingKind::ConstantBuffer, filter_uniform_alloc.handle, slice.offset, sizeof(DongFilterUniformsV2)},
+                            {1u, 0u, embedded_shaders::BindingKind::Texture, snap_rt, 0u, 0u},
+                            {2u, 0u, embedded_shaders::BindingKind::Sampler, atlas_sampler_, 0u, 0u},
+                        };
+                        DongGpuDrawDescV2 d1{};
+                        d1.pipeline = filter_blur_pipeline_;
+                        d1.bindings = b1;
+                        d1.binding_count = 3u;
+                        d1.vertex_count = 4u;
+                        d1.instance_count = 1u;
+                        ops_.draw_instanced(ops_.user_data, &d1);
+                        ops_.end_render_pass(ops_.user_data);
+                        pass2_src = tmp_rt;
+                    }
+                }
+
+                openPassIfNeeded(active, false, kTransparent);
+                DongGpuBindingV2 b2[3] = {
+                    {0u, 0u, embedded_shaders::BindingKind::ConstantBuffer, filter_uniform_alloc.handle, slice.offset + slice.size, sizeof(DongFilterUniformsV2)},
+                    {1u, 0u, embedded_shaders::BindingKind::Texture, pass2_src, 0u, 0u},
+                    {2u, 0u, embedded_shaders::BindingKind::Sampler, atlas_sampler_, 0u, 0u},
+                };
+                DongGpuDrawDescV2 d2{};
+                d2.pipeline = filter_blur_pipeline_;
+                d2.bindings = b2;
+                d2.binding_count = 3u;
+                d2.vertex_count = 4u;
+                d2.instance_count = 1u;
+                ops_.draw_instanced(ops_.user_data, &d2);
+                ++last_stats_.layer_composites;
+                break;
+            }
         }
     }
 
@@ -1029,6 +1370,8 @@ bool GpuDriverV2::renderFrame(const render::v2::GPUCommandStreamV2& stream,
     stampRingFence(stop_ring_, temp_tag, effective_fence);
     stampRingFence(nine_slice_ring_, temp_tag, effective_fence);
     stampRingFence(clip_ring_, temp_tag, effective_fence);
+    stampRingFence(video_ring_, temp_tag, effective_fence);
+    stampRingFence(filter_uniform_ring_, temp_tag, effective_fence);
     for (size_t idx : used_pool_rts) {
         releaseLayerRt(idx, effective_fence);
     }

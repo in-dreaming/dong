@@ -40,6 +40,7 @@ typedef struct dong_app_t dong_app_t;
 typedef struct dong_renderer_t dong_renderer_t;
 typedef struct DongRenderContextV2 DongRenderContextV2;
 typedef struct DongView DongView;
+typedef struct DongScriptEngineV2 DongScriptEngineV2;
 
 // =============================================================================
 // Portable virtual key codes (zero SDL3 dependency)
@@ -52,6 +53,8 @@ typedef struct DongView DongView;
 #define DONG_APP_KEY_CTRL      0x11u
 #define DONG_APP_KEY_ESCAPE    27u
 #define DONG_APP_KEY_SPACE     32u
+#define DONG_APP_KEY_END       0x23u
+#define DONG_APP_KEY_HOME      0x24u
 #define DONG_APP_KEY_LEFT      0x25u
 #define DONG_APP_KEY_UP        0x26u
 #define DONG_APP_KEY_RIGHT     0x27u
@@ -226,6 +229,9 @@ DONG_APPCORE_API DongRenderContextV2* dong_app_get_render_context(dong_app_t* ap
 
 // Get the primary DongView* (when enable_dong is set or HTML is loaded).
 DONG_APPCORE_API DongView* dong_app_get_view(dong_app_t* app);
+
+// Get the primary DongScriptEngineV2* (when tsfg scripts are loaded).
+DONG_APPCORE_API DongScriptEngineV2* dong_app_get_script_engine(dong_app_t* app);
 
 // Get the internal renderer handle (for advanced use).
 DONG_APPCORE_API dong_renderer_t* dong_app_get_renderer(dong_app_t* app);

@@ -11,6 +11,7 @@
 #include "dong_dom_abi.h"
 #include "dong_taffy.h"
 #include "dong_tsfg_abi.h"
+#include "dong_video_provider.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +71,39 @@ DONG_API DongResult dong_view_v2_send_mouse_wheel(DongView* view,
                                                   float delta_y);
 DONG_API DongResult dong_view_v2_send_key(DongView* view, uint32_t key_code, int32_t pressed);
 DONG_API DongResult dong_view_v2_send_text(DongView* view, DongStringView text_utf8);
+
+/** Returns DONG_TRUE when <html> has transparent background and <body> is styled as a rounded card. */
+DONG_API DongBool dong_view_v2_wants_transparent_canvas(const DongView* view);
+
+/** Returns DONG_TRUE when the currently focused node is an editable <input> or <textarea>. */
+DONG_API DongBool dong_view_v2_has_focused_text_input(const DongView* view);
+
+/**
+ * Advance per-view time-based subsystems (video playback, CSS animations/transitions).
+ * Returns DONG_TRUE when visual or layout state changed and requires re-rendering.
+ */
+DONG_API DongBool dong_view_v2_tick(DongView* view, double dt_seconds);
+
+/** Set a custom DongVideoProvider for `<video>` playback in this view (NULL restores platform default). */
+DONG_API DongResult dong_view_v2_set_video_provider(DongView* view,
+                                                    const DongVideoProvider* provider);
+
+/** Programmatic `<video>` controls & state inspection. */
+DONG_API DongResult dong_view_v2_video_play(DongView* view, DongNodeHandle video_node);
+DONG_API DongResult dong_view_v2_video_pause(DongView* view, DongNodeHandle video_node);
+DONG_API DongResult dong_view_v2_video_seek(DongView* view,
+                                            DongNodeHandle video_node,
+                                            double seconds);
+DONG_API DongResult dong_view_v2_video_get_state(const DongView* view,
+                                                 DongNodeHandle video_node,
+                                                 double* out_current_time,
+                                                 double* out_duration,
+                                                 DongBool* out_paused,
+                                                 DongBool* out_ended);
+
+/** Live reload file watcher (HTML + referenced <link rel="stylesheet"> CSS files). */
+DONG_API DongResult dong_view_v2_enable_live_reload(DongView* view, DongStringView html_file_path);
+DONG_API DongBool dong_view_v2_poll_live_reload(DongView* view);
 
 #ifdef __cplusplus
 } /* extern "C" */

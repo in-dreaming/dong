@@ -404,22 +404,19 @@ std::vector<std::string> FontResolverV2::parseFamilyList(std::string_view css_fo
     return out;
 }
 
-std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view file_path,
-                                                              bool is_custom) {
+namespace {
+
+std::vector<FontRecord> parseFontBlobMetadata(hb_blob_t* blob,
+                                              const std::string& path_str,
+                                              bool is_custom) {
     std::vector<FontRecord> out;
-    if (file_path.empty()) return out;
-
-    std::string path_str(file_path);
-    OwnedHbBlob file_blob(hb_blob_create_from_file_or_fail(path_str.c_str()));
-    if (!file_blob || file_blob.empty()) return out;
-    hb_blob_make_immutable(file_blob.raw());
-
-    const unsigned int face_count = hb_face_count(file_blob.raw());
+    if (!blob) return out;
+    const unsigned int face_count = hb_face_count(blob);
     if (face_count == 0) return out;
 
     out.reserve(face_count);
     for (unsigned int fi = 0; fi < face_count; ++fi) {
-        hb_face_t* face = hb_face_create(file_blob.raw(), fi);
+        hb_face_t* face = hb_face_create(blob, fi);
         if (!face || face == hb_face_get_empty()) {
             if (face) hb_face_destroy(face);
             continue;
@@ -439,10 +436,15 @@ std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view f
         rec.full_name = std::move(names.full_name);
 
         if (rec.family.empty()) {
-            rec.family = std::filesystem::path(path_str).stem().string();
+            const size_t slash = path_str.find_last_of("/\\");
+            std::string_view fname = (slash == std::string::npos)
+                ? std::string_view(path_str)
+                : std::string_view(path_str).substr(slash + 1u);
+            const size_t dot = fname.find_last_of('.');
+            if (dot != std::string_view::npos && dot > 0u) fname = fname.substr(0u, dot);
+            rec.family.assign(fname);
         }
 
-        // Parse OS/2 for exact weight, width, italic, bold, and PANOSE monospace flag.
         bool has_os2 = false;
         OwnedHbBlob os2_blob(hb_face_reference_table(face, HB_TAG('O', 'S', '/', '2')));
         if (os2_blob.size() >= 64) {
@@ -451,7 +453,6 @@ std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view f
             const uint16_t w = readBeU16(p + 4);
             if (w >= 100u && w <= 900u) rec.weight = w;
             rec.width = widthClassToPercent(readBeU16(p + 6));
-            // PANOSE bFamilyType=2 (Latin Text), bProportion=9 (Monospaced).
             if (p[32] == 2u && p[35] == 9u) {
                 rec.is_monospace = true;
             }
@@ -460,7 +461,6 @@ std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view f
             rec.is_bold = (fs_selection & (1u << 5)) != 0;
         }
 
-        // Fallback to head.macStyle when OS/2 is absent.
         if (!has_os2) {
             OwnedHbBlob head_blob(hb_face_reference_table(face, HB_TAG('h', 'e', 'a', 'd')));
             if (head_blob.size() >= 46) {
@@ -471,7 +471,6 @@ std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view f
             }
         }
 
-        // Check post.isFixedPitch (offset 12, uint32).
         OwnedHbBlob post_blob(hb_face_reference_table(face, HB_TAG('p', 'o', 's', 't')));
         if (post_blob.size() >= 16) {
             if (readBeU32(post_blob.data() + 12) != 0u) {
@@ -481,7 +480,6 @@ std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view f
             if (angle_hi != 0) rec.is_italic = true;
         }
 
-        // Check subfamily keywords only as tie-breaker if OS/2 flags were generic.
         if (!rec.is_italic &&
             (containsAsciiCI(rec.subfamily, "italic") ||
              containsAsciiCI(rec.subfamily, "oblique"))) {
@@ -503,6 +501,82 @@ std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view f
     }
 
     return out;
+}
+
+} // namespace
+
+std::vector<FontRecord> FontResolverV2::parseFontFileMetadata(std::string_view file_path,
+                                                              bool is_custom) {
+    if (file_path.empty()) return {};
+#if defined(__wasm__)
+    (void)is_custom;
+    return {};
+#else
+    std::string path_str(file_path);
+    OwnedHbBlob file_blob(hb_blob_create_from_file_or_fail(path_str.c_str()));
+    if (!file_blob || file_blob.empty()) return {};
+    hb_blob_make_immutable(file_blob.raw());
+    return parseFontBlobMetadata(file_blob.raw(), path_str, is_custom);
+#endif
+}
+
+size_t FontResolverV2::addCustomFontMemory(std::string_view family_override,
+                                           const uint8_t* bytes,
+                                           size_t size,
+                                           uint16_t weight_override,
+                                           bool italic_override) {
+    if (!bytes || size == 0u) return 0u;
+    const uint64_t seq = memory_font_seq_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    std::string key = "mem://";
+    if (!family_override.empty()) {
+        key.append(family_override);
+    } else {
+        key.append("font");
+    }
+    key.push_back('#');
+    key.append(std::to_string(seq));
+
+    const uint32_t face_count = registry_.registerMemoryBlob(key, bytes, size);
+    if (face_count == 0u) return 0u;
+
+    hb_blob_t* temp_blob = hb_blob_create(
+        reinterpret_cast<const char*>(bytes),
+        static_cast<unsigned int>(size),
+        HB_MEMORY_MODE_READONLY,
+        nullptr,
+        nullptr);
+    if (!temp_blob) return 0u;
+    hb_blob_make_immutable(temp_blob);
+    std::vector<FontRecord> parsed = parseFontBlobMetadata(temp_blob, key, true);
+    hb_blob_destroy(temp_blob);
+    if (parsed.empty()) return 0u;
+
+    const std::string alias_override = toLowerAscii(trimWhitespace(family_override));
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
+    indexed_files_.insert(key);
+    const size_t added = parsed.size();
+    for (auto& rec : parsed) {
+        if (weight_override >= 100u && weight_override <= 900u) {
+            rec.weight = weight_override;
+            rec.is_bold = (weight_override >= 600u);
+        }
+        if (italic_override) {
+            rec.is_italic = true;
+        }
+        if (rec.family.empty() && !family_override.empty()) {
+            rec.family = std::string(trimWhitespace(family_override));
+        }
+        const size_t idx = records_.size();
+        registerRecordLocked(std::move(rec));
+        if (!alias_override.empty()) {
+            auto& vec = family_map_[alias_override];
+            if (vec.empty() || vec.back() != idx) {
+                vec.push_back(idx);
+            }
+        }
+    }
+    memo_cache_.clear();
+    return added;
 }
 
 // =============================================================================
@@ -553,6 +627,11 @@ size_t FontResolverV2::indexFileLocked(const std::string& path, bool is_custom) 
 }
 
 size_t FontResolverV2::scanDirectoryLocked(const std::string& dir_path, bool is_custom) {
+#if defined(__wasm__)
+    (void)dir_path;
+    (void)is_custom;
+    return 0u;
+#else
     std::error_code ec;
     const std::filesystem::path root(dir_path);
     if (!std::filesystem::exists(root, ec) || ec) return 0;
@@ -578,33 +657,90 @@ size_t FontResolverV2::scanDirectoryLocked(const std::string& dir_path, bool is_
         added += indexFileLocked(f, is_custom);
     }
     return added;
+#endif
 }
 
 void FontResolverV2::ensureSystemScannedLocked() {
     if (system_scanned_) return;
     system_scanned_ = true;
 
-    const auto t0 = std::chrono::steady_clock::now();
-    for (const auto& dir : defaultSystemFontDirs()) {
-        scanDirectoryLocked(dir, false);
+#if !defined(__wasm__)
+    // Process-wide cached system font index so creating multiple Dong views / contexts
+    // does not repeatedly re-scan C:\Windows\Fonts or /usr/share/fonts.
+    struct ProcessSystemFontCache {
+        std::mutex mtx;
+        bool populated = false;
+        std::vector<FontRecord> records;
+        std::vector<std::string> files;
+        double scan_ms = 0.0;
+    };
+    static ProcessSystemFontCache g_sys_cache;
+
+    {
+        std::lock_guard<std::mutex> lock(g_sys_cache.mtx);
+        if (!g_sys_cache.populated) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<std::string> font_files;
+            for (const auto& dir : defaultSystemFontDirs()) {
+                std::error_code ec;
+                const std::filesystem::path root(dir);
+                if (!std::filesystem::exists(root, ec) || ec) continue;
+                if (!std::filesystem::is_directory(root, ec) || ec) continue;
+                const auto opts = std::filesystem::directory_options::skip_permission_denied;
+                std::filesystem::recursive_directory_iterator it(root, opts, ec);
+                const std::filesystem::recursive_directory_iterator end;
+                while (!ec && it != end) {
+                    std::error_code entry_ec;
+                    if (it->is_regular_file(entry_ec) && !entry_ec && isSupportedFontExtension(it->path())) {
+                        font_files.push_back(it->path().string());
+                    }
+                    it.increment(ec);
+                }
+            }
+            std::sort(font_files.begin(), font_files.end());
+            font_files.erase(std::unique(font_files.begin(), font_files.end()), font_files.end());
+
+            for (const auto& f : font_files) {
+                std::vector<FontRecord> parsed = parseFontFileMetadata(f, false);
+                if (!parsed.empty()) {
+                    g_sys_cache.files.push_back(f);
+                    for (auto& rec : parsed) {
+                        g_sys_cache.records.push_back(std::move(rec));
+                    }
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            g_sys_cache.scan_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            g_sys_cache.populated = true;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        for (const auto& f : g_sys_cache.files) {
+            indexed_files_.insert(f);
+        }
+        for (const auto& rec : g_sys_cache.records) {
+            registerRecordLocked(rec);
+        }
+        memo_cache_.clear();
+        const auto t1 = std::chrono::steady_clock::now();
+        last_scan_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
     }
-    const auto t1 = std::chrono::steady_clock::now();
-    last_scan_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+#endif
 }
 
 size_t FontResolverV2::ensureSystemFontsScanned() {
     {
-        std::shared_lock<std::shared_mutex> read_lock(mutex_);
+        dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
         if (system_scanned_) return records_.size();
     }
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     ensureSystemScannedLocked();
     return records_.size();
 }
 
 size_t FontResolverV2::scanDirectory(std::string_view dir_path, bool is_custom) {
     if (dir_path.empty()) return 0;
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     const auto t0 = std::chrono::steady_clock::now();
     const size_t added = scanDirectoryLocked(std::string(dir_path), is_custom);
     const auto t1 = std::chrono::steady_clock::now();
@@ -614,7 +750,7 @@ size_t FontResolverV2::scanDirectory(std::string_view dir_path, bool is_custom) 
 
 size_t FontResolverV2::addCustomFontPath(std::string_view file_path) {
     if (file_path.empty()) return 0;
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     return indexFileLocked(std::string(file_path), true);
 }
 
@@ -623,7 +759,7 @@ size_t FontResolverV2::addCustomFontDirectory(std::string_view dir_path) {
 }
 
 void FontResolverV2::clearMemoCache() {
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     memo_cache_.clear();
 }
 
@@ -766,7 +902,7 @@ ResolvedFont FontResolverV2::resolve(std::string_view css_font_family_list,
 
     // Fast path: shared lock memo lookup.
     {
-        std::shared_lock<std::shared_mutex> read_lock(mutex_);
+        dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
         if (auto it = memo_cache_.find(memo_key); it != memo_cache_.end()) {
             memo_hits_.fetch_add(1u, std::memory_order_relaxed);
             return it->second;
@@ -774,7 +910,7 @@ ResolvedFont FontResolverV2::resolve(std::string_view css_font_family_list,
     }
 
     // Slow path: exclusive lock.
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     if (auto it = memo_cache_.find(memo_key); it != memo_cache_.end()) {
         memo_hits_.fetch_add(1u, std::memory_order_relaxed);
         return it->second;
@@ -797,10 +933,38 @@ ResolvedFont FontResolverV2::resolve(std::string_view css_font_family_list,
 }
 
 bool FontResolverV2::faceCoversCodepoint(const FontRecord& rec, uint32_t codepoint) const {
+    if (auto cached = registry_.findFace(rec.path, rec.face_index)) {
+        uint32_t gid = 0;
+        return FontFaceRegistry::getNominalGlyph(*cached, codepoint, gid) && gid != 0;
+    }
+#if defined(__wasm__)
     auto entry = registry_.getOrLoadFace(rec.path, rec.face_index);
     if (!entry) return false;
     uint32_t gid = 0;
     return FontFaceRegistry::getNominalGlyph(*entry, codepoint, gid) && gid != 0;
+#else
+    if (rec.path.rfind("mem://", 0) == 0) {
+        auto entry = registry_.getOrLoadFace(rec.path, rec.face_index);
+        if (!entry) return false;
+        uint32_t gid = 0;
+        return FontFaceRegistry::getNominalGlyph(*entry, codepoint, gid) && gid != 0;
+    }
+    // Lightweight transient cmap probe so non-matching fallback candidates never bloat face_cache_.
+    hb_blob_t* blob = hb_blob_create_from_file_or_fail(rec.path.c_str());
+    if (!blob) return false;
+    hb_face_t* face = hb_face_create(blob, rec.face_index);
+    hb_blob_destroy(blob);
+    if (!face || face == hb_face_get_empty()) {
+        if (face) hb_face_destroy(face);
+        return false;
+    }
+    hb_font_t* font = hb_font_create(face);
+    hb_codepoint_t gid = 0;
+    const bool ok = font && hb_font_get_nominal_glyph(font, codepoint, &gid) && gid != 0;
+    if (font) hb_font_destroy(font);
+    hb_face_destroy(face);
+    return ok;
+#endif
 }
 
 ResolvedFont FontResolverV2::findFallbackForCodepoint(uint32_t codepoint,
@@ -815,7 +979,7 @@ ResolvedFont FontResolverV2::findFallbackForCodepoint(uint32_t codepoint,
     // 1. Copy memoized script-bucket hint under shared lock, then probe cmap outside lock.
     ResolvedFont hint;
     {
-        std::shared_lock<std::shared_mutex> read_lock(mutex_);
+        dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
         if (auto it = memo_cache_.find(bucket_key); it != memo_cache_.end() && it->second.valid()) {
             hint = it->second;
         }
@@ -832,7 +996,7 @@ ResolvedFont FontResolverV2::findFallbackForCodepoint(uint32_t codepoint,
     // 2. Snapshot candidate order under lock, then probe cmap outside write lock.
     std::vector<FontRecord> candidates;
     {
-        std::unique_lock<std::shared_mutex> write_lock(mutex_);
+        dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
         memo_misses_.fetch_add(1u, std::memory_order_relaxed);
         if (auto_scan_system) {
             ensureSystemScannedLocked();
@@ -883,11 +1047,29 @@ ResolvedFont FontResolverV2::findFallbackForCodepoint(uint32_t codepoint,
             auto scriptRank = [&](const FontRecord& r) noexcept -> int {
                 if (want_emoji) return r.is_color_emoji ? 0 : 1;
                 if (want_cjk) {
-                    if (containsAsciiCI(r.family, "noto sans cjk sc")) return 0;
-                    if (containsAsciiCI(r.family, "noto sans cjk") ||
-                        containsAsciiCI(r.family, "cjk") ||
-                        containsAsciiCI(r.family, "wenquanyi") ||
-                        containsAsciiCI(r.family, "ipa")) {
+                    auto matchName = [&](std::string_view needle) noexcept -> bool {
+                        return containsAsciiCI(r.family, needle) ||
+                               containsAsciiCI(r.typographic_family, needle) ||
+                               containsAsciiCI(r.full_name, needle);
+                    };
+                    if (matchName("microsoft yahei") ||
+                        matchName("pingfang sc") ||
+                        matchName("noto sans cjk sc") ||
+                        matchName("source han sans sc")) {
+                        return 0;
+                    }
+                    if (matchName("dengxian") ||
+                        matchName("simhei") ||
+                        matchName("simsun") ||
+                        matchName("heiti sc") ||
+                        matchName("hiragino sans") ||
+                        matchName("noto sans cjk") ||
+                        matchName("source han") ||
+                        matchName("wenquanyi") ||
+                        matchName("cjk") ||
+                        matchName("meiryo") ||
+                        matchName("yu gothic") ||
+                        matchName("ipa")) {
                         return 1;
                     }
                     return r.is_color_emoji ? 3 : 2;
@@ -911,7 +1093,7 @@ ResolvedFont FontResolverV2::findFallbackForCodepoint(uint32_t codepoint,
     }
 
     if (found.valid()) {
-        std::unique_lock<std::shared_mutex> write_lock(mutex_);
+        dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
         if (memo_cache_.size() >= kMaxMemoEntries) {
             memo_cache_.clear();
         }
@@ -922,12 +1104,12 @@ ResolvedFont FontResolverV2::findFallbackForCodepoint(uint32_t codepoint,
 }
 
 std::vector<FontRecord> FontResolverV2::getIndexedFonts() const {
-    std::shared_lock<std::shared_mutex> read_lock(mutex_);
+    dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
     return records_;
 }
 
 FontResolverStats FontResolverV2::getStats() const {
-    std::shared_lock<std::shared_mutex> read_lock(mutex_);
+    dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
     FontResolverStats st;
     st.indexed_faces = records_.size();
     st.indexed_files = indexed_files_.size();

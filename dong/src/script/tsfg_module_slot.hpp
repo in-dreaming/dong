@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "dong.h"
+#include "dong_script_v2.h"
 #include "tsfg_host_bindings_gen.hpp"
 #include "tsfg_runtime.h"
 #include "tsfg_static_registry.h"
@@ -32,7 +32,7 @@ std::string tsfgFormatExceptionUtf8(TsfgEngineHandle eng, const TsfgVal& exc);
 void captureTsfgTrapInfo(TsfgEngineHandle eng,
                          int32_t trap_code,
                          const char* fallback_fn,
-                         dong_tsfg_trap_info_t& out_info);
+                         DongTsfgTrapInfoV2& out_info);
 
 // Unified wrapper around a tsfg `TsfgModuleHandle`
 // (covers `.tbc` persistent VM modules, AOT `hot-dll`/`.so` shared-host modules,
@@ -105,7 +105,7 @@ public:
     int32_t lastTrapCode() const { return last_trap_code_; }
     bool lastHadException() const { return last_had_exception_; }
     bool hasLastTrapInfo() const { return has_last_trap_info_; }
-    const dong_tsfg_trap_info_t& lastTrapInfo() const { return last_trap_info_; }
+    const DongTsfgTrapInfoV2& lastTrapInfo() const { return last_trap_info_; }
     const std::string& lastError() const { return last_error_; }
 
 private:
@@ -134,7 +134,7 @@ private:
     int32_t last_trap_code_ = TSFG_TRAP_NONE;
     bool last_had_exception_ = false;
     bool has_last_trap_info_ = false;
-    dong_tsfg_trap_info_t last_trap_info_{};
+    DongTsfgTrapInfoV2 last_trap_info_{};
     std::string last_error_;
 };
 

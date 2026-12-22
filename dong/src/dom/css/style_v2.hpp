@@ -163,6 +163,49 @@ struct FilterRecord {
     float amount = 0.0f;
 };
 
+struct TimingFunctionV2 {
+    enum class Kind : uint8_t {
+        Ease = 0,
+        Linear = 1,
+        EaseIn = 2,
+        EaseOut = 3,
+        EaseInOut = 4,
+        CubicBezier = 5,
+        Steps = 6,
+    };
+    Kind kind = Kind::Ease;
+    uint8_t step_start = 0; // 1 = jump-start, 0 = jump-end
+    uint16_t steps = 1;
+    float x1 = 0.25f;
+    float y1 = 0.1f;
+    float x2 = 0.25f;
+    float y2 = 1.0f;
+};
+
+struct TransitionSpecV2 {
+    DongPropertyId prop_id = DONG_PROP_NONE; // DONG_PROP_NONE with all_props=true means "all"
+    bool all_props = true;
+    bool none = false;
+    float duration_sec = 0.0f;
+    float delay_sec = 0.0f;
+    TimingFunctionV2 timing{};
+};
+
+struct AnimationSpecV2 {
+    enum class Direction : uint8_t { Normal = 0, Reverse = 1, Alternate = 2, AlternateReverse = 3 };
+    enum class FillMode : uint8_t { None = 0, Forwards = 1, Backwards = 2, Both = 3 };
+    enum class PlayState : uint8_t { Running = 0, Paused = 1 };
+
+    std::string name;
+    float duration_sec = 0.0f;
+    float delay_sec = 0.0f;
+    float iteration_count = 1.0f; // < 0 means infinite
+    Direction direction = Direction::Normal;
+    FillMode fill_mode = FillMode::None;
+    PlayState play_state = PlayState::Running;
+    TimingFunctionV2 timing{};
+};
+
 struct GradientStopRecord {
     float position = 0.0f;
     StyleColor color = StyleColor::transparent();
@@ -173,6 +216,17 @@ enum class GradientKind : uint8_t {
     Linear = 1,
     Radial = 2,
     Conic = 3,
+};
+
+struct BgGradientLayerV2 {
+    std::vector<GradientStopRecord> stops;
+    GradientKind kind = GradientKind::None;
+    uint8_t repeating = 0;
+    float angle_deg = 180.0f;
+    float cx = 0.5f;
+    float cy = 0.5f;
+    float rx = 0.5f;
+    float ry = 0.5f;
 };
 
 struct GridTrackRecord {
@@ -260,9 +314,11 @@ struct StyleRareData {
     // Visual effects / blend / shadows / gradients
     std::vector<ShadowRecord> box_shadows;
     ShadowRecord text_shadow{};
+    std::vector<ShadowRecord> text_shadows;
     std::vector<FilterRecord> filters;
     std::vector<FilterRecord> backdrop_filters;
     std::vector<GradientStopRecord> gradient_stops;
+    std::vector<BgGradientLayerV2> extra_bg_gradients;
     GradientKind gradient_kind = GradientKind::None;
     uint8_t gradient_repeating = 0;
     float gradient_angle_deg = 180.0f;
@@ -272,6 +328,14 @@ struct StyleRareData {
     float gradient_ry = 0.5f;
     uint8_t mix_blend_mode = DONG_BLEND_NORMAL;
     uint8_t background_blend_mode = DONG_BLEND_NORMAL;
+
+    // Extended typography
+    float letter_spacing = 0.0f;
+    float word_spacing = 0.0f;
+    float text_indent = 0.0f;
+    uint8_t text_transform = DONG_TEXT_TRANSFORM_NONE;
+    uint8_t overflow_wrap = DONG_OVERFLOW_WRAP_NORMAL;
+    uint8_t vertical_align = DONG_VERTICAL_ALIGN_BASELINE;
 
     // Transform / 3D
     float transform_tx = 0.0f;
@@ -285,13 +349,17 @@ struct StyleRareData {
     float transform_skew_y = 0.0f;
     float transform_origin_x = 50.0f;
     float transform_origin_y = 50.0f;
+    uint8_t transform_origin_x_pct = 1;
+    uint8_t transform_origin_y_pct = 1;
     float perspective = 0.0f;
     uint8_t transform_style = DONG_TRANSFORM_STYLE_FLAT;
     uint8_t backface_visibility = DONG_BACKFACE_VISIBILITY_VISIBLE;
 
-    // Transitions & animations (raw atoms for v2 prep)
+    // Transitions & animations
     DongAtomId transition_spec = DONG_ATOM_INVALID;
     DongAtomId animation_spec = DONG_ATOM_INVALID;
+    std::vector<TransitionSpecV2> transitions;
+    std::vector<AnimationSpecV2> animations;
 
     // Table
     uint8_t border_collapse = DONG_BORDER_COLLAPSE_SEPARATE;
@@ -438,12 +506,14 @@ struct ComputedStyleCore {
 };
 static_assert(sizeof(ComputedStyleCore) <= 160, "ComputedStyleCore must be <= 160 bytes");
 
-// Optional context for resolving relative CSS units (em/rem/vw/vh/vmin/vmax) and var().
+// Optional context for resolving relative CSS units (em/rem/vw/vh/vmin/vmax), calc(), and var().
 struct StyleResolveContext {
     float parent_font_size = 16.0f;
     float root_font_size = 16.0f;
     float viewport_w = 800.0f;
     float viewport_h = 600.0f;
+    float percent_basis_w = 0.0f;
+    float percent_basis_h = 0.0f;
     const std::unordered_map<std::string, std::string>* custom_props = nullptr;
 };
 
@@ -595,11 +665,58 @@ bool matchesSelector(const DOMArena& arena,
 // StyleSheetV2 — indexed by rightmost Tag / Class / ID DongAtomId
 // ============================================================================
 
+// Decode CSS `content:` property string (handles quoted strings, empty `''`, and `\XXXXXX` unicode escapes).
+// Returns true and sets out_generates_box=true when content generates a pseudo-element box.
+bool decodeCssContentString(std::string_view raw, bool& out_generates_box, std::string& out_utf8);
+
+struct FontFaceRuleV2 {
+    std::string family;
+    std::string src_url;
+    uint16_t weight = 400;
+    bool italic = false;
+};
+
+struct KeyframeStopV2 {
+    float offset = 0.0f; // [0..1]
+    uint32_t decl_offset = 0;
+    uint32_t decl_count = 0;
+};
+
+struct KeyframesRuleV2 {
+    std::string name;
+    std::vector<KeyframeStopV2> stops;
+};
+
+struct MediaConditionV2 {
+    float min_width = -1.0f;
+    float max_width = -1.0f;
+    float min_height = -1.0f;
+    float max_height = -1.0f;
+    bool impossible = false;
+};
+
+struct MediaQueryV2 {
+    std::vector<MediaConditionV2> branches;
+    bool matches(float vp_w, float vp_h) const noexcept;
+};
+
+struct CustomPropEntryV2 {
+    uint32_t name_offset = 0;
+    uint16_t name_len = 0;
+    uint16_t pad = 0;
+    uint32_t val_offset = 0;
+    uint32_t val_len = 0;
+};
+
 struct CSSRuleV2 {
     CompiledSelector selector;
     uint32_t decl_offset = 0;
     uint32_t decl_count = 0;
     uint32_t source_order = 0;
+    uint32_t media_query_index = UINT32_MAX;
+    uint32_t custom_prop_offset = 0;
+    uint16_t custom_prop_count = 0;
+    uint16_t pad = 0;
 };
 
 struct MatchStats {
@@ -618,14 +735,18 @@ class StyleSheetV2 {
 public:
     StyleSheetV2() = default;
 
-    // Parse CSS text (comments, rules, simple @-rule skipping) and index rules.
-    void parse(std::string_view css_text, AtomTable& atoms);
+    // Parse CSS text (comments, rules, @font-face, @media) and index rules.
+    void parse(std::string_view css_text, AtomTable& atoms, std::string_view base_dir = {});
     void clear();
 
     size_t ruleCount() const noexcept { return rules_.size(); }
     size_t declarationCount() const noexcept { return declarations_.size(); }
     const std::vector<CSSRuleV2>& rules() const noexcept { return rules_; }
     const std::vector<CSSDeclaration>& declarations() const noexcept { return declarations_; }
+    const std::vector<FontFaceRuleV2>& fontFaces() const noexcept { return font_faces_; }
+    const std::vector<KeyframesRuleV2>& keyframes() const noexcept { return keyframes_; }
+    const KeyframesRuleV2* findKeyframes(std::string_view name) const noexcept;
+    const std::vector<CustomPropEntryV2>& customPropEntries() const noexcept { return custom_prop_entries_; }
     std::string_view stringArena() const noexcept { return string_arena_; }
     const std::unordered_map<std::string, std::string>& customProps() const noexcept {
         return root_custom_props_;
@@ -636,7 +757,18 @@ public:
                               DongNodeHandle node,
                               AncestorBloomFilter ancestor_bloom,
                               std::vector<MatchedRule>& out,
-                              MatchStats* stats = nullptr) const;
+                              MatchStats* stats = nullptr,
+                              float viewport_w = -1.0f,
+                              float viewport_h = -1.0f) const;
+
+    // Collect matching pseudo-element rules (DONG_PSEUDO_BEFORE / DONG_PSEUDO_AFTER) for `node`.
+    void collectMatchingPseudoRules(const DOMArena& arena,
+                                    DongNodeHandle node,
+                                    uint8_t pseudo_element,
+                                    AncestorBloomFilter ancestor_bloom,
+                                    std::vector<MatchedRule>& out,
+                                    float viewport_w = -1.0f,
+                                    float viewport_h = -1.0f) const;
 
     // Full cascade computation onto `out_style`.
     void computeCascade(const DOMArena& arena,
@@ -649,10 +781,19 @@ public:
                         MatchStats* stats = nullptr) const;
 
 private:
+    void parseBlock(std::string_view css_text,
+                    AtomTable& atoms,
+                    std::string_view base_dir,
+                    uint32_t media_query_index,
+                    uint32_t& order);
     void indexRule(uint32_t rule_index);
 
     std::vector<CSSRuleV2> rules_;
     std::vector<CSSDeclaration> declarations_;
+    std::vector<FontFaceRuleV2> font_faces_;
+    std::vector<KeyframesRuleV2> keyframes_;
+    std::vector<MediaQueryV2> media_queries_;
+    std::vector<CustomPropEntryV2> custom_prop_entries_;
     std::string string_arena_;
 
     std::unordered_map<DongAtomId, std::vector<uint32_t>> by_id_;

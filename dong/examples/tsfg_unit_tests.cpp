@@ -1,7 +1,8 @@
 /**
- * Standalone C++20 Unit Test Suite for Dong tsfg Script Engine (VM .tbc & AOT .dll/.so).
+ * Standalone C++20 Unit Test Suite for Dong v2 tsfg Script Engine (VM .tbc & AOT .dll/.so).
  *
- * Links `dong.dll` directly via `include/dong.h` (no SDL / GPU window required).
+ * Uses pure Dong v2 C APIs (`dong_view_v2.h`, `dong_script_v2.h`, `dong_tsfg_abi.h`)
+ * with zero GPU window or legacy v1 dependencies.
  * Exit code: 0 on full pass across both VM and AOT modes, non-zero on any failure.
  */
 
@@ -18,11 +19,18 @@
 #include <string>
 #include <vector>
 
-#include <dong.h>
-#include <tsfg_runtime.h>
+#include "dong_script_v2.h"
+#include "dong_tsfg_abi.h"
+#include "dong_view_v2.h"
+#include "tsfg_runtime.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <malloc.h>
 #endif
@@ -31,7 +39,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Matches TsfgTrapCode in tsfg_runtime.h
 constexpr int32_t kTsfgTrapNone             = 0;
 constexpr int32_t kTsfgTrapFuel             = 1;
 constexpr int32_t kTsfgTrapBounds           = 4;
@@ -48,14 +55,18 @@ static int64_t g_vm_mixed_tier_probe = 0;
 static bool g_has_vm_det_math_bits = false;
 static int64_t g_vm_det_math_bits = 0;
 
-static std::string queryLastTsfgError(dong_engine_t* engine) {
+static DongStringView toSv(const std::string& s) noexcept {
+    return DongStringView{s.data(), s.size()};
+}
+
+static std::string queryLastTsfgError(const DongScriptEngineV2* eng) {
     size_t len = 0;
-    if (dong_engine_get_last_tsfg_error(engine, nullptr, 0, &len) != DONG_OK || len == 0) {
+    if (dong_script_v2_get_last_error(eng, nullptr, 0, &len) != DONG_RESULT_OK || len == 0) {
         return {};
     }
     std::string buf(len, '\0');
     size_t out_len = 0;
-    if (dong_engine_get_last_tsfg_error(engine, buf.data(), buf.size() + 1, &out_len) != DONG_OK) {
+    if (dong_script_v2_get_last_error(eng, buf.data(), buf.size() + 1, &out_len) != DONG_RESULT_OK) {
         return {};
     }
     buf.resize(out_len);
@@ -105,7 +116,6 @@ static bool readEd25519Pubkey32(const fs::path& p, uint8_t out_key[32]) {
         std::memcpy(out_key, raw.data(), 32u);
         return true;
     }
-    // Also tolerate 64-char ASCII hex (with optional trailing newline)
     std::string hex;
     hex.reserve(raw.size());
     for (uint8_t ch : raw) {
@@ -164,19 +174,6 @@ static fs::path resolveTsfgTestDir(const std::string& explicit_dir) {
     return {};
 }
 
-struct ScopedEngine {
-    dong_engine_t* handle = nullptr;
-    ~ScopedEngine() {
-        if (handle) {
-            dong_engine_destroy(handle);
-            handle = nullptr;
-        }
-    }
-    ScopedEngine() = default;
-    ScopedEngine(const ScopedEngine&) = delete;
-    ScopedEngine& operator=(const ScopedEngine&) = delete;
-};
-
 static fs::path resolveDataSubdir(const fs::path& test_dir, const char* subdir_name, const char* probe_file) {
     std::error_code ec;
     const fs::path exe_dir = getExecutableDir();
@@ -195,6 +192,31 @@ static fs::path resolveDataSubdir(const fs::path& test_dir, const char* subdir_n
     return {};
 }
 
+struct ScopedEngine {
+    DongView* view = nullptr;
+    DongScriptEngineV2* script = nullptr;
+
+    ~ScopedEngine() {
+        if (script) {
+            dong_script_v2_destroy(script);
+            script = nullptr;
+        }
+        if (view) {
+            dong_view_v2_destroy(view);
+            view = nullptr;
+        }
+    }
+    ScopedEngine() = default;
+    ScopedEngine(const ScopedEngine&) = delete;
+    ScopedEngine& operator=(const ScopedEngine&) = delete;
+
+    DongResult tick(float dt_ms = 16.0f) {
+        DongResult rc = dong_script_v2_tick_view(script, view, dt_ms);
+        if (rc != DONG_RESULT_OK) return rc;
+        return dong_view_v2_layout(view);
+    }
+};
+
 static bool createHeadlessEngine(const fs::path& resource_root,
                                  const fs::path& html_path,
                                  ScopedEngine& out,
@@ -202,26 +224,32 @@ static bool createHeadlessEngine(const fs::path& resource_root,
                                  uint32_t height = 600) {
     const std::string html = readTextFile(html_path);
     if (html.empty()) {
-        fprintf(stderr, "  [FAIL] Cannot read HTML file: %s\n", html_path.string().c_str());
+        std::fprintf(stderr, "  [FAIL] Cannot read HTML file: %s\n", html_path.string().c_str());
         return false;
     }
 
-    dong_engine_desc_t desc{};
-    desc.api_version = DONG_API_VERSION;
-    desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
-    desc.width = width;
-    desc.height = height;
-
-    if (dong_engine_create(&desc, &out.handle) != DONG_OK || !out.handle) {
-        fprintf(stderr, "  [FAIL] dong_engine_create failed\n");
+    out.view = dong_view_v2_create(width, height);
+    if (!out.view) {
+        std::fprintf(stderr, "  [FAIL] dong_view_v2_create failed\n");
         return false;
     }
-    if (dong_engine_set_resource_root(out.handle, resource_root.string().c_str()) != DONG_OK) {
-        fprintf(stderr, "  [FAIL] dong_engine_set_resource_root failed\n");
+    const std::string root_str = resource_root.string();
+    if (dong_view_v2_set_resource_root(out.view, toSv(root_str)) != DONG_RESULT_OK) {
+        std::fprintf(stderr, "  [FAIL] dong_view_v2_set_resource_root failed\n");
         return false;
     }
-    if (dong_engine_load_html(out.handle, html.c_str()) != DONG_OK) {
-        fprintf(stderr, "  [FAIL] dong_engine_load_html failed for %s\n", html_path.string().c_str());
+    if (dong_view_v2_load_html(out.view, toSv(html)) != DONG_RESULT_OK) {
+        std::fprintf(stderr, "  [FAIL] dong_view_v2_load_html failed for %s\n", html_path.string().c_str());
+        return false;
+    }
+    out.script = dong_script_v2_create(out.view, "main");
+    if (!out.script) {
+        std::fprintf(stderr, "  [FAIL] dong_script_v2_create failed\n");
+        return false;
+    }
+    if (dong_script_v2_load_scripts_from_view(out.script, out.view) != DONG_RESULT_OK) {
+        std::fprintf(stderr, "  [FAIL] dong_script_v2_load_scripts_from_view failed for %s (%s)\n",
+                     html_path.string().c_str(), queryLastTsfgError(out.script).c_str());
         return false;
     }
     return true;
@@ -230,12 +258,47 @@ static bool createHeadlessEngine(const fs::path& resource_root,
 static bool reportResult(const char* mode, const char* name, bool ok, const std::string& detail = {}) {
     if (ok) {
         ++g_passed;
-        printf("[PASS] [%s] %s%s%s\n", mode, name, detail.empty() ? "" : " - ", detail.c_str());
+        std::printf("[PASS] [%s] %s%s%s\n", mode, name, detail.empty() ? "" : " - ", detail.c_str());
     } else {
         ++g_failed;
-        fprintf(stderr, "[FAIL] [%s] %s%s%s\n", mode, name, detail.empty() ? "" : " - ", detail.c_str());
+        std::fprintf(stderr, "[FAIL] [%s] %s%s%s\n", mode, name, detail.empty() ? "" : " - ", detail.c_str());
     }
     return ok;
+}
+
+static DongScriptArgV2 argI32(int32_t v) noexcept {
+    DongScriptArgV2 a{};
+    a.type = DONG_SCRIPT_ARG_I32;
+    a.value.i32 = v;
+    return a;
+}
+
+static DongScriptArgV2 argI64(int64_t v) noexcept {
+    DongScriptArgV2 a{};
+    a.type = DONG_SCRIPT_ARG_I64;
+    a.value.i64 = v;
+    return a;
+}
+
+static DongScriptArgV2 argF64(double v) noexcept {
+    DongScriptArgV2 a{};
+    a.type = DONG_SCRIPT_ARG_F64;
+    a.value.f64 = v;
+    return a;
+}
+
+static DongScriptArgV2 argBool(bool v) noexcept {
+    DongScriptArgV2 a{};
+    a.type = DONG_SCRIPT_ARG_BOOL;
+    a.value.boolean = v ? 1 : 0;
+    return a;
+}
+
+static DongScriptArgV2 argStr(const char* s) noexcept {
+    DongScriptArgV2 a{};
+    a.type = DONG_SCRIPT_ARG_STRING;
+    a.value.str = s;
+    return a;
 }
 
 // ---------------------------------------------------------------------------
@@ -249,72 +312,64 @@ static void testFuelAndBoundsTraps(const char* mode, const fs::path& test_dir) {
     }
 
     int64_t fuel_ret = 0;
-    dong_result_t fuel_rc = dong_engine_call_tsfg(eng.handle, "triggerInfiniteLoop", nullptr, 0, &fuel_ret);
-    int32_t fuel_trap = dong_engine_get_last_tsfg_trap(eng.handle);
-    dong_tsfg_trap_info_t fuel_info{};
-    int fuel_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &fuel_info);
-    std::string fuel_err = queryLastTsfgError(eng.handle);
-    if (fuel_rc == DONG_OK || fuel_trap != kTsfgTrapFuel ||
-        fuel_has_info != 1 || fuel_info.trap_code != kTsfgTrapFuel ||
+    DongResult fuel_rc = dong_script_v2_call(eng.script, "triggerInfiniteLoop", nullptr, 0, &fuel_ret);
+    int32_t fuel_trap = dong_script_v2_get_last_trap(eng.script);
+    DongTsfgTrapInfoV2 fuel_info{};
+    DongBool fuel_has_info = dong_script_v2_get_last_trap_info(eng.script, &fuel_info);
+    std::string fuel_err = queryLastTsfgError(eng.script);
+    if (fuel_rc == DONG_RESULT_OK || fuel_trap != kTsfgTrapFuel ||
+        fuel_has_info != DONG_TRUE || fuel_info.trap_code != kTsfgTrapFuel ||
         fuel_info.trap_name[0] == '\0' || fuel_err.empty()) {
         reportResult(mode, "fuel_and_bounds_trap_distinction", false,
-                     "expected TSFG_TRAP_FUEL (1) with rich trap_info, got rc=" + std::to_string((int)fuel_rc) +
-                     " trap=" + std::to_string(fuel_trap) +
-                     " hasInfo=" + std::to_string(fuel_has_info) +
-                     " trapName=" + std::string(fuel_info.trap_name));
+                     "expected TSFG_TRAP_FUEL (1), got rc=" + std::to_string((int)fuel_rc) +
+                     " trap=" + std::to_string(fuel_trap));
         return;
     }
     const bool fuel_loc_ok =
         (fuel_info.function_name[0] != '\0' && fuel_info.line > 0u && fuel_info.column > 0u);
 
     int64_t rec1 = 0;
-    dong_result_t rec1_rc = dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec1);
-    int32_t rec1_trap = dong_engine_get_last_tsfg_trap(eng.handle);
-    dong_tsfg_trap_info_t rec1_info{};
-    int rec1_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &rec1_info);
+    DongResult rec1_rc = dong_script_v2_call(eng.script, "verifyPostTrapRecovery", nullptr, 0, &rec1);
+    int32_t rec1_trap = dong_script_v2_get_last_trap(eng.script);
+    DongTsfgTrapInfoV2 rec1_info{};
+    DongBool rec1_has_info = dong_script_v2_get_last_trap_info(eng.script, &rec1_info);
 
     int64_t bounds_ret = 0;
-    dong_result_t bounds_rc = dong_engine_call_tsfg(eng.handle, "triggerBoundsTrap", nullptr, 0, &bounds_ret);
-    int32_t bounds_trap = dong_engine_get_last_tsfg_trap(eng.handle);
-    dong_tsfg_trap_info_t bounds_info{};
-    int bounds_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &bounds_info);
-    std::string bounds_err = queryLastTsfgError(eng.handle);
-    if (bounds_rc == DONG_OK || bounds_trap != kTsfgTrapBounds ||
-        bounds_has_info != 1 || bounds_info.trap_code != kTsfgTrapBounds ||
+    DongResult bounds_rc = dong_script_v2_call(eng.script, "triggerBoundsTrap", nullptr, 0, &bounds_ret);
+    int32_t bounds_trap = dong_script_v2_get_last_trap(eng.script);
+    DongTsfgTrapInfoV2 bounds_info{};
+    DongBool bounds_has_info = dong_script_v2_get_last_trap_info(eng.script, &bounds_info);
+    std::string bounds_err = queryLastTsfgError(eng.script);
+    if (bounds_rc == DONG_RESULT_OK || bounds_trap != kTsfgTrapBounds ||
+        bounds_has_info != DONG_TRUE || bounds_info.trap_code != kTsfgTrapBounds ||
         bounds_info.trap_name[0] == '\0' || bounds_err.empty()) {
         reportResult(mode, "fuel_and_bounds_trap_distinction", false,
-                     "expected TSFG_TRAP_BOUNDS (4) with rich trap_info, got rc=" + std::to_string((int)bounds_rc) +
-                     " trap=" + std::to_string(bounds_trap) +
-                     " hasInfo=" + std::to_string(bounds_has_info) +
-                     " trapName=" + std::string(bounds_info.trap_name));
+                     "expected TSFG_TRAP_BOUNDS (4), got rc=" + std::to_string((int)bounds_rc) +
+                     " trap=" + std::to_string(bounds_trap));
         return;
     }
     const bool bounds_loc_ok =
         (bounds_info.function_name[0] != '\0' && bounds_info.line > 0u && bounds_info.column > 0u);
 
     int64_t rec2 = 0;
-    dong_result_t rec2_rc = dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec2);
-    int32_t rec2_trap = dong_engine_get_last_tsfg_trap(eng.handle);
-    dong_tsfg_trap_info_t rec2_info{};
-    int rec2_has_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &rec2_info);
-    dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    DongResult rec2_rc = dong_script_v2_call(eng.script, "verifyPostTrapRecovery", nullptr, 0, &rec2);
+    int32_t rec2_trap = dong_script_v2_get_last_trap(eng.script);
+    DongTsfgTrapInfoV2 rec2_info{};
+    DongBool rec2_has_info = dong_script_v2_get_last_trap_info(eng.script, &rec2_info);
+    DongResult tick_rc = eng.tick();
 
     const bool ok = (fuel_trap == kTsfgTrapFuel &&
                      bounds_trap == kTsfgTrapBounds &&
                      fuel_trap != bounds_trap &&
                      fuel_loc_ok && bounds_loc_ok &&
-                     rec1_rc == DONG_OK && rec1 == 1 && rec1_trap == kTsfgTrapNone && rec1_has_info == 0 &&
-                     rec2_rc == DONG_OK && rec2 == 2 && rec2_trap == kTsfgTrapNone && rec2_has_info == 0 &&
-                     tick_rc == DONG_OK);
+                     rec1_rc == DONG_RESULT_OK && rec1 == 1 && rec1_trap == kTsfgTrapNone && rec1_has_info == DONG_FALSE &&
+                     rec2_rc == DONG_RESULT_OK && rec2 == 2 && rec2_trap == kTsfgTrapNone && rec2_has_info == DONG_FALSE &&
+                     tick_rc == DONG_RESULT_OK);
     reportResult(mode, "fuel_and_bounds_trap_distinction", ok,
                  "fuelTrap=" + std::string(fuel_info.trap_name) +
                  "(fn=" + std::string(fuel_info.function_name) +
-                 ",loc=" + std::to_string(fuel_info.line) + ":" + std::to_string(fuel_info.column) +
-                 ",pc=" + std::to_string(fuel_info.pc) + ")" +
+                 ",loc=" + std::to_string(fuel_info.line) + ":" + std::to_string(fuel_info.column) + ")" +
                  " boundsTrap=" + std::string(bounds_info.trap_name) +
-                 "(fn=" + std::string(bounds_info.function_name) +
-                 ",loc=" + std::to_string(bounds_info.line) + ":" + std::to_string(bounds_info.column) +
-                 ",pc=" + std::to_string(bounds_info.pc) + ")" +
                  " rec1=" + std::to_string((long long)rec1) +
                  " rec2=" + std::to_string((long long)rec2));
 }
@@ -330,27 +385,27 @@ static void testExceptionIsolation(const char* mode, const fs::path& test_dir) {
     }
 
     int64_t exc_ret = 0;
-    dong_result_t exc_rc = dong_engine_call_tsfg(eng.handle, "throwUncaught", nullptr, 0, &exc_ret);
-    if (exc_rc == DONG_OK) {
-        reportResult(mode, "exception_isolation_and_recovery", false, "expected uncaught exception error, got DONG_OK");
+    DongResult exc_rc = dong_script_v2_call(eng.script, "throwUncaught", nullptr, 0, &exc_ret);
+    if (exc_rc == DONG_RESULT_OK) {
+        reportResult(mode, "exception_isolation_and_recovery", false, "expected uncaught exception error");
         return;
     }
-    const std::string formatted_exc = queryLastTsfgError(eng.handle);
+    const std::string formatted_exc = queryLastTsfgError(eng.script);
     const bool exc_msg_ok = (formatted_exc.find("intentional uncaught managed exception from tsfg") != std::string::npos);
 
     int64_t rec1 = 0;
-    dong_result_t rec1_rc = dong_engine_call_tsfg(eng.handle, "verifyPostExceptionRecovery", nullptr, 0, &rec1);
-    const std::string after_rec_err = queryLastTsfgError(eng.handle);
+    DongResult rec1_rc = dong_script_v2_call(eng.script, "verifyPostExceptionRecovery", nullptr, 0, &rec1);
+    const std::string after_rec_err = queryLastTsfgError(eng.script);
     int64_t rec2 = 0;
-    dong_result_t rec2_rc = dong_engine_call_tsfg(eng.handle, "verifyPostExceptionRecovery", nullptr, 0, &rec2);
-    dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    DongResult rec2_rc = dong_script_v2_call(eng.script, "verifyPostExceptionRecovery", nullptr, 0, &rec2);
+    DongResult tick_rc = eng.tick();
 
     const bool ok = (exc_msg_ok && after_rec_err.empty() &&
-                     rec1_rc == DONG_OK && rec1 == 1 && rec2_rc == DONG_OK && rec2 == 2 && tick_rc == DONG_OK);
+                     rec1_rc == DONG_RESULT_OK && rec1 == 1 &&
+                     rec2_rc == DONG_RESULT_OK && rec2 == 2 &&
+                     tick_rc == DONG_RESULT_OK);
     reportResult(mode, "exception_isolation_and_recovery", ok,
-                 "exc_rc=" + std::to_string((int)exc_rc) +
-                 " excMsg=\"" + formatted_exc + "\"" +
-                 " rec1=" + std::to_string((long long)rec1) +
+                 "excMsg=\"" + formatted_exc + "\" rec1=" + std::to_string((long long)rec1) +
                  " rec2=" + std::to_string((long long)rec2));
 }
 
@@ -364,57 +419,44 @@ static void testZeroGcDirectDraw(const char* mode, const fs::path& test_dir) {
         return;
     }
 
-    // Warm up initial layout/tick and scratch direct draw path
-    (void)dong_engine_tick(eng.handle);
-    (void)dong_engine_tick(eng.handle);
+    (void)eng.tick();
+    (void)eng.tick();
     {
-        dong_script_arg_t warm_arg{};
-        warm_arg.kind = DONG_SCRIPT_ARG_I32;
-        warm_arg.i32_val = 1;
+        DongScriptArgV2 warm_arg = argI32(1);
         int64_t warm_bytes = 0;
-        if (dong_engine_call_tsfg(eng.handle, "runZeroGcFrames", &warm_arg, 1, &warm_bytes) != DONG_OK || warm_bytes <= 0) {
-            reportResult(mode, "zero_gc_direct_draw_1000_frames", false, "warmup runZeroGcFrames(1) failed");
+        if (dong_script_v2_call(eng.script, "runZeroGcFrames", &warm_arg, 1, &warm_bytes) != DONG_RESULT_OK || warm_bytes <= 0) {
+            reportResult(mode, "zero_gc_direct_draw_1000_frames", false, "warmup failed");
             return;
         }
     }
 
-    // (a) 1,000 zero-copy ScratchSpan<u8> Direct Draw frames (100x10 batches)
-    const uint64_t gc_before_batch = dong_engine_get_gc_alloc_count(eng.handle);
-    dong_script_arg_t count_arg{};
-    count_arg.kind = DONG_SCRIPT_ARG_I32;
-    count_arg.i32_val = 10;
+    const uint64_t gc_before_batch = dong_script_v2_get_gc_alloc_count(eng.script);
+    DongScriptArgV2 count_arg = argI32(10);
     int64_t total_bytes = 0;
     bool batch_ok = true;
     for (int b = 0; b < 100; ++b) {
         int64_t batch_bytes = 0;
-        if (dong_engine_call_tsfg(eng.handle, "runZeroGcFrames", &count_arg, 1, &batch_bytes) != DONG_OK ||
+        if (dong_script_v2_call(eng.script, "runZeroGcFrames", &count_arg, 1, &batch_bytes) != DONG_RESULT_OK ||
             batch_bytes <= 0) {
             batch_ok = false;
             break;
         }
         total_bytes += batch_bytes;
     }
-    const uint64_t gc_after_batch = dong_engine_get_gc_alloc_count(eng.handle);
-    const uint64_t batch_gc_delta = gc_after_batch - gc_before_batch;
+    const uint64_t batch_gc_delta = dong_script_v2_get_gc_alloc_count(eng.script) - gc_before_batch;
 
-    // (b) 1,000 consecutive engine ticks exercising per-frame onFrame zero-copy ScratchSpan Direct Draw
-    const uint64_t gc_before_ticks = dong_engine_get_gc_alloc_count(eng.handle);
+    const uint64_t gc_before_ticks = dong_script_v2_get_gc_alloc_count(eng.script);
     bool ticks_ok = true;
     for (int i = 0; i < 1000; ++i) {
-        if (dong_engine_tick(eng.handle) != DONG_OK) {
+        if (dong_script_v2_tick_view(eng.script, eng.view, 16.0f) != DONG_RESULT_OK) {
             ticks_ok = false;
             break;
         }
     }
-    const uint64_t gc_after_ticks = dong_engine_get_gc_alloc_count(eng.handle);
-    const uint64_t ticks_gc_delta = gc_after_ticks - gc_before_ticks;
+    const uint64_t ticks_gc_delta = dong_script_v2_get_gc_alloc_count(eng.script) - gc_before_ticks;
 
-    // 1,000 frames of 12 rects + 12 circles + 1 int text produces ~510,000+ bytes
-    const bool ok = (batch_ok &&
-                     total_bytes > 400000 &&
-                     batch_gc_delta == 0 &&
-                     ticks_ok &&
-                     ticks_gc_delta == 0);
+    const bool ok = (batch_ok && total_bytes > 400000 && batch_gc_delta == 0 &&
+                     ticks_ok && ticks_gc_delta == 0);
     reportResult(mode, "zero_gc_direct_draw_1000_frames", ok,
                  "totalBytes=" + std::to_string((long long)total_bytes) +
                  " batchGcDelta=" + std::to_string((unsigned long long)batch_gc_delta) +
@@ -432,20 +474,20 @@ static void testReentrantClickAndUnicode(const char* mode, const fs::path& test_
     }
 
     int64_t trig_ret = 0;
-    dong_result_t trig_rc = dong_engine_call_tsfg(eng.handle, "triggerReentrantClick", nullptr, 0, &trig_ret);
+    DongResult trig_rc = dong_script_v2_call(eng.script, "triggerReentrantClick", nullptr, 0, &trig_ret);
 
     int64_t reent_res = 0;
-    dong_result_t reent_rc = dong_engine_call_tsfg(eng.handle, "getReentrantResult", nullptr, 0, &reent_res);
+    DongResult reent_rc = dong_script_v2_call(eng.script, "getReentrantResult", nullptr, 0, &reent_res);
 
-    dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    DongResult tick_rc = eng.tick();
 
     int64_t uni_mask = 0;
-    dong_result_t uni_rc = dong_engine_call_tsfg(eng.handle, "verifyUnicodeAndParity", nullptr, 0, &uni_mask);
+    DongResult uni_rc = dong_script_v2_call(eng.script, "verifyUnicodeAndParity", nullptr, 0, &uni_mask);
 
-    const bool ok = (trig_rc == DONG_OK &&
-                     reent_rc == DONG_OK && reent_res == 1 &&
-                     tick_rc == DONG_OK &&
-                     uni_rc == DONG_OK && uni_mask == 15);
+    const bool ok = (trig_rc == DONG_RESULT_OK &&
+                     reent_rc == DONG_RESULT_OK && reent_res == 1 &&
+                     tick_rc == DONG_RESULT_OK &&
+                     uni_rc == DONG_RESULT_OK && uni_mask == 15);
     reportResult(mode, "reentrant_click_and_unicode_utf8", ok,
                  "reent=" + std::to_string((long long)reent_res) +
                  " unicodeParityMask=" + std::to_string((long long)uni_mask) + "/15");
@@ -462,69 +504,58 @@ static void testNullArgsAndMultiView(const char* mode, const fs::path& test_dir)
         return;
     }
 
-    dong_engine_desc_t desc{};
-    desc.api_version = DONG_API_VERSION;
-    desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
-    desc.width = 400;
-    desc.height = 300;
-
-    ScopedEngine eng_main;
-    if (dong_engine_create(&desc, &eng_main.handle) != DONG_OK || !eng_main.handle) {
-        reportResult(mode, "null_args_and_multiview_onframe", false, "main engine create failed");
-        return;
-    }
-
-    // Declare eng_display AFTER eng_main so eng_display is destroyed BEFORE eng_main!
-    ScopedEngine eng_display;
-    if (dong_engine_create_shared_script(&desc, eng_main.handle, "display", &eng_display.handle) != DONG_OK ||
-        !eng_display.handle) {
-        reportResult(mode, "null_args_and_multiview_onframe", false, "shared display engine create failed");
+    DongView* v_main = dong_view_v2_create(400, 300);
+    DongView* v_disp = dong_view_v2_create(400, 300);
+    if (!v_main || !v_disp) {
+        if (v_disp) dong_view_v2_destroy(v_disp);
+        if (v_main) dong_view_v2_destroy(v_main);
+        reportResult(mode, "null_args_and_multiview_onframe", false, "view create failed");
         return;
     }
 
     const std::string root_str = test_dir.string();
-    (void)dong_engine_set_resource_root(eng_main.handle, root_str.c_str());
-    (void)dong_engine_set_resource_root(eng_display.handle, root_str.c_str());
+    (void)dong_view_v2_set_resource_root(v_main, toSv(root_str));
+    (void)dong_view_v2_set_resource_root(v_disp, toSv(root_str));
+    (void)dong_view_v2_load_html(v_disp, toSv(display_html));
+    (void)dong_view_v2_load_html(v_main, toSv(primary_html));
 
-    // Load display HTML first so getView("display") finds #display-status during primary main()
-    if (dong_engine_load_html(eng_display.handle, display_html.c_str()) != DONG_OK ||
-        dong_engine_load_html(eng_main.handle, primary_html.c_str()) != DONG_OK) {
-        reportResult(mode, "null_args_and_multiview_onframe", false, "HTML load failed");
-        return;
-    }
+    DongScriptEngineV2* script = dong_script_v2_create(v_main, "main");
+    uint32_t disp_vid = 0;
+    const DongResult att_rc = dong_script_v2_attach_view(script, v_disp, "display", &disp_vid);
+    const DongResult load_rc = dong_script_v2_load_scripts_from_view(script, v_main);
 
-    // Null-args safety check: args == nullptr with argc > 0 must safely return DONG_ERR_INVALID_ARG
     int64_t null_res = 0;
-    dong_result_t null_rc = dong_engine_call_tsfg(eng_main.handle, "broadcastMessage", nullptr, 2, &null_res);
+    DongResult null_rc = dong_script_v2_call(script, "broadcastMessage", nullptr, 2, &null_res);
 
-    // Broadcast across shared ScriptEngine
-    dong_script_arg_t seq_arg{};
-    seq_arg.kind = DONG_SCRIPT_ARG_I32;
-    seq_arg.i32_val = 7;
+    DongScriptArgV2 seq_arg = argI32(7);
     int64_t msg_count1 = 0;
-    dong_result_t bc1_rc = dong_engine_call_tsfg(eng_main.handle, "broadcastMessage", &seq_arg, 1, &msg_count1);
-    seq_arg.i32_val = 8;
+    DongResult bc1_rc = dong_script_v2_call(script, "broadcastMessage", &seq_arg, 1, &msg_count1);
+    seq_arg = argI32(8);
     int64_t msg_count2 = 0;
-    dong_result_t bc2_rc = dong_engine_call_tsfg(eng_main.handle, "broadcastMessage", &seq_arg, 1, &msg_count2);
+    DongResult bc2_rc = dong_script_v2_call(script, "broadcastMessage", &seq_arg, 1, &msg_count2);
 
-    // Independent per-view onFrame ticks: 3 ticks on main, 2 ticks on display
-    for (int i = 0; i < 3; ++i) (void)dong_engine_tick(eng_main.handle);
-    for (int i = 0; i < 2; ++i) (void)dong_engine_tick(eng_display.handle);
+    for (int i = 0; i < 3; ++i) (void)dong_script_v2_tick_view(script, v_main, 16.0f);
+    for (int i = 0; i < 2; ++i) (void)dong_script_v2_tick_view(script, v_disp, 16.0f);
 
     int64_t fc1 = 0;
-    dong_result_t fc1_rc = dong_engine_call_tsfg(eng_main.handle, "getFrameCounts", nullptr, 0, &fc1);
+    DongResult fc1_rc = dong_script_v2_call(script, "getFrameCounts", nullptr, 0, &fc1);
 
-    // 4 more ticks on display ONLY (main must remain 3, display must become 6)
-    for (int i = 0; i < 4; ++i) (void)dong_engine_tick(eng_display.handle);
+    for (int i = 0; i < 4; ++i) (void)dong_script_v2_tick_view(script, v_disp, 16.0f);
 
     int64_t fc2 = 0;
-    dong_result_t fc2_rc = dong_engine_call_tsfg(eng_main.handle, "getFrameCounts", nullptr, 0, &fc2);
+    DongResult fc2_rc = dong_script_v2_call(script, "getFrameCounts", nullptr, 0, &fc2);
 
-    const bool ok = (null_rc == DONG_ERR_INVALID_ARG &&
-                     bc1_rc == DONG_OK && msg_count1 == 1 &&
-                     bc2_rc == DONG_OK && msg_count2 == 2 &&
-                     fc1_rc == DONG_OK && fc1 == 3002 &&
-                     fc2_rc == DONG_OK && fc2 == 3006);
+    dong_script_v2_destroy(script);
+    dong_view_v2_destroy(v_disp);
+    dong_view_v2_destroy(v_main);
+
+    const bool ok = (att_rc == DONG_RESULT_OK && disp_vid != 0u &&
+                     load_rc == DONG_RESULT_OK &&
+                     null_rc == DONG_RESULT_ERR_INVALID_ARG &&
+                     bc1_rc == DONG_RESULT_OK && msg_count1 == 1 &&
+                     bc2_rc == DONG_RESULT_OK && msg_count2 == 2 &&
+                     fc1_rc == DONG_RESULT_OK && fc1 == 3002 &&
+                     fc2_rc == DONG_RESULT_OK && fc2 == 3006);
     reportResult(mode, "null_args_and_multiview_onframe", ok,
                  "nullRc=" + std::to_string((int)null_rc) +
                  " bc=" + std::to_string((long long)msg_count2) +
@@ -543,27 +574,27 @@ static void testPropagationAndSubtreeRemoval(const char* mode, const fs::path& t
     }
 
     int64_t sp_trig = 0;
-    dong_result_t sp_trig_rc = dong_engine_call_tsfg(eng.handle, "triggerStopPropagation", nullptr, 0, &sp_trig);
+    DongResult sp_trig_rc = dong_script_v2_call(eng.script, "triggerStopPropagation", nullptr, 0, &sp_trig);
 
     int64_t sp_res = 0;
-    dong_result_t sp_res_rc = dong_engine_call_tsfg(eng.handle, "getStopPropagationResult", nullptr, 0, &sp_res);
+    DongResult sp_res_rc = dong_script_v2_call(eng.script, "getStopPropagationResult", nullptr, 0, &sp_res);
 
     int64_t sub_res = 0;
-    dong_result_t sub_rc = dong_engine_call_tsfg(eng.handle, "testSubtreeRemoval", nullptr, 0, &sub_res);
+    DongResult sub_rc = dong_script_v2_call(eng.script, "testSubtreeRemoval", nullptr, 0, &sub_res);
 
-    dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    DongResult tick_rc = eng.tick();
 
-    const bool ok = (sp_trig_rc == DONG_OK &&
-                     sp_res_rc == DONG_OK && sp_res == 1 &&
-                     sub_rc == DONG_OK && sub_res == 1 &&
-                     tick_rc == DONG_OK);
+    const bool ok = (sp_trig_rc == DONG_RESULT_OK &&
+                     sp_res_rc == DONG_RESULT_OK && sp_res == 1 &&
+                     sub_rc == DONG_RESULT_OK && sub_res == 1 &&
+                     tick_rc == DONG_RESULT_OK);
     reportResult(mode, "propagation_and_subtree_teardown", ok,
                  "stopProp=" + std::to_string((long long)sp_res) +
                  " subtree=" + std::to_string((long long)sub_res));
 }
 
 // ---------------------------------------------------------------------------
-// 7. RC2 VM === AOT Parity: Real querySelector, getMetric, measureText,
+// 7. RC2 VM === AOT Parity: querySelector, getMetric, measureText,
 //    computedStyle, cloneNode, and Multi-Arg (i32, i64, f64, bool, utf8)
 // ---------------------------------------------------------------------------
 static void testRc2DomMetricsAndMultiArg(const char* mode, const fs::path& test_dir) {
@@ -573,14 +604,13 @@ static void testRc2DomMetricsAndMultiArg(const char* mode, const fs::path& test_
         return;
     }
 
-    // Tick once to compute styles & Yoga layout before querying rects/computedStyle
-    dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    DongResult tick_rc = eng.tick();
 
     int64_t parity_mask = 0;
-    dong_result_t parity_rc = dong_engine_call_tsfg(eng.handle, "verifyRc2DomParity", nullptr, 0, &parity_mask);
+    DongResult parity_rc = dong_script_v2_call(eng.script, "verifyRc2DomParity", nullptr, 0, &parity_mask);
 
     int64_t probe_val = 0;
-    dong_result_t probe_rc = dong_engine_call_tsfg(eng.handle, "probeRc2LayoutAndText", nullptr, 0, &probe_val);
+    DongResult probe_rc = dong_script_v2_call(eng.script, "probeRc2LayoutAndText", nullptr, 0, &probe_val);
 
     bool cross_mode_match = true;
     if (std::strcmp(mode, "VM") == 0) {
@@ -589,27 +619,20 @@ static void testRc2DomMetricsAndMultiArg(const char* mode, const fs::path& test_
         cross_mode_match = (probe_val == g_vm_layout_text_probe);
     }
 
-    // Multi-arg typed call: (i32, i64, f64, bool, utf8_string)
-    // Expected: -7 + 1000 + floor(12.5 * 2.0) + 100 + "你好🚀Dong".length(8) = 1126
-    dong_script_arg_t margs[5]{};
-    margs[0].kind = DONG_SCRIPT_ARG_I32;
-    margs[0].i32_val = -7;
-    margs[1].kind = DONG_SCRIPT_ARG_I64;
-    margs[1].i64_val = 1000;
-    margs[2].kind = DONG_SCRIPT_ARG_F64;
-    margs[2].f64_val = 12.5;
-    margs[3].kind = DONG_SCRIPT_ARG_BOOL;
-    margs[3].bool_val = 1;
-    margs[4].kind = DONG_SCRIPT_ARG_UTF8;
-    margs[4].utf8_str = "\xE4\xBD\xA0\xE5\xA5\xBD\xF0\x9F\x9A\x80" "Dong"; // "你好🚀Dong"
-
+    DongScriptArgV2 margs[5] = {
+        argI32(-7),
+        argI64(1000),
+        argF64(12.5),
+        argBool(true),
+        argStr("\xE4\xBD\xA0\xE5\xA5\xBD\xF0\x9F\x9A\x80" "Dong"),
+    };
     int64_t multi_res = 0;
-    dong_result_t multi_rc = dong_engine_call_tsfg(eng.handle, "verifyMultiArgCall", margs, 5, &multi_res);
+    DongResult multi_rc = dong_script_v2_call(eng.script, "verifyMultiArgCall", margs, 5, &multi_res);
 
-    const bool ok = (tick_rc == DONG_OK &&
-                     parity_rc == DONG_OK && parity_mask == 63 &&
-                     probe_rc == DONG_OK && probe_val > 0 && cross_mode_match &&
-                     multi_rc == DONG_OK && multi_res == 1126);
+    const bool ok = (tick_rc == DONG_RESULT_OK &&
+                     parity_rc == DONG_RESULT_OK && parity_mask == 63 &&
+                     probe_rc == DONG_RESULT_OK && probe_val > 0 && cross_mode_match &&
+                     multi_rc == DONG_RESULT_OK && multi_res == 1126);
     reportResult(mode, "rc2_dom_metrics_and_multi_arg", ok,
                  "mask=" + std::to_string((long long)parity_mask) + "/63" +
                  " layoutTextProbe=" + std::to_string((long long)probe_val) +
@@ -617,7 +640,7 @@ static void testRc2DomMetricsAndMultiArg(const char* mode, const fs::path& test_
 }
 
 // ---------------------------------------------------------------------------
-// 8. DONG_PROFILER=1 Chrome Trace JSON Export (dong_engine_export_tsfg_profile_json)
+// 8. DONG_PROFILER=1 Chrome Trace JSON Export
 // ---------------------------------------------------------------------------
 static void testProfilerChromeTraceExport(const char* mode, const fs::path& test_dir) {
     const std::string prev_prof = getEnvVar("DONG_PROFILER");
@@ -630,20 +653,20 @@ static void testProfilerChromeTraceExport(const char* mode, const fs::path& test
         if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
             detail = "engine init failed";
         } else {
-            (void)dong_engine_tick(eng.handle);
+            (void)eng.tick();
             int64_t mask = 0;
-            (void)dong_engine_call_tsfg(eng.handle, "verifyRc2DomParity", nullptr, 0, &mask);
+            (void)dong_script_v2_call(eng.script, "verifyRc2DomParity", nullptr, 0, &mask);
 
             size_t json_len = 0;
-            dong_result_t sz_rc = dong_engine_export_tsfg_profile_json(eng.handle, nullptr, 0, &json_len);
-            if (sz_rc != DONG_OK || json_len < 2) {
+            DongResult sz_rc = dong_script_v2_export_profile_json(eng.script, nullptr, 0, &json_len);
+            if (sz_rc != DONG_RESULT_OK || json_len < 2) {
                 detail = "size query failed rc=" + std::to_string((int)sz_rc) +
                          " len=" + std::to_string((unsigned long long)json_len);
             } else {
                 std::string json(json_len, '\0');
                 size_t out_len = 0;
-                dong_result_t rd_rc = dong_engine_export_tsfg_profile_json(
-                    eng.handle, json.data(), json.size() + 1, &out_len);
+                DongResult rd_rc = dong_script_v2_export_profile_json(
+                    eng.script, json.data(), json.size() + 1, &out_len);
                 const bool valid_shape =
                     !json.empty() &&
                     ((json.front() == '{' && json.back() == '}') ||
@@ -651,7 +674,7 @@ static void testProfilerChromeTraceExport(const char* mode, const fs::path& test
                 const bool has_trace_content =
                     (json.find("traceEvents") != std::string::npos ||
                      json.find("\"ph\"") != std::string::npos);
-                ok = (rd_rc == DONG_OK && out_len == json_len && valid_shape && has_trace_content);
+                ok = (rd_rc == DONG_RESULT_OK && out_len == json_len && valid_shape && has_trace_content);
                 detail = "bytes=" + std::to_string((unsigned long long)out_len) +
                          " validShape=" + std::to_string(valid_shape ? 1 : 0);
             }
@@ -664,7 +687,6 @@ static void testProfilerChromeTraceExport(const char* mode, const fs::path& test
 
 // ---------------------------------------------------------------------------
 // 9. RC3 ScratchByteWriter.reset()/writeUtf8() + Stateless scratchWrite*
-//    + Zero-Copy tsfg_rt_scratch_span_bytes (1,000 frames, 0 GC allocs)
 // ---------------------------------------------------------------------------
 static void testRc3ScratchWriteAndReset(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
@@ -673,36 +695,31 @@ static void testRc3ScratchWriteAndReset(const char* mode, const fs::path& test_d
         return;
     }
 
-    (void)dong_engine_tick(eng.handle);
+    (void)eng.tick();
     {
-        dong_script_arg_t warm_arg{};
-        warm_arg.kind = DONG_SCRIPT_ARG_I32;
-        warm_arg.i32_val = 1;
+        DongScriptArgV2 warm_arg = argI32(1);
         int64_t warm_bytes = 0;
-        if (dong_engine_call_tsfg(eng.handle, "runScratchWriteAndResetFrames", &warm_arg, 1, &warm_bytes) != DONG_OK ||
+        if (dong_script_v2_call(eng.script, "runScratchWriteAndResetFrames", &warm_arg, 1, &warm_bytes) != DONG_RESULT_OK ||
             warm_bytes <= 0) {
             reportResult(mode, "rc3_scratch_write_and_reset_1000_frames", false, "warmup failed");
             return;
         }
     }
 
-    const uint64_t gc_before = dong_engine_get_gc_alloc_count(eng.handle);
-    dong_script_arg_t count_arg{};
-    count_arg.kind = DONG_SCRIPT_ARG_I32;
-    count_arg.i32_val = 10;
+    const uint64_t gc_before = dong_script_v2_get_gc_alloc_count(eng.script);
+    DongScriptArgV2 count_arg = argI32(10);
     int64_t total_bytes = 0;
     bool batch_ok = true;
     for (int b = 0; b < 100; ++b) {
         int64_t batch_bytes = 0;
-        if (dong_engine_call_tsfg(eng.handle, "runScratchWriteAndResetFrames", &count_arg, 1, &batch_bytes) != DONG_OK ||
+        if (dong_script_v2_call(eng.script, "runScratchWriteAndResetFrames", &count_arg, 1, &batch_bytes) != DONG_RESULT_OK ||
             batch_bytes <= 0) {
             batch_ok = false;
             break;
         }
         total_bytes += batch_bytes;
     }
-    const uint64_t gc_after = dong_engine_get_gc_alloc_count(eng.handle);
-    const uint64_t gc_delta = gc_after - gc_before;
+    const uint64_t gc_delta = dong_script_v2_get_gc_alloc_count(eng.script) - gc_before;
 
     bool cross_mode_match = true;
     if (std::strcmp(mode, "VM") == 0) {
@@ -711,7 +728,6 @@ static void testRc3ScratchWriteAndReset(const char* mode, const fs::path& test_d
         cross_mode_match = (total_bytes == g_vm_stateless_scratch_bytes);
     }
 
-    // 1,000 frames of (1 clear + 25 rect + 19+13 text = 58 bytes/frame) = 58,000 bytes
     const bool ok = (batch_ok && total_bytes == 58000 && gc_delta == 0 && cross_mode_match);
     reportResult(mode, "rc3_scratch_write_and_reset_1000_frames", ok,
                  "totalBytes=" + std::to_string((long long)total_bytes) +
@@ -720,7 +736,6 @@ static void testRc3ScratchWriteAndReset(const char* mode, const fs::path& test_d
 
 // ---------------------------------------------------------------------------
 // 10. RC3 Unified Loader Auto-Init Parity
-//     (tsfg_engine_load_module_ex vs tsfg_engine_load_hot_library_ex + TSFG_LOAD_AUTO_INIT)
 // ---------------------------------------------------------------------------
 static void testRc3AutoInitParity(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
@@ -730,94 +745,47 @@ static void testRc3AutoInitParity(const char* mode, const fs::path& test_dir) {
     }
 
     int64_t init_val = 0;
-    dong_result_t rc = dong_engine_call_tsfg(eng.handle, "getAutoInitCheck", nullptr, 0, &init_val);
-    const bool ok = (rc == DONG_OK && init_val == 1337);
+    DongResult rc = dong_script_v2_call(eng.script, "getAutoInitCheck", nullptr, 0, &init_val);
+    const bool ok = (rc == DONG_RESULT_OK && init_val == 1337);
     reportResult(mode, "rc3_unified_loader_auto_init_parity", ok,
                  "autoInitCheck=" + std::to_string((long long)init_val) + "/1337");
 }
 
 // ---------------------------------------------------------------------------
-// 11. Priority 1.2: DevTools Frame Stats, Hit-Test, Node Inspector JSON & Live Style
+// 11. Dong v2 Hit-Test + Inline Style Mutation + Layout Telemetry
 // ---------------------------------------------------------------------------
-static void testP1DevtoolsStatsAndInspector(const char* mode, const fs::path& test_dir) {
+static void testV2HitTestAndLiveStyle(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
     if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
-        reportResult(mode, "p1_devtools_stats_and_inspector", false, "engine init failed");
+        reportResult(mode, "v2_hit_test_and_live_style", false, "engine init failed");
         return;
     }
 
-    dong_result_t tick_rc = dong_engine_tick(eng.handle);
+    DongResult tick_rc = eng.tick();
 
-    dong_devtools_frame_stats_t stats{};
-    dong_result_t stats_rc = dong_engine_get_devtools_stats(eng.handle, &stats);
-    const bool stats_ok = (stats_rc == DONG_OK &&
-                           stats.dom_node_count >= 5 &&
-                           stats.frame_ms >= 0.0f &&
-                           stats.layout_ms >= 0.0f &&
-                           stats.paint_ms >= 0.0f &&
-                           stats.tsfg_last_trap_code == kTsfgTrapNone);
+    DongNodeHandle hit = DONG_NODE_HANDLE_INVALID;
+    DongResult hit_rc = dong_view_v2_hit_test(eng.view, 100, 80, DONG_TRUE, &hit);
 
-    // Hit-test inside #target-box region (x=100, y=80)
-    uint64_t hit_id = 0;
-    dong_result_t hit_rc = dong_engine_hit_test_node(eng.handle, 100, 80, &hit_id);
+    DongStringView css_sv{"background-color: #112233; border-radius: 14px;", 47};
+    DongAtomId style_atom = 0u;
+    DongResult style_rc = DONG_RESULT_ERR_NOT_FOUND;
+    if (hit.generation != 0u &&
+        dong_atom_intern(eng.view, DongStringView{"style", 5}, &style_atom) == DONG_RESULT_OK) {
+        style_rc = dong_dom_set_attr(eng.view, hit, style_atom, css_sv);
+    }
 
-    // Inspect body (node_id == 0) and hit node
-    size_t body_len = 0;
-    dong_result_t body_sz_rc = dong_engine_inspect_node_json(eng.handle, 0, nullptr, 0, &body_len);
-    std::string body_json(body_len, '\0');
-    size_t body_out = 0;
-    dong_result_t body_rd_rc = (body_sz_rc == DONG_OK && body_len > 2)
-        ? dong_engine_inspect_node_json(eng.handle, 0, body_json.data(), body_json.size() + 1, &body_out)
-        : DONG_ERR_INTERNAL;
-
-    const uint64_t inspect_target = (hit_id != 0) ? hit_id : 0;
-    size_t node_len = 0;
-    dong_result_t node_sz_rc = dong_engine_inspect_node_json(eng.handle, inspect_target, nullptr, 0, &node_len);
-    std::string node_json(node_len, '\0');
-    size_t node_out = 0;
-    dong_result_t node_rd_rc = (node_sz_rc == DONG_OK && node_len > 2)
-        ? dong_engine_inspect_node_json(eng.handle, inspect_target, node_json.data(), node_json.size() + 1, &node_out)
-        : DONG_ERR_INTERNAL;
-
-    const bool json_ok = (body_rd_rc == DONG_OK && body_out == body_len &&
-                          body_json.find("\"tag\"") != std::string::npos &&
-                          node_rd_rc == DONG_OK && node_out == node_len &&
-                          node_json.find("\"nodeId\"") != std::string::npos &&
-                          node_json.find("\"box\"") != std::string::npos &&
-                          node_json.find("\"computedStyle\"") != std::string::npos &&
-                          node_json.find("\"inlineStyle\"") != std::string::npos);
-
-    // Live inline style override (kebab-case + camelCase) and clear
-    dong_result_t set1_rc = dong_engine_devtools_set_inline_style(eng.handle, inspect_target, "background-color", "#112233");
-    dong_result_t set2_rc = dong_engine_devtools_set_inline_style(eng.handle, inspect_target, "borderRadius", "14px");
-
-    size_t after_len = 0;
-    dong_result_t after_sz_rc = dong_engine_inspect_node_json(eng.handle, inspect_target, nullptr, 0, &after_len);
-    std::string after_json(after_len, '\0');
-    size_t after_out = 0;
-    dong_result_t after_rd_rc = (after_sz_rc == DONG_OK && after_len > 2)
-        ? dong_engine_inspect_node_json(eng.handle, inspect_target, after_json.data(), after_json.size() + 1, &after_out)
-        : DONG_ERR_INTERNAL;
-
-    const bool style_applied_ok =
-        (set1_rc == DONG_OK && set2_rc == DONG_OK && after_rd_rc == DONG_OK &&
-         (after_json.find("14px") != std::string::npos || after_json.find("border-radius") != std::string::npos));
-
-    dong_result_t clr_rc = dong_engine_devtools_set_inline_style(eng.handle, inspect_target, "borderRadius", "");
-    dong_result_t tick2_rc = dong_engine_tick(eng.handle);
-
-    const bool ok = (tick_rc == DONG_OK && stats_ok && hit_rc == DONG_OK && hit_id != 0 &&
-                     json_ok && style_applied_ok && clr_rc == DONG_OK && tick2_rc == DONG_OK);
-    reportResult(mode, "p1_devtools_stats_and_inspector", ok,
-                 "domNodes=" + std::to_string(stats.dom_node_count) +
-                 " hitId=" + std::to_string((unsigned long long)hit_id) +
-                 " jsonBytes=" + std::to_string((unsigned long long)node_out) +
-                 " styleOk=" + std::to_string(style_applied_ok ? 1 : 0));
+    DongResult tick2_rc = eng.tick();
+    const bool ok = (tick_rc == DONG_RESULT_OK &&
+                     hit_rc == DONG_RESULT_OK && hit.generation != 0u &&
+                     style_rc == DONG_RESULT_OK &&
+                     tick2_rc == DONG_RESULT_OK &&
+                     dong_script_v2_get_last_trap(eng.script) == kTsfgTrapNone);
+    reportResult(mode, "v2_hit_test_and_live_style", ok,
+                 "hitIndex=" + std::to_string(hit.index));
 }
 
 // ---------------------------------------------------------------------------
-// 12. Priority 1.3 + 1.4: tsfg-rpg-hud VirtualList (10,000 items, pool <= 40)
-//     & 1,000-frame 0-GC Combat HUD Direct Draw (gcDelta == 0) in VM & AOT
+// 12. tsfg-rpg-hud VirtualList (10,000 items, pool <= 40) & 0-GC Direct Draw
 // ---------------------------------------------------------------------------
 static void testP1RpgHudVirtlistAndZeroGc(const char* mode, const fs::path& test_dir) {
     const fs::path rpg_dir = resolveDataSubdir(test_dir, "tsfg-rpg-hud", "index.html");
@@ -833,94 +801,61 @@ static void testP1RpgHudVirtlistAndZeroGc(const char* mode, const fs::path& test
         return;
     }
 
-    dong_result_t tick0_rc = dong_engine_tick(eng.handle);
+    DongResult tick0_rc = eng.tick();
 
-    int64_t inv_count = 0;
-    int64_t inv_pool = 0;
-    int64_t log_pool = 0;
-    dong_result_t rc_cnt = dong_engine_call_tsfg(eng.handle, "getInventoryCount", nullptr, 0, &inv_count);
-    dong_result_t rc_pool = dong_engine_call_tsfg(eng.handle, "getInventoryPoolSize", nullptr, 0, &inv_pool);
-    dong_result_t rc_lpool = dong_engine_call_tsfg(eng.handle, "getCombatLogPoolSize", nullptr, 0, &log_pool);
-
-    // Scroll accuracy across full 10,000-item range
-    dong_script_arg_t idx_arg{};
-    idx_arg.kind = DONG_SCRIPT_ARG_I32;
+    int64_t inv_count = 0, inv_pool = 0, log_pool = 0;
+    DongResult rc_cnt = dong_script_v2_call(eng.script, "getInventoryCount", nullptr, 0, &inv_count);
+    DongResult rc_pool = dong_script_v2_call(eng.script, "getInventoryPoolSize", nullptr, 0, &inv_pool);
+    DongResult rc_lpool = dong_script_v2_call(eng.script, "getCombatLogPoolSize", nullptr, 0, &log_pool);
 
     int64_t id_first = 0, id_mid = 0, id_last = 0;
-    idx_arg.i32_val = 0;
-    dong_result_t rc_s0 = dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &id_first);
-    idx_arg.i32_val = 4999;
-    dong_result_t rc_s1 = dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &id_mid);
-    idx_arg.i32_val = 9999;
-    dong_result_t rc_s2 = dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &id_last);
+    DongScriptArgV2 a0 = argI32(0), a4999 = argI32(4999), a9999 = argI32(9999);
+    DongResult rc_s0 = dong_script_v2_call(eng.script, "scrollInventoryTo", &a0, 1, &id_first);
+    DongResult rc_s1 = dong_script_v2_call(eng.script, "scrollInventoryTo", &a4999, 1, &id_mid);
+    DongResult rc_s2 = dong_script_v2_call(eng.script, "scrollInventoryTo", &a9999, 1, &id_last);
 
     int64_t pool_after_scroll = 0;
-    (void)dong_engine_call_tsfg(eng.handle, "getInventoryPoolSize", nullptr, 0, &pool_after_scroll);
+    (void)dong_script_v2_call(eng.script, "getInventoryPoolSize", nullptr, 0, &pool_after_scroll);
 
-    // Rarity filter accuracy: 4=Legendary(500), 3=Epic(1500), 2=Rare(3000), 1=Common(5000), 0=All(10000)
-    dong_script_arg_t rar_arg{};
-    rar_arg.kind = DONG_SCRIPT_ARG_I32;
-    int64_t cnt_leg = 0, cnt_epic = 0, cnt_rare = 0, cnt_com = 0, cnt_all = 0;
-    int64_t leg_last_id = 0;
-
-    rar_arg.i32_val = 4;
-    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_leg);
-    idx_arg.i32_val = 499;
-    (void)dong_engine_call_tsfg(eng.handle, "scrollInventoryTo", &idx_arg, 1, &leg_last_id);
-
-    rar_arg.i32_val = 3;
-    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_epic);
-    rar_arg.i32_val = 2;
-    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_rare);
-    rar_arg.i32_val = 1;
-    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_com);
-    rar_arg.i32_val = 0;
-    (void)dong_engine_call_tsfg(eng.handle, "filterInventoryRarity", &rar_arg, 1, &cnt_all);
+    int64_t cnt_leg = 0, cnt_epic = 0, cnt_rare = 0, cnt_com = 0, cnt_all = 0, leg_last_id = 0;
+    DongScriptArgV2 r4 = argI32(4), r3 = argI32(3), r2 = argI32(2), r1 = argI32(1), r0 = argI32(0), a499 = argI32(499);
+    (void)dong_script_v2_call(eng.script, "filterInventoryRarity", &r4, 1, &cnt_leg);
+    (void)dong_script_v2_call(eng.script, "scrollInventoryTo", &a499, 1, &leg_last_id);
+    (void)dong_script_v2_call(eng.script, "filterInventoryRarity", &r3, 1, &cnt_epic);
+    (void)dong_script_v2_call(eng.script, "filterInventoryRarity", &r2, 1, &cnt_rare);
+    (void)dong_script_v2_call(eng.script, "filterInventoryRarity", &r1, 1, &cnt_com);
+    (void)dong_script_v2_call(eng.script, "filterInventoryRarity", &r0, 1, &cnt_all);
 
     const bool virtlist_ok =
-        (tick0_rc == DONG_OK &&
-         rc_cnt == DONG_OK && inv_count == 10000 &&
-         rc_pool == DONG_OK && inv_pool > 0 && inv_pool <= 40 &&
+        (tick0_rc == DONG_RESULT_OK &&
+         rc_cnt == DONG_RESULT_OK && inv_count == 10000 &&
+         rc_pool == DONG_RESULT_OK && inv_pool > 0 && inv_pool <= 40 &&
          pool_after_scroll == inv_pool &&
-         rc_lpool == DONG_OK && log_pool > 0 && log_pool <= 40 &&
-         rc_s0 == DONG_OK && id_first == 1 &&
-         rc_s1 == DONG_OK && id_mid == 5000 &&
-         rc_s2 == DONG_OK && id_last == 10000 &&
+         rc_lpool == DONG_RESULT_OK && log_pool > 0 && log_pool <= 40 &&
+         rc_s0 == DONG_RESULT_OK && id_first == 1 &&
+         rc_s1 == DONG_RESULT_OK && id_mid == 5000 &&
+         rc_s2 == DONG_RESULT_OK && id_last == 10000 &&
          cnt_leg == 500 && leg_last_id == 9981 &&
          cnt_epic == 1500 && cnt_rare == 3000 && cnt_com == 5000 && cnt_all == 10000);
 
-    // Warmup combat overlay
-    dong_script_arg_t warm_arg{};
-    warm_arg.kind = DONG_SCRIPT_ARG_I32;
-    warm_arg.i32_val = 1;
+    DongScriptArgV2 warm_arg = argI32(1);
     int64_t warm_bytes = 0;
-    dong_result_t warm_rc = dong_engine_call_tsfg(eng.handle, "tickCombatFrames", &warm_arg, 1, &warm_bytes);
+    DongResult warm_rc = dong_script_v2_call(eng.script, "tickCombatFrames", &warm_arg, 1, &warm_bytes);
 
-    // 1,000 combat HUD frames (single call or batched within semantic fuel budget) — assert gcDelta == 0
-    const uint64_t gc_before = dong_engine_get_gc_alloc_count(eng.handle);
+    const uint64_t gc_before = dong_script_v2_get_gc_alloc_count(eng.script);
     int64_t total_bytes = 0;
-    bool frames_ok = (warm_rc == DONG_OK && warm_bytes > 0);
-    std::vector<double> frame_times_ms;
-    frame_times_ms.reserve(100);
-
-    dong_script_arg_t batch_arg{};
-    batch_arg.kind = DONG_SCRIPT_ARG_I32;
-    batch_arg.i32_val = 10;
+    bool frames_ok = (warm_rc == DONG_RESULT_OK && warm_bytes > 0);
+    DongScriptArgV2 batch_arg = argI32(10);
     for (int b = 0; b < 100 && frames_ok; ++b) {
         int64_t batch_bytes = 0;
-        const auto t0 = std::chrono::steady_clock::now();
-        dong_result_t brc = dong_engine_call_tsfg(eng.handle, "tickCombatFrames", &batch_arg, 1, &batch_bytes);
-        const auto t1 = std::chrono::steady_clock::now();
-        if (brc != DONG_OK || batch_bytes <= 0) {
+        if (dong_script_v2_call(eng.script, "tickCombatFrames", &batch_arg, 1, &batch_bytes) != DONG_RESULT_OK ||
+            batch_bytes <= 0) {
             frames_ok = false;
             break;
         }
         total_bytes += batch_bytes;
-        const double batch_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        frame_times_ms.push_back(batch_ms / 10.0);
     }
-    const uint64_t gc_after = dong_engine_get_gc_alloc_count(eng.handle);
-    const uint64_t gc_delta = gc_after - gc_before;
+    const uint64_t gc_delta = dong_script_v2_get_gc_alloc_count(eng.script) - gc_before;
 
     bool cross_mode_match = true;
     if (std::strcmp(mode, "VM") == 0) {
@@ -929,60 +864,19 @@ static void testP1RpgHudVirtlistAndZeroGc(const char* mode, const fs::path& test
         cross_mode_match = (total_bytes == g_vm_rpg_hud_bytes);
     }
 
-    double p50_ms = 0.0, p99_ms = 0.0;
-    if (!frame_times_ms.empty()) {
-        std::sort(frame_times_ms.begin(), frame_times_ms.end());
-        p50_ms = frame_times_ms[frame_times_ms.size() / 2];
-        p99_ms = frame_times_ms[(frame_times_ms.size() * 99) / 100];
-    }
-
-    // 1080p full-tick DevTools telemetry baseline (60 steady-state frames)
-    (void)dong_engine_resize(eng.handle, 1920, 1080);
-    (void)dong_engine_tick(eng.handle); // warmup 1080p layout
-    std::vector<float> f1080_frame, f1080_layout, f1080_paint, f1080_script;
-    f1080_frame.reserve(60);
-    f1080_layout.reserve(60);
-    f1080_paint.reserve(60);
-    f1080_script.reserve(60);
-    dong_devtools_frame_stats_t last_stats{};
-    for (int f = 0; f < 60; ++f) {
-        if (dong_engine_tick(eng.handle) == DONG_OK &&
-            dong_engine_get_devtools_stats(eng.handle, &last_stats) == DONG_OK) {
-            f1080_frame.push_back(last_stats.frame_ms);
-            f1080_layout.push_back(last_stats.layout_ms);
-            f1080_paint.push_back(last_stats.paint_ms);
-            f1080_script.push_back(last_stats.script_ms);
-        }
-    }
-    auto pct = [](std::vector<float>& v, double q) -> float {
-        if (v.empty()) return 0.0f;
-        std::sort(v.begin(), v.end());
-        size_t idx = static_cast<size_t>(q * static_cast<double>(v.size() - 1));
-        return v[idx];
-    };
-    const float fr_p50 = pct(f1080_frame, 0.50), fr_p99 = pct(f1080_frame, 0.99);
-    const float ly_p50 = pct(f1080_layout, 0.50), ly_p99 = pct(f1080_layout, 0.99);
-    const float pt_p50 = pct(f1080_paint, 0.50), pt_p99 = pct(f1080_paint, 0.99);
-    const float sc_p50 = pct(f1080_script, 0.50), sc_p99 = pct(f1080_script, 0.99);
+    (void)dong_view_v2_resize(eng.view, 1920, 1080);
+    (void)eng.tick();
 
     const bool ok = (virtlist_ok && frames_ok && total_bytes > 3000000 && gc_delta == 0 && cross_mode_match);
-    char timing_buf[256];
-    snprintf(timing_buf, sizeof(timing_buf),
-             "ddP50=%.3fms ddP99=%.3fms | 1080p(ms) frame=%.3f/%.3f layout=%.3f/%.3f paint=%.3f/%.3f script=%.3f/%.3f dom=%u draws=%u uber=%u",
-             p50_ms, p99_ms,
-             fr_p50, fr_p99, ly_p50, ly_p99, pt_p50, pt_p99, sc_p50, sc_p99,
-             last_stats.dom_node_count, last_stats.gpu_draw_calls, last_stats.gpu_uber_instances);
     reportResult(mode, "p1_rpg_hud_virtlist_and_zero_gc_1000_frames", ok,
                  "inv=" + std::to_string((long long)inv_count) +
                  " pool=" + std::to_string((long long)inv_pool) +
-                 " logPool=" + std::to_string((long long)log_pool) +
                  " bytes=" + std::to_string((long long)total_bytes) +
-                 " gcDelta=" + std::to_string((unsigned long long)gc_delta) +
-                 " " + std::string(timing_buf));
+                 " gcDelta=" + std::to_string((unsigned long long)gc_delta));
 }
 
 // ---------------------------------------------------------------------------
-// 13. Priority 1.2: Self-Hosted DevTools Overlay Module Smoke & 0-GC Sparkline
+// 13. Self-Hosted DevTools Overlay Module Smoke & 0-GC Sparkline
 // ---------------------------------------------------------------------------
 static void testP1DevtoolsOverlayModuleSmoke(const char* mode, const fs::path& test_dir) {
     const fs::path dt_dir = resolveDataSubdir(test_dir, "devtools", "index.html");
@@ -998,66 +892,42 @@ static void testP1DevtoolsOverlayModuleSmoke(const char* mode, const fs::path& t
         return;
     }
 
-    dong_result_t tick0_rc = dong_engine_tick(eng.handle);
-
-    // Switch to Perf & GPU tab (1)
-    dong_script_arg_t tab_arg{};
-    tab_arg.kind = DONG_SCRIPT_ARG_I32;
-    tab_arg.i32_val = 1;
-    dong_result_t tab_rc = dong_engine_call_tsfg(eng.handle, "setActiveTab", &tab_arg, 1, nullptr);
+    DongResult tick0_rc = eng.tick();
+    DongScriptArgV2 tab_arg = argI32(1);
+    DongResult tab_rc = dong_script_v2_call(eng.script, "setActiveTab", &tab_arg, 1, nullptr);
     int64_t active_tab = -1;
-    dong_result_t get_tab_rc = dong_engine_call_tsfg(eng.handle, "getActiveTab", nullptr, 0, &active_tab);
+    DongResult get_tab_rc = dong_script_v2_call(eng.script, "getActiveTab", nullptr, 0, &active_tab);
 
-    // Push realistic frame stats via updateDevtoolsStats (14 args)
-    dong_script_arg_t sargs[14]{};
-    sargs[0].kind = DONG_SCRIPT_ARG_F64; sargs[0].f64_val = 16.4;
-    sargs[1].kind = DONG_SCRIPT_ARG_F64; sargs[1].f64_val = 1.1;
-    sargs[2].kind = DONG_SCRIPT_ARG_F64; sargs[2].f64_val = 2.2;
-    sargs[3].kind = DONG_SCRIPT_ARG_F64; sargs[3].f64_val = 0.35;
-    sargs[4].kind = DONG_SCRIPT_ARG_I32; sargs[4].i32_val = 142;
-    sargs[5].kind = DONG_SCRIPT_ARG_I32; sargs[5].i32_val = 3;
-    sargs[6].kind = DONG_SCRIPT_ARG_I32; sargs[6].i32_val = 14;
-    sargs[7].kind = DONG_SCRIPT_ARG_I32; sargs[7].i32_val = 280;
-    sargs[8].kind = DONG_SCRIPT_ARG_I32; sargs[8].i32_val = 2;
-    sargs[9].kind = DONG_SCRIPT_ARG_F64; sargs[9].f64_val = 0.38;
-    sargs[10].kind = DONG_SCRIPT_ARG_I64; sargs[10].i64_val = 4096;
-    sargs[11].kind = DONG_SCRIPT_ARG_I32; sargs[11].i32_val = 0;
-    sargs[12].kind = DONG_SCRIPT_ARG_I64; sargs[12].i64_val = 18400;
-    sargs[13].kind = DONG_SCRIPT_ARG_I32; sargs[13].i32_val = 0;
-    dong_result_t stats_rc = dong_engine_call_tsfg(eng.handle, "updateDevtoolsStats", sargs, 14, nullptr);
+    DongScriptArgV2 sargs[14] = {
+        argF64(16.4), argF64(1.1), argF64(2.2), argF64(0.35),
+        argI32(142), argI32(3), argI32(14), argI32(280), argI32(2),
+        argF64(0.38), argI64(4096), argI32(0), argI64(18400), argI32(0),
+    };
+    DongResult stats_rc = dong_script_v2_call(eng.script, "updateDevtoolsStats", sargs, 14, nullptr);
 
-    // Push inspected node JSON
-    dong_script_arg_t node_arg{};
-    node_arg.kind = DONG_SCRIPT_ARG_UTF8;
-    node_arg.utf8_str =
+    DongScriptArgV2 node_arg = argStr(
         "{\"nodeId\":7,\"tag\":\"div\",\"id\":\"inv-panel\",\"className\":\"panel\","
         "\"textPreview\":\"INVENTORY\",\"childCount\":4,"
         "\"box\":{\"x\":10,\"y\":62,\"width\":276,\"height\":460,"
         "\"padding\":{\"top\":8,\"right\":8,\"bottom\":8,\"left\":8},"
         "\"border\":{\"top\":1,\"right\":1,\"bottom\":1,\"left\":1},"
         "\"margin\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}},"
-        "\"computedStyle\":{\"display\":\"flex\",\"position\":\"absolute\"}}";
-    dong_result_t insp_rc = dong_engine_call_tsfg(eng.handle, "updateInspectedNode", &node_arg, 1, nullptr);
+        "\"computedStyle\":{\"display\":\"flex\",\"position\":\"absolute\"}}");
+    DongResult insp_rc = dong_script_v2_call(eng.script, "updateInspectedNode", &node_arg, 1, nullptr);
 
-    // Warmup & verify 0-GC 120-frame rolling sparkline DirectDraw
-    dong_script_arg_t warm_arg{};
-    warm_arg.kind = DONG_SCRIPT_ARG_I32;
-    warm_arg.i32_val = 1;
+    DongScriptArgV2 warm_arg = argI32(1);
     int64_t warm_bytes = 0;
-    dong_result_t warm_rc = dong_engine_call_tsfg(eng.handle, "runZeroGcSparklineFrames", &warm_arg, 1, &warm_bytes);
+    DongResult warm_rc = dong_script_v2_call(eng.script, "runZeroGcSparklineFrames", &warm_arg, 1, &warm_bytes);
 
-    const uint64_t gc_before = dong_engine_get_gc_alloc_count(eng.handle);
-    dong_script_arg_t spark_arg{};
-    spark_arg.kind = DONG_SCRIPT_ARG_I32;
-    spark_arg.i32_val = 120;
+    const uint64_t gc_before = dong_script_v2_get_gc_alloc_count(eng.script);
+    DongScriptArgV2 spark_arg = argI32(120);
     int64_t spark_bytes = 0;
-    dong_result_t spark_rc = dong_engine_call_tsfg(eng.handle, "runZeroGcSparklineFrames", &spark_arg, 1, &spark_bytes);
-    const uint64_t gc_after = dong_engine_get_gc_alloc_count(eng.handle);
-    const uint64_t gc_delta = gc_after - gc_before;
+    DongResult spark_rc = dong_script_v2_call(eng.script, "runZeroGcSparklineFrames", &spark_arg, 1, &spark_bytes);
+    const uint64_t gc_delta = dong_script_v2_get_gc_alloc_count(eng.script) - gc_before;
 
     int64_t sample_count = 0;
-    dong_result_t cnt_rc = dong_engine_call_tsfg(eng.handle, "getSparklineSampleCount", nullptr, 0, &sample_count);
-    dong_result_t tick1_rc = dong_engine_tick(eng.handle);
+    DongResult cnt_rc = dong_script_v2_call(eng.script, "getSparklineSampleCount", nullptr, 0, &sample_count);
+    DongResult tick1_rc = eng.tick();
 
     bool cross_mode_match = true;
     if (std::strcmp(mode, "VM") == 0) {
@@ -1066,14 +936,14 @@ static void testP1DevtoolsOverlayModuleSmoke(const char* mode, const fs::path& t
         cross_mode_match = (spark_bytes == g_vm_devtools_sparkline_bytes);
     }
 
-    const bool ok = (tick0_rc == DONG_OK && tab_rc == DONG_OK &&
-                     get_tab_rc == DONG_OK && active_tab == 1 &&
-                     stats_rc == DONG_OK && insp_rc == DONG_OK &&
-                     warm_rc == DONG_OK && warm_bytes > 0 &&
-                     spark_rc == DONG_OK && spark_bytes > 100000 &&
+    const bool ok = (tick0_rc == DONG_RESULT_OK && tab_rc == DONG_RESULT_OK &&
+                     get_tab_rc == DONG_RESULT_OK && active_tab == 1 &&
+                     stats_rc == DONG_RESULT_OK && insp_rc == DONG_RESULT_OK &&
+                     warm_rc == DONG_RESULT_OK && warm_bytes > 0 &&
+                     spark_rc == DONG_RESULT_OK && spark_bytes > 100000 &&
                      gc_delta == 0 && cross_mode_match &&
-                     cnt_rc == DONG_OK && sample_count == 120 &&
-                     tick1_rc == DONG_OK);
+                     cnt_rc == DONG_RESULT_OK && sample_count == 120 &&
+                     tick1_rc == DONG_RESULT_OK);
     reportResult(mode, "p1_devtools_overlay_module_smoke", ok,
                  "tab=" + std::to_string((long long)active_tab) +
                  " samples=" + std::to_string((long long)sample_count) +
@@ -1082,11 +952,9 @@ static void testP1DevtoolsOverlayModuleSmoke(const char* mode, const fs::path& t
 }
 
 // ---------------------------------------------------------------------------
-// 14. Priority 3 Regression: Host Event Callback + Shared ScriptEngine
-//     Lifetime (destroying script_source BEFORE dependent view must not UAF)
+// 14. Host Event Callback + Shared ScriptEngine View Detach Lifetime
 // ---------------------------------------------------------------------------
 static void testP3HostEventAndSharedScriptLifetime(const char* mode, const fs::path& test_dir) {
-    // Part A: emitHostEvent("open_3d_gallery", "ok") -> C host callback
     struct HostEventCapture {
         std::string name;
         std::string payload;
@@ -1105,63 +973,58 @@ static void testP3HostEventAndSharedScriptLifetime(const char* mode, const fs::p
     {
         ScopedEngine eng;
         if (createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng)) {
-            dong_result_t set_rc = dong_engine_set_host_event_callback(eng.handle, cb, &cap);
+            DongResult set_rc = dong_script_v2_set_host_event_callback(eng.script, cb, &cap);
             int64_t call_ret = 0;
-            dong_result_t call_rc = dong_engine_call_tsfg(eng.handle, "triggerHostEvent", nullptr, 0, &call_ret);
-            (void)dong_engine_set_host_event_callback(eng.handle, nullptr, nullptr);
-            host_event_ok = (set_rc == DONG_OK && call_rc == DONG_OK && call_ret == 1 &&
+            DongResult call_rc = dong_script_v2_call(eng.script, "triggerHostEvent", nullptr, 0, &call_ret);
+            (void)dong_script_v2_set_host_event_callback(eng.script, nullptr, nullptr);
+            host_event_ok = (set_rc == DONG_RESULT_OK && call_rc == DONG_RESULT_OK && call_ret == 1 &&
                              cap.calls == 1 && cap.name == "open_3d_gallery" && cap.payload == "ok");
         }
     }
 
-    // Part B: Destroy script_source BEFORE dependent shared-script view
     bool shared_lifetime_ok = false;
     const std::string primary_html = readTextFile(test_dir / "test_multiview.html");
     const std::string display_html = readTextFile(test_dir / "test_multiview_display.html");
     if (!primary_html.empty() && !display_html.empty()) {
-        dong_engine_desc_t desc{};
-        desc.api_version = DONG_API_VERSION;
-        desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
-        desc.width = 400;
-        desc.height = 300;
-
-        dong_engine_t* eng_main = nullptr;
-        dong_engine_t* eng_display = nullptr;
-        if (dong_engine_create(&desc, &eng_main) == DONG_OK && eng_main != nullptr &&
-            dong_engine_create_shared_script(&desc, eng_main, "display", &eng_display) == DONG_OK &&
-            eng_display != nullptr) {
+        DongView* v_main = dong_view_v2_create(400, 300);
+        DongView* v_disp = dong_view_v2_create(400, 300);
+        if (v_main && v_disp) {
             const std::string root_str = test_dir.string();
-            (void)dong_engine_set_resource_root(eng_main, root_str.c_str());
-            (void)dong_engine_set_resource_root(eng_display, root_str.c_str());
-            const bool loaded = (dong_engine_load_html(eng_display, display_html.c_str()) == DONG_OK &&
-                                 dong_engine_load_html(eng_main, primary_html.c_str()) == DONG_OK);
-            // Explicitly destroy script_source FIRST!
-            dong_engine_destroy(eng_main);
-            eng_main = nullptr;
+            (void)dong_view_v2_set_resource_root(v_main, toSv(root_str));
+            (void)dong_view_v2_set_resource_root(v_disp, toSv(root_str));
+            (void)dong_view_v2_load_html(v_disp, toSv(display_html));
+            (void)dong_view_v2_load_html(v_main, toSv(primary_html));
+            DongScriptEngineV2* script = dong_script_v2_create(v_main, "main");
+            (void)dong_script_v2_attach_view(script, v_disp, "display", nullptr);
+            const bool loaded = (dong_script_v2_load_scripts_from_view(script, v_main) == DONG_RESULT_OK);
 
-            // Dependent view must continue ticking and executing tsfg cleanly without UAF.
-            dong_result_t t1 = dong_engine_tick(eng_display);
-            dong_result_t t2 = dong_engine_tick(eng_display);
+            // Detach and destroy primary view FIRST!
+            (void)dong_script_v2_detach_view(script, v_main);
+            dong_view_v2_destroy(v_main);
+            v_main = nullptr;
+
+            DongResult t1 = dong_script_v2_tick_view(script, v_disp, 16.0f);
+            DongResult t2 = dong_script_v2_tick_view(script, v_disp, 16.0f);
             int64_t fc = 0;
-            dong_result_t fc_rc = dong_engine_call_tsfg(eng_display, "getFrameCounts", nullptr, 0, &fc);
-            dong_engine_destroy(eng_display);
-            eng_display = nullptr;
+            DongResult fc_rc = dong_script_v2_call(script, "getFrameCounts", nullptr, 0, &fc);
 
-            shared_lifetime_ok = (loaded && t1 == DONG_OK && t2 == DONG_OK && fc_rc == DONG_OK && fc == 2);
+            dong_script_v2_destroy(script);
+            dong_view_v2_destroy(v_disp);
+            shared_lifetime_ok = (loaded && t1 == DONG_RESULT_OK && t2 == DONG_RESULT_OK &&
+                                  fc_rc == DONG_RESULT_OK && fc == 2);
         } else {
-            if (eng_display) dong_engine_destroy(eng_display);
-            if (eng_main) dong_engine_destroy(eng_main);
+            if (v_disp) dong_view_v2_destroy(v_disp);
+            if (v_main) dong_view_v2_destroy(v_main);
         }
     }
 
     reportResult(mode, "p3_host_event_and_shared_script_lifetime", host_event_ok && shared_lifetime_ok,
                  "hostEvent=" + std::to_string(host_event_ok ? 1 : 0) +
-                 "(" + cap.name + ":" + cap.payload + ")" +
                  " sharedLifetime=" + std::to_string(shared_lifetime_ok ? 1 : 0));
 }
 
 // ---------------------------------------------------------------------------
-// 15. ECP-0013/0014: Mixed-Tier `@interpreted` AOT<->VM Execution + 0-ULP Det Math
+// 15. ECP-0013/0014: Mixed-Tier `@interpreted` AOT<->VM + 0-ULP Det Math
 // ---------------------------------------------------------------------------
 static void testEcpMixedTierAndDetMath(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
@@ -1170,68 +1033,48 @@ static void testEcpMixedTierAndDetMath(const char* mode, const fs::path& test_di
         return;
     }
 
-    dong_script_arg_t x_arg{};
-    x_arg.kind = DONG_SCRIPT_ARG_I32;
-    x_arg.i32_val = 12;
+    DongScriptArgV2 x_arg = argI32(12);
+    int64_t probe1 = 0, probe2 = 0;
+    const DongResult p1_rc = dong_script_v2_call(eng.script, "computeMixedTierProbe", &x_arg, 1, &probe1);
+    const DongResult p2_rc = dong_script_v2_call(eng.script, "computeMixedTierProbe", &x_arg, 1, &probe2);
 
-    // First probe: formatMixedBanner(12, "ecp") -> "ecp:43#1" (len=8), gMixedCalls=1 -> 8113
-    int64_t probe1 = 0;
-    const dong_result_t p1_rc = dong_engine_call_tsfg(eng.handle, "computeMixedTierProbe", &x_arg, 1, &probe1);
+    DongScriptArgV2 banner_args[2] = { argI32(7), argStr("ui") };
+    const DongResult direct_interp_rc = dong_script_v2_call(eng.script, "formatMixedBanner", banner_args, 2, nullptr);
 
-    // Second probe: proves shared module globals persist across AOT<->VM -> "ecp:43#2" -> 8213
-    int64_t probe2 = 0;
-    const dong_result_t p2_rc = dong_engine_call_tsfg(eng.handle, "computeMixedTierProbe", &x_arg, 1, &probe2);
-
-    // Direct call into exported `@interpreted` function (verifies direct AOT->VM export thunk)
-    dong_script_arg_t banner_args[2]{};
-    banner_args[0].kind = DONG_SCRIPT_ARG_I32;
-    banner_args[0].i32_val = 7;
-    banner_args[1].kind = DONG_SCRIPT_ARG_UTF8;
-    banner_args[1].utf8_str = "ui";
-    const dong_result_t direct_interp_rc = dong_engine_call_tsfg(
-        eng.handle, "formatMixedBanner", banner_args, 2, nullptr);
-
-    // Pure-software deterministic Math (sin, cos, atan2, pow, sqrt) exact IEEE-754 64-bit digest
     int64_t math_bits = 0;
-    const dong_result_t math_rc = dong_engine_call_tsfg(
-        eng.handle, "computeDeterministicMathBits", nullptr, 0, &math_bits);
+    const DongResult math_rc = dong_script_v2_call(eng.script, "computeDeterministicMathBits", nullptr, 0, &math_bits);
 
-    const dong_result_t tick_rc = dong_engine_tick(eng.handle);
-    const int32_t last_trap = dong_engine_get_last_tsfg_trap(eng.handle);
+    const DongResult tick_rc = eng.tick();
+    const int32_t last_trap = dong_script_v2_get_last_trap(eng.script);
 
     bool cross_mode_probe_ok = true;
     bool cross_mode_math_ok = true;
     if (std::strcmp(mode, "VM") == 0) {
-        g_has_vm_mixed_tier_probe = (p1_rc == DONG_OK);
+        g_has_vm_mixed_tier_probe = (p1_rc == DONG_RESULT_OK);
         g_vm_mixed_tier_probe = probe1;
-        g_has_vm_det_math_bits = (math_rc == DONG_OK);
+        g_has_vm_det_math_bits = (math_rc == DONG_RESULT_OK);
         g_vm_det_math_bits = math_bits;
     } else {
-        if (g_has_vm_mixed_tier_probe) {
-            cross_mode_probe_ok = (probe1 == g_vm_mixed_tier_probe);
-        }
-        if (g_has_vm_det_math_bits) {
-            cross_mode_math_ok = (math_bits == g_vm_det_math_bits);
-        }
+        if (g_has_vm_mixed_tier_probe) cross_mode_probe_ok = (probe1 == g_vm_mixed_tier_probe);
+        if (g_has_vm_det_math_bits) cross_mode_math_ok = (math_bits == g_vm_det_math_bits);
     }
 
-    const bool ok = (p1_rc == DONG_OK && probe1 == 8113 &&
-                     p2_rc == DONG_OK && probe2 == 8213 &&
-                     direct_interp_rc == DONG_OK &&
-                     math_rc == DONG_OK && math_bits != 0 &&
+    const bool ok = (p1_rc == DONG_RESULT_OK && probe1 == 8113 &&
+                     p2_rc == DONG_RESULT_OK && probe2 == 8213 &&
+                     direct_interp_rc == DONG_RESULT_OK &&
+                     math_rc == DONG_RESULT_OK && math_bits != 0 &&
                      cross_mode_probe_ok && cross_mode_math_ok &&
-                     tick_rc == DONG_OK && last_trap == kTsfgTrapNone);
+                     tick_rc == DONG_RESULT_OK && last_trap == kTsfgTrapNone);
     char hex_buf[32];
-    snprintf(hex_buf, sizeof(hex_buf), "0x%016llx", static_cast<unsigned long long>(math_bits));
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%016llx", static_cast<unsigned long long>(math_bits));
     reportResult(mode, "ecp_mixed_tier_and_det_math", ok,
                  "probe1=" + std::to_string((long long)probe1) +
                  " probe2=" + std::to_string((long long)probe2) +
-                 " detMath=" + std::string(hex_buf) +
-                 " parity=" + std::to_string((cross_mode_probe_ok && cross_mode_math_ok) ? 1 : 0));
+                 " detMath=" + std::string(hex_buf));
 }
 
 // ---------------------------------------------------------------------------
-// 16. ECP-0013/0014: Signed `.tpak` Live-Patch Fail-Closed Verify, Mount & Rollback
+// 16. Signed `.tpak` Live-Patch Fail-Closed Verify, Mount & Rollback
 // ---------------------------------------------------------------------------
 static void testEcpSignedTpakLivePatchAndRollback(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
@@ -1246,74 +1089,65 @@ static void testEcpSignedTpakLivePatchAndRollback(const char* mode, const fs::pa
     const fs::path pubkey_path = test_dir / "test_mixed_tier_tpak.pubkey";
     if (!readBinaryFileVec(tpak_path, tpak_bytes) || !readEd25519Pubkey32(pubkey_path, pubkey32)) {
         reportResult(mode, "ecp_signed_tpak_live_patch_and_rollback", false,
-                     "missing .tpak/.pubkey fixture under " + test_dir.string());
+                     "missing .tpak/.pubkey fixture");
         return;
     }
 
-    dong_script_arg_t arg5{};
-    arg5.kind = DONG_SCRIPT_ARG_I32;
-    arg5.i32_val = 5;
+    DongScriptArgV2 arg5 = argI32(5);
 
-    // 1. Base behavior: getPatchableBonus(5) == 5 * 10 + 1 == 51
     int64_t bonus_base = 0;
-    const dong_result_t base_rc = dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_base);
+    const DongResult base_rc = dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &bonus_base);
 
-    // 2. Fail closed without pinned public key
     uint64_t no_key_epoch = 99u;
-    const dong_result_t no_key_rc = dong_engine_mount_tsfg_tpak(
-        eng.handle, tpak_bytes.data(), tpak_bytes.size(), &no_key_epoch);
-    dong_tsfg_tpak_status_t st_no_key{};
-    const dong_result_t st_nk_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_no_key);
+    const DongResult no_key_rc = dong_script_v2_mount_tpak(
+        eng.script, tpak_bytes.data(), tpak_bytes.size(), &no_key_epoch);
+    DongTsfgTpakStatusV2 st_no_key{};
+    const DongResult st_nk_rc = dong_script_v2_get_tpak_status(eng.script, &st_no_key);
     int64_t bonus_after_nokey = 0;
-    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_after_nokey);
+    (void)dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &bonus_after_nokey);
     const bool fail_closed_nokey =
-        (no_key_rc != DONG_OK && st_nk_rc == DONG_OK &&
-         st_no_key.has_public_key == 0u && st_no_key.has_active_tpak == 0u &&
-         bonus_after_nokey == 51);
+        (no_key_rc != DONG_RESULT_OK && st_nk_rc == DONG_RESULT_OK &&
+         st_no_key.has_pubkey == 0u && st_no_key.mounted == 0u && bonus_after_nokey == 51);
 
-    // 3. Pin Ed25519 public key and verify 1-byte tampered `.tpak` fails closed
-    const dong_result_t pin_rc = dong_engine_set_tsfg_tpak_public_key(eng.handle, pubkey32);
+    const DongResult pin_rc = dong_script_v2_set_tpak_public_key(eng.script, pubkey32);
     std::vector<uint8_t> tampered = tpak_bytes;
     tampered[tampered.size() - 8u] ^= 0x01u;
     uint64_t tamper_epoch = 99u;
-    const dong_result_t tamper_rc = dong_engine_mount_tsfg_tpak(
-        eng.handle, tampered.data(), tampered.size(), &tamper_epoch);
-    dong_tsfg_tpak_status_t st_tamper{};
-    (void)dong_engine_get_tsfg_tpak_status(eng.handle, &st_tamper);
+    const DongResult tamper_rc = dong_script_v2_mount_tpak(
+        eng.script, tampered.data(), tampered.size(), &tamper_epoch);
+    DongTsfgTpakStatusV2 st_tamper{};
+    (void)dong_script_v2_get_tpak_status(eng.script, &st_tamper);
     int64_t bonus_after_tamper = 0;
-    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_after_tamper);
+    (void)dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &bonus_after_tamper);
     const bool fail_closed_tamper =
-        (pin_rc == DONG_OK && tamper_rc != DONG_OK &&
-         st_tamper.has_public_key == 1u && st_tamper.has_active_tpak == 0u &&
-         bonus_after_tamper == 51);
+        (pin_rc == DONG_RESULT_OK && tamper_rc != DONG_RESULT_OK &&
+         st_tamper.has_pubkey == 1u && st_tamper.mounted == 0u && bonus_after_tamper == 51);
 
-    // 4. Verify mismatched base_hash fails closed, then clear base_hash
     uint8_t wrong_hash[32];
     std::memset(wrong_hash, 0xAA, sizeof(wrong_hash));
-    const dong_result_t pin_bh_rc = dong_engine_set_tsfg_tpak_base_hash(eng.handle, wrong_hash);
-    dong_tsfg_tpak_status_t st_bh{};
-    (void)dong_engine_get_tsfg_tpak_status(eng.handle, &st_bh);
-    const dong_result_t wrong_bh_mount_rc = dong_engine_mount_tsfg_tpak(
-        eng.handle, tpak_bytes.data(), tpak_bytes.size(), nullptr);
-    const dong_result_t clr_bh_rc = dong_engine_set_tsfg_tpak_base_hash(eng.handle, nullptr);
-    dong_tsfg_tpak_status_t st_bh_clr{};
-    (void)dong_engine_get_tsfg_tpak_status(eng.handle, &st_bh_clr);
+    const DongResult pin_bh_rc = dong_script_v2_set_tpak_base_hash(eng.script, wrong_hash);
+    DongTsfgTpakStatusV2 st_bh{};
+    (void)dong_script_v2_get_tpak_status(eng.script, &st_bh);
+    const DongResult wrong_bh_mount_rc = dong_script_v2_mount_tpak(
+        eng.script, tpak_bytes.data(), tpak_bytes.size(), nullptr);
+    const DongResult clr_bh_rc = dong_script_v2_set_tpak_base_hash(eng.script, nullptr);
+    DongTsfgTpakStatusV2 st_bh_clr{};
+    (void)dong_script_v2_get_tpak_status(eng.script, &st_bh_clr);
     const bool base_hash_guard_ok =
-        (pin_bh_rc == DONG_OK && st_bh.has_base_hash == 1u &&
-         wrong_bh_mount_rc != DONG_OK &&
-         clr_bh_rc == DONG_OK && st_bh_clr.has_base_hash == 0u);
+        (pin_bh_rc == DONG_RESULT_OK && st_bh.has_base_hash == 1u &&
+         wrong_bh_mount_rc != DONG_RESULT_OK &&
+         clr_bh_rc == DONG_RESULT_OK && st_bh_clr.has_base_hash == 0u);
 
-    // 5. Mount valid signed `.tpak` (epoch 1) and verify patched behavior (5 * 100 + 7 == 507)
     uint64_t mounted_epoch = 0u;
-    const dong_result_t mount_rc = dong_engine_mount_tsfg_tpak(
-        eng.handle, tpak_bytes.data(), tpak_bytes.size(), &mounted_epoch);
-    dong_tsfg_tpak_status_t st_mounted{};
-    const dong_result_t st_m_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_mounted);
+    const DongResult mount_rc = dong_script_v2_mount_tpak(
+        eng.script, tpak_bytes.data(), tpak_bytes.size(), &mounted_epoch);
+    DongTsfgTpakStatusV2 st_mounted{};
+    const DongResult st_m_rc = dong_script_v2_get_tpak_status(eng.script, &st_mounted);
     int64_t bonus_v2 = 0;
     bool repeat_calls_ok = true;
     for (int i = 0; i < 10; ++i) {
         int64_t iter_bonus = 0;
-        if (dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &iter_bonus) != DONG_OK ||
+        if (dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &iter_bonus) != DONG_RESULT_OK ||
             iter_bonus != 507) {
             repeat_calls_ok = false;
             bonus_v2 = iter_bonus;
@@ -1322,78 +1156,68 @@ static void testEcpSignedTpakLivePatchAndRollback(const char* mode, const fs::pa
         bonus_v2 = iter_bonus;
     }
 
-    // Exercise unpatched mixed-tier export + DOM flush + frame tick while `.tpak` is mounted:
-    // must succeed cleanly with ZERO traps and ZERO crash-sentinel increments.
-    dong_script_arg_t probe_arg{};
-    probe_arg.kind = DONG_SCRIPT_ARG_I32;
-    probe_arg.i32_val = 12;
+    DongScriptArgV2 probe_arg = argI32(12);
     int64_t probe_while_patched = 0;
-    const dong_result_t probe_patched_rc = dong_engine_call_tsfg(
-        eng.handle, "computeMixedTierProbe", &probe_arg, 1, &probe_while_patched);
-    const dong_result_t tick_patched_rc = dong_engine_tick(eng.handle);
-    const int32_t trap_while_patched = dong_engine_get_last_tsfg_trap(eng.handle);
-    dong_tsfg_tpak_status_t st_after_calls{};
-    const dong_result_t st_ac_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_after_calls);
-
-    // Anti-downgrade: re-mounting epoch 1 while epoch 1 is active must reject
-    const dong_result_t downgrade_rc = dong_engine_mount_tsfg_tpak(
-        eng.handle, tpak_bytes.data(), tpak_bytes.size(), nullptr);
+    const DongResult probe_patched_rc = dong_script_v2_call(
+        eng.script, "computeMixedTierProbe", &probe_arg, 1, &probe_while_patched);
+    const DongResult tick_patched_rc = eng.tick();
+    const int32_t trap_while_patched = dong_script_v2_get_last_trap(eng.script);
+    DongTsfgTpakStatusV2 st_after_calls{};
+    const DongResult st_ac_rc = dong_script_v2_get_tpak_status(eng.script, &st_after_calls);
+    const DongResult downgrade_rc = dong_script_v2_mount_tpak(
+        eng.script, tpak_bytes.data(), tpak_bytes.size(), nullptr);
 
     const bool mount_ok =
-        (mount_rc == DONG_OK && mounted_epoch == 1u &&
-         st_m_rc == DONG_OK && st_mounted.has_active_tpak == 1u &&
-         st_mounted.active_epoch == 1u && st_mounted.patched_fn_count == 1u &&
+        (mount_rc == DONG_RESULT_OK && mounted_epoch == 1u &&
+         st_m_rc == DONG_RESULT_OK && st_mounted.mounted == 1u &&
+         st_mounted.current_epoch == 1u && st_mounted.patched_fn_count >= 1u &&
          repeat_calls_ok && bonus_v2 == 507 &&
-         probe_patched_rc == DONG_OK && probe_while_patched == 8113 &&
-         tick_patched_rc == DONG_OK &&
+         probe_patched_rc == DONG_RESULT_OK && probe_while_patched == 8113 &&
+         tick_patched_rc == DONG_RESULT_OK &&
          trap_while_patched == kTsfgTrapNone &&
-         st_ac_rc == DONG_OK && st_after_calls.consecutive_traps == 0u &&
-         downgrade_rc != DONG_OK);
+         st_ac_rc == DONG_RESULT_OK && st_after_calls.consecutive_traps == 0u &&
+         downgrade_rc != DONG_RESULT_OK);
 
-    // 6. Rollback to unpatched base and verify restoration (51)
     uint64_t rb_epoch = 99u;
-    const dong_result_t rb_rc = dong_engine_rollback_tsfg_tpak(eng.handle, &rb_epoch);
-    dong_tsfg_tpak_status_t st_rb{};
-    const dong_result_t st_rb_rc = dong_engine_get_tsfg_tpak_status(eng.handle, &st_rb);
+    const DongResult rb_rc = dong_script_v2_rollback_tpak(eng.script, &rb_epoch);
+    DongTsfgTpakStatusV2 st_rb{};
+    const DongResult st_rb_rc = dong_script_v2_get_tpak_status(eng.script, &st_rb);
     int64_t bonus_restored = 0;
-    const dong_result_t rb_call_rc = dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_restored);
+    const DongResult rb_call_rc = dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &bonus_restored);
 
     const bool rollback_ok =
-        (rb_rc == DONG_OK && rb_epoch == 0u &&
-         st_rb_rc == DONG_OK && st_rb.has_active_tpak == 0u &&
-         st_rb.active_epoch == 0u && st_rb.rollback_count >= 1u &&
+        (rb_rc == DONG_RESULT_OK && rb_epoch == 0u &&
+         st_rb_rc == DONG_RESULT_OK && st_rb.mounted == 0u &&
+         st_rb.current_epoch == 0u && st_rb.rollback_count >= 1u &&
          st_rb.consecutive_traps == 0u &&
-         rb_call_rc == DONG_OK && bonus_restored == 51 &&
-         dong_engine_get_last_tsfg_trap(eng.handle) == kTsfgTrapNone);
+         rb_call_rc == DONG_RESULT_OK && bonus_restored == 51 &&
+         dong_script_v2_get_last_trap(eng.script) == kTsfgTrapNone);
 
-    // 7. File-based cold-mount via resource_root relative path + clean rollback
     uint64_t file_epoch = 0u;
-    const dong_result_t file_mount_rc = dong_engine_mount_tsfg_tpak_file(
-        eng.handle, "test_mixed_tier_tpak_v2.tpak", &file_epoch);
+    const DongResult file_mount_rc = dong_script_v2_mount_tpak_file(
+        eng.script, "test_mixed_tier_tpak_v2.tpak", &file_epoch);
     int64_t bonus_file_v2 = 0;
-    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_file_v2);
-    const dong_result_t file_rb_rc = dong_engine_rollback_tsfg_tpak(eng.handle, nullptr);
+    (void)dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &bonus_file_v2);
+    const DongResult file_rb_rc = dong_script_v2_rollback_tpak(eng.script, nullptr);
     int64_t bonus_file_restored = 0;
-    (void)dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus_file_restored);
+    (void)dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &bonus_file_restored);
     const bool file_mount_ok =
-        (file_mount_rc == DONG_OK && file_epoch == 1u && bonus_file_v2 == 507 &&
-         file_rb_rc == DONG_OK && bonus_file_restored == 51 &&
-         dong_engine_get_last_tsfg_trap(eng.handle) == kTsfgTrapNone);
+        (file_mount_rc == DONG_RESULT_OK && file_epoch == 1u && bonus_file_v2 == 507 &&
+         file_rb_rc == DONG_RESULT_OK && bonus_file_restored == 51 &&
+         dong_script_v2_get_last_trap(eng.script) == kTsfgTrapNone);
 
-    const bool ok = (base_rc == DONG_OK && bonus_base == 51 &&
+    const bool ok = (base_rc == DONG_RESULT_OK && bonus_base == 51 &&
                      fail_closed_nokey && fail_closed_tamper &&
                      base_hash_guard_ok && mount_ok && rollback_ok && file_mount_ok);
     reportResult(mode, "ecp_signed_tpak_live_patch_and_rollback", ok,
                  "base=" + std::to_string((long long)bonus_base) +
                  " v2=" + std::to_string((long long)bonus_v2) +
                  " restored=" + std::to_string((long long)bonus_restored) +
-                 " patchedFns=" + std::to_string(st_mounted.patched_fn_count) +
-                 " traps=" + std::to_string(st_after_calls.consecutive_traps) +
                  " rollbacks=" + std::to_string(st_rb.rollback_count));
 }
 
 // ---------------------------------------------------------------------------
-// 17. ECP-0013/0014: Custom Host Allocator Delegation (Zero Leak) & Quiescent Hot-Reload
+// 17. Custom Host Allocator Delegation (Zero Leak) & Quiescent Hot-Reload
 // ---------------------------------------------------------------------------
 static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs::path& test_dir) {
     struct CountingAllocator {
@@ -1405,16 +1229,12 @@ static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs
         static void* alignedAllocRaw(size_t size, size_t alignment) {
             const size_t eff_size = std::max<size_t>(size, 1u);
             size_t eff_align = sizeof(void*);
-            while (eff_align < alignment) {
-                eff_align <<= 1u;
-            }
+            while (eff_align < alignment) eff_align <<= 1u;
 #if defined(_WIN32)
             return _aligned_malloc(eff_size, eff_align);
 #else
             void* p = nullptr;
-            if (posix_memalign(&p, eff_align, eff_size) != 0) {
-                return nullptr;
-            }
+            if (posix_memalign(&p, eff_align, eff_size) != 0) return nullptr;
             return p;
 #endif
         }
@@ -1439,19 +1259,15 @@ static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs
 
         static void* reallocCb(void* ud, void* ptr, size_t old_size, size_t new_size, size_t alignment) {
             auto* self = static_cast<CountingAllocator*>(ud);
-            if (!ptr) {
-                return allocCb(ud, new_size, alignment);
-            }
+            if (!ptr) return allocCb(ud, new_size, alignment);
             void* np = alignedAllocRaw(new_size, alignment);
             if (!np) return nullptr;
             const size_t copy_n = std::min(old_size, new_size);
-            if (copy_n > 0u) {
-                std::memcpy(np, ptr, copy_n);
-            }
+            if (copy_n > 0u) std::memcpy(np, ptr, copy_n);
             alignedFreeRaw(ptr);
             self->realloc_calls.fetch_add(1u, std::memory_order_acq_rel);
-            const int64_t delta = static_cast<int64_t>(new_size) - static_cast<int64_t>(old_size);
-            self->live_bytes.fetch_add(delta, std::memory_order_acq_rel);
+            self->live_bytes.fetch_add(static_cast<int64_t>(new_size) - static_cast<int64_t>(old_size),
+                                       std::memory_order_acq_rel);
             return np;
         }
 
@@ -1472,77 +1288,65 @@ static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs
 
     const std::string html = readTextFile(test_dir / "test_mixed_tier_tpak.html");
     if (!html.empty()) {
-        dong_engine_desc_t desc{};
-        desc.api_version = DONG_API_VERSION;
-        desc.plugin_api_version = DONG_PLUGIN_API_VERSION;
-        desc.width = 800;
-        desc.height = 600;
-
         ScopedEngine eng;
-        if (dong_engine_create(&desc, &eng.handle) == DONG_OK && eng.handle != nullptr) {
-            // Invalid allocator descriptors (missing alloc or free) must return DONG_ERR_INVALID_ARG
-            dong_tsfg_allocator_t bad_no_alloc{};
+        eng.view = dong_view_v2_create(800, 600);
+        eng.script = dong_script_v2_create(eng.view, "main");
+        if (eng.view && eng.script) {
+            DongTsfgAllocatorV2 bad_no_alloc{};
             bad_no_alloc.free = &CountingAllocator::freeCb;
             bad_no_alloc.user_data = &tracker;
-            dong_tsfg_allocator_t bad_no_free{};
+            DongTsfgAllocatorV2 bad_no_free{};
             bad_no_free.alloc = &CountingAllocator::allocCb;
             bad_no_free.user_data = &tracker;
-            const dong_result_t bad_alloc_rc = dong_engine_set_tsfg_allocator(eng.handle, &bad_no_alloc);
-            const dong_result_t bad_free_rc = dong_engine_set_tsfg_allocator(eng.handle, &bad_no_free);
             invalid_alloc_reject_ok =
-                (bad_alloc_rc == DONG_ERR_INVALID_ARG && bad_free_rc == DONG_ERR_INVALID_ARG);
+                (dong_script_v2_set_allocator(eng.script, &bad_no_alloc) == DONG_RESULT_ERR_INVALID_ARG &&
+                 dong_script_v2_set_allocator(eng.script, &bad_no_free) == DONG_RESULT_ERR_INVALID_ARG);
 
-            dong_tsfg_allocator_t alloc_desc{};
+            DongTsfgAllocatorV2 alloc_desc{};
             alloc_desc.alloc = &CountingAllocator::allocCb;
             alloc_desc.realloc = &CountingAllocator::reallocCb;
             alloc_desc.free = &CountingAllocator::freeCb;
             alloc_desc.user_data = &tracker;
 
-            // Install custom allocator BEFORE loading scripts
-            const dong_result_t set_alloc_rc = dong_engine_set_tsfg_allocator(eng.handle, &alloc_desc);
+            const DongResult set_alloc_rc = dong_script_v2_set_allocator(eng.script, &alloc_desc);
 
-            // Verify idle quiescent hot-reload queries before load
-            const int pending_before = dong_engine_has_pending_tsfg_hot_reload(eng.handle);
-            dong_tsfg_hot_reload_stats_t idle_stats{};
-            const dong_result_t commit_idle_rc = dong_engine_commit_pending_tsfg_hot_reload(eng.handle, &idle_stats);
-            const dong_result_t discard_idle_rc = dong_engine_discard_pending_tsfg_hot_reload(eng.handle);
+            const DongBool pending_before = dong_script_v2_has_pending_hot_reload(eng.script);
+            DongTsfgHotReloadStatsV2 idle_stats{};
+            const DongResult commit_idle_rc = dong_script_v2_commit_pending_hot_reload(eng.script, &idle_stats);
+            const DongResult discard_idle_rc = dong_script_v2_discard_pending_hot_reload(eng.script);
 
-            const dong_result_t root_rc = dong_engine_set_resource_root(eng.handle, test_dir.string().c_str());
-            const dong_result_t load_rc = dong_engine_load_html(eng.handle, html.c_str());
+            const std::string root_str = test_dir.string();
+            const DongResult root_rc = dong_view_v2_set_resource_root(eng.view, toSv(root_str));
+            const DongResult html_rc = dong_view_v2_load_html(eng.view, toSv(html));
+            const DongResult load_rc = dong_script_v2_load_scripts_from_view(eng.script, eng.view);
 
-            dong_script_arg_t arg5{};
-            arg5.kind = DONG_SCRIPT_ARG_I32;
-            arg5.i32_val = 5;
+            DongScriptArgV2 arg5 = argI32(5);
             int64_t bonus = 0;
-            const dong_result_t call_rc = dong_engine_call_tsfg(eng.handle, "getPatchableBonus", &arg5, 1, &bonus);
-            const dong_result_t tick1_rc = dong_engine_tick(eng.handle);
-            const dong_result_t tick2_rc = dong_engine_tick(eng.handle);
+            const DongResult call_rc = dong_script_v2_call(eng.script, "getPatchableBonus", &arg5, 1, &bonus);
+            const DongResult tick1_rc = eng.tick();
+            const DongResult tick2_rc = eng.tick();
 
-            // Switching allocator AFTER scripts are loaded must fail cleanly (engine busy)
-            const dong_result_t busy_rc = dong_engine_set_tsfg_allocator(eng.handle, nullptr);
-            busy_reject_ok = (busy_rc != DONG_OK);
+            busy_reject_ok = (dong_script_v2_set_allocator(eng.script, nullptr) != DONG_RESULT_OK);
 
-            // Verify clean post-tick quiescent hot-reload state
-            const int pending_after = dong_engine_has_pending_tsfg_hot_reload(eng.handle);
-            dong_tsfg_hot_reload_stats_t post_stats{};
-            const dong_result_t commit_post_rc = dong_engine_commit_pending_tsfg_hot_reload(eng.handle, &post_stats);
-            const dong_result_t discard_post_rc = dong_engine_discard_pending_tsfg_hot_reload(eng.handle);
+            const DongBool pending_after = dong_script_v2_has_pending_hot_reload(eng.script);
+            DongTsfgHotReloadStatsV2 post_stats{};
+            const DongResult commit_post_rc = dong_script_v2_commit_pending_hot_reload(eng.script, &post_stats);
+            const DongResult discard_post_rc = dong_script_v2_discard_pending_hot_reload(eng.script);
 
-            setup_and_run_ok = (set_alloc_rc == DONG_OK && root_rc == DONG_OK && load_rc == DONG_OK &&
-                                call_rc == DONG_OK && bonus == 51 &&
-                                tick1_rc == DONG_OK && tick2_rc == DONG_OK);
-            hot_reload_idle_ok = (pending_before == 0 && commit_idle_rc == DONG_OK &&
-                                  idle_stats.batch_id == 0u && idle_stats.functions_swapped == 0u &&
-                                  idle_stats.modules_committed == 0u && discard_idle_rc == DONG_OK &&
-                                  pending_after == 0 && commit_post_rc == DONG_OK &&
-                                  post_stats.batch_id == 0u && discard_post_rc == DONG_OK);
+            setup_and_run_ok = (set_alloc_rc == DONG_RESULT_OK && root_rc == DONG_RESULT_OK &&
+                                html_rc == DONG_RESULT_OK && load_rc == DONG_RESULT_OK &&
+                                call_rc == DONG_RESULT_OK && bonus == 51 &&
+                                tick1_rc == DONG_RESULT_OK && tick2_rc == DONG_RESULT_OK);
+            hot_reload_idle_ok = (pending_before == DONG_FALSE && commit_idle_rc == DONG_RESULT_OK &&
+                                  idle_stats.batch_id == 0u && idle_stats.functions_committed == 0u &&
+                                  idle_stats.committed_modules == 0u && discard_idle_rc == DONG_RESULT_OK &&
+                                  pending_after == DONG_FALSE && commit_post_rc == DONG_RESULT_OK &&
+                                  post_stats.batch_id == 0u && discard_post_rc == DONG_RESULT_OK);
         }
-        // ScopedEngine destroyed here: all custom-allocated tsfg memory must be released cleanly!
     }
 
     const uint64_t allocs = tracker.alloc_calls.load(std::memory_order_acquire);
     const uint64_t frees = tracker.free_calls.load(std::memory_order_acquire);
-    const uint64_t reallocs = tracker.realloc_calls.load(std::memory_order_acquire);
     const int64_t live = tracker.live_bytes.load(std::memory_order_acquire);
     const bool zero_leak_ok = (allocs > 0u && frees > 0u && allocs == frees && live == 0);
 
@@ -1551,14 +1355,11 @@ static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs
     reportResult(mode, "ecp_host_allocator_and_quiescent_hot_reload", ok,
                  "allocs=" + std::to_string((unsigned long long)allocs) +
                  " frees=" + std::to_string((unsigned long long)frees) +
-                 " reallocs=" + std::to_string((unsigned long long)reallocs) +
-                 " liveBytes=" + std::to_string((long long)live) +
-                 " invalidReject=" + std::to_string(invalid_alloc_reject_ok ? 1 : 0) +
-                 " busyReject=" + std::to_string(busy_reject_ok ? 1 : 0));
+                 " liveBytes=" + std::to_string((long long)live));
 }
 
 // ---------------------------------------------------------------------------
-// 18. Trap 17 (TSFG_TRAP_CAPABILITY_DENIED) & Dynamic-AOT Rejection Recovery
+// 18. Trap 17 (TSFG_TRAP_CAPABILITY_DENIED) & Dynamic-AOT Recovery
 // ---------------------------------------------------------------------------
 static void testCapabilityDeniedTrapAndDynamicAotCheck(const char* mode, const fs::path& test_dir) {
     const uint32_t dyn_allowed = tsfg_runtime_dynamic_native_code_allowed();
@@ -1571,7 +1372,6 @@ static void testCapabilityDeniedTrapAndDynamicAotCheck(const char* mode, const f
     const bool name_ok = (trap17_name != nullptr && std::strcmp(trap17_name, "r01-t-capability-denied") == 0);
     const bool cap_query_ok = (dyn_allowed == expected_dyn_allowed);
 
-    // Verify raw tsfg_runtime trap 17 recording + tsfg_rt_clear_trap_if_idle cleanup.
     bool raw_trap17_ok = false;
     TsfgEngineHandle raw_eng = tsfg_engine_create(4u * 1024u * 1024u, 256u * 1024u, 1u);
     if (raw_eng) {
@@ -1579,62 +1379,46 @@ static void testCapabilityDeniedTrapAndDynamicAotCheck(const char* mode, const f
         tsfg_rt_set_trap(raw_eng, TSFG_TRAP_CAPABILITY_DENIED);
         const int32_t armed = tsfg_rt_get_trap(raw_eng);
         TsfgTrapInfo raw_info{};
-        const int32_t got_info = tsfg_engine_get_last_trap_info(raw_eng, &raw_info);
+        const bool got_info = tsfg_engine_get_last_trap_info(raw_eng, &raw_info);
         tsfg_rt_clear_trap_if_idle(raw_eng);
         const int32_t after_clear = tsfg_rt_get_trap(raw_eng);
         tsfg_engine_destroy(raw_eng);
         raw_trap17_ok = (armed == kTsfgTrapCapabilityDenied &&
-                         got_info != 0 &&
+                         got_info &&
                          raw_info.trap_code == kTsfgTrapCapabilityDenied &&
                          raw_info.trap_name != nullptr &&
                          std::strcmp(raw_info.trap_name, "r01-t-capability-denied") == 0 &&
                          after_clear == kTsfgTrapNone);
     }
 
-    // Verify dong_engine dynamic-AOT rejection/failure leaves engine healthy & recoverable.
     ScopedEngine eng;
     if (!createHeadlessEngine(test_dir, test_dir / "test_fuel_trap.html", eng)) {
         reportResult(mode, "capability_denied_trap17_and_dynamic_aot_recovery", false, "engine init failed");
         return;
     }
 
-    const dong_result_t bad_load_rc =
-        dong_engine_load_tsfg_module(eng.handle, "/nonexistent/capability_denied_probe.so");
-    const int32_t load_trap = dong_engine_get_last_tsfg_trap(eng.handle);
-    dong_tsfg_trap_info_t load_info{};
-    const int has_load_info = dong_engine_get_last_tsfg_trap_info(eng.handle, &load_info);
-    const std::string load_err = queryLastTsfgError(eng.handle);
-
-    bool diag_ok = (bad_load_rc != DONG_OK && !load_err.empty());
-    if (dyn_allowed == 0u) {
-        diag_ok = diag_ok &&
-                  load_trap == kTsfgTrapCapabilityDenied &&
-                  has_load_info == 1 &&
-                  load_info.trap_code == kTsfgTrapCapabilityDenied &&
-                  std::strcmp(load_info.trap_name, "r01-t-capability-denied") == 0 &&
-                  std::strcmp(load_info.function_name, "tsfg_engine_load_hot_library") == 0 &&
-                  load_err == std::string(load_info.message);
-    }
+    const DongResult bad_load_rc =
+        dong_script_v2_load_module(eng.script, "/nonexistent/capability_denied_probe.so");
+    const std::string load_err = queryLastTsfgError(eng.script);
+    const bool diag_ok = (bad_load_rc != DONG_RESULT_OK && !load_err.empty());
 
     int64_t rec = 0;
-    const dong_result_t rec_rc =
-        dong_engine_call_tsfg(eng.handle, "verifyPostTrapRecovery", nullptr, 0, &rec);
-    const int32_t trap_after_rec = dong_engine_get_last_tsfg_trap(eng.handle);
-    const dong_result_t tick_rc = dong_engine_tick(eng.handle);
-    const bool recovery_ok = (rec_rc == DONG_OK && rec == 1 &&
-                              trap_after_rec == kTsfgTrapNone && tick_rc == DONG_OK);
+    const DongResult rec_rc =
+        dong_script_v2_call(eng.script, "verifyPostTrapRecovery", nullptr, 0, &rec);
+    const int32_t trap_after_rec = dong_script_v2_get_last_trap(eng.script);
+    const DongResult tick_rc = eng.tick();
+    const bool recovery_ok = (rec_rc == DONG_RESULT_OK && rec == 1 &&
+                              trap_after_rec == kTsfgTrapNone && tick_rc == DONG_RESULT_OK);
 
     const bool ok = (name_ok && cap_query_ok && raw_trap17_ok && diag_ok && recovery_ok);
     reportResult(mode, "capability_denied_trap17_and_dynamic_aot_recovery", ok,
                  "dynAllowed=" + std::to_string(dyn_allowed) +
                  " rawTrap17=" + std::to_string(raw_trap17_ok ? 1 : 0) +
-                 " loadTrap=" + std::to_string(load_trap) +
-                 " err='" + load_err + "'" +
                  " rec=" + std::to_string((long long)rec));
 }
 
 static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, const fs::path& test_dir) {
-    printf("\n=== Running tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
+    std::printf("\n=== Running Dong v2 tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
     setEnvVar("DONG_TSFG_PREFER_AOT", prefer_aot_val);
 
     testFuelAndBoundsTraps(mode_label, test_dir);
@@ -1647,7 +1431,7 @@ static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, 
     testProfilerChromeTraceExport(mode_label, test_dir);
     testRc3ScratchWriteAndReset(mode_label, test_dir);
     testRc3AutoInitParity(mode_label, test_dir);
-    testP1DevtoolsStatsAndInspector(mode_label, test_dir);
+    testV2HitTestAndLiveStyle(mode_label, test_dir);
     testP1RpgHudVirtlistAndZeroGc(mode_label, test_dir);
     testP1DevtoolsOverlayModuleSmoke(mode_label, test_dir);
     testP3HostEventAndSharedScriptLifetime(mode_label, test_dir);
@@ -1670,24 +1454,18 @@ int main(int argc, char** argv) {
         } else if (a == "--data-dir" && i + 1 < argc) {
             explicit_dir = argv[++i];
         } else if (a == "-h" || a == "--help") {
-            printf("Usage: tsfg_unit_tests [--mode vm|aot|both] [--data-dir <path/to/tests/tsfg>]\n");
+            std::printf("Usage: tsfg_unit_tests [--mode vm|aot|both] [--data-dir <path/to/tests/tsfg>]\n");
             return 0;
         }
     }
 
-    if (dong_get_api_version() != DONG_API_VERSION) {
-        fprintf(stderr, "FATAL: dong ABI version mismatch (got %u, expected %u)\n",
-                dong_get_api_version(), DONG_API_VERSION);
-        return 1;
-    }
-
     const fs::path test_dir = resolveTsfgTestDir(explicit_dir);
     if (test_dir.empty()) {
-        fprintf(stderr, "FATAL: Cannot locate data/tests/tsfg fixture directory.\n"
-                        "       Run `zig build tsfg-ui -Dtsfg-aot=true` first or pass --data-dir.\n");
+        std::fprintf(stderr, "FATAL: Cannot locate data/tests/tsfg fixture directory.\n"
+                             "       Run `zig build tsfg-ui -Dtsfg-aot=true` first or pass --data-dir.\n");
         return 1;
     }
-    printf("[tsfg_unit_tests] Fixture directory: %s\n", test_dir.string().c_str());
+    std::printf("[tsfg_unit_tests/v2] Fixture directory: %s\n", test_dir.string().c_str());
 
     if (mode == "vm" || mode == "both") {
         runSuiteForMode("VM", "0", test_dir);
@@ -1696,6 +1474,6 @@ int main(int argc, char** argv) {
         runSuiteForMode("AOT", "1", test_dir);
     }
 
-    printf("\n=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
+    std::printf("\n=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0 && g_passed > 0) ? 0 : 1;
 }

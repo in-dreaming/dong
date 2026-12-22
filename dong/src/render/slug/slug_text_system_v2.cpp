@@ -123,6 +123,13 @@ void SlugTextSystemV2::addFallbackFont(FontHandle handle) {
     fallback_handles_.push_back(handle);
 }
 
+void SlugTextSystemV2::setMissingCodepointResolver(MissingCodepointResolverFn fn,
+                                                   void* user_data) noexcept {
+    std::unique_lock<std::shared_mutex> lock(faces_mutex_);
+    missing_cp_resolver_ = fn;
+    missing_cp_user_data_ = user_data;
+}
+
 std::shared_ptr<const FontFaceEntry> SlugTextSystemV2::resolveFace(FontHandle handle) const {
     if (handle == kInvalidFontHandle) return nullptr;
     std::shared_lock<std::shared_mutex> lock(faces_mutex_);
@@ -146,6 +153,8 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
 
     std::shared_ptr<const FontFaceEntry> primary;
     std::vector<std::pair<FontHandle, std::shared_ptr<const FontFaceEntry>>> fallbacks;
+    MissingCodepointResolverFn missing_resolver = nullptr;
+    void* missing_ud = nullptr;
     {
         std::shared_lock<std::shared_mutex> lock(faces_mutex_);
         auto pit = faces_by_handle_.find(params.font_handle);
@@ -160,6 +169,8 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
                 fallbacks.emplace_back(fh, fit->second);
             }
         }
+        missing_resolver = missing_cp_resolver_;
+        missing_ud = missing_cp_user_data_;
     }
     if (!primary) return false;
 
@@ -170,8 +181,8 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
         lang_cstr = lang_owned.c_str();
     }
 
-    // Fast path: no fallbacks configured, shape whole slice once.
-    if (fallbacks.empty()) {
+    // Fast path: no fallbacks or dynamic resolver configured, shape whole slice once.
+    if (fallbacks.empty() && !missing_resolver) {
         std::vector<RegistryShapedGlyph> tmp;
         if (!FontFaceRegistry::shapeUtf8(*primary, utf8_slice, tmp, nullptr, lang_cstr)) {
             return false;
@@ -189,7 +200,11 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
                (cp >= 0x1F300u && cp <= 0x1FAFFu) ||
                (cp >= 0x231Au && cp <= 0x23FAu) ||
                (cp >= 0x2600u && cp <= 0x27BFu) ||
-               cp == 0x2B50u || cp == 0x2B55u ||
+               (cp >= 0x25AAu && cp <= 0x25FEu) ||
+               (cp >= 0x2B05u && cp <= 0x2B55u) ||
+               cp == 0x203Cu || cp == 0x2049u || cp == 0x2122u || cp == 0x2139u ||
+               (cp >= 0x2194u && cp <= 0x21AAu) ||
+               cp == 0x3030u || cp == 0x303Du || cp == 0x3297u || cp == 0x3299u ||
                cp == 0x200Du || cp == 0xFE0Fu;
     };
     auto isRegionalIndicator = [](uint32_t cp) noexcept -> bool {
@@ -290,6 +305,36 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
                         chosen_handle = fh;
                         chosen_face = fe.get();
                         break;
+                    }
+                }
+            }
+            // On-demand dynamic fallback lookup when no registered face covers this codepoint.
+            if (chosen_handle == params.font_handle && !primary_has && missing_resolver &&
+                base_cp >= 0x20u && base_cp != 0xFE0Fu && base_cp != 0xFE0Eu && base_cp != 0x200Du) {
+                const FontHandle dyn_h = missing_resolver(missing_ud, base_cp, params.font_handle, prefer_color);
+                if (dyn_h != kInvalidFontHandle && dyn_h != params.font_handle) {
+                    if (auto dyn_face = resolveFace(dyn_h)) {
+                        uint32_t dgid = 0;
+                        if (FontFaceRegistry::getNominalGlyph(*dyn_face, base_cp, dgid) && dgid != 0) {
+                            bool exists = false;
+                            for (const auto& [fh, _] : fallbacks) {
+                                if (fh == dyn_h) {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            if (!exists) {
+                                fallbacks.emplace_back(dyn_h, dyn_face);
+                            }
+                            chosen_handle = dyn_h;
+                            chosen_face = fallbacks.back().second.get();
+                            for (const auto& [fh, fe] : fallbacks) {
+                                if (fh == dyn_h) {
+                                    chosen_face = fe.get();
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }

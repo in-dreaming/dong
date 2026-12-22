@@ -309,9 +309,30 @@ enum DongUiEventKindValue {
     DONG_EVT_DROP               = 93,
     DONG_EVT_DRAG_END           = 94,
 
-    /* Gamepad / custom (104+) */
-    DONG_EVT_GAMEPAD_BUTTON     = 104,
-    DONG_EVT_CUSTOM             = 128
+    /* Gamepad / media / animation / custom (104+) */
+    DONG_EVT_GAMEPAD_BUTTON        = 104,
+
+    /* Media events (108..119) */
+    DONG_EVT_MEDIA_LOADED_METADATA = 108,
+    DONG_EVT_MEDIA_LOADED_DATA     = 109,
+    DONG_EVT_MEDIA_CAN_PLAY        = 110,
+    DONG_EVT_MEDIA_PLAY            = 111,
+    DONG_EVT_MEDIA_PLAYING         = 112,
+    DONG_EVT_MEDIA_PAUSE           = 113,
+    DONG_EVT_MEDIA_TIME_UPDATE     = 114,
+    DONG_EVT_MEDIA_SEEKING         = 115,
+    DONG_EVT_MEDIA_SEEKED          = 116,
+    DONG_EVT_MEDIA_ENDED           = 117,
+    DONG_EVT_MEDIA_ERROR           = 118,
+
+    /* CSS Animation / Transition events (120..127) */
+    DONG_EVT_ANIMATION_START       = 120,
+    DONG_EVT_ANIMATION_ITERATION   = 121,
+    DONG_EVT_ANIMATION_END         = 122,
+    DONG_EVT_TRANSITION_RUN        = 123,
+    DONG_EVT_TRANSITION_END        = 124,
+
+    DONG_EVT_CUSTOM                = 128
 };
 
 typedef uint8_t DongEventPhase;

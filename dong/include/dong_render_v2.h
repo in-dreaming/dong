@@ -78,6 +78,11 @@ DONG_API DongRenderTargetV2 dong_render_ctx_v2_create_target(DongRenderContextV2
                                                              uint32_t width,
                                                              uint32_t height);
 
+/** Create an RGBA8_UNORM offscreen render target with a full mipmap chain (for 3D textured screens). */
+DONG_API DongRenderTargetV2 dong_render_ctx_v2_create_target_mipmapped(DongRenderContextV2* ctx,
+                                                                       uint32_t width,
+                                                                       uint32_t height);
+
 /** Destroy a previously created offscreen render target. */
 DONG_API void dong_render_ctx_v2_destroy_target(DongRenderContextV2* ctx,
                                                 DongRenderTargetV2 target);

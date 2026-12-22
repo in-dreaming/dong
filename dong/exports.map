@@ -18,9 +18,13 @@
         dong_scene_*;
         dong_direct_draw_*;
 
-        /* v2 per-View lifecycle & shared RenderContext C ABI (dong_view_v2.h, dong_render_v2.h) */
+        /* v2 per-View lifecycle, shared RenderContext, DrawList v2 & tsfg Script Engine C ABI */
         dong_view_v2_*;
         dong_render_ctx_v2_*;
+        dong_host_ctx_v2_*;
+        dong_drawlist_v2_*;
+        dong_script_v2_*;
+        dong_tsfg_get_static_modules;
 
         /* Platform & profiler C APIs (dong_platform.h, profiler.h) */
         dong_platform_*;

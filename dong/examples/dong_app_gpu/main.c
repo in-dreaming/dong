@@ -9,6 +9,7 @@
  */
 
 #include "dong_app.h"
+#include "dong_view_v2.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,7 +63,7 @@ static const char* DEFAULT_HTML =
 static void print_usage(void) {
     fprintf(stderr,
             "Usage: dong_app [--html <file.html>] [--width <w>] [--height <h>]\n"
-            "                [--headless] [--frames <n>] [--dump <path.png|bmp>]\n");
+            "                [--watch] [--headless] [--frames <n>] [--dump <path.png|bmp>]\n");
 }
 
 static void on_app_event(void* user_data, const dong_app_event_t* event) {
@@ -80,6 +81,7 @@ int main(int argc, char** argv) {
     uint32_t width = 960;
     uint32_t height = 540;
     int headless = 0;
+    int watch = 0;
     int auto_quit_frames = 0;
 
     const char* aq_env = getenv("DONG_AUTO_QUIT");
@@ -102,6 +104,8 @@ int main(int argc, char** argv) {
             }
         } else if (strcmp(argv[i], "--headless") == 0) {
             headless = 1;
+        } else if (strcmp(argv[i], "--watch") == 0) {
+            watch = 1;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             auto_quit_frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
@@ -141,6 +145,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         printf("[dong_app] Loaded: %s\n", html_file);
+        if (watch) {
+            DongView* v = dong_app_get_view(app);
+            if (v) {
+                DongStringView psv = {html_file, strlen(html_file)};
+                (void)dong_view_v2_enable_live_reload(v, psv);
+                printf("[dong_app] Live reload enabled for: %s\n", html_file);
+            }
+        }
     } else {
         if (!dong_app_load_html(app, DEFAULT_HTML)) {
             fprintf(stderr, "[dong_app] Failed to load default HTML\n");

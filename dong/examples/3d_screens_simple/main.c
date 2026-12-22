@@ -3,8 +3,8 @@
  *
  * Zero SDL3, zero QuickJS, zero legacy dong.h.
  *
- * Showcases 4 curated zones (16 real HTML/CSS panels + 4 glowing zone title
- * billboards = 20 live 3D screens) plus a live HUD overlay driven directly via
+ * Showcases 6 curated zones (24 real HTML/CSS panels + 6 glowing zone title
+ * billboards = 30 live 3D screens) plus a live HUD overlay driven directly via
  * the zero-marshal `dong_dom_*` / `dong_style_*` C ABI.
  *
  * Controls:
@@ -63,9 +63,9 @@ static void on_app_event(void* user_data, const dong_app_event_t* event) {
         dong_scene3d_process_event(g_scene, event);
     }
     if (event && event->type == DONG_APP_EVENT_KEY && event->key.pressed && !event->key.repeat) {
+        const int typing = g_scene ? dong_scene3d_is_text_input_focused(g_scene) : 0;
         if (event->key.key_code == DONG_APP_KEY_F1 ||
-            event->key.key_code == 'h' ||
-            event->key.key_code == 'H') {
+            (!typing && (event->key.key_code == 'h' || event->key.key_code == 'H'))) {
             g_toggle_help_requested = 1;
         } else if (event->key.key_code == DONG_APP_KEY_ESCAPE && g_app) {
             dong_app_quit(g_app);
@@ -147,8 +147,108 @@ static const char DONG_V2_SHOWCASE_HTML[] =
     "</body>\n"
     "</html>\n";
 
+/* Inline CSS Animation + Backdrop-Filter + Filter + Multi-Shadow Showcase */
+static const char DONG_V2_EFFECTS_ANIM_HTML[] =
+    "<!DOCTYPE html>\n"
+    "<html>\n"
+    "<head>\n"
+    "<meta charset=\"utf-8\">\n"
+    "<style>\n"
+    "  * { box-sizing: border-box; margin: 0; padding: 0; }\n"
+    "  body {\n"
+    "    position: relative; width: 800px; height: 540px; padding: 24px; font-family: sans-serif; color: #f8fafc;\n"
+    "    background: conic-gradient(from 45deg at 50% 50%, #1e1b4b, #0ea5e9, #9333ea, #f59e0b, #1e1b4b);\n"
+    "    display: flex; flex-direction: column; gap: 18px; justify-content: center; align-items: center;\n"
+    "    overflow: hidden;\n"
+    "  }\n"
+    "  .bg-orb-a {\n"
+    "    position: absolute; top: 36px; left: 52px; width: 220px; height: 220px; border-radius: 50%;\n"
+    "    background: linear-gradient(135deg, #facc15, #f97316); border: 10px solid #ffffff;\n"
+    "  }\n"
+    "  .bg-orb-b {\n"
+    "    position: absolute; bottom: 28px; right: 64px; width: 240px; height: 150px; border-radius: 28px;\n"
+    "    background: linear-gradient(135deg, #22d3ee, #ec4899); border: 8px solid #fef08a;\n"
+    "  }\n"
+    "  @keyframes pulseGlow {\n"
+    "    0%   { transform: scale(0.96); opacity: 0.85; }\n"
+    "    50%  { transform: scale(1.04); opacity: 1.0; }\n"
+    "    100% { transform: scale(0.96); opacity: 0.85; }\n"
+    "  }\n"
+    "  @keyframes driftBar {\n"
+    "    0%   { transform: translateX(-40px); }\n"
+    "    50%  { transform: translateX(40px); }\n"
+    "    100% { transform: translateX(-40px); }\n"
+    "  }\n"
+    "  .glass {\n"
+    "    position: relative; z-index: 2; width: 720px; padding: 26px 32px; border-radius: 22px;\n"
+    "    background: rgba(15, 23, 42, 0.42);\n"
+    "    backdrop-filter: blur(14px) saturate(140%);\n"
+    "    border: 2px solid rgba(255, 255, 255, 0.35);\n"
+    "    box-shadow: 0 24px 48px rgba(0,0,0,0.45), 0 0 24px rgba(56,189,248,0.4), inset 0 1px 1px rgba(255,255,255,0.4);\n"
+    "  }\n"
+    "  .glass h1 { font-size: 30px; margin-bottom: 8px; color: #ffffff; }\n"
+    "  .glass p { font-size: 15px; color: #e2e8f0; margin-bottom: 18px; }\n"
+    "  .row { display: flex; gap: 16px; align-items: center; }\n"
+    "  .pill {\n"
+    "    flex: 1; padding: 14px 18px; border-radius: 14px; text-align: center;\n"
+    "    background: linear-gradient(135deg, #38bdf8, #818cf8); font-weight: bold; font-size: 16px;\n"
+    "    animation: pulseGlow 2.4s ease-in-out infinite;\n"
+    "    box-shadow: 0 8px 20px rgba(56,189,248,0.45);\n"
+    "  }\n"
+    "  .sepia-card {\n"
+    "    flex: 1; padding: 14px 18px; border-radius: 14px; text-align: center;\n"
+    "    background: linear-gradient(135deg, #f43f5e, #f59e0b); font-weight: bold; font-size: 16px;\n"
+    "    filter: hue-rotate(40deg) saturate(1.3);\n"
+    "    animation: driftBar 3.0s ease-in-out infinite;\n"
+    "  }\n"
+    "</style>\n"
+    "</head>\n"
+    "<body>\n"
+    "  <div class=\"bg-orb-a\"></div>\n"
+    "  <div class=\"bg-orb-b\"></div>\n"
+    "  <div class=\"glass\">\n"
+    "    <h1>GPU Backdrop-Filter + @keyframes</h1>\n"
+    "    <p>Separable 13-tap Gaussian Blur &bull; Conic Gradient &bull; Multi Box-Shadow &bull; CSS Filter Matrix</p>\n"
+    "    <div class=\"row\">\n"
+    "      <div class=\"pill\">@keyframes pulseGlow</div>\n"
+    "      <div class=\"sepia-card\">filter + driftBar</div>\n"
+    "    </div>\n"
+    "  </div>\n"
+    "</body>\n"
+    "</html>\n";
+
+/* Inline Native <video controls> + object-fit Showcase (Zone 2) */
+static const char DONG_V2_VIDEO_CONTROLS_HTML[] =
+    "<!DOCTYPE html>\n"
+    "<html>\n"
+    "<head>\n"
+    "<meta charset=\"utf-8\">\n"
+    "<style>\n"
+    "  * { box-sizing: border-box; margin: 0; padding: 0; }\n"
+    "  body {\n"
+    "    width: 800px; height: 540px; padding: 20px; font-family: sans-serif; color: #f8fafc;\n"
+    "    background: linear-gradient(160deg, #0b1120 0%, #111827 100%);\n"
+    "    display: flex; flex-direction: column; gap: 14px;\n"
+    "  }\n"
+    "  h1 { font-size: 20px; color: #f8fafc; }\n"
+    "  .sub { font-size: 13px; color: #94a3b8; }\n"
+    "  .main-vid {\n"
+    "    width: 760px; height: 420px; border-radius: 14px; object-fit: cover;\n"
+    "    background: #020617; border: 2px solid rgba(244, 63, 94, 0.5);\n"
+    "  }\n"
+    "</style>\n"
+    "</head>\n"
+    "<body>\n"
+    "  <div>\n"
+    "    <h1>Native &lt;video controls&gt; (Media Foundation NV12 &rarr; GPU YUV)</h1>\n"
+    "    <div class=\"sub\">Click video to play/pause &bull; Click progress bar to seek &bull; Continuous loop</div>\n"
+    "  </div>\n"
+    "  <video class=\"main-vid\" src=\"video/snow.mp4\" poster=\"images/bg.png\" autoplay loop muted controls></video>\n"
+    "</body>\n"
+    "</html>\n";
+
 /* ============================================================================
- * Curated 4-Zone Gallery Definitions (16 floor panels + 4 zone billboards)
+ * Curated 6-Zone Gallery Definitions (24 floor panels + 6 zone billboards)
  * ============================================================================ */
 
 typedef struct {
@@ -170,66 +270,96 @@ typedef struct {
     const FloorPanel* panels;
 } ZoneRow;
 
-static const FloorPanel k_zone_layout[] = {
+static const FloorPanel k_zone_tsfg[] = {
     {NULL, DONG_V2_SHOWCASE_HTML, "inline:dong_v2_showcase", 800, 540, 3.85f, 2.60f},
-    {"tests/test_grid_basic.html", NULL, "tests/test_grid_basic.html", 800, 540, 3.85f, 2.60f},
-    {"tests/test_aspect_ratio_flex.html", NULL, "tests/test_aspect_ratio_flex.html", 800, 540, 3.85f, 2.60f},
-    {"tests/test_display_contents_layout.html", NULL, "tests/test_display_contents_layout.html", 800, 540, 3.85f, 2.60f},
+    {"tsfg-counter/index.html", NULL, "tsfg-counter/index.html", 800, 540, 3.85f, 2.60f},
+    {"tsfg-game-hud/index.html", NULL, "tsfg-game-hud/index.html", 800, 540, 3.85f, 2.60f},
+    {"tsfg-todo/index.html", NULL, "tsfg-todo/index.html", 800, 540, 3.85f, 2.60f},
 };
 
-static const FloorPanel k_zone_typography[] = {
-    {"tests/text_wrap_test.html", NULL, "tests/text_wrap_test.html", 800, 540, 3.85f, 2.60f},
-    {"tests/chinese_font_sizes_test.html", NULL, "tests/chinese_font_sizes_test.html", 800, 540, 3.85f, 2.60f},
-    {"tests/test_colr_emoji.html", NULL, "tests/test_colr_emoji.html", 800, 540, 3.85f, 2.60f},
-    {"tests/font_style_test.html", NULL, "tests/font_style_test.html", 800, 540, 3.85f, 2.60f},
-};
-
-static const FloorPanel k_zone_scroll_ui[] = {
-    {"tests/test_sticky_scroll_top.html", NULL, "tests/test_sticky_scroll_top.html", 800, 540, 3.85f, 2.60f},
-    {"tests/test_sticky_nested.html", NULL, "tests/test_sticky_nested.html", 800, 540, 3.85f, 2.60f},
-    {"gamelikeui/game_ui_offline.html", NULL, "gamelikeui/game_ui_offline.html", 960, 600, 4.00f, 2.50f},
-    {"dong-ui/demo.html", NULL, "dong-ui/demo.html", 800, 540, 3.85f, 2.60f},
+static const FloorPanel k_zone_video[] = {
+    {NULL, DONG_V2_VIDEO_CONTROLS_HTML, "inline:video_controls_showcase", 800, 540, 3.85f, 2.60f},
+    {"video/video_play_test.html", NULL, "video/video_play_test.html", 980, 540, 4.00f, 2.40f},
+    {"video/video_acceptance.html", NULL, "video/video_acceptance.html", 800, 540, 3.85f, 2.60f},
+    {"video/video_test.html", NULL, "video/video_test.html", 800, 540, 3.85f, 2.60f},
 };
 
 static const FloorPanel k_zone_effects[] = {
-    {"tests/image_test.html", NULL, "tests/image_test.html", 800, 540, 3.85f, 2.60f},
+    {NULL, DONG_V2_EFFECTS_ANIM_HTML, "inline:css_anim_backdrop_filter", 800, 540, 3.85f, 2.60f},
+    {"tests/test_conic_basic.html", NULL, "tests/test_conic_basic.html", 800, 540, 3.85f, 2.60f},
     {"tests/text_shadow_test.html", NULL, "tests/text_shadow_test.html", 800, 540, 3.85f, 2.60f},
-    {"tests/test_border_radius_percent.html", NULL, "tests/test_border_radius_percent.html", 800, 540, 3.85f, 2.60f},
     {"tests/outline_test.html", NULL, "tests/outline_test.html", 800, 540, 3.85f, 2.60f},
+};
+
+static const FloorPanel k_zone_controls[] = {
+    {"tests/test_select_keyboard.html", NULL, "tests/test_select_keyboard.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_details_summary_basic.html", NULL, "tests/test_details_summary_basic.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_table_layout.html", NULL, "tests/test_table_layout.html", 800, 540, 3.85f, 2.60f},
+    {"dong-ui/demo.html", NULL, "dong-ui/demo.html", 800, 540, 3.85f, 2.60f},
+};
+
+static const FloorPanel k_zone_layout[] = {
+    {"tests/test_grid_basic.html", NULL, "tests/test_grid_basic.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_aspect_ratio_flex.html", NULL, "tests/test_aspect_ratio_flex.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_display_contents_layout.html", NULL, "tests/test_display_contents_layout.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_sticky_scroll_top.html", NULL, "tests/test_sticky_scroll_top.html", 800, 540, 3.85f, 2.60f},
+};
+
+static const FloorPanel k_zone_typography[] = {
+    {"tests/chinese_font_sizes_test.html", NULL, "tests/chinese_font_sizes_test.html", 800, 540, 3.85f, 2.60f},
+    {"tests/test_colr_emoji.html", NULL, "tests/test_colr_emoji.html", 800, 540, 3.85f, 2.60f},
+    {"gamelikeui/game_ui_offline.html", NULL, "gamelikeui/game_ui_offline.html", 960, 600, 4.00f, 2.50f},
+    {"tests/image_test.html", NULL, "tests/image_test.html", 800, 540, 3.85f, 2.60f},
 };
 
 static const ZoneRow ZONE_ROWS[] = {
     {
-        "CSS Grid / Flex",
+        "tsfg Apps / v2 Core",
         "ZONE 01",
         "#38bdf8",
         "rgba(56, 189, 248, 0.45)",
-        (int)(sizeof(k_zone_layout) / sizeof(k_zone_layout[0])),
-        k_zone_layout
+        (int)(sizeof(k_zone_tsfg) / sizeof(k_zone_tsfg[0])),
+        k_zone_tsfg
     },
     {
-        "Typography / Slug",
+        "Video (MF + YUV)",
         "ZONE 02",
-        "#34d399",
-        "rgba(52, 211, 153, 0.45)",
-        (int)(sizeof(k_zone_typography) / sizeof(k_zone_typography[0])),
-        k_zone_typography
+        "#f43f5e",
+        "rgba(244, 63, 94, 0.45)",
+        (int)(sizeof(k_zone_video) / sizeof(k_zone_video[0])),
+        k_zone_video
     },
     {
-        "Scroll / Game UI",
+        "CSS Anim & Effects",
         "ZONE 03",
-        "#fbbf24",
-        "rgba(251, 191, 36, 0.45)",
-        (int)(sizeof(k_zone_scroll_ui) / sizeof(k_zone_scroll_ui[0])),
-        k_zone_scroll_ui
-    },
-    {
-        "Images / Effects",
-        "ZONE 04",
         "#e879f9",
         "rgba(232, 121, 249, 0.45)",
         (int)(sizeof(k_zone_effects) / sizeof(k_zone_effects[0])),
         k_zone_effects
+    },
+    {
+        "Controls & Tables",
+        "ZONE 04",
+        "#fbbf24",
+        "rgba(251, 191, 36, 0.45)",
+        (int)(sizeof(k_zone_controls) / sizeof(k_zone_controls[0])),
+        k_zone_controls
+    },
+    {
+        "Layout / Grid",
+        "ZONE 05",
+        "#34d399",
+        "rgba(52, 211, 153, 0.45)",
+        (int)(sizeof(k_zone_layout) / sizeof(k_zone_layout[0])),
+        k_zone_layout
+    },
+    {
+        "Typography / Game UI",
+        "ZONE 06",
+        "#a78bfa",
+        "rgba(167, 139, 250, 0.45)",
+        (int)(sizeof(k_zone_typography) / sizeof(k_zone_typography[0])),
+        k_zone_typography
     },
 };
 
@@ -308,6 +438,16 @@ static const char* get_data_path(void) {
         const char* env_root = getenv("DONG_DATA_ROOT");
         try_set_data_path(env_root, path, sizeof(path));
 
+        /* Prefer data directory adjacent to the built executable (contains compiled .tbc/.dll + HTML). */
+        if (path[0] == '\0') {
+            char exe_dir[1024];
+            get_exe_dir(exe_dir, sizeof(exe_dir));
+            if (exe_dir[0]) {
+                try_set_data_path_from_base(exe_dir, "/data", path, sizeof(path));
+                try_set_data_path_from_base(exe_dir, "/../data", path, sizeof(path));
+            }
+        }
+
         static const char* const candidates[] = {
             "data",
             "../data",
@@ -325,8 +465,6 @@ static const char* get_data_path(void) {
             char exe_dir[1024];
             get_exe_dir(exe_dir, sizeof(exe_dir));
             if (exe_dir[0]) {
-                try_set_data_path_from_base(exe_dir, "/data", path, sizeof(path));
-                try_set_data_path_from_base(exe_dir, "/../data", path, sizeof(path));
                 try_set_data_path_from_base(exe_dir, "/../examples/data", path, sizeof(path));
                 try_set_data_path_from_base(exe_dir, "/../../examples/data", path, sizeof(path));
             }

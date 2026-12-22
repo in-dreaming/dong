@@ -307,8 +307,8 @@ int main() {
 
     CHECK(ctx.resolver.ensureSystemFontsScanned() > 0, "No system fonts indexed");
     const ResolvedFont latin_rf = ctx.resolver.resolve("sans-serif", 400, false);
-    const ResolvedFont cjk_rf = ctx.resolver.resolve("'Noto Sans CJK SC', sans-serif", 400, false);
-    const ResolvedFont emoji_rf = ctx.resolver.findFallbackForCodepoint(0x1F600u, "sans-serif", 400, false);
+    const ResolvedFont cjk_rf = ctx.resolver.findFallbackForCodepoint(0x6E38u, "sans-serif", 400, false);
+    const ResolvedFont emoji_rf = ctx.resolver.findFallbackForCodepoint(0x1F600u, "emoji", 400, false);
     CHECK(latin_rf.valid() && cjk_rf.valid() && emoji_rf.valid(),
           "Failed to resolve Latin/CJK/Emoji system fonts");
 
@@ -582,8 +582,12 @@ int main() {
           "Expected sticky header adjustment on scrolled container");
     CHECK(ctx.layout_cache.stats().shaping_passes == 1,
           "PainterV2 must NOT trigger shaping (got %zu)", ctx.layout_cache.stats().shaping_passes);
-    CHECK(!ctx.pending_emoji_draws.empty(),
-          "Expected U+1F600 routed to pending_emoji_draws");
+    uint32_t total_colr_layers = 0u;
+    for (const auto& st : ctx.emit_stats) total_colr_layers += st.colr_layers_emitted;
+    const bool has_cbdt_emoji = !ctx.pending_emoji_draws.empty();
+    const bool has_colr_emoji = (total_colr_layers > 0u);
+    CHECK(has_cbdt_emoji || has_colr_emoji,
+          "Expected U+1F600 routed to pending_emoji_draws or COLRv0 layers");
 
     // Decode color emoji PNG via ColorEmojiAtlasV2 -> pack into ImageAtlasV2 -> emit Image quad.
     std::vector<uint8_t> atlas_upload_staging;
@@ -666,16 +670,25 @@ int main() {
     }
     CHECK(text_lit_px >= 120, "Expected >=120 lit English+CJK Slug text px, got %zu", text_lit_px);
 
-    // (d) Color Emoji premul RGBA8 quad inside cell_wrap
-    const ColorEmojiDrawV2& ed0 = ctx.pending_emoji_draws[0];
+    // (d) Color Emoji (CBDT premul quad OR COLRv0 vector Slug layers) inside cell_wrap
     size_t emoji_lit_px = 0;
-    for (int y = static_cast<int>(ed0.y); y < static_cast<int>(ed0.y + ed0.height); ++y) {
-        for (int x = static_cast<int>(ed0.x); x < static_cast<int>(ed0.x + ed0.width); ++x) {
-            const RgbaPx p = samplePx(rgba, rw, rh, x, y);
-            if (p.r > 180 && p.g > 140 && p.b < 140) ++emoji_lit_px; // warm yellow smiley pixels
+    if (!ctx.pending_emoji_draws.empty()) {
+        const ColorEmojiDrawV2& ed0 = ctx.pending_emoji_draws[0];
+        for (int y = static_cast<int>(ed0.y); y < static_cast<int>(ed0.y + ed0.height); ++y) {
+            for (int x = static_cast<int>(ed0.x); x < static_cast<int>(ed0.x + ed0.width); ++x) {
+                const RgbaPx p = samplePx(rgba, rw, rh, x, y);
+                if (p.r > 180 && p.g > 140 && p.b < 140) ++emoji_lit_px; // warm yellow smiley pixels
+            }
+        }
+    } else {
+        for (int y = static_cast<int>(cw.y); y < static_cast<int>(cw.y + cw.h); ++y) {
+            for (int x = static_cast<int>(cw.x); x < static_cast<int>(cw.x + cw.w); ++x) {
+                const RgbaPx p = samplePx(rgba, rw, rh, x, y);
+                if (p.r > 180 && p.g > 140 && p.b < 140) ++emoji_lit_px; // warm yellow COLRv0 smiley pixels
+            }
         }
     }
-    CHECK(emoji_lit_px >= 40, "Expected >=40 warm yellow emoji pixels in quad, got %zu", emoji_lit_px);
+    CHECK(emoji_lit_px >= 40, "Expected >=40 warm yellow emoji pixels in cell_wrap, got %zu", emoji_lit_px);
 
     // (e) Linear gradient (left red -> right green)
     const RectF lg_r = ctx.abs_boxes[cell_grad_lin.index].border_box;

@@ -5,6 +5,7 @@
 #include "dong_math.h"
 #include "dong_overlay.h"
 #include "dong_render_v2.h"
+#include "dong_script_v2.h"
 #include "dong_view_v2.h"
 #include "dong_gpu_vk_ops_v2.hpp"
 
@@ -24,7 +25,13 @@ using dong::gpu_backend::v2::VulkanOpsV2;
 
 namespace dong::appcore_v2 {
 
+uint32_t translateAppKeyToHid(uint32_t app_key) noexcept;
+int32_t translateAppMouseButtonToW3c(int32_t app_btn) noexcept;
 void setLastPresentedTarget(dong_app_t* app, DongRenderTargetV2 target) noexcept;
+void notifyFramePresented(dong_app_t* app) noexcept;
+bool isWindowMinimized(const dong_app_t* app) noexcept;
+bool consumeForceRedraw(dong_app_t* app) noexcept;
+void clearOverlayHover(dong_overlay_t* ov) noexcept;
 bool getOverlayDrawInfo(dong_overlay_t* ov,
                         DongRenderTargetV2& out_target,
                         float& out_x,
@@ -111,7 +118,9 @@ struct DongRay {
 } // namespace
 
 struct dong_screen3d_t {
+    dong_scene3d_t* owner = nullptr;
     DongView* view = nullptr;
+    DongScriptEngineV2* script = nullptr;
     DongRenderTargetV2 target = DONG_INVALID_RENDER_TARGET_V2;
     uint32_t tex_width = 800u;
     uint32_t tex_height = 600u;
@@ -224,10 +233,13 @@ bool renderScreenIfNeeded(dong_scene3d_t* scene, dong_screen3d_t* scr) {
     if (scr->rendered_once && !dong_view_v2_is_dirty(scr->view)) {
         return false;
     }
-    // Browser-default opaque white canvas; pages with explicit body/html background override it.
-    const float clear_white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    // Clear rounded-card billboards to transparent so corners discard cleanly in 3D;
+    // standard pages keep browser-default opaque white canvas.
+    const bool transparent_card = (dong_view_v2_wants_transparent_canvas(scr->view) != DONG_FALSE);
+    const float clear_v = transparent_card ? 0.0f : 1.0f;
+    const float clear_col[4] = {clear_v, clear_v, clear_v, clear_v};
     if (dong_render_ctx_v2_render_view(scene->ctx, scr->view, scr->target,
-                                       clear_white, DONG_TRUE, nullptr) != DONG_RESULT_OK) {
+                                       clear_col, DONG_TRUE, nullptr) != DONG_RESULT_OK) {
         return false;
     }
     scr->rendered_once = true;
@@ -276,7 +288,8 @@ bool rayHitScreen(const DongRay& ray, const dong_screen3d_t* scr,
     const dong_vec4_t w4 = dong_mat4_transform(inv_r, dong_vec4(o1.x, o1.y, o1.z, 1.0f));
     const dong_vec4_t e4 = dong_mat4_transform(inv_r, dong_vec4(ray.dir.x, ray.dir.y, ray.dir.z, 0.0f));
 
-    if (std::fabs(e4.z) < 1e-5f) return false;
+    // Reject parallel rays and backface hits (local quad front face points along +Z -> ray dir.z < 0).
+    if (e4.z >= -1e-5f) return false;
     const float t = -w4.z / e4.z;
     if (t <= 0.0f) return false;
 
@@ -350,6 +363,10 @@ void updateHoverFromMouse(dong_scene3d_t* scene, int32_t mx, int32_t my, uint32_
 
     // Check enabled HUD overlays first!
     const int ov_idx = pickHitOverlay(scene, mx, my);
+    if (ov_idx != scene->hovered_overlay_idx && scene->hovered_overlay_idx >= 0 &&
+        scene->hovered_overlay_idx < scene->overlay_count) {
+        dong::appcore_v2::clearOverlayHover(scene->overlays[scene->hovered_overlay_idx]);
+    }
     if (ov_idx >= 0) {
         if (scene->hovered_idx >= 0) {
             clearScreenHover(scene);
@@ -414,6 +431,7 @@ void updateCameraKey(dong_scene3d_t* scene, uint32_t key, int down) {
 void updateCameraControls(dong_scene3d_t* scene, float dt) {
     if (!scene || !scene->cam_controls_enabled) return;
 
+    bool cam_moved = false;
     if (scene->right_mouse_down) {
         int32_t mx = 0, my = 0;
         dong_app_get_mouse_position(scene->app, &mx, &my);
@@ -425,6 +443,7 @@ void updateCameraControls(dong_scene3d_t* scene, float dt) {
                 scene->cam_pitch -= dy * scene->cam_sensitivity;
                 scene->cam_pitch = std::clamp(scene->cam_pitch, -1.5f, 1.5f);
                 scene->dirty = true;
+                cam_moved = true;
             }
         }
         scene->last_drag_x = mx;
@@ -436,19 +455,23 @@ void updateCameraControls(dong_scene3d_t* scene, float dt) {
 
     float spd = scene->cam_speed * dt;
     if (scene->key_shift) spd *= 2.0f;
-    if (spd <= 0.0f) return;
+    if (spd > 0.0f) {
+        const float fx = std::sin(scene->cam_yaw);
+        const float fz = std::cos(scene->cam_yaw);
+        const float rx = -std::cos(scene->cam_yaw);
+        const float rz = std::sin(scene->cam_yaw);
 
-    const float fx = std::sin(scene->cam_yaw);
-    const float fz = std::cos(scene->cam_yaw);
-    const float rx = -std::cos(scene->cam_yaw);
-    const float rz = std::sin(scene->cam_yaw);
+        if (scene->key_w) { scene->cam_x += fx * spd; scene->cam_z += fz * spd; scene->dirty = true; cam_moved = true; }
+        if (scene->key_s) { scene->cam_x -= fx * spd; scene->cam_z -= fz * spd; scene->dirty = true; cam_moved = true; }
+        if (scene->key_d) { scene->cam_x += rx * spd; scene->cam_z += rz * spd; scene->dirty = true; cam_moved = true; }
+        if (scene->key_a) { scene->cam_x -= rx * spd; scene->cam_z -= rz * spd; scene->dirty = true; cam_moved = true; }
+        if (scene->key_space || scene->key_e) { scene->cam_y += spd; scene->dirty = true; cam_moved = true; }
+        if (scene->key_ctrl || scene->key_q)  { scene->cam_y -= spd; scene->dirty = true; cam_moved = true; }
+    }
 
-    if (scene->key_w) { scene->cam_x += fx * spd; scene->cam_z += fz * spd; scene->dirty = true; }
-    if (scene->key_s) { scene->cam_x -= fx * spd; scene->cam_z -= fz * spd; scene->dirty = true; }
-    if (scene->key_d) { scene->cam_x += rx * spd; scene->cam_z += rz * spd; scene->dirty = true; }
-    if (scene->key_a) { scene->cam_x -= rx * spd; scene->cam_z -= rz * spd; scene->dirty = true; }
-    if (scene->key_space || scene->key_e) { scene->cam_y += spd; scene->dirty = true; }
-    if (scene->key_ctrl || scene->key_q)  { scene->cam_y -= spd; scene->dirty = true; }
+    if (cam_moved && scene->hovered_idx >= 0) {
+        clearScreenHover(scene);
+    }
 }
 
 void maybeDumpWorldEnv(dong_scene3d_t* scene) {
@@ -478,6 +501,10 @@ void maybeDumpWorldEnv(dong_scene3d_t* scene) {
 
 void destroyScreenObj(dong_scene3d_t* scene, dong_screen3d_t* scr) {
     if (!scr) return;
+    if (scr->script) {
+        dong_script_v2_destroy(scr->script);
+        scr->script = nullptr;
+    }
     if (scene && scene->ctx) {
         if (scr->target != DONG_INVALID_RENDER_TARGET_V2) {
             dong_render_ctx_v2_destroy_target(scene->ctx, scr->target);
@@ -542,6 +569,7 @@ DONG_APPCORE_API dong_screen3d_t* dong_scene3d_add_screen(
     if (!scene || !config || !scene->ctx || scene->screen_count >= kMaxScreens) return nullptr;
 
     auto* scr = new dong_screen3d_t();
+    scr->owner = scene;
     scr->tex_width = (config->width > 0u) ? config->width : 800u;
     scr->tex_height = (config->height > 0u) ? config->height : 600u;
     scr->screen_width = (config->screen_width > 0.0f) ? config->screen_width : 4.0f;
@@ -562,7 +590,7 @@ DONG_APPCORE_API dong_screen3d_t* dong_scene3d_add_screen(
         delete scr;
         return nullptr;
     }
-    scr->target = dong_render_ctx_v2_create_target(scene->ctx, scr->tex_width, scr->tex_height);
+    scr->target = dong_render_ctx_v2_create_target_mipmapped(scene->ctx, scr->tex_width, scr->tex_height);
     if (scr->target == DONG_INVALID_RENDER_TARGET_V2) {
         destroyScreenObj(scene, scr);
         return nullptr;
@@ -588,7 +616,12 @@ DONG_APPCORE_API dong_screen3d_t* dong_scene3d_add_screen(
         std::string html;
         if (readWholeFile(full_path.c_str(), html)) {
             DongStringView hsv{html.c_str(), html.size()};
-            (void)dong_view_v2_load_html(scr->view, hsv);
+            if (dong_view_v2_load_html(scr->view, hsv) == DONG_RESULT_OK) {
+                scr->script = dong_script_v2_create(scr->view, scr->debug_name.c_str());
+                if (scr->script) {
+                    (void)dong_script_v2_load_scripts_from_view(scr->script, scr->view);
+                }
+            }
         } else {
             std::fprintf(stderr, "[Scene3D/v2] Warning: Failed to open %s\n", full_path.c_str());
         }
@@ -600,7 +633,12 @@ DONG_APPCORE_API dong_screen3d_t* dong_scene3d_add_screen(
             (void)dong_view_v2_set_resource_root(scr->view, rsv);
         }
         DongStringView hsv{config->html_content, std::strlen(config->html_content)};
-        (void)dong_view_v2_load_html(scr->view, hsv);
+        if (dong_view_v2_load_html(scr->view, hsv) == DONG_RESULT_OK) {
+            scr->script = dong_script_v2_create(scr->view, "inline");
+            if (scr->script) {
+                (void)dong_script_v2_load_scripts_from_view(scr->script, scr->view);
+            }
+        }
     }
 
     scene->screens[scene->screen_count++] = scr;
@@ -657,14 +695,19 @@ DONG_APPCORE_API void dong_screen3d_set_position(dong_screen3d_t* screen, float 
     screen->pos_x = x;
     screen->pos_y = y;
     screen->pos_z = z;
+    if (screen->owner) screen->owner->dirty = true;
 }
 
 DONG_APPCORE_API void dong_screen3d_set_yaw(dong_screen3d_t* screen, float yaw) {
-    if (screen) screen->yaw = yaw;
+    if (!screen) return;
+    screen->yaw = yaw;
+    if (screen->owner) screen->owner->dirty = true;
 }
 
 DONG_APPCORE_API void dong_screen3d_set_pitch(dong_screen3d_t* screen, float pitch) {
-    if (screen) screen->pitch = pitch;
+    if (!screen) return;
+    screen->pitch = pitch;
+    if (screen->owner) screen->owner->dirty = true;
 }
 
 DONG_APPCORE_API int dong_screen3d_eval_script(dong_screen3d_t* screen, const char* script) {
@@ -800,8 +843,9 @@ DONG_APPCORE_API void dong_scene3d_process_event(dong_scene3d_t* scene, const do
                         if (scene->screens[i]) scene->screens[i]->focused = (i == scene->focused_idx) ? 1 : 0;
                     }
                     if (scr && scr->view) {
+                        const int32_t w3c_btn = dong::appcore_v2::translateAppMouseButtonToW3c(btn);
                         (void)dong_view_v2_send_mouse_move(scr->view, scr->mouse_x, scr->mouse_y);
-                        (void)dong_view_v2_send_mouse_button(scr->view, btn, 1, scr->mouse_x, scr->mouse_y);
+                        (void)dong_view_v2_send_mouse_button(scr->view, w3c_btn, 1, scr->mouse_x, scr->mouse_y);
                     }
                 } else {
                     scene->focused_idx = -1;
@@ -823,7 +867,14 @@ DONG_APPCORE_API void dong_scene3d_process_event(dong_scene3d_t* scene, const do
                 if (target >= 0 && target < scene->screen_count) {
                     dong_screen3d_t* scr = scene->screens[target];
                     if (scr && scr->view) {
-                        (void)dong_view_v2_send_mouse_button(scr->view, btn, 0, scr->mouse_x, scr->mouse_y);
+                        const int32_t w3c_btn = dong::appcore_v2::translateAppMouseButtonToW3c(btn);
+                        if (scene->pressed_idx >= 0 && scene->hovered_idx != scene->pressed_idx) {
+                            // Dragged outside the originally pressed 3D screen: release off-screen to avoid false click.
+                            (void)dong_view_v2_send_mouse_move(scr->view, -1, -1);
+                            (void)dong_view_v2_send_mouse_button(scr->view, w3c_btn, 0, -1, -1);
+                        } else {
+                            (void)dong_view_v2_send_mouse_button(scr->view, w3c_btn, 0, scr->mouse_x, scr->mouse_y);
+                        }
                     }
                 }
                 scene->pressed_idx = -1;
@@ -834,8 +885,8 @@ DONG_APPCORE_API void dong_scene3d_process_event(dong_scene3d_t* scene, const do
         case DONG_APP_EVENT_MOUSE_WHEEL: {
             const int32_t mx = event->mouse_wheel.x;
             const int32_t my = event->mouse_wheel.y;
-            const float dx = event->mouse_wheel.delta_x * 3.0f;
-            const float dy = event->mouse_wheel.delta_y * 3.0f;
+            const float dx = event->mouse_wheel.delta_x * 48.0f;
+            const float dy = event->mouse_wheel.delta_y * 48.0f;
             const int ov_idx = pickHitOverlay(scene, mx, my);
             if (ov_idx >= 0) {
                 dong_overlay_send_mouse_move(scene->overlays[ov_idx], mx, my);
@@ -852,18 +903,26 @@ DONG_APPCORE_API void dong_scene3d_process_event(dong_scene3d_t* scene, const do
             break;
         }
 
-        case DONG_APP_EVENT_KEY:
-            updateCameraKey(scene, event->key.key_code, event->key.pressed);
+        case DONG_APP_EVENT_KEY: {
+            const bool typing = (dong_scene3d_is_text_input_focused(scene) != 0);
+            // Block WASD/QE/Space camera flight while typing into an <input>/<textarea>; always allow key-up release.
+            if (!typing || !event->key.pressed) {
+                updateCameraKey(scene, event->key.key_code, event->key.pressed);
+            }
             if (scene->focused_overlay_idx >= 0 && scene->focused_overlay_idx < scene->overlay_count) {
                 dong_overlay_send_key(scene->overlays[scene->focused_overlay_idx],
                                       event->key.key_code, event->key.pressed);
             } else if (scene->focused_idx >= 0 && scene->focused_idx < scene->screen_count) {
                 dong_screen3d_t* scr = scene->screens[scene->focused_idx];
                 if (scr && scr->view) {
-                    (void)dong_view_v2_send_key(scr->view, event->key.key_code, event->key.pressed);
+                    (void)dong_view_v2_send_key(
+                        scr->view,
+                        dong::appcore_v2::translateAppKeyToHid(event->key.key_code),
+                        event->key.pressed);
                 }
             }
             break;
+        }
 
         case DONG_APP_EVENT_TEXT:
             if (event->text.text && event->text.text[0]) {
@@ -890,6 +949,12 @@ DONG_APPCORE_API void dong_scene3d_update(dong_scene3d_t* scene, float dt) {
     updateCameraControls(scene, dt);
 
     for (int i = 0; i < scene->screen_count; ++i) {
+        if (scene->screens[i] && scene->screens[i]->view) {
+            (void)dong_view_v2_tick(scene->screens[i]->view, static_cast<double>(dt));
+            if (scene->screens[i]->script) {
+                (void)dong_script_v2_tick_view(scene->screens[i]->script, scene->screens[i]->view, dt * 1000.0f);
+            }
+        }
         if (renderScreenIfNeeded(scene, scene->screens[i])) {
             scene->dirty = true;
         }
@@ -905,6 +970,10 @@ DONG_APPCORE_API void dong_scene3d_update(dong_scene3d_t* scene, float dt) {
 DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
     if (!scene || !scene->ctx || !scene->vk_ops) return;
 
+    if (dong::appcore_v2::isWindowMinimized(scene->app)) {
+        return;
+    }
+
     uint32_t sw = 0u, sh = 0u;
     dong_app_get_size(scene->app, &sw, &sh);
     if (sw == 0u || sh == 0u) return;
@@ -913,6 +982,12 @@ DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
 
     // Ensure every screen & overlay has rendered at least once even if render() is called before update().
     for (int i = 0; i < scene->screen_count; ++i) {
+        if (scene->screens[i] && !scene->screens[i]->rendered_once && scene->screens[i]->view) {
+            (void)dong_view_v2_tick(scene->screens[i]->view, 0.0);
+            if (scene->screens[i]->script) {
+                (void)dong_script_v2_tick_view(scene->screens[i]->script, scene->screens[i]->view, 0.0f);
+            }
+        }
         if (renderScreenIfNeeded(scene, scene->screens[i])) {
             scene->dirty = true;
         }
@@ -925,7 +1000,13 @@ DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
 
     const char* dump_dir = std::getenv("DONG_GPU_DUMP_WORLD_DIR");
     const bool want_dump_env = (dump_dir && dump_dir[0] != '\0');
+    const bool force_present = dong::appcore_v2::consumeForceRedraw(scene->app);
     if (scene->world_rendered_once && !scene->dirty && !want_dump_env) {
+        if (force_present && !dong_app_is_headless(scene->app) && scene->vk_ops->hasSwapchain()) {
+            if (scene->vk_ops->presentTexture(scene->world_rt)) {
+                dong::appcore_v2::notifyFramePresented(scene->app);
+            }
+        }
         return;
     }
 
@@ -1020,7 +1101,11 @@ DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
         }
 
         if (!dong_app_is_headless(scene->app) && scene->vk_ops->hasSwapchain()) {
-            (void)scene->vk_ops->presentTexture(scene->world_rt);
+            if (scene->vk_ops->presentTexture(scene->world_rt)) {
+                dong::appcore_v2::notifyFramePresented(scene->app);
+            }
+        } else {
+            dong::appcore_v2::notifyFramePresented(scene->app);
         }
     }
 }
@@ -1134,6 +1219,19 @@ DONG_APPCORE_API int dong_scene3d_dump_frame(dong_scene3d_t* scene, const char* 
 
 DONG_APPCORE_API int dong_scene3d_get_hovered_screen_index(dong_scene3d_t* scene) {
     return scene ? scene->hovered_idx : -1;
+}
+
+DONG_APPCORE_API int dong_scene3d_is_text_input_focused(dong_scene3d_t* scene) {
+    if (!scene) return 0;
+    if (scene->focused_overlay_idx >= 0 && scene->focused_overlay_idx < scene->overlay_count) {
+        DongView* v = dong_overlay_get_view(scene->overlays[scene->focused_overlay_idx]);
+        if (v && dong_view_v2_has_focused_text_input(v) != DONG_FALSE) return 1;
+    }
+    if (scene->focused_idx >= 0 && scene->focused_idx < scene->screen_count) {
+        dong_screen3d_t* scr = scene->screens[scene->focused_idx];
+        if (scr && scr->view && dong_view_v2_has_focused_text_input(scr->view) != DONG_FALSE) return 1;
+    }
+    return 0;
 }
 
 } // extern "C"

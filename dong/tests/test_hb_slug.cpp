@@ -1,4 +1,5 @@
 #include "font_face_registry.hpp"
+#include "font_resolver_v2.hpp"
 #include "slug/slug_band_builder.hpp"
 #include "slug/slug_curve_encoder.hpp"
 #include "slug/slug_types.hpp"
@@ -124,32 +125,38 @@ void printMetrics(const char* label, const FontFaceMetrics& m) {
 int main() {
     std::printf("Running test_hb_slug...\n");
 
-    const char* latin_path = pickExisting({
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    });
-    CHECK(latin_path != nullptr, "No Latin TTF font found under /usr/share/fonts/");
+    FontFaceRegistry probe_reg;
+    dong::render::FontResolverV2 resolver(probe_reg);
+    resolver.ensureSystemFontsScanned();
+
+    const dong::render::ResolvedFont latin_rf = resolver.resolve("sans-serif", 400, false);
+    const dong::render::ResolvedFont bi_rf = resolver.resolve("sans-serif", 700, true);
+    const dong::render::ResolvedFont cjk_rf = resolver.findFallbackForCodepoint(0x6C38u, "sans-serif", 400, false);
+    const dong::render::ResolvedFont emoji_rf = resolver.findFallbackForCodepoint(0x1F600u, "emoji", 400, false);
+
+    const std::string latin_owned = latin_rf.path;
+    const char* latin_path = latin_owned.empty() ? nullptr : latin_owned.c_str();
+    const uint32_t latin_idx = latin_rf.face_index;
+    CHECK(latin_path != nullptr, "No system Latin TTF font found");
     if (!latin_path) return 1;
 
-    const char* bold_italic_path = pickExisting({
-        "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSansBoldOblique.ttf",
-    });
+    const std::string bi_owned = bi_rf.path;
+    const char* bold_italic_path = bi_owned.empty() ? nullptr : bi_owned.c_str();
+    const uint32_t bi_idx = bi_rf.face_index;
 
     const char* otf_path = pickExisting({
         "/usr/share/fonts/opentype/tlwg/Loma.otf",
         "/usr/share/fonts/opentype/unifont/unifont.otf",
+        "C:/Windows/Fonts/msyh.ttc",
     });
 
-    const char* cjk_path = pickExisting({
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
-    });
+    const std::string cjk_owned = cjk_rf.path;
+    const char* cjk_path = cjk_owned.empty() ? nullptr : cjk_owned.c_str();
+    const uint32_t cjk_idx = cjk_rf.face_index;
 
-    const char* emoji_path = pickExisting({
-        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-    });
+    const std::string emoji_owned = emoji_rf.path;
+    const char* emoji_path = emoji_owned.empty() ? nullptr : emoji_owned.c_str();
+    const uint32_t emoji_idx = emoji_rf.face_index;
 
     FontFaceRegistry registry;
 
@@ -160,11 +167,11 @@ int main() {
           "Failed load must not populate cache");
 
     // 2. Load Latin TTF and check metrics + caching + RAII.
-    auto latin = registry.getOrLoadFace(latin_path, 0);
+    auto latin = registry.getOrLoadFace(latin_path, latin_idx);
     CHECK(latin != nullptr, "Failed to load Latin TTF: %s", latin_path);
     if (!latin) return 1;
 
-    auto latin_again = registry.getOrLoadFace(latin_path, 0);
+    auto latin_again = registry.getOrLoadFace(latin_path, latin_idx);
     CHECK(latin.get() == latin_again.get(), "Expected cache hit returning same FontFaceEntry");
     CHECK(registry.faceCount() == 1 && registry.blobCount() == 1,
           "Expected 1 face & 1 blob, got %zu & %zu", registry.faceCount(), registry.blobCount());
@@ -183,7 +190,7 @@ int main() {
 
     // 3. Bold-Italic OS/2 check.
     if (bold_italic_path) {
-        auto bi = registry.getOrLoadFace(bold_italic_path, 0);
+        auto bi = registry.getOrLoadFace(bold_italic_path, bi_idx);
         CHECK(bi != nullptr, "Failed to load BoldItalic TTF: %s", bold_italic_path);
         if (bi) {
             FontFaceMetrics bim;
@@ -255,13 +262,14 @@ int main() {
         CHECK(nfaces >= 1, "TTC face count must be >= 1");
 
         const size_t blobs_before = registry.blobCount();
-        auto cjk0 = registry.getOrLoadFace(cjk_path, 0);
-        CHECK(cjk0 != nullptr, "Failed to load CJK face 0: %s", cjk_path);
+        auto cjk0 = registry.getOrLoadFace(cjk_path, cjk_idx);
+        CHECK(cjk0 != nullptr, "Failed to load CJK face %u: %s", cjk_idx, cjk_path);
         if (nfaces > 1) {
-            auto cjk1 = registry.getOrLoadFace(cjk_path, 1);
-            CHECK(cjk1 != nullptr, "Failed to load CJK face 1: %s", cjk_path);
-            CHECK(registry.blobCount() == blobs_before + 1,
-                  "Multiple TTC faces must share ONE mmap blob (expected %zu, got %zu)",
+            const uint32_t other_idx = (cjk_idx == 0) ? 1u : 0u;
+            auto cjk1 = registry.getOrLoadFace(cjk_path, other_idx);
+            CHECK(cjk1 != nullptr, "Failed to load CJK face %u: %s", other_idx, cjk_path);
+            CHECK(registry.blobCount() <= blobs_before + 1,
+                  "Multiple TTC faces must share ONE mmap blob (expected <= %zu, got %zu)",
                   blobs_before + 1, registry.blobCount());
         }
 
@@ -290,7 +298,7 @@ int main() {
 
     // 8. Color Emoji (CBDT/sbix PNG) test.
     if (emoji_path) {
-        auto emoji = registry.getOrLoadFace(emoji_path, 0);
+        auto emoji = registry.getOrLoadFace(emoji_path, emoji_idx);
         CHECK(emoji != nullptr, "Failed to load Emoji font: %s", emoji_path);
         if (emoji) {
             FontFaceMetrics em;
@@ -333,7 +341,7 @@ int main() {
         std::vector<std::thread> threads;
         for (int t = 0; t < 4; ++t) {
             threads.emplace_back([&, t]() {
-                auto face = registry.getOrLoadFace(latin_path, 0);
+                auto face = registry.getOrLoadFace(latin_path, latin_idx);
                 if (!face) return;
                 std::vector<RegistryShapedGlyph> glyphs;
                 std::vector<QuadraticBezier> curves;
@@ -365,8 +373,8 @@ int main() {
     }
 
     // 10. Eviction & clear() with live external shared_ptr.
-    CHECK(registry.evictFace(latin_path, 0), "evictFace should return true");
-    CHECK(registry.findFace(latin_path, 0) == nullptr, "Evicted face should not be found");
+    CHECK(registry.evictFace(latin_path, latin_idx), "evictFace should return true");
+    CHECK(registry.findFace(latin_path, latin_idx) == nullptr, "Evicted face should not be found");
     registry.clear();
     CHECK(registry.faceCount() == 0 && registry.blobCount() == 0,
           "Registry must be empty after clear()");

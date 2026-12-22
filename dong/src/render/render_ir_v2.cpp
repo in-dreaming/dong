@@ -58,6 +58,9 @@ inline uint32_t uberFlagsFromItem(uint8_t item_flags) noexcept {
     if (item_flags & kItemFlagRepeating) out |= DONG_UBER_FLAG_REPEATING;
     if (item_flags & kItemFlagTexturePremul) out |= DONG_UBER_FLAG_TEXTURE_PREMUL;
     if (item_flags & kItemFlagGradStopStraight) out |= DONG_UBER_FLAG_GRAD_STOP_STRAIGHT;
+    if (item_flags & kItemFlagStrokeDashed) out |= DONG_UBER_FLAG_STROKE_DASHED;
+    if (item_flags & kItemFlagStrokeDotted) out |= DONG_UBER_FLAG_STROKE_DOTTED;
+    if (item_flags & kItemFlagEllipticalRadii) out |= DONG_UBER_FLAG_ELLIPTICAL_RADII;
     return out;
 }
 
@@ -102,6 +105,8 @@ void DisplayListV2::reset() noexcept {
     nine_slices.clear();
     transforms.clear();
     scroll_slots.clear();
+    videos.clear();
+    filters.clear();
 
     // Immutable identity entries at index 0 (zero alloc once capacity >= 1).
     radii.push_back(CornerRadiiV2{});
@@ -163,6 +168,18 @@ uint32_t DisplayListV2::pushNineSlice(const DongNineSliceParamsV2& ns) {
 uint32_t DisplayListV2::pushTransform(const Mat4V2& mat) {
     const uint32_t idx = static_cast<uint32_t>(transforms.size());
     transforms.push_back(mat);
+    return idx;
+}
+
+uint32_t DisplayListV2::pushVideo(const VideoFrameMetaV2& v) {
+    const uint32_t idx = static_cast<uint32_t>(videos.size());
+    videos.push_back(v);
+    return idx;
+}
+
+uint32_t DisplayListV2::pushFilter(const FilterEffectV2& f) {
+    const uint32_t idx = static_cast<uint32_t>(filters.size());
+    filters.push_back(f);
     return idx;
 }
 
@@ -229,10 +246,11 @@ void DrawListEmitterV2::emitRect(RectF bounds, uint32_t premul_rgba8) {
 }
 
 void DrawListEmitterV2::emitRoundedRect(RectF bounds, uint32_t premul_rgba8,
-                                        const CornerRadiiV2& radii, float stroke_width) {
+                                        const CornerRadiiV2& radii, float stroke_width,
+                                        uint8_t extra_flags) {
     DisplayItemV2 item{};
     item.kind = DisplayItemKindV2::RoundedRect;
-    item.flags = (stroke_width > 0.0f) ? kItemFlagStroke : kItemFlagNone;
+    item.flags = static_cast<uint8_t>(((stroke_width > 0.0f) ? kItemFlagStroke : kItemFlagNone) | extra_flags);
     item.scroll_slot = currentScrollSlot();
     item.color_rgba8 = premul_rgba8;
     item.bounds = bounds;
@@ -243,10 +261,11 @@ void DrawListEmitterV2::emitRoundedRect(RectF bounds, uint32_t premul_rgba8,
 
 void DrawListEmitterV2::emitShadow(RectF caster_bounds, uint32_t premul_rgba8,
                                    const CornerRadiiV2& radii, float blur, float spread,
-                                   float offset_x, float offset_y, bool inset) {
+                                   float offset_x, float offset_y, bool inset,
+                                   uint8_t extra_flags) {
     DisplayItemV2 item{};
     item.kind = DisplayItemKindV2::Shadow;
-    item.flags = inset ? kItemFlagShadowInset : kItemFlagNone;
+    item.flags = static_cast<uint8_t>((inset ? kItemFlagShadowInset : kItemFlagNone) | extra_flags);
     item.scroll_slot = currentScrollSlot();
     item.color_rgba8 = premul_rgba8;
     item.bounds = caster_bounds;
@@ -313,10 +332,10 @@ void DrawListEmitterV2::emitConicGradient(RectF bounds, const CornerRadiiV2& rad
 
 void DrawListEmitterV2::emitImage(RectF bounds, uint32_t image_id, const UvRectV2& uv,
                                   uint32_t premul_tint_rgba8, const CornerRadiiV2& radii,
-                                  bool texture_premul) {
+                                  bool texture_premul, uint8_t extra_flags) {
     DisplayItemV2 item{};
     item.kind = DisplayItemKindV2::Image;
-    item.flags = texture_premul ? kItemFlagTexturePremul : kItemFlagNone;
+    item.flags = static_cast<uint8_t>((texture_premul ? kItemFlagTexturePremul : kItemFlagNone) | extra_flags);
     item.scroll_slot = currentScrollSlot();
     item.color_rgba8 = premul_tint_rgba8;
     item.bounds = bounds;
@@ -330,10 +349,10 @@ void DrawListEmitterV2::emitNineSlice(RectF bounds, uint32_t image_id, const UvR
                                       const DongNineSliceParamsV2& params,
                                       uint32_t premul_tint_rgba8,
                                       const CornerRadiiV2& radii,
-                                      bool texture_premul) {
+                                      bool texture_premul, uint8_t extra_flags) {
     DisplayItemV2 item{};
     item.kind = DisplayItemKindV2::NineSlice;
-    item.flags = texture_premul ? kItemFlagTexturePremul : kItemFlagNone;
+    item.flags = static_cast<uint8_t>((texture_premul ? kItemFlagTexturePremul : kItemFlagNone) | extra_flags);
     item.scroll_slot = currentScrollSlot();
     item.color_rgba8 = premul_tint_rgba8;
     item.bounds = bounds;
@@ -392,7 +411,8 @@ void DrawListEmitterV2::popClip() {
 }
 
 void DrawListEmitterV2::pushLayer(uint64_t layer_id, float opacity,
-                                  const Mat4V2* transform, RectF bounds) {
+                                  const Mat4V2* transform, RectF bounds,
+                                  const FilterEffectV2* filter) {
     DisplayItemV2 item{};
     item.kind = DisplayItemKindV2::PushLayer;
     item.scroll_slot = currentScrollSlot();
@@ -402,6 +422,8 @@ void DrawListEmitterV2::pushLayer(uint64_t layer_id, float opacity,
     item.data.layer.opacity = opacity;
     item.data.layer.transform_index =
         transform ? target_.pushTransform(*transform) : kIdentityTransformIndex;
+    item.data.layer.filter_index =
+        (filter && filter->isActive()) ? target_.pushFilter(*filter) : kNoFilterIndex;
     target_.items.push_back(item);
 }
 
@@ -421,6 +443,36 @@ void DrawListEmitterV2::emitHostView(RectF bounds, uint32_t host_view_id) {
     target_.items.push_back(item);
 }
 
+void DrawListEmitterV2::emitVideoFrame(RectF bounds, const VideoFrameMetaV2& video,
+                                       const CornerRadiiV2& radii,
+                                       uint32_t premul_tint_rgba8,
+                                       uint8_t extra_flags) {
+    DisplayItemV2 item{};
+    item.kind = DisplayItemKindV2::VideoFrame;
+    item.flags = extra_flags;
+    item.scroll_slot = currentScrollSlot();
+    item.color_rgba8 = premul_tint_rgba8;
+    item.bounds = bounds;
+    item.data.video.video_index = target_.pushVideo(video);
+    item.data.video.radii_index = target_.pushRadii(radii);
+    target_.items.push_back(item);
+}
+
+void DrawListEmitterV2::emitBackdropFilter(RectF bounds, const FilterEffectV2& filter,
+                                           const CornerRadiiV2& radii,
+                                           uint8_t extra_flags) {
+    if (!filter.isActive()) return;
+    DisplayItemV2 item{};
+    item.kind = DisplayItemKindV2::BackdropFilter;
+    item.flags = extra_flags;
+    item.scroll_slot = currentScrollSlot();
+    item.color_rgba8 = 0xFFFFFFFFu;
+    item.bounds = bounds;
+    item.data.backdrop_filter.filter_index = target_.pushFilter(filter);
+    item.data.backdrop_filter.radii_index = target_.pushRadii(radii);
+    target_.items.push_back(item);
+}
+
 // ============================================================================
 // GPUCommandStreamV2
 // ============================================================================
@@ -433,6 +485,9 @@ void GPUCommandStreamV2::reset() noexcept {
     nine_slices.clear();
     clips.clear();
     transforms.clear();
+    video_instances.clear();
+    filters.clear();
+    backdrop_filters.clear();
     draw_call_count = 0u;
     culled_item_count = 0u;
 }
@@ -972,8 +1027,17 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                     saved_clip_frames_.push_back(SavedClipFrame{0u, 0u, false});
                 }
 
+                uint16_t gpu_filter_idx = kNoFilterIndexU16;
+                if (item.data.layer.filter_index != kNoFilterIndex &&
+                    item.data.layer.filter_index < list.filters.size() &&
+                    out.filters.size() < 65534u) {
+                    gpu_filter_idx = static_cast<uint16_t>(out.filters.size());
+                    out.filters.push_back(list.filters[item.data.layer.filter_index]);
+                }
+
                 GPUCommandV2 cmd{};
                 cmd.kind = GPUCommandKindV2::BeginLayer;
+                cmd.reserved = gpu_filter_idx;
                 cmd.offset = parent_clip_idx;
                 cmd.resource_id = gpu_tx_idx;
                 cmd.data.layer.layer_id = item.data.layer.layer_id;
@@ -1015,6 +1079,103 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                 cmd.kind = GPUCommandKindV2::HostView;
                 cmd.count = item.data.host_view.host_view_id;
                 cmd.data.rect = {vis.x0, vis.y0, vis.x1, vis.y1};
+                out.commands.push_back(cmd);
+                out.draw_call_count++;
+                break;
+            }
+
+            case DisplayItemKindV2::VideoFrame: {
+                flushOpenBatches(list, out);
+                const Aabb vis = computeVisualAabb(list, item, sc.dx, sc.dy);
+                if (isEmptyRect(vis.x0, vis.y0, vis.x1, vis.y1)) {
+                    out.culled_item_count++;
+                    break;
+                }
+                if (item.data.video.video_index >= list.videos.size()) break;
+                const VideoFrameMetaV2& vm = list.videos[item.data.video.video_index];
+                const CornerRadiiV2 r = fetchRadii(list, item.data.video.radii_index);
+
+                DongVideoYuvInstanceV2 inst{};
+                inst.rect[0] = item.bounds.x + sc.dx;
+                inst.rect[1] = item.bounds.y + sc.dy;
+                inst.rect[2] = item.bounds.w;
+                inst.rect[3] = item.bounds.h;
+                inst.uv_rect[0] = vm.uv.u0;
+                inst.uv_rect[1] = vm.uv.v0;
+                inst.uv_rect[2] = vm.uv.u1;
+                inst.uv_rect[3] = vm.uv.v1;
+                inst.radii[0] = r.tl;
+                inst.radii[1] = r.tr;
+                inst.radii[2] = r.br;
+                inst.radii[3] = r.bl;
+                unpackRgba8ToFloat4(item.color_rgba8, inst.tint);
+                inst.format = vm.format;
+                inst.color_space = vm.color_space;
+                inst.color_range = vm.color_range;
+                inst.flags = vm.flags | ((item.flags & kItemFlagEllipticalRadii) ? DONG_VIDEO_YUV_FLAG_ELLIPTICAL_RADII : 0u);
+                if (active_clip_entry != kInvalidIndex) {
+                    const ActiveClip& c = clip_states_[active_clip_entry];
+                    if (c.active) {
+                        inst.clip_rect[0] = c.x0;
+                        inst.clip_rect[1] = c.y0;
+                        inst.clip_rect[2] = c.x1;
+                        inst.clip_rect[3] = c.y1;
+                        inst.clip_radii[0] = c.radii.tl;
+                        inst.clip_radii[1] = c.radii.tr;
+                        inst.clip_radii[2] = c.radii.br;
+                        inst.clip_radii[3] = c.radii.bl;
+                    }
+                }
+                const uint32_t idx = static_cast<uint32_t>(out.video_instances.size());
+                out.video_instances.push_back(inst);
+
+                GPUCommandV2 cmd{};
+                cmd.kind = GPUCommandKindV2::VideoYuvDraw;
+                cmd.offset = idx;
+                cmd.count = 1u;
+                cmd.resource_id = vm.video_id;
+                out.commands.push_back(cmd);
+                out.draw_call_count++;
+                break;
+            }
+
+            case DisplayItemKindV2::BackdropFilter: {
+                flushOpenBatches(list, out);
+                const Aabb vis = computeVisualAabb(list, item, sc.dx, sc.dy);
+                if (isEmptyRect(vis.x0, vis.y0, vis.x1, vis.y1)) {
+                    out.culled_item_count++;
+                    break;
+                }
+                if (item.data.backdrop_filter.filter_index >= list.filters.size()) break;
+                const uint32_t gpu_f_idx = static_cast<uint32_t>(out.filters.size());
+                out.filters.push_back(list.filters[item.data.backdrop_filter.filter_index]);
+
+                BackdropFilterDrawV2 bf{};
+                bf.rect = RectF{item.bounds.x + sc.dx, item.bounds.y + sc.dy, item.bounds.w, item.bounds.h};
+                bf.radii = fetchRadii(list, item.data.backdrop_filter.radii_index);
+                bf.filter_index = gpu_f_idx;
+                bf.flags = (item.flags & kItemFlagEllipticalRadii) ? DONG_FILTER_FLAG_ELLIPTICAL_RADII : 0u;
+                if (active_clip_entry != kInvalidIndex) {
+                    const ActiveClip& c = clip_states_[active_clip_entry];
+                    if (c.active) {
+                        bf.clip_rect[0] = c.x0;
+                        bf.clip_rect[1] = c.y0;
+                        bf.clip_rect[2] = c.x1;
+                        bf.clip_rect[3] = c.y1;
+                        bf.clip_radii[0] = c.radii.tl;
+                        bf.clip_radii[1] = c.radii.tr;
+                        bf.clip_radii[2] = c.radii.br;
+                        bf.clip_radii[3] = c.radii.bl;
+                    }
+                }
+                const uint32_t bf_idx = static_cast<uint32_t>(out.backdrop_filters.size());
+                out.backdrop_filters.push_back(bf);
+
+                GPUCommandV2 cmd{};
+                cmd.kind = GPUCommandKindV2::BackdropFilter;
+                cmd.offset = bf_idx;
+                cmd.count = 1u;
+                cmd.resource_id = gpu_f_idx;
                 out.commands.push_back(cmd);
                 out.draw_call_count++;
                 break;

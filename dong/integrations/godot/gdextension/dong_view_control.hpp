@@ -2,31 +2,49 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 #include <godot_cpp/classes/control.hpp>
 #include <godot_cpp/classes/input_event.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/variant.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
-#include "dong.h"
 #include "dong_drawlist_renderer.hpp"
+#include "dong_drawlist_v2.h"
+#include "dong_script_v2.h"
+#include "dong_view_v2.h"
 
 namespace dong::godot_ext {
 
-// Godot 4.3+ 2D Control node hosting an embedded Dong HTML/CSS/tsfg view.
+// Godot 4.3+ 2D Control node hosting an embedded Dong v2 HTML/CSS/tsfg view.
 // Supports transparent hit-test passthrough, HiDPI scaling, multi-view shared tsfg scripts,
-// res:// (.pck) asset loading, and live DevTools inspection.
+// signed .tpak live-patching, res:// (.pck) asset loading, and DevTools inspection.
 class DongViewControl : public godot::Control {
     GDCLASS(DongViewControl, godot::Control)
 
 public:
+    struct SharedScriptHolder {
+        DongScriptEngineV2* script = nullptr;
+        std::vector<DongViewControl*> listeners;
+
+        explicit SharedScriptHolder(DongScriptEngineV2* s) : script(s) {}
+        ~SharedScriptHolder() {
+            if (script) {
+                dong_script_v2_set_host_event_callback(script, nullptr, nullptr);
+                dong_script_v2_destroy(script);
+                script = nullptr;
+            }
+        }
+    };
+
     DongViewControl();
     ~DongViewControl() override;
 
-    // Godot lifecycle overrides
     void _ready() override;
     void _process(double delta) override;
     void _draw() override;
@@ -57,8 +75,15 @@ public:
     bool load_html_file(const godot::String& path);
     bool load_html(const godot::String& html, const godot::String& base_root = godot::String());
     bool load_tsfg_module(const godot::String& module_path);
+    bool load_tsfg_static_module(const godot::String& module_slug);
+    bool register_memory_font(const godot::String& family,
+                              const godot::PackedByteArray& bytes,
+                              int32_t weight = 400,
+                              bool italic = false);
     int64_t call_tsfg(const godot::String& export_name, const godot::Array& args = godot::Array());
     bool share_script_from(DongViewControl* other, const godot::String& view_name);
+    int64_t mount_tpak_file(const godot::String& tpak_path);
+    int64_t rollback_tpak();
     void emit_tsfg_event(const godot::String& event_name, const godot::Variant& payload);
 
     // DevTools & Hit-testing API
@@ -71,11 +96,13 @@ public:
     godot::String get_last_tsfg_error() const;
 
     // Direct mouse/key injection helpers (also used by DongScreen3D raycast forwarding)
+    // Mouse button index uses W3C 0-based convention: 0 = LEFT, 1 = MIDDLE, 2 = RIGHT.
     void inject_mouse_move(const godot::Vector2& local_pos);
     void inject_mouse_button(int32_t button_index, bool pressed, const godot::Vector2& local_pos);
     void inject_mouse_wheel(float delta_x, float delta_y);
 
-    dong_engine_t* raw_engine() const { return engine_; }
+    DongView* raw_view() const { return view_; }
+    std::shared_ptr<SharedScriptHolder> shared_script() const { return script_holder_; }
 
 protected:
     static void _bind_methods();
@@ -85,14 +112,22 @@ private:
     void destroy_engine();
     void sync_viewport_size();
     float compute_dpi_scale() const;
+    void tick_and_build_drawlist(float dt_ms);
+
     static void on_host_event_trampoline(const char* event_name, const char* payload_utf8, void* user_data);
     static uint32_t map_godot_key(int64_t keycode);
-    static godot::Control::CursorShape map_css_cursor(const char* cursor_name);
+    static int64_t pack_handle(DongNodeHandle h);
+    static DongNodeHandle unpack_handle(int64_t packed);
 
-    dong_engine_t* engine_ = nullptr;
+    DongHostContextV2* host_ctx_ = nullptr;
+    DongView* view_ = nullptr;
+    std::shared_ptr<SharedScriptHolder> script_holder_;
     bool context_acquired_ = false;
+
     uint32_t last_width_ = 0u;
     uint32_t last_height_ = 0u;
+    int32_t last_mouse_x_ = 0;
+    int32_t last_mouse_y_ = 0;
     float current_dpi_scale_ = 1.0f;
 
     godot::String html_path_;

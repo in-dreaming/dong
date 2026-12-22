@@ -373,7 +373,7 @@ static int test_selector_bloom_and_cascade() {
         h1 + p { color: #0000ff; }
     )", atoms);
 
-    CHECK(sheet.ruleCount() == 8);
+    CHECK(sheet.ruleCount() == 9);
 
     // Bloom filter for li1: panel, ul.list
     AncestorBloomFilter bloom_li1;
@@ -418,10 +418,64 @@ static int test_selector_bloom_and_cascade() {
     sheet.computeCascade(arena, p1, bloom_root, atoms, st_p1);
     CHECK(st_p1.color.rgba8 == DONG_RGBA8(0x00, 0x00, 0xFF, 0xFF));
 
-    // Pseudo-element selector parsing
+    // Pseudo-element selector parsing & Phase 2 CSS extensions (@font-face, @media, calc(), var() fallback, text-shadow, typography)
     std::vector<CompiledSelector> psels;
     CHECK(parseSelectorList("li.item::before", atoms, psels));
     CHECK(psels.size() == 1 && psels[0].pseudo_element == DONG_PSEUDO_BEFORE);
+
+    StyleSheetV2 ext_sheet;
+    ext_sheet.parse(R"(
+        @font-face {
+            font-family: "Font Awesome 6 Free";
+            font-weight: 900;
+            src: url(../webfonts/fa-solid-900.woff2) format("woff2"), url(../webfonts/fa-solid-900.ttf) format("truetype");
+        }
+        @media (min-width: 700px) {
+            #first { width: calc(100% - 40px); }
+        }
+        #first {
+            color: var(--missing-color, #123456);
+            letter-spacing: 2px;
+            text-transform: uppercase;
+            text-shadow: 0 0 10px rgba(0, 240, 255, 0.8), 2px 2px 4px #000000;
+        }
+        #first::before { content: "\f132"; }
+    )", atoms, "local_resources/font-awesome/css");
+
+    CHECK(ext_sheet.fontFaces().size() == 1);
+    CHECK(ext_sheet.fontFaces()[0].family == "Font Awesome 6 Free");
+    CHECK(ext_sheet.fontFaces()[0].src_url == "local_resources/font-awesome/webfonts/fa-solid-900.ttf");
+
+    std::vector<MatchedRule> m_small, m_wide, m_before;
+    ext_sheet.collectMatchingRules(arena, li1, bloom_li1, m_small, nullptr, 500.0f, 600.0f);
+    ext_sheet.collectMatchingRules(arena, li1, bloom_li1, m_wide, nullptr, 800.0f, 600.0f);
+    ext_sheet.collectMatchingPseudoRules(arena, li1, DONG_PSEUDO_BEFORE, bloom_li1, m_before, 800.0f, 600.0f);
+    CHECK(m_small.size() == 1);
+    CHECK(m_wide.size() == 2);
+    CHECK(m_before.size() == 1);
+
+    ComputedStyleCore ext_st;
+    StyleResolveContext rctx{};
+    rctx.viewport_w = 800.0f;
+    rctx.viewport_h = 600.0f;
+    rctx.percent_basis_w = 500.0f;
+    for (const auto& mr : m_wide) {
+        const auto& rule = ext_sheet.rules()[mr.rule_index];
+        for (uint32_t d = 0; d < rule.decl_count; ++d) {
+            applyDeclaration(ext_sheet.declarations()[rule.decl_offset + d],
+                             ext_sheet.stringArena(), atoms, ext_st, &rctx);
+        }
+    }
+    CHECK(ext_st.color.rgba8 == DONG_RGBA8(0x12, 0x34, 0x56, 0xFF));
+    CHECK(ext_st.width.isPx() && std::fabs(ext_st.width.value() - 460.0f) < 0.1f);
+    CHECK(std::fabs(ext_st.rare().letter_spacing - 2.0f) < 0.01f);
+    CHECK(ext_st.rare().text_transform == DONG_TEXT_TRANSFORM_UPPERCASE);
+    CHECK(ext_st.rare().text_shadows.size() == 2);
+
+    bool gen_box = false;
+    std::string decoded_utf8;
+    CHECK(decodeCssContentString("\"\\f132\"", gen_box, decoded_utf8));
+    CHECK(gen_box && decoded_utf8 == "\xEF\x84\xB2");
     return 0;
 }
 

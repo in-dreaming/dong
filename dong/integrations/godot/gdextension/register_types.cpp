@@ -11,8 +11,8 @@
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
-#include "dong.h"
-#include "dong_drawlist.h"
+#include "dong_drawlist_v2.h"
+#include "dong_tsfg_abi.h"
 
 namespace dong::godot_ext {
 
@@ -23,19 +23,26 @@ void initialize_dong_module(godot::ModuleInitializationLevel p_level) {
         return;
     }
 
-    const uint32_t core_api = dong_get_api_version();
-    if (core_api != DONG_API_VERSION) {
+    if (dong_tsfg_verify_abi(DONG_TSFG_ABI_VERSION, DONG_TSFG_ABI_SCHEMA_HASH) != DONG_RESULT_OK) {
         godot::UtilityFunctions::push_error(
-            "[DongGodot] Dong Core API version mismatch: runtime=", static_cast<int64_t>(core_api),
-            " compiled=", static_cast<int64_t>(DONG_API_VERSION), ". Refusing to load extension.");
+            "[DongGodot] Dong v2 ABI mismatch: runtime_ver=",
+            static_cast<int64_t>(dong_tsfg_get_abi_version()),
+            " expected=", static_cast<int64_t>(DONG_TSFG_ABI_VERSION),
+            ". Refusing to load extension.");
         return;
     }
 
-    const uint32_t dl_abi = dong_drawlist_get_abi_version();
-    if (dl_abi != DONG_DRAWLIST_ABI_VERSION) {
+    uint32_t layout_info[4] = {0u, 0u, 0u, 0u};
+    const uint32_t count = dong_drawlist_v2_layout_info(layout_info, 4u);
+    if (count < 3u ||
+        layout_info[0] != DONG_DRAWLIST_V2_ABI_VERSION ||
+        layout_info[2] != static_cast<uint32_t>(sizeof(DongDrawCmdV2))) {
         godot::UtilityFunctions::push_error(
-            "[DongGodot] DongDrawList ABI version mismatch: runtime=", static_cast<int64_t>(dl_abi),
-            " compiled=", static_cast<int64_t>(DONG_DRAWLIST_ABI_VERSION), ". Refusing to load extension.");
+            "[DongGodot] DongDrawListV2 ABI layout mismatch: runtime_abi=",
+            static_cast<int64_t>(layout_info[0]),
+            " cmd_size=", static_cast<int64_t>(layout_info[2]),
+            " compiled_cmd_size=", static_cast<int64_t>(sizeof(DongDrawCmdV2)),
+            ". Refusing to load extension.");
         return;
     }
 

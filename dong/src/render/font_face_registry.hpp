@@ -1,11 +1,11 @@
 #pragma once
 
+#include "../core/dong_mutex.hpp"
 #include "slug/slug_types.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -149,6 +149,12 @@ public:
     std::shared_ptr<const FontFaceEntry> getOrLoadFace(std::string_view path,
                                                        uint32_t face_index = 0);
 
+    // Register an in-memory TTF/OTF/TTC blob under `virtual_key` (e.g. "mem://Inter#1").
+    // Copies `bytes` into an immutable HarfBuzz blob; returns face count (0 on failure).
+    uint32_t registerMemoryBlob(std::string_view virtual_key,
+                                const uint8_t* bytes,
+                                size_t size);
+
     // Lookup an already-cached font face without touching disk.
     std::shared_ptr<const FontFaceEntry> findFace(std::string_view path,
                                                   uint32_t face_index = 0) const;
@@ -215,7 +221,8 @@ public:
 private:
     std::shared_ptr<OwnedHbBlob> getOrMapBlobLocked(const std::string& path);
 
-    mutable std::shared_mutex mutex_;
+    mutable dong::SharedMutex mutex_;
+    std::unordered_map<std::string, std::shared_ptr<OwnedHbBlob>> memory_blobs_;
     std::unordered_map<std::string, std::weak_ptr<OwnedHbBlob>> blob_cache_;
     std::unordered_map<FontFaceKey, std::shared_ptr<const FontFaceEntry>, FontFaceKeyHash> face_cache_;
 };

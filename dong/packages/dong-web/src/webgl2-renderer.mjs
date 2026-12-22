@@ -15,14 +15,14 @@
 
 import {
   DONG_DRAW_CMD,
+  DONG_DRAW_FLAG,
   EXPECTED_DRAWLIST_LAYOUT,
   readDrawListCommands,
 } from "./dong-host.mjs";
-import { withWasmBytes } from "./tsfg-host.mjs";
 
 const ATLAS_SIZE = 2048;
 const MAX_BATCH_INSTANCES = 4096;
-const INSTANCE_FLOATS = 16; // rect(4) + color(4) + uv(4) + params(4)
+const INSTANCE_FLOATS = 20; // rect(4) + color(4) + uv(4) + params(4) + radii(4)
 const INSTANCE_STRIDE = INSTANCE_FLOATS * 4;
 const MAX_GRADIENT_STOPS = 16;
 
@@ -33,6 +33,7 @@ const MODE_IMAGE = 3;
 const MODE_TEXT_ALPHA = 4;
 const MODE_TEXT_COLOR = 5;
 const MODE_STENCIL_MASK = 6;
+const MODE_INSET_SHADOW = 7;
 
 const UBER_VS = `#version 300 es
 precision highp float;
@@ -41,12 +42,14 @@ layout(location = 1) in vec4 a_rect;
 layout(location = 2) in vec4 a_color;
 layout(location = 3) in vec4 a_uv;
 layout(location = 4) in vec4 a_params;
+layout(location = 5) in vec4 a_radii;
 uniform vec2 u_viewport;
 out vec2 v_local;
 out vec2 v_uv;
 out vec4 v_rect;
 out vec4 v_color;
 out vec4 v_params;
+out vec4 v_radii;
 void main() {
   vec2 pos = a_rect.xy + a_corner * a_rect.zw;
   vec2 ndc = vec2((pos.x / max(u_viewport.x, 1.0)) * 2.0 - 1.0,
@@ -57,6 +60,7 @@ void main() {
   v_rect = a_rect;
   v_color = a_color;
   v_params = a_params;
+  v_radii = a_radii;
 }`;
 
 const UBER_FS = `#version 300 es
@@ -67,10 +71,14 @@ in vec2 v_uv;
 in vec4 v_rect;
 in vec4 v_color;
 in vec4 v_params;
+in vec4 v_radii;
 out vec4 fragColor;
-float roundedBoxSdf(vec2 p, vec2 size, float radius) {
+float roundedBoxSdf4(vec2 p, vec2 size, vec4 radii) {
   vec2 halfSize = max(size * 0.5, vec2(0.001));
-  float r = clamp(radius, 0.0, min(halfSize.x, halfSize.y));
+  float r = (p.x > 0.0)
+    ? ((p.y > 0.0) ? radii.z : radii.y)
+    : ((p.y > 0.0) ? radii.w : radii.x);
+  r = clamp(r, 0.0, min(halfSize.x, halfSize.y));
   vec2 q = abs(p) - (halfSize - vec2(r));
   return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
@@ -80,7 +88,7 @@ void main() {
     fragColor = v_color;
   } else if (mode == 1) {
     vec2 p = (v_local - 0.5) * v_rect.zw;
-    float dist = roundedBoxSdf(p, v_rect.zw, v_params.y);
+    float dist = roundedBoxSdf4(p, v_rect.zw, v_radii);
     float aa = max(fwidth(dist), 1e-4);
     float outerA = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
     float a = outerA;
@@ -93,13 +101,27 @@ void main() {
     vec2 totalSize = v_rect.zw;
     vec2 boxSize = max(totalSize - vec2(v_params.w * 2.0), vec2(0.001));
     vec2 p = (v_local - 0.5) * totalSize;
-    float dist = roundedBoxSdf(p, boxSize, v_params.y);
+    float dist = roundedBoxSdf4(p, boxSize, v_radii);
     float sigma = max(v_params.z * 0.6, 0.5);
     float a = 1.0 - smoothstep(-sigma, sigma * 2.0, dist);
     fragColor = vec4(v_color.rgb, v_color.a * a);
+  } else if (mode == 7) {
+    vec2 p = (v_local - 0.5) * v_rect.zw;
+    float dist = roundedBoxSdf4(p, v_rect.zw, v_radii);
+    if (dist > 0.0) discard;
+    float sigma = max(v_params.z * 0.6, 0.5);
+    float innerEdge = smoothstep(-sigma * 2.0, sigma * 0.25, dist + v_params.w);
+    fragColor = vec4(v_color.rgb, v_color.a * innerEdge);
   } else if (mode == 3) {
     vec4 s = texture(u_tex, v_uv);
-    fragColor = s * v_color;
+    float a = s.a * v_color.a;
+    if (max(max(v_radii.x, v_radii.y), max(v_radii.z, v_radii.w)) > 0.25) {
+      vec2 p = (v_local - 0.5) * v_rect.zw;
+      float dist = roundedBoxSdf4(p, v_rect.zw, v_radii);
+      float aa = max(fwidth(dist), 1e-4);
+      a *= 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
+    }
+    fragColor = vec4(s.rgb * v_color.rgb, a);
   } else if (mode == 4) {
     float a = texture(u_tex, v_uv).a;
     fragColor = vec4(v_color.rgb, v_color.a * a);
@@ -108,7 +130,7 @@ void main() {
     fragColor = vec4(s.rgb, s.a * v_color.a);
   } else {
     vec2 p = (v_local - 0.5) * v_rect.zw;
-    float dist = roundedBoxSdf(p, v_rect.zw, v_params.y);
+    float dist = roundedBoxSdf4(p, v_rect.zw, v_radii);
     if (dist > 0.0) discard;
     fragColor = vec4(0.0);
   }
@@ -131,9 +153,11 @@ void main() {
 const GRADIENT_FS = `#version 300 es
 precision highp float;
 uniform vec4 u_rect;
-uniform float u_radius;
+uniform vec4 u_radii;
 uniform float u_angle;
+uniform vec4 u_gradParams;
 uniform int u_kind;
+uniform int u_repeating;
 uniform int u_stopCount;
 uniform float u_stopPos[${MAX_GRADIENT_STOPS}];
 uniform vec4 u_stopColors[${MAX_GRADIENT_STOPS}];
@@ -141,6 +165,10 @@ in vec2 v_local;
 out vec4 fragColor;
 vec4 sampleStops(float t) {
   if (u_stopCount <= 0) return vec4(0.0);
+  if (u_repeating != 0 && u_stopCount >= 2) {
+    float span = max(1e-4, u_stopPos[u_stopCount - 1] - u_stopPos[0]);
+    t = u_stopPos[0] + mod(t - u_stopPos[0], span);
+  }
   if (u_stopCount == 1 || t <= u_stopPos[0]) return u_stopColors[0];
   for (int i = 0; i < ${MAX_GRADIENT_STOPS - 1}; i++) {
     if (i + 1 >= u_stopCount) break;
@@ -161,16 +189,27 @@ void main() {
     float rad = radians(u_angle);
     vec2 dir = vec2(sin(rad), -cos(rad));
     float halfProj = 0.5 * (abs(dir.x) * size.x + abs(dir.y) * size.y);
-    t = clamp((dot(p, dir) + halfProj) / max(1e-4, halfProj * 2.0), 0.0, 1.0);
+    t = (dot(p, dir) + halfProj) / max(1e-4, halfProj * 2.0);
+    if (u_repeating == 0) t = clamp(t, 0.0, 1.0);
+  } else if (u_kind == 1) {
+    vec2 center = u_gradParams.xy;
+    vec2 rad = max(u_gradParams.zw, vec2(1e-4));
+    vec2 d = (v_local - center) / rad;
+    t = length(d);
+    if (u_repeating == 0) t = clamp(t, 0.0, 1.0);
   } else {
+    vec2 cp = (v_local - u_gradParams.xy) * size;
     float startRad = radians(u_angle - 90.0);
-    float ang = atan(p.y, p.x) - startRad;
+    float ang = atan(cp.y, cp.x) - startRad;
     t = fract(ang / 6.28318530718);
   }
   vec4 col = sampleStops(t);
-  if (u_radius > 0.25) {
+  if (max(max(u_radii.x, u_radii.y), max(u_radii.z, u_radii.w)) > 0.25) {
     vec2 halfSize = size * 0.5;
-    float r = clamp(u_radius, 0.0, min(halfSize.x, halfSize.y));
+    float r = (p.x > 0.0)
+      ? ((p.y > 0.0) ? u_radii.z : u_radii.y)
+      : ((p.y > 0.0) ? u_radii.w : u_radii.x);
+    r = clamp(r, 0.0, min(halfSize.x, halfSize.y));
     vec2 q = abs(p) - (halfSize - vec2(r));
     float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
     float aa = max(fwidth(dist), 1e-4);
@@ -358,9 +397,11 @@ export class WebGL2DrawListRenderer {
       this._gradLocs = {
         viewport: gl.getUniformLocation(this._gradProg, "u_viewport"),
         rect: gl.getUniformLocation(this._gradProg, "u_rect"),
-        radius: gl.getUniformLocation(this._gradProg, "u_radius"),
+        radii: gl.getUniformLocation(this._gradProg, "u_radii"),
         angle: gl.getUniformLocation(this._gradProg, "u_angle"),
+        gradParams: gl.getUniformLocation(this._gradProg, "u_gradParams"),
         kind: gl.getUniformLocation(this._gradProg, "u_kind"),
+        repeating: gl.getUniformLocation(this._gradProg, "u_repeating"),
         stopCount: gl.getUniformLocation(this._gradProg, "u_stopCount"),
         stopPos: gl.getUniformLocation(this._gradProg, "u_stopPos"),
         stopColors: gl.getUniformLocation(this._gradProg, "u_stopColors"),
@@ -382,7 +423,7 @@ export class WebGL2DrawListRenderer {
       gl.vertexAttribDivisor(0, 0);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceVbo);
-      for (let loc = 1; loc <= 4; loc += 1) {
+      for (let loc = 1; loc <= 5; loc += 1) {
         gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, INSTANCE_STRIDE, (loc - 1) * 16);
         gl.vertexAttribDivisor(loc, 1);
@@ -505,7 +546,7 @@ export class WebGL2DrawListRenderer {
     gl.useProgram(s.program);
   }
 
-  _queueQuad(texture, x, y, w, h, r, g, b, a, u0, v0, u1, v1, mode, p1, p2, p3) {
+  _queueQuad(texture, x, y, w, h, r, g, b, a, u0, v0, u1, v1, mode, p1, p2, p3, radii = null) {
     if (w <= 0 || h <= 0) return;
     const tex = texture || this._whiteTex;
     if (this._instanceCount > 0 && (this._batchTexture !== tex || this._instanceCount >= MAX_BATCH_INSTANCES)) {
@@ -518,6 +559,11 @@ export class WebGL2DrawListRenderer {
     d[o + 4] = r; d[o + 5] = g; d[o + 6] = b; d[o + 7] = a;
     d[o + 8] = u0; d[o + 9] = v0; d[o + 10] = u1; d[o + 11] = v1;
     d[o + 12] = mode; d[o + 13] = p1; d[o + 14] = p2; d[o + 15] = p3;
+    if (radii) {
+      d[o + 16] = radii[0]; d[o + 17] = radii[1]; d[o + 18] = radii[2]; d[o + 19] = radii[3];
+    } else {
+      d[o + 16] = p1; d[o + 17] = p1; d[o + 18] = p1; d[o + 19] = p1;
+    }
     this._instanceCount += 1;
     this.lastFrameStats.instancedQuads += 1;
   }
@@ -539,33 +585,34 @@ export class WebGL2DrawListRenderer {
   }
 
   _drawGradient(memoryView, cmd, kind) {
-    const { rect, radius, gradientAngle, stopCount, stopDataPtr } = cmd;
+    const { rect, radii, radius, gradientAngle, stopCount, stopDataPtr } = cmd;
     if (rect.width <= 0 || rect.height <= 0) return;
     if (!stopDataPtr || stopCount === 0) {
-      this._queueQuad(null, rect.x, rect.y, rect.width, rect.height, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a, 0, 0, 1, 1, radius > 0.25 ? MODE_ROUNDED : MODE_RECT, radius, 0, 0);
+      this._queueQuad(null, rect.x, rect.y, rect.width, rect.height, cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a, 0, 0, 1, 1, radius > 0.25 ? MODE_ROUNDED : MODE_RECT, radius, 0, 0, radii);
       return;
     }
     this._flushBatch();
     const dv = memoryView.dv();
     const count = Math.min(stopCount, MAX_GRADIENT_STOPS);
     const stopSize = this.layout.stopSize;
-    const colOff = this.layout.stopColorOffset;
     for (let i = 0; i < count; i += 1) {
       const sp = stopDataPtr + i * stopSize;
       this._stopPosBuf[i] = dv.getFloat32(sp, true);
-      this._stopColorBuf[i * 4 + 0] = dv.getFloat32(sp + colOff + 0, true);
-      this._stopColorBuf[i * 4 + 1] = dv.getFloat32(sp + colOff + 4, true);
-      this._stopColorBuf[i * 4 + 2] = dv.getFloat32(sp + colOff + 8, true);
-      this._stopColorBuf[i * 4 + 3] = dv.getFloat32(sp + colOff + 12, true);
+      this._stopColorBuf[i * 4 + 0] = dv.getFloat32(sp + 4, true);
+      this._stopColorBuf[i * 4 + 1] = dv.getFloat32(sp + 8, true);
+      this._stopColorBuf[i * 4 + 2] = dv.getFloat32(sp + 12, true);
+      this._stopColorBuf[i * 4 + 3] = dv.getFloat32(sp + 16, true);
     }
 
     const gl = this.gl;
     gl.useProgram(this._gradProg);
     gl.uniform2f(this._gradLocs.viewport, this._viewportW, this._viewportH);
     gl.uniform4f(this._gradLocs.rect, rect.x, rect.y, rect.width, rect.height);
-    gl.uniform1f(this._gradLocs.radius, radius);
+    gl.uniform4f(this._gradLocs.radii, radii[0], radii[1], radii[2], radii[3]);
     gl.uniform1f(this._gradLocs.angle, gradientAngle);
+    gl.uniform4f(this._gradLocs.gradParams, cmd.gradCx ?? 0.5, cmd.gradCy ?? 0.5, cmd.gradRx ?? 0.5, cmd.gradRy ?? 0.5);
     gl.uniform1i(this._gradLocs.kind, kind);
+    gl.uniform1i(this._gradLocs.repeating, (cmd.flags & DONG_DRAW_FLAG.REPEATING) ? 1 : 0);
     gl.uniform1i(this._gradLocs.stopCount, count);
     gl.uniform1fv(this._gradLocs.stopPos, this._stopPosBuf);
     gl.uniform4fv(this._gradLocs.stopColors, this._stopColorBuf);
@@ -793,8 +840,9 @@ export class WebGL2DrawListRenderer {
   _resolveFontPath(exports, memoryView, enginePtr, fontId) {
     if (!fontId) return "";
     if (this._fontPathCache.has(fontId)) return this._fontPathCache.get(fontId);
-    if (typeof exports.dong_engine_get_drawlist_font_path !== "function") return "";
-    const ptr = exports.dong_engine_get_drawlist_font_path(enginePtr >>> 0, fontId >>> 0) >>> 0;
+    const fn = exports.dong_web_get_font_path;
+    if (typeof fn !== "function") return "";
+    const ptr = fn(enginePtr >>> 0, fontId >>> 0) >>> 0;
     const pathStr = ptr ? memoryView.readCString(ptr, 512) : "";
     if (pathStr) this._fontPathCache.set(fontId, pathStr);
     return pathStr;
@@ -830,13 +878,13 @@ export class WebGL2DrawListRenderer {
       return entry;
     }
 
-    // 2. FreeType / Memory TTF glyph rasterized inside Wasm via `dong_engine_rasterize_glyph_bitmap`.
-    if (typeof exports.dong_engine_rasterize_glyph_bitmap !== "function") return null;
+    // 2. HarfBuzz-lean analytical Bezier + COLRv0/CBDT glyph rasterized inside Wasm via `dong_web_rasterize_glyph`.
+    if (typeof exports.dong_web_rasterize_glyph !== "function") return null;
     this._ensureScratchBuffers(exports);
     if (!this._rasterInfoPtr || !this._rasterScratchPtr) return null;
 
     const rasterPx = Math.max(1, quantizedPx * this.dpr);
-    let rc = exports.dong_engine_rasterize_glyph_bitmap(
+    let rc = exports.dong_web_rasterize_glyph(
       enginePtr >>> 0,
       fontId >>> 0,
       glyphId >>> 0,
@@ -847,7 +895,7 @@ export class WebGL2DrawListRenderer {
     ) | 0;
 
     let dv = memoryView.dv();
-    const required = dv.getUint32(this._rasterInfoPtr + this.layout.glyphBitmapRequiredBytesOffset, true);
+    const required = dv.getUint32(this._rasterInfoPtr + 24, true);
     if (!rc && required > this._rasterScratchCap && typeof exports.dong_web_alloc === "function") {
       const nextCap = Math.max(required, this._rasterScratchCap * 2);
       const nextPtr = exports.dong_web_alloc(nextCap) >>> 0;
@@ -855,7 +903,7 @@ export class WebGL2DrawListRenderer {
       exports.dong_web_free?.(this._rasterScratchPtr);
       this._rasterScratchPtr = nextPtr;
       this._rasterScratchCap = nextCap;
-      rc = exports.dong_engine_rasterize_glyph_bitmap(
+      rc = exports.dong_web_rasterize_glyph(
         enginePtr >>> 0,
         fontId >>> 0,
         glyphId >>> 0,
@@ -926,21 +974,15 @@ export class WebGL2DrawListRenderer {
     const baseX = hasMetrics ? cmd.textBaselineX : cmd.rect.x;
     const baseY = hasMetrics ? cmd.textBaselineY : (cmd.rect.y + cmd.rect.height * 0.8);
     const glyphSize = this.layout.glyphSize;
-    const offId = this.layout.glyphIdOffset;
-    const offPenX = this.layout.glyphPenXOffset;
-    const offPenY = this.layout.glyphPenYOffset;
-    const offFont = this.layout.glyphFontPathIndexOffset;
-    const offUpem = this.layout.glyphUnitsPerEmOffset;
 
     for (let i = 0; i < cmd.glyphCount; i += 1) {
-      // Re-fetch DataView each iteration in case rasterize allocated & grew Wasm memory!
       const dv = memoryView.dv();
       const gp = cmd.glyphDataPtr + i * glyphSize;
-      const glyphId = dv.getUint32(gp + offId, true);
-      const penXUnits = dv.getFloat32(gp + offPenX, true);
-      const penYUnits = dv.getFloat32(gp + offPenY, true);
-      const fontId = dv.getUint16(gp + offFont, true);
-      const unitsPerEm = dv.getUint32(gp + offUpem, true);
+      const glyphId = dv.getUint32(gp + 0, true);
+      const penXUnits = dv.getFloat32(gp + 4, true);
+      const penYUnits = dv.getFloat32(gp + 8, true);
+      const fontId = dv.getUint32(gp + 12, true);
+      const unitsPerEm = dv.getUint32(gp + 16, true);
 
       const fontPath = this._resolveFontPath(exports, memoryView, enginePtr, fontId);
       const entry = this._resolveGlyph(exports, memoryView, enginePtr, fontId, fontPath, glyphId, fontPx);
@@ -978,19 +1020,44 @@ export class WebGL2DrawListRenderer {
     if (existing) return existing.texture;
 
     let sourcePath = "";
-    if (typeof exports.dong_engine_get_drawlist_texture_info === "function") {
+    let rgbaPtr = 0;
+    let rgbaLen = 0;
+    let iw = 0;
+    let ih = 0;
+    if (typeof exports.dong_web_get_texture_info === "function") {
       this._ensureScratchBuffers(exports);
       if (this._texInfoPtr) {
-        const ok = exports.dong_engine_get_drawlist_texture_info(enginePtr >>> 0, imageId >>> 0, this._texInfoPtr) | 0;
+        const ok = exports.dong_web_get_texture_info(enginePtr >>> 0, imageId >>> 0, this._texInfoPtr) | 0;
         if (ok) {
           const dv = memoryView.dv();
-          const pathPtr = dv.getUint32(this._texInfoPtr + this.layout.texInfoSourcePathOffset, true);
+          iw = dv.getUint32(this._texInfoPtr + 4, true);
+          ih = dv.getUint32(this._texInfoPtr + 8, true);
+          const pathPtr = dv.getUint32(this._texInfoPtr + 12, true);
+          rgbaPtr = dv.getUint32(this._texInfoPtr + 16, true);
+          rgbaLen = dv.getUint32(this._texInfoPtr + 20, true);
           if (pathPtr) sourcePath = memoryView.readCString(pathPtr, 1024);
         }
       }
     }
 
-    const record = { sourcePath, texture: null, width: 0, height: 0, loading: true };
+    // Fast path: Wasm already decoded RGBA8 pixels from VFS.
+    if (rgbaPtr && rgbaLen >= iw * ih * 4 && iw > 0 && ih > 0) {
+      const gl = this.gl;
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, iw, ih, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+                    memoryView.u8().subarray(rgbaPtr, rgbaPtr + iw * ih * 4));
+      const record = { sourcePath, texture: tex, width: iw, height: ih, loading: false };
+      this._imageCache.set(imageId, record);
+      return tex;
+    }
+
+    const record = { sourcePath, texture: null, width: iw, height: ih, loading: true };
     this._imageCache.set(imageId, record);
     if (!sourcePath) return null;
 
@@ -1186,32 +1253,53 @@ export class WebGL2DrawListRenderer {
               cmd.radius,
               cmd.strokeWidth,
               0,
+              cmd.radii,
             );
             break;
           }
 
           case DONG_DRAW_CMD.SHADOW: {
             const blur = Math.max(0.5, cmd.blur);
-            const pad = Math.max(blur * 2.0, 1.0);
-            this._queueQuad(
-              null,
-              cmd.rect.x - pad, cmd.rect.y - pad, cmd.rect.width + pad * 2.0, cmd.rect.height + pad * 2.0,
-              cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a,
-              0, 0, 1, 1,
-              MODE_SHADOW,
-              cmd.radius,
-              blur,
-              pad,
-            );
+            const isInset = (cmd.flags & DONG_DRAW_FLAG.INSET_SHADOW) !== 0;
+            if (isInset) {
+              this._queueQuad(
+                null,
+                cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height,
+                cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a,
+                0, 0, 1, 1,
+                MODE_INSET_SHADOW,
+                cmd.radius,
+                blur,
+                cmd.spread,
+                cmd.radii,
+              );
+            } else {
+              const pad = Math.max(blur * 2.0 + Math.max(0, cmd.spread), 1.0);
+              this._queueQuad(
+                null,
+                cmd.rect.x - pad, cmd.rect.y - pad, cmd.rect.width + pad * 2.0, cmd.rect.height + pad * 2.0,
+                cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a,
+                0, 0, 1, 1,
+                MODE_SHADOW,
+                cmd.radius,
+                blur,
+                pad - cmd.spread,
+                cmd.radii,
+              );
+            }
             break;
           }
 
-          case DONG_DRAW_CMD.GRADIENT:
+          case DONG_DRAW_CMD.LINEAR_GRADIENT:
             this._drawGradient(memoryView, cmd, 0);
             break;
 
-          case DONG_DRAW_CMD.CONIC_GRADIENT:
+          case DONG_DRAW_CMD.RADIAL_GRADIENT:
             this._drawGradient(memoryView, cmd, 1);
+            break;
+
+          case DONG_DRAW_CMD.CONIC_GRADIENT:
+            this._drawGradient(memoryView, cmd, 2);
             break;
 
           case DONG_DRAW_CMD.IMAGE: {
@@ -1228,7 +1316,7 @@ export class WebGL2DrawListRenderer {
             const b = hasTint ? cmd.color.b : 1;
             const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
             const a = (hasTint ? cmd.color.a : 1) * imgOp;
-            this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, r, g, b, a, u0, v0, u1, v1, MODE_IMAGE, 0, 0, 0);
+            this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, r, g, b, a, u0, v0, u1, v1, MODE_IMAGE, 0, 0, 0, cmd.radii);
             break;
           }
 

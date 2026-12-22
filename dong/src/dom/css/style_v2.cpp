@@ -578,6 +578,28 @@ bool parseEnumValue(DongPropertyId prop, std::string_view val, uint16_t* out) no
         if (lv == "clip") return ret(DONG_TEXT_OVERFLOW_CLIP);
         if (lv == "ellipsis") return ret(DONG_TEXT_OVERFLOW_ELLIPSIS);
         return false;
+    case DONG_PROP_TEXT_TRANSFORM:
+        if (lv == "none") return ret(DONG_TEXT_TRANSFORM_NONE);
+        if (lv == "uppercase") return ret(DONG_TEXT_TRANSFORM_UPPERCASE);
+        if (lv == "lowercase") return ret(DONG_TEXT_TRANSFORM_LOWERCASE);
+        if (lv == "capitalize") return ret(DONG_TEXT_TRANSFORM_CAPITALIZE);
+        return false;
+    case DONG_PROP_OVERFLOW_WRAP:
+    case DONG_PROP_WORD_WRAP:
+        if (lv == "normal") return ret(DONG_OVERFLOW_WRAP_NORMAL);
+        if (lv == "break-word") return ret(DONG_OVERFLOW_WRAP_BREAK_WORD);
+        if (lv == "anywhere") return ret(DONG_OVERFLOW_WRAP_ANYWHERE);
+        return false;
+    case DONG_PROP_VERTICAL_ALIGN:
+        if (lv == "baseline") return ret(DONG_VERTICAL_ALIGN_BASELINE);
+        if (lv == "top") return ret(DONG_VERTICAL_ALIGN_TOP);
+        if (lv == "bottom") return ret(DONG_VERTICAL_ALIGN_BOTTOM);
+        if (lv == "middle") return ret(DONG_VERTICAL_ALIGN_MIDDLE);
+        if (lv == "sub") return ret(DONG_VERTICAL_ALIGN_SUB);
+        if (lv == "super") return ret(DONG_VERTICAL_ALIGN_SUPER);
+        if (lv == "text-top") return ret(DONG_VERTICAL_ALIGN_TEXT_TOP);
+        if (lv == "text-bottom") return ret(DONG_VERTICAL_ALIGN_TEXT_BOTTOM);
+        return false;
     case DONG_PROP_WORD_BREAK:
         if (lv == "normal") return ret(DONG_WORD_BREAK_NORMAL);
         if (lv == "break-all") return ret(DONG_WORD_BREAK_BREAK_ALL);
@@ -773,6 +795,9 @@ bool isLengthProperty(DongPropertyId prop) noexcept {
     case DONG_PROP_GRID_GAP:
     case DONG_PROP_FONT_SIZE:
     case DONG_PROP_LINE_HEIGHT:
+    case DONG_PROP_LETTER_SPACING:
+    case DONG_PROP_WORD_SPACING:
+    case DONG_PROP_TEXT_INDENT:
     case DONG_PROP_BORDER_WIDTH:
     case DONG_PROP_BORDER_TOP_WIDTH:
     case DONG_PROP_BORDER_RIGHT_WIDTH:
@@ -1169,24 +1194,39 @@ bool parseSingleGradientFunction(std::string_view fn,
 bool parseGradientValue(std::string_view raw, StyleRareData& r) {
     std::vector<std::string_view> layers;
     splitTopLevelComma(raw, layers);
+    bool found_primary = false;
+    r.extra_bg_gradients.clear();
     for (std::string_view layer : layers) {
         GradientKind k = GradientKind::None;
         uint8_t rep = 0;
         float ang = 180.0f, cx = 0.5f, cy = 0.5f, rx = 0.5f, ry = 0.5f;
         std::vector<GradientStopRecord> stops;
         if (parseSingleGradientFunction(layer, k, rep, ang, cx, cy, rx, ry, stops)) {
-            r.gradient_kind = k;
-            r.gradient_repeating = rep;
-            r.gradient_angle_deg = ang;
-            r.gradient_cx = cx;
-            r.gradient_cy = cy;
-            r.gradient_rx = rx;
-            r.gradient_ry = ry;
-            r.gradient_stops = std::move(stops);
-            return true;
+            if (!found_primary) {
+                r.gradient_kind = k;
+                r.gradient_repeating = rep;
+                r.gradient_angle_deg = ang;
+                r.gradient_cx = cx;
+                r.gradient_cy = cy;
+                r.gradient_rx = rx;
+                r.gradient_ry = ry;
+                r.gradient_stops = std::move(stops);
+                found_primary = true;
+            } else {
+                BgGradientLayerV2 extra{};
+                extra.stops = std::move(stops);
+                extra.kind = k;
+                extra.repeating = rep;
+                extra.angle_deg = ang;
+                extra.cx = cx;
+                extra.cy = cy;
+                extra.rx = rx;
+                extra.ry = ry;
+                r.extra_bg_gradients.push_back(std::move(extra));
+            }
         }
     }
-    return false;
+    return found_primary;
 }
 
 bool parseBorderStyleKeyword(std::string_view tok, uint8_t* out_style) noexcept {
@@ -1350,6 +1390,14 @@ void parseTransformValue(std::string_view raw,
         } else if (eqIgnoreCase(fname, "rotate") || eqIgnoreCase(fname, "rotatez")) {
             float deg = 0.0f;
             if (parseAngleDeg(args[0], &deg)) r.transform_rotate += deg;
+        } else if (eqIgnoreCase(fname, "skew")) {
+            float dx = 0.0f, dy = 0.0f;
+            if (parseAngleDeg(args[0], &dx)) {
+                r.transform_skew_x += dx;
+                if (args.size() >= 2 && parseAngleDeg(args[1], &dy)) {
+                    r.transform_skew_y += dy;
+                }
+            }
         } else if (eqIgnoreCase(fname, "skewx")) {
             float deg = 0.0f;
             if (parseAngleDeg(args[0], &deg)) r.transform_skew_x += deg;
@@ -1605,9 +1653,11 @@ StyleRareData::StyleRareData(const StyleRareData& o)
       mask_repeat(o.mask_repeat),
       box_shadows(o.box_shadows),
       text_shadow(o.text_shadow),
+      text_shadows(o.text_shadows),
       filters(o.filters),
       backdrop_filters(o.backdrop_filters),
       gradient_stops(o.gradient_stops),
+      extra_bg_gradients(o.extra_bg_gradients),
       gradient_kind(o.gradient_kind),
       gradient_repeating(o.gradient_repeating),
       gradient_angle_deg(o.gradient_angle_deg),
@@ -1617,6 +1667,12 @@ StyleRareData::StyleRareData(const StyleRareData& o)
       gradient_ry(o.gradient_ry),
       mix_blend_mode(o.mix_blend_mode),
       background_blend_mode(o.background_blend_mode),
+      letter_spacing(o.letter_spacing),
+      word_spacing(o.word_spacing),
+      text_indent(o.text_indent),
+      text_transform(o.text_transform),
+      overflow_wrap(o.overflow_wrap),
+      vertical_align(o.vertical_align),
       transform_tx(o.transform_tx),
       transform_ty(o.transform_ty),
       transform_tx_pct(o.transform_tx_pct),
@@ -1628,11 +1684,15 @@ StyleRareData::StyleRareData(const StyleRareData& o)
       transform_skew_y(o.transform_skew_y),
       transform_origin_x(o.transform_origin_x),
       transform_origin_y(o.transform_origin_y),
+      transform_origin_x_pct(o.transform_origin_x_pct),
+      transform_origin_y_pct(o.transform_origin_y_pct),
       perspective(o.perspective),
       transform_style(o.transform_style),
       backface_visibility(o.backface_visibility),
       transition_spec(o.transition_spec),
       animation_spec(o.animation_spec),
+      transitions(o.transitions),
+      animations(o.animations),
       border_collapse(o.border_collapse),
       table_layout(o.table_layout),
       caption_side(o.caption_side),
@@ -1836,6 +1896,9 @@ DongPropertyId parsePropertyId(std::string_view name) noexcept {
     if (name.empty() || name.size() > 40) return DONG_PROP_NONE;
     char buf[40];
     const std::string_view key = lowerInto(name, buf, sizeof(buf));
+    if (key == "-webkit-background-clip") return DONG_PROP_BACKGROUND_CLIP;
+    if (key == "-webkit-backdrop-filter") return DONG_PROP_BACKDROP_FILTER;
+    if (key == "-webkit-filter") return DONG_PROP_FILTER;
     size_t lo = 0;
     size_t hi = kPropertyTableCount;
     while (lo < hi) {
@@ -2291,6 +2354,222 @@ void compileDeclarations(std::string_view block,
 
 namespace {
 
+struct CalcValue {
+    float px = 0.0f;
+    float pct = 0.0f;
+    bool is_pure_number = false;
+    float num = 0.0f;
+    bool valid = false;
+};
+
+struct CalcParser {
+    std::string_view s;
+    size_t pos = 0;
+    float font_size = 16.0f;
+    const StyleResolveContext* ctx = nullptr;
+
+    void skipWs() noexcept {
+        while (pos < s.size() && isAsciiSpace(s[pos])) ++pos;
+    }
+
+    CalcValue parseExpr() {
+        CalcValue lhs = parseTerm();
+        if (!lhs.valid) return {};
+        while (true) {
+            skipWs();
+            if (pos >= s.size()) break;
+            const char op = s[pos];
+            if (op != '+' && op != '-') break;
+            ++pos;
+            CalcValue rhs = parseTerm();
+            if (!rhs.valid) return {};
+            const float sign = (op == '+') ? 1.0f : -1.0f;
+            if (lhs.is_pure_number && rhs.is_pure_number) {
+                lhs.num += sign * rhs.num;
+            } else {
+                lhs.px += sign * rhs.px;
+                lhs.pct += sign * rhs.pct;
+                lhs.is_pure_number = false;
+            }
+        }
+        return lhs;
+    }
+
+    CalcValue parseTerm() {
+        CalcValue lhs = parseFactor();
+        if (!lhs.valid) return {};
+        while (true) {
+            skipWs();
+            if (pos >= s.size()) break;
+            const char op = s[pos];
+            if (op != '*' && op != '/') break;
+            ++pos;
+            CalcValue rhs = parseFactor();
+            if (!rhs.valid) return {};
+            if (op == '*') {
+                if (lhs.is_pure_number && rhs.is_pure_number) {
+                    lhs.num *= rhs.num;
+                } else if (rhs.is_pure_number) {
+                    lhs.px *= rhs.num;
+                    lhs.pct *= rhs.num;
+                } else if (lhs.is_pure_number) {
+                    const float k = lhs.num;
+                    lhs = rhs;
+                    lhs.px *= k;
+                    lhs.pct *= k;
+                } else {
+                    return {};
+                }
+            } else {
+                if (!rhs.is_pure_number || std::fabs(rhs.num) < 1e-9f) return {};
+                if (lhs.is_pure_number) {
+                    lhs.num /= rhs.num;
+                } else {
+                    lhs.px /= rhs.num;
+                    lhs.pct /= rhs.num;
+                }
+            }
+        }
+        return lhs;
+    }
+
+    CalcValue parseFactor() {
+        skipWs();
+        if (pos >= s.size()) return {};
+        float sign = 1.0f;
+        if (s[pos] == '+' || s[pos] == '-') {
+            if (s[pos] == '-') sign = -1.0f;
+            ++pos;
+            skipWs();
+        }
+        if (pos < s.size() && s[pos] == '(') {
+            ++pos;
+            CalcValue inner = parseExpr();
+            skipWs();
+            if (pos >= s.size() || s[pos] != ')') return {};
+            ++pos;
+            if (!inner.valid) return {};
+            inner.px *= sign;
+            inner.pct *= sign;
+            inner.num *= sign;
+            return inner;
+        }
+        // Nested calc(...)
+        if (pos + 5 <= s.size() && startsWithCI(s.substr(pos, 5), "calc(")) {
+            pos += 5;
+            CalcValue inner = parseExpr();
+            skipWs();
+            if (pos >= s.size() || s[pos] != ')') return {};
+            ++pos;
+            if (!inner.valid) return {};
+            inner.px *= sign;
+            inner.pct *= sign;
+            inner.num *= sign;
+            return inner;
+        }
+        // Parse numeric literal + optional unit
+        const size_t start = pos;
+        bool has_digit = false;
+        while (pos < s.size() && (s[pos] >= '0' && s[pos] <= '9')) { has_digit = true; ++pos; }
+        if (pos < s.size() && s[pos] == '.') {
+            ++pos;
+            while (pos < s.size() && (s[pos] >= '0' && s[pos] <= '9')) { has_digit = true; ++pos; }
+        }
+        if (!has_digit) return {};
+        float val = 0.0f;
+        if (!parseFloatExact(s.substr(start, pos - start), &val)) return {};
+        val *= sign;
+
+        const size_t ustart = pos;
+        if (pos < s.size() && s[pos] == '%') {
+            ++pos;
+        } else {
+            while (pos < s.size() && ((s[pos] >= 'a' && s[pos] <= 'z') || (s[pos] >= 'A' && s[pos] <= 'Z'))) {
+                ++pos;
+            }
+        }
+        const std::string_view unit = s.substr(ustart, pos - ustart);
+        CalcValue out{};
+        out.valid = true;
+        if (unit.empty()) {
+            out.is_pure_number = true;
+            out.num = val;
+            out.px = val;
+        } else if (unit == "%") {
+            out.pct = val;
+        } else if (eqIgnoreCase(unit, "px")) {
+            out.px = val;
+        } else if (eqIgnoreCase(unit, "pt")) {
+            out.px = val * (96.0f / 72.0f);
+        } else if (eqIgnoreCase(unit, "in")) {
+            out.px = val * 96.0f;
+        } else if (eqIgnoreCase(unit, "cm")) {
+            out.px = val * (96.0f / 2.54f);
+        } else if (eqIgnoreCase(unit, "mm")) {
+            out.px = val * (96.0f / 25.4f);
+        } else if (eqIgnoreCase(unit, "em")) {
+            out.px = val * font_size;
+        } else if (eqIgnoreCase(unit, "rem")) {
+            out.px = val * (ctx ? ctx->root_font_size : 16.0f);
+        } else if (eqIgnoreCase(unit, "vw")) {
+            out.px = val * 0.01f * (ctx ? ctx->viewport_w : 800.0f);
+        } else if (eqIgnoreCase(unit, "vh")) {
+            out.px = val * 0.01f * (ctx ? ctx->viewport_h : 600.0f);
+        } else if (eqIgnoreCase(unit, "vmin")) {
+            const float vw = ctx ? ctx->viewport_w : 800.0f;
+            const float vh = ctx ? ctx->viewport_h : 600.0f;
+            out.px = val * 0.01f * std::min(vw, vh);
+        } else if (eqIgnoreCase(unit, "vmax")) {
+            const float vw = ctx ? ctx->viewport_w : 800.0f;
+            const float vh = ctx ? ctx->viewport_h : 600.0f;
+            out.px = val * 0.01f * std::max(vw, vh);
+        } else {
+            return {};
+        }
+        return out;
+    }
+};
+
+bool tryEvalCalcToLength(std::string_view raw,
+                         DongPropertyId prop_id,
+                         float font_size,
+                         const StyleResolveContext* ctx,
+                         CompactLength* out_len) {
+    if (!out_len) return false;
+    raw = trimSpace(raw);
+    if (raw.size() < 7 || !startsWithCI(raw, "calc(") || raw.back() != ')') return false;
+    CalcParser p{raw.substr(5, raw.size() - 6), 0, font_size, ctx};
+    CalcValue res = p.parseExpr();
+    p.skipWs();
+    if (!res.valid || p.pos != p.s.size()) return false;
+    if (res.is_pure_number) {
+        *out_len = CompactLength::px(res.num);
+        return true;
+    }
+    if (std::fabs(res.pct) < 1e-5f) {
+        *out_len = CompactLength::px(res.px);
+        return true;
+    }
+    if (std::fabs(res.px) < 1e-5f) {
+        *out_len = CompactLength::percent(res.pct);
+        return true;
+    }
+    // Mixed % + px: resolve % against axis basis (parent explicit size or viewport).
+    const bool is_vert =
+        (prop_id == DONG_PROP_HEIGHT || prop_id == DONG_PROP_MIN_HEIGHT ||
+         prop_id == DONG_PROP_MAX_HEIGHT || prop_id == DONG_PROP_TOP ||
+         prop_id == DONG_PROP_BOTTOM || prop_id == DONG_PROP_ROW_GAP);
+    float basis = 0.0f;
+    if (ctx) {
+        basis = is_vert ? (ctx->percent_basis_h > 0.0f ? ctx->percent_basis_h : ctx->viewport_h)
+                        : (ctx->percent_basis_w > 0.0f ? ctx->percent_basis_w : ctx->viewport_w);
+    } else {
+        basis = is_vert ? 600.0f : 800.0f;
+    }
+    *out_len = CompactLength::px((res.pct * 0.01f) * basis + res.px);
+    return true;
+}
+
 void applyDeclarationInternal(const CSSDeclaration& decl,
                               std::string_view string_arena,
                               AtomTable& atoms,
@@ -2304,13 +2583,14 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
             ? string_arena.substr(decl.raw_offset, decl.v.raw_len)
             : std::string_view{};
 
-    // Resolve CSS custom properties `var(--name[, fallback])` when present.
-    if (decl.value_kind == DeclValueKind::RawString && var_depth < 4 &&
-        ctx && ctx->custom_props && !ctx->custom_props->empty() &&
+    // Resolve CSS custom properties `var(--name[, fallback])` whenever present (even if custom_props is empty!).
+    if (decl.value_kind == DeclValueKind::RawString && var_depth < 6 &&
         raw.size() >= 6 &&
         (raw.find("var(") != std::string_view::npos || raw.find("VAR(") != std::string_view::npos)) {
+        static const std::unordered_map<std::string, std::string> kEmptyVars;
+        const auto& vars = (ctx && ctx->custom_props) ? *ctx->custom_props : kEmptyVars;
         std::string expanded;
-        if (substituteCssVars(raw, *ctx->custom_props, expanded)) {
+        if (substituteCssVars(raw, vars, expanded)) {
             const std::string_view exp_sv = trimSpace(expanded);
             if (!exp_sv.empty()) {
                 CSSDeclaration sub{};
@@ -2339,6 +2619,17 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
                         sub.v.raw_len = static_cast<uint32_t>(exp_sv.size());
                         tmp_arena.assign(exp_sv);
                     }
+                } else if (decl.prop_id == DONG_PROP_Z_INDEX || decl.prop_id == DONG_PROP_ORDER) {
+                    int32_t iv = 0;
+                    if (parseIntExact(exp_sv, &iv)) {
+                        sub.value_kind = DeclValueKind::Int;
+                        sub.v.i32 = iv;
+                    } else {
+                        sub.value_kind = DeclValueKind::RawString;
+                        sub.raw_offset = 0;
+                        sub.v.raw_len = static_cast<uint32_t>(exp_sv.size());
+                        tmp_arena.assign(exp_sv);
+                    }
                 } else {
                     sub.value_kind = DeclValueKind::RawString;
                     sub.raw_offset = 0;
@@ -2348,6 +2639,22 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
                 applyDeclarationInternal(sub, tmp_arena, atoms, style, ctx, var_depth + 1);
                 return;
             }
+        }
+    }
+
+    // Evaluate CSS calc(...) expressions for any length property.
+    if (decl.value_kind == DeclValueKind::RawString && isLengthProperty(decl.prop_id) &&
+        raw.size() >= 7 && startsWithCI(trimSpace(raw), "calc(")) {
+        CompactLength cl{};
+        const float fs = (decl.prop_id == DONG_PROP_FONT_SIZE && ctx) ? ctx->parent_font_size : style.font_size;
+        if (tryEvalCalcToLength(raw, decl.prop_id, fs, ctx, &cl)) {
+            CSSDeclaration sub{};
+            sub.prop_id = decl.prop_id;
+            sub.flags = decl.flags;
+            sub.value_kind = DeclValueKind::Length;
+            sub.v.compact_len = cl.bits;
+            applyDeclarationInternal(sub, {}, atoms, style, ctx, var_depth + 1);
+            return;
         }
     }
 
@@ -2580,6 +2887,7 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
                 r.background_image = DONG_ATOM_INVALID;
                 r.gradient_kind = GradientKind::None;
                 r.gradient_stops.clear();
+                r.extra_bg_gradients.clear();
             }
             break;
         }
@@ -2592,36 +2900,66 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
                 r.background_image = DONG_ATOM_INVALID;
                 r.gradient_kind = GradientKind::None;
                 r.gradient_stops.clear();
+                r.extra_bg_gradients.clear();
             }
             break;
         }
-        // Shorthand: may contain gradient, url(), color, repeat, size/position.
+        // Shorthand: may contain multi-layer gradients, url(), color, repeat, size/position.
         style.background_color = StyleColor::transparent();
         bool found_grad = false;
         bool found_url = false;
+        if (!style.hasDefaultRare()) {
+            style.rareMut().extra_bg_gradients.clear();
+        }
         std::vector<std::string_view> layers;
         splitTopLevelComma(t, layers);
         for (std::string_view layer : layers) {
             std::vector<std::string_view> toks;
             splitWhitespace(layer, toks);
             for (std::string_view tok : toks) {
-                if (!found_grad &&
-                    (startsWithCI(tok, "linear-gradient(") ||
-                     startsWithCI(tok, "repeating-linear-gradient(") ||
-                     startsWithCI(tok, "radial-gradient(") ||
-                     startsWithCI(tok, "repeating-radial-gradient(") ||
-                     startsWithCI(tok, "conic-gradient(") ||
-                     startsWithCI(tok, "repeating-conic-gradient("))) {
-                    StyleRareData& r = style.rareMut();
-                    if (parseGradientValue(tok, r)) {
-                        r.background_image = DONG_ATOM_INVALID;
-                        found_grad = true;
+                if (startsWithCI(tok, "linear-gradient(") ||
+                    startsWithCI(tok, "repeating-linear-gradient(") ||
+                    startsWithCI(tok, "radial-gradient(") ||
+                    startsWithCI(tok, "repeating-radial-gradient(") ||
+                    startsWithCI(tok, "conic-gradient(") ||
+                    startsWithCI(tok, "repeating-conic-gradient(")) {
+                    GradientKind gk = GradientKind::None;
+                    uint8_t grep = 0;
+                    float gang = 180.0f, gcx = 0.5f, gcy = 0.5f, grx = 0.5f, gry = 0.5f;
+                    std::vector<GradientStopRecord> gstops;
+                    if (parseSingleGradientFunction(tok, gk, grep, gang, gcx, gcy, grx, gry, gstops)) {
+                        StyleRareData& r = style.rareMut();
+                        if (!found_grad) {
+                            r.gradient_kind = gk;
+                            r.gradient_repeating = grep;
+                            r.gradient_angle_deg = gang;
+                            r.gradient_cx = gcx;
+                            r.gradient_cy = gcy;
+                            r.gradient_rx = grx;
+                            r.gradient_ry = gry;
+                            r.gradient_stops = std::move(gstops);
+                            if (!found_url) r.background_image = DONG_ATOM_INVALID;
+                            found_grad = true;
+                        } else {
+                            BgGradientLayerV2 extra{};
+                            extra.stops = std::move(gstops);
+                            extra.kind = gk;
+                            extra.repeating = grep;
+                            extra.angle_deg = gang;
+                            extra.cx = gcx;
+                            extra.cy = gcy;
+                            extra.rx = grx;
+                            extra.ry = gry;
+                            r.extra_bg_gradients.push_back(std::move(extra));
+                        }
                     }
                 } else if (!found_url && startsWithCI(tok, "url(")) {
                     StyleRareData& r = style.rareMut();
                     r.background_image = atoms.intern(tok);
-                    r.gradient_kind = GradientKind::None;
-                    r.gradient_stops.clear();
+                    if (!found_grad) {
+                        r.gradient_kind = GradientKind::None;
+                        r.gradient_stops.clear();
+                    }
                     found_url = true;
                 } else if (StyleColor c{}; parseColorRgba8(tok, &c)) {
                     style.background_color = c;
@@ -2640,6 +2978,7 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
             r.background_image = DONG_ATOM_INVALID;
             r.gradient_kind = GradientKind::None;
             r.gradient_stops.clear();
+            r.extra_bg_gradients.clear();
         }
         break;
     }
@@ -2652,22 +2991,53 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
                 r.background_image = DONG_ATOM_INVALID;
                 r.gradient_kind = GradientKind::None;
                 r.gradient_stops.clear();
-            }
-        } else if (startsWithCI(t, "linear-gradient(") ||
-                   startsWithCI(t, "repeating-linear-gradient(") ||
-                   startsWithCI(t, "radial-gradient(") ||
-                   startsWithCI(t, "repeating-radial-gradient(") ||
-                   startsWithCI(t, "conic-gradient(") ||
-                   startsWithCI(t, "repeating-conic-gradient(")) {
-            StyleRareData& r = style.rareMut();
-            if (parseGradientValue(t, r)) {
-                r.background_image = DONG_ATOM_INVALID;
+                r.extra_bg_gradients.clear();
             }
         } else {
+            std::vector<std::string_view> layers;
+            splitTopLevelComma(t, layers);
             StyleRareData& r = style.rareMut();
-            r.background_image = atoms.intern(t);
+            r.background_image = DONG_ATOM_INVALID;
             r.gradient_kind = GradientKind::None;
             r.gradient_stops.clear();
+            r.extra_bg_gradients.clear();
+            bool has_primary_grad = false;
+            for (std::string_view layer : layers) {
+                layer = trimSpace(layer);
+                if (layer.empty() || eqIgnoreCase(layer, "none")) continue;
+                GradientKind gk = GradientKind::None;
+                uint8_t grep = 0;
+                float gang = 180.0f, gcx = 0.5f, gcy = 0.5f, grx = 0.5f, gry = 0.5f;
+                std::vector<GradientStopRecord> gstops;
+                if (parseSingleGradientFunction(layer, gk, grep, gang, gcx, gcy, grx, gry, gstops)) {
+                    if (!has_primary_grad) {
+                        r.gradient_kind = gk;
+                        r.gradient_repeating = grep;
+                        r.gradient_angle_deg = gang;
+                        r.gradient_cx = gcx;
+                        r.gradient_cy = gcy;
+                        r.gradient_rx = grx;
+                        r.gradient_ry = gry;
+                        r.gradient_stops = std::move(gstops);
+                        has_primary_grad = true;
+                    } else {
+                        BgGradientLayerV2 extra{};
+                        extra.stops = std::move(gstops);
+                        extra.kind = gk;
+                        extra.repeating = grep;
+                        extra.angle_deg = gang;
+                        extra.cx = gcx;
+                        extra.cy = gcy;
+                        extra.rx = grx;
+                        extra.ry = gry;
+                        r.extra_bg_gradients.push_back(std::move(extra));
+                    }
+                } else if (r.background_image == DONG_ATOM_INVALID && startsWithCI(layer, "url(")) {
+                    r.background_image = atoms.intern(layer);
+                } else if (r.background_image == DONG_ATOM_INVALID && !has_primary_grad) {
+                    r.background_image = atoms.intern(layer);
+                }
+            }
         }
         break;
     }
@@ -2747,17 +3117,28 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
         const std::string_view t = trimSpace(raw);
         if (t.empty()) break;
         if (eqIgnoreCase(t, "none")) {
-            if (!style.hasDefaultRare()) style.rareMut().text_shadow = ShadowRecord{};
+            if (!style.hasDefaultRare()) {
+                StyleRareData& r = style.rareMut();
+                r.text_shadow = ShadowRecord{};
+                r.text_shadows.clear();
+            }
             break;
         }
         std::vector<std::string_view> parts;
         splitTopLevelComma(t, parts);
-        if (!parts.empty()) {
+        std::vector<ShadowRecord> parsed;
+        parsed.reserve(parts.size());
+        const StyleColor fallback = style.color.isTransparent() ? StyleColor::black() : style.color;
+        for (std::string_view p : parts) {
             ShadowRecord sr{};
-            const StyleColor fallback = style.color.isTransparent() ? StyleColor::black() : style.color;
-            if (parseShadowSingle(parts[0], fallback, style.font_size, ctx, &sr)) {
-                style.rareMut().text_shadow = sr;
+            if (parseShadowSingle(p, fallback, style.font_size, ctx, &sr)) {
+                parsed.push_back(sr);
             }
+        }
+        if (!parsed.empty()) {
+            StyleRareData& r = style.rareMut();
+            r.text_shadow = parsed.front();
+            r.text_shadows = std::move(parsed);
         }
         break;
     }
@@ -2773,6 +3154,47 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
             }
         }
         break;
+    case DONG_PROP_TRANSFORM_ORIGIN: {
+        std::vector<std::string_view> parts;
+        splitWhitespace(raw, parts);
+        if (!parts.empty()) {
+            StyleRareData& r = style.rareMut();
+            auto parseOriginAxis = [&](std::string_view tok, bool is_y, float& out_val, uint8_t& out_pct) -> bool {
+                if (eqIgnoreCase(tok, "center")) { out_val = 50.0f; out_pct = 1; return true; }
+                if (!is_y && eqIgnoreCase(tok, "left")) { out_val = 0.0f; out_pct = 1; return true; }
+                if (!is_y && eqIgnoreCase(tok, "right")) { out_val = 100.0f; out_pct = 1; return true; }
+                if (is_y && eqIgnoreCase(tok, "top")) { out_val = 0.0f; out_pct = 1; return true; }
+                if (is_y && eqIgnoreCase(tok, "bottom")) { out_val = 100.0f; out_pct = 1; return true; }
+                CompactLength cl{};
+                if (parseCompactLength(tok, &cl)) {
+                    if (cl.isPercent()) {
+                        out_val = cl.value();
+                        out_pct = 1;
+                    } else {
+                        out_val = resolveLengthPxCtx(cl, style.font_size, ctx);
+                        out_pct = 0;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            if (parts.size() == 1) {
+                if (eqIgnoreCase(parts[0], "top") || eqIgnoreCase(parts[0], "bottom")) {
+                    r.transform_origin_x = 50.0f;
+                    r.transform_origin_x_pct = 1;
+                    (void)parseOriginAxis(parts[0], true, r.transform_origin_y, r.transform_origin_y_pct);
+                } else {
+                    (void)parseOriginAxis(parts[0], false, r.transform_origin_x, r.transform_origin_x_pct);
+                    r.transform_origin_y = 50.0f;
+                    r.transform_origin_y_pct = 1;
+                }
+            } else {
+                (void)parseOriginAxis(parts[0], false, r.transform_origin_x, r.transform_origin_x_pct);
+                (void)parseOriginAxis(parts[1], true, r.transform_origin_y, r.transform_origin_y_pct);
+            }
+        }
+        break;
+    }
     case DONG_PROP_MASK_IMAGE:
     case DONG_PROP_WEBKIT_MASK_IMAGE:
         if (!raw.empty()) style.rareMut().mask_image = atoms.intern(raw);
@@ -3249,6 +3671,41 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
     case DONG_PROP_WORD_BREAK:
         if (decl.value_kind == DeclValueKind::Enum) style.word_break = static_cast<uint8_t>(decl.v.enum_val);
         break;
+    case DONG_PROP_LETTER_SPACING:
+        if (decl.value_kind == DeclValueKind::Length) {
+            style.rareMut().letter_spacing = resolveLengthPxCtx(len, style.font_size, ctx);
+        } else if (eqIgnoreCase(trimSpace(raw), "normal")) {
+            if (!style.hasDefaultRare()) style.rareMut().letter_spacing = 0.0f;
+        }
+        break;
+    case DONG_PROP_WORD_SPACING:
+        if (decl.value_kind == DeclValueKind::Length) {
+            style.rareMut().word_spacing = resolveLengthPxCtx(len, style.font_size, ctx);
+        } else if (eqIgnoreCase(trimSpace(raw), "normal")) {
+            if (!style.hasDefaultRare()) style.rareMut().word_spacing = 0.0f;
+        }
+        break;
+    case DONG_PROP_TEXT_INDENT:
+        if (decl.value_kind == DeclValueKind::Length) {
+            style.rareMut().text_indent = resolveLengthPxCtx(len, style.font_size, ctx);
+        }
+        break;
+    case DONG_PROP_TEXT_TRANSFORM:
+        if (decl.value_kind == DeclValueKind::Enum) {
+            style.rareMut().text_transform = static_cast<uint8_t>(decl.v.enum_val);
+        }
+        break;
+    case DONG_PROP_OVERFLOW_WRAP:
+    case DONG_PROP_WORD_WRAP:
+        if (decl.value_kind == DeclValueKind::Enum) {
+            style.rareMut().overflow_wrap = static_cast<uint8_t>(decl.v.enum_val);
+        }
+        break;
+    case DONG_PROP_VERTICAL_ALIGN:
+        if (decl.value_kind == DeclValueKind::Enum) {
+            style.rareMut().vertical_align = static_cast<uint8_t>(decl.v.enum_val);
+        }
+        break;
     case DONG_PROP_USER_SELECT:
         if (decl.value_kind == DeclValueKind::Enum) style.user_select = static_cast<uint8_t>(decl.v.enum_val);
         break;
@@ -3341,6 +3798,410 @@ void applyDeclarationInternal(const CSSDeclaration& decl,
     case DONG_PROP_BACKFACE_VISIBILITY:
         if (decl.value_kind == DeclValueKind::Enum) style.rareMut().backface_visibility = static_cast<uint8_t>(decl.v.enum_val);
         break;
+    case DONG_PROP_BORDER_SPACING: {
+        if (decl.value_kind == DeclValueKind::Length) {
+            const float px = std::max(0.0f, resolveLengthPxCtx(len, style.font_size, ctx));
+            StyleRareData& r = style.rareMut();
+            r.border_spacing_x = px;
+            r.border_spacing_y = px;
+        } else if (!raw.empty()) {
+            std::vector<std::string_view> parts;
+            splitWhitespace(raw, parts);
+            CompactLength l0{}, l1{};
+            if (!parts.empty() && parseCompactLength(parts[0], &l0)) {
+                const float x = std::max(0.0f, resolveLengthPxCtx(l0, style.font_size, ctx));
+                float y = x;
+                if (parts.size() >= 2 && parseCompactLength(parts[1], &l1)) {
+                    y = std::max(0.0f, resolveLengthPxCtx(l1, style.font_size, ctx));
+                }
+                StyleRareData& r = style.rareMut();
+                r.border_spacing_x = x;
+                r.border_spacing_y = y;
+            }
+        }
+        break;
+    }
+    case DONG_PROP_FILTER:
+    case DONG_PROP_BACKDROP_FILTER: {
+        const std::string_view t = trimSpace(raw);
+        if (t.empty()) break;
+        const bool is_backdrop = (decl.prop_id == DONG_PROP_BACKDROP_FILTER);
+        if (eqIgnoreCase(t, "none")) {
+            if (!style.hasDefaultRare()) {
+                StyleRareData& r = style.rareMut();
+                if (is_backdrop) r.backdrop_filters.clear();
+                else r.filters.clear();
+            }
+            break;
+        }
+        std::vector<FilterRecord> parsed;
+        size_t i = 0;
+        const size_t n = t.size();
+        while (i < n) {
+            while (i < n && isAsciiSpace(t[i])) ++i;
+            if (i >= n) break;
+            const size_t ns = i;
+            while (i < n && t[i] != '(' && !isAsciiSpace(t[i])) ++i;
+            const std::string_view fn = t.substr(ns, i - ns);
+            while (i < n && isAsciiSpace(t[i])) ++i;
+            if (i >= n || t[i] != '(') break;
+            ++i;
+            const size_t as = i;
+            int depth = 1;
+            while (i < n && depth > 0) {
+                if (t[i] == '(') ++depth;
+                else if (t[i] == ')') --depth;
+                ++i;
+            }
+            const size_t ae = (depth == 0) ? (i - 1) : i;
+            const std::string_view arg = trimSpace(t.substr(as, ae - as));
+            if (arg.empty()) continue;
+
+            FilterRecord rec{};
+            bool ok = false;
+            auto parseUnitOrPct = [&](float& out_v) -> bool {
+                float fv = 0.0f;
+                std::string_view rest;
+                if (!parseFloatExact(arg, &fv, &rest)) return false;
+                rest = trimSpace(rest);
+                if (rest == "%") { out_v = fv * 0.01f; return true; }
+                if (rest.empty()) { out_v = fv; return true; }
+                return false;
+            };
+            if (eqIgnoreCase(fn, "blur")) {
+                CompactLength cl{};
+                if (parseCompactLength(arg, &cl)) {
+                    rec.kind = FilterRecord::Kind::Blur;
+                    rec.amount = std::max(0.0f, resolveLengthPxCtx(cl, style.font_size, ctx));
+                    ok = true;
+                }
+            } else if (eqIgnoreCase(fn, "brightness")) {
+                rec.kind = FilterRecord::Kind::Brightness;
+                ok = parseUnitOrPct(rec.amount);
+            } else if (eqIgnoreCase(fn, "contrast")) {
+                rec.kind = FilterRecord::Kind::Contrast;
+                ok = parseUnitOrPct(rec.amount);
+            } else if (eqIgnoreCase(fn, "grayscale")) {
+                rec.kind = FilterRecord::Kind::Grayscale;
+                ok = parseUnitOrPct(rec.amount);
+            } else if (eqIgnoreCase(fn, "saturate")) {
+                rec.kind = FilterRecord::Kind::Saturate;
+                ok = parseUnitOrPct(rec.amount);
+            } else if (eqIgnoreCase(fn, "sepia")) {
+                rec.kind = FilterRecord::Kind::Sepia;
+                ok = parseUnitOrPct(rec.amount);
+            } else if (eqIgnoreCase(fn, "invert")) {
+                rec.kind = FilterRecord::Kind::Invert;
+                ok = parseUnitOrPct(rec.amount);
+            } else if (eqIgnoreCase(fn, "opacity")) {
+                rec.kind = FilterRecord::Kind::Opacity;
+                ok = parseUnitOrPct(rec.amount);
+            } else if (eqIgnoreCase(fn, "hue-rotate")) {
+                rec.kind = FilterRecord::Kind::HueRotate;
+                ok = parseAngleDeg(arg, &rec.amount);
+            }
+            if (ok) parsed.push_back(rec);
+        }
+        StyleRareData& r = style.rareMut();
+        if (is_backdrop) r.backdrop_filters = std::move(parsed);
+        else r.filters = std::move(parsed);
+        break;
+    }
+    case DONG_PROP_TRANSITION:
+    case DONG_PROP_TRANSITION_PROPERTY:
+    case DONG_PROP_TRANSITION_DURATION:
+    case DONG_PROP_TRANSITION_TIMING_FUNCTION:
+    case DONG_PROP_TRANSITION_DELAY: {
+        auto parseTimeSec = [](std::string_view sv, float& out_s) -> bool {
+            sv = trimSpace(sv);
+            float v = 0.0f;
+            std::string_view rest;
+            if (!parseFloatExact(sv, &v, &rest)) return false;
+            rest = trimSpace(rest);
+            if (eqIgnoreCase(rest, "ms")) { out_s = v * 0.001f; return true; }
+            if (eqIgnoreCase(rest, "s")) { out_s = v; return true; }
+            if (rest.empty() && v == 0.0f) { out_s = 0.0f; return true; }
+            return false;
+        };
+        auto parseTimingFn = [](std::string_view sv, TimingFunctionV2& out_tf) -> bool {
+            sv = trimSpace(sv);
+            if (eqIgnoreCase(sv, "linear")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::Linear; return true; }
+            if (eqIgnoreCase(sv, "ease")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::Ease; out_tf.x1 = 0.25f; out_tf.y1 = 0.1f; out_tf.x2 = 0.25f; out_tf.y2 = 1.0f; return true; }
+            if (eqIgnoreCase(sv, "ease-in")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::EaseIn; out_tf.x1 = 0.42f; out_tf.y1 = 0.0f; out_tf.x2 = 1.0f; out_tf.y2 = 1.0f; return true; }
+            if (eqIgnoreCase(sv, "ease-out")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::EaseOut; out_tf.x1 = 0.0f; out_tf.y1 = 0.0f; out_tf.x2 = 0.58f; out_tf.y2 = 1.0f; return true; }
+            if (eqIgnoreCase(sv, "ease-in-out")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::EaseInOut; out_tf.x1 = 0.42f; out_tf.y1 = 0.0f; out_tf.x2 = 0.58f; out_tf.y2 = 1.0f; return true; }
+            if (startsWithCI(sv, "cubic-bezier(") && sv.back() == ')') {
+                std::vector<std::string_view> args;
+                splitTopLevelComma(sv.substr(13, sv.size() - 14), args);
+                if (args.size() == 4) {
+                    float a = 0, b = 0, c = 0, d = 0;
+                    if (parseFloatExact(args[0], &a) && parseFloatExact(args[1], &b) &&
+                        parseFloatExact(args[2], &c) && parseFloatExact(args[3], &d)) {
+                        out_tf = {};
+                        out_tf.kind = TimingFunctionV2::Kind::CubicBezier;
+                        out_tf.x1 = std::clamp(a, 0.0f, 1.0f);
+                        out_tf.y1 = b;
+                        out_tf.x2 = std::clamp(c, 0.0f, 1.0f);
+                        out_tf.y2 = d;
+                        return true;
+                    }
+                }
+            }
+            if (startsWithCI(sv, "steps(") && sv.back() == ')') {
+                std::vector<std::string_view> args;
+                splitTopLevelComma(sv.substr(6, sv.size() - 7), args);
+                int32_t cnt = 1;
+                if (!args.empty() && parseIntExact(args[0], &cnt) && cnt > 0) {
+                    out_tf = {};
+                    out_tf.kind = TimingFunctionV2::Kind::Steps;
+                    out_tf.steps = static_cast<uint16_t>(std::min(cnt, 4096));
+                    if (args.size() >= 2 && (eqIgnoreCase(trimSpace(args[1]), "start") ||
+                                             eqIgnoreCase(trimSpace(args[1]), "jump-start"))) {
+                        out_tf.step_start = 1;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const std::string_view t = trimSpace(raw);
+        if (t.empty()) break;
+        std::vector<std::string_view> items;
+        splitTopLevelComma(t, items);
+        if (items.empty()) break;
+
+        StyleRareData& r = style.rareMut();
+        if (decl.prop_id == DONG_PROP_TRANSITION) {
+            r.transition_spec = atoms.intern(t);
+            r.transitions.clear();
+            for (std::string_view item : items) {
+                std::vector<std::string_view> toks;
+                splitWhitespace(item, toks);
+                TransitionSpecV2 ts{};
+                int time_idx = 0;
+                for (std::string_view tok : toks) {
+                    float sec = 0.0f;
+                    TimingFunctionV2 tf{};
+                    if (parseTimeSec(tok, sec)) {
+                        if (time_idx == 0) ts.duration_sec = std::max(0.0f, sec);
+                        else if (time_idx == 1) ts.delay_sec = sec;
+                        ++time_idx;
+                    } else if (parseTimingFn(tok, tf)) {
+                        ts.timing = tf;
+                    } else if (eqIgnoreCase(tok, "none")) {
+                        ts.none = true;
+                        ts.all_props = false;
+                    } else if (eqIgnoreCase(tok, "all")) {
+                        ts.all_props = true;
+                        ts.none = false;
+                    } else {
+                        const DongPropertyId pid = parsePropertyId(tok);
+                        if (pid != DONG_PROP_NONE) {
+                            ts.prop_id = pid;
+                            ts.all_props = false;
+                            ts.none = false;
+                        }
+                    }
+                }
+                if (!ts.none) r.transitions.push_back(ts);
+            }
+        } else {
+            if (r.transitions.size() < items.size()) r.transitions.resize(items.size());
+            for (size_t idx = 0; idx < items.size(); ++idx) {
+                const std::string_view val = trimSpace(items[idx]);
+                auto& ts = r.transitions[idx];
+                if (decl.prop_id == DONG_PROP_TRANSITION_PROPERTY) {
+                    if (eqIgnoreCase(val, "none")) { ts.none = true; ts.all_props = false; }
+                    else if (eqIgnoreCase(val, "all")) { ts.all_props = true; ts.none = false; }
+                    else { ts.prop_id = parsePropertyId(val); ts.all_props = false; ts.none = (ts.prop_id == DONG_PROP_NONE); }
+                } else if (decl.prop_id == DONG_PROP_TRANSITION_DURATION) {
+                    float sec = 0.0f;
+                    if (parseTimeSec(val, sec)) ts.duration_sec = std::max(0.0f, sec);
+                } else if (decl.prop_id == DONG_PROP_TRANSITION_DELAY) {
+                    float sec = 0.0f;
+                    if (parseTimeSec(val, sec)) ts.delay_sec = sec;
+                } else if (decl.prop_id == DONG_PROP_TRANSITION_TIMING_FUNCTION) {
+                    TimingFunctionV2 tf{};
+                    if (parseTimingFn(val, tf)) ts.timing = tf;
+                }
+            }
+        }
+        break;
+    }
+    case DONG_PROP_ANIMATION:
+    case DONG_PROP_ANIMATION_NAME:
+    case DONG_PROP_ANIMATION_DURATION:
+    case DONG_PROP_ANIMATION_TIMING_FUNCTION:
+    case DONG_PROP_ANIMATION_DELAY:
+    case DONG_PROP_ANIMATION_ITERATION_COUNT:
+    case DONG_PROP_ANIMATION_DIRECTION:
+    case DONG_PROP_ANIMATION_FILL_MODE:
+    case DONG_PROP_ANIMATION_PLAY_STATE: {
+        auto parseTimeSec = [](std::string_view sv, float& out_s) -> bool {
+            sv = trimSpace(sv);
+            float v = 0.0f;
+            std::string_view rest;
+            if (!parseFloatExact(sv, &v, &rest)) return false;
+            rest = trimSpace(rest);
+            if (eqIgnoreCase(rest, "ms")) { out_s = v * 0.001f; return true; }
+            if (eqIgnoreCase(rest, "s")) { out_s = v; return true; }
+            if (rest.empty() && v == 0.0f) { out_s = 0.0f; return true; }
+            return false;
+        };
+        auto parseTimingFn = [](std::string_view sv, TimingFunctionV2& out_tf) -> bool {
+            sv = trimSpace(sv);
+            if (eqIgnoreCase(sv, "linear")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::Linear; return true; }
+            if (eqIgnoreCase(sv, "ease")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::Ease; out_tf.x1 = 0.25f; out_tf.y1 = 0.1f; out_tf.x2 = 0.25f; out_tf.y2 = 1.0f; return true; }
+            if (eqIgnoreCase(sv, "ease-in")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::EaseIn; out_tf.x1 = 0.42f; out_tf.y1 = 0.0f; out_tf.x2 = 1.0f; out_tf.y2 = 1.0f; return true; }
+            if (eqIgnoreCase(sv, "ease-out")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::EaseOut; out_tf.x1 = 0.0f; out_tf.y1 = 0.0f; out_tf.x2 = 0.58f; out_tf.y2 = 1.0f; return true; }
+            if (eqIgnoreCase(sv, "ease-in-out")) { out_tf = {}; out_tf.kind = TimingFunctionV2::Kind::EaseInOut; out_tf.x1 = 0.42f; out_tf.y1 = 0.0f; out_tf.x2 = 0.58f; out_tf.y2 = 1.0f; return true; }
+            if (startsWithCI(sv, "cubic-bezier(") && sv.back() == ')') {
+                std::vector<std::string_view> args;
+                splitTopLevelComma(sv.substr(13, sv.size() - 14), args);
+                if (args.size() == 4) {
+                    float a = 0, b = 0, c = 0, d = 0;
+                    if (parseFloatExact(args[0], &a) && parseFloatExact(args[1], &b) &&
+                        parseFloatExact(args[2], &c) && parseFloatExact(args[3], &d)) {
+                        out_tf = {};
+                        out_tf.kind = TimingFunctionV2::Kind::CubicBezier;
+                        out_tf.x1 = std::clamp(a, 0.0f, 1.0f);
+                        out_tf.y1 = b;
+                        out_tf.x2 = std::clamp(c, 0.0f, 1.0f);
+                        out_tf.y2 = d;
+                        return true;
+                    }
+                }
+            }
+            if (startsWithCI(sv, "steps(") && sv.back() == ')') {
+                std::vector<std::string_view> args;
+                splitTopLevelComma(sv.substr(6, sv.size() - 7), args);
+                int32_t cnt = 1;
+                if (!args.empty() && parseIntExact(args[0], &cnt) && cnt > 0) {
+                    out_tf = {};
+                    out_tf.kind = TimingFunctionV2::Kind::Steps;
+                    out_tf.steps = static_cast<uint16_t>(std::min(cnt, 4096));
+                    if (args.size() >= 2 && (eqIgnoreCase(trimSpace(args[1]), "start") ||
+                                             eqIgnoreCase(trimSpace(args[1]), "jump-start"))) {
+                        out_tf.step_start = 1;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const std::string_view t = trimSpace(raw);
+        if (t.empty()) break;
+        std::vector<std::string_view> items;
+        splitTopLevelComma(t, items);
+        if (items.empty()) break;
+
+        StyleRareData& r = style.rareMut();
+        if (decl.prop_id == DONG_PROP_ANIMATION) {
+            r.animation_spec = atoms.intern(t);
+            r.animations.clear();
+            if (eqIgnoreCase(t, "none")) break;
+            for (std::string_view item : items) {
+                std::vector<std::string_view> toks;
+                splitWhitespace(item, toks);
+                AnimationSpecV2 as{};
+                int time_idx = 0;
+                for (std::string_view tok : toks) {
+                    float sec = 0.0f;
+                    float num = 0.0f;
+                    std::string_view rest;
+                    TimingFunctionV2 tf{};
+                    if (parseTimeSec(tok, sec)) {
+                        if (time_idx == 0) as.duration_sec = std::max(0.0f, sec);
+                        else if (time_idx == 1) as.delay_sec = sec;
+                        ++time_idx;
+                    } else if (parseTimingFn(tok, tf)) {
+                        as.timing = tf;
+                    } else if (eqIgnoreCase(tok, "infinite")) {
+                        as.iteration_count = -1.0f;
+                    } else if (eqIgnoreCase(tok, "normal")) {
+                        as.direction = AnimationSpecV2::Direction::Normal;
+                    } else if (eqIgnoreCase(tok, "reverse")) {
+                        as.direction = AnimationSpecV2::Direction::Reverse;
+                    } else if (eqIgnoreCase(tok, "alternate")) {
+                        as.direction = AnimationSpecV2::Direction::Alternate;
+                    } else if (eqIgnoreCase(tok, "alternate-reverse")) {
+                        as.direction = AnimationSpecV2::Direction::AlternateReverse;
+                    } else if (eqIgnoreCase(tok, "forwards")) {
+                        as.fill_mode = AnimationSpecV2::FillMode::Forwards;
+                    } else if (eqIgnoreCase(tok, "backwards")) {
+                        as.fill_mode = AnimationSpecV2::FillMode::Backwards;
+                    } else if (eqIgnoreCase(tok, "both")) {
+                        as.fill_mode = AnimationSpecV2::FillMode::Both;
+                    } else if (eqIgnoreCase(tok, "running")) {
+                        as.play_state = AnimationSpecV2::PlayState::Running;
+                    } else if (eqIgnoreCase(tok, "paused")) {
+                        as.play_state = AnimationSpecV2::PlayState::Paused;
+                    } else if (eqIgnoreCase(tok, "none")) {
+                        if (as.name.empty()) as.name.clear();
+                        else as.fill_mode = AnimationSpecV2::FillMode::None;
+                    } else if (parseFloatExact(tok, &num, &rest) && trimSpace(rest).empty() && num >= 0.0f) {
+                        as.iteration_count = num;
+                    } else if (as.name.empty()) {
+                        std::string_view nm = trimSpace(tok);
+                        if (nm.size() >= 2 && ((nm.front() == '"' && nm.back() == '"') ||
+                                               (nm.front() == '\'' && nm.back() == '\''))) {
+                            nm = nm.substr(1, nm.size() - 2);
+                        }
+                        as.name.assign(nm);
+                    }
+                }
+                if (!as.name.empty()) r.animations.push_back(std::move(as));
+            }
+        } else {
+            if (r.animations.size() < items.size()) r.animations.resize(items.size());
+            for (size_t idx = 0; idx < items.size(); ++idx) {
+                const std::string_view val = trimSpace(items[idx]);
+                auto& as = r.animations[idx];
+                if (decl.prop_id == DONG_PROP_ANIMATION_NAME) {
+                    if (eqIgnoreCase(val, "none")) {
+                        as.name.clear();
+                    } else {
+                        std::string_view nm = val;
+                        if (nm.size() >= 2 && ((nm.front() == '"' && nm.back() == '"') ||
+                                               (nm.front() == '\'' && nm.back() == '\''))) {
+                            nm = nm.substr(1, nm.size() - 2);
+                        }
+                        as.name.assign(nm);
+                    }
+                } else if (decl.prop_id == DONG_PROP_ANIMATION_DURATION) {
+                    float sec = 0.0f;
+                    if (parseTimeSec(val, sec)) as.duration_sec = std::max(0.0f, sec);
+                } else if (decl.prop_id == DONG_PROP_ANIMATION_DELAY) {
+                    float sec = 0.0f;
+                    if (parseTimeSec(val, sec)) as.delay_sec = sec;
+                } else if (decl.prop_id == DONG_PROP_ANIMATION_TIMING_FUNCTION) {
+                    TimingFunctionV2 tf{};
+                    if (parseTimingFn(val, tf)) as.timing = tf;
+                } else if (decl.prop_id == DONG_PROP_ANIMATION_ITERATION_COUNT) {
+                    float num = 0.0f;
+                    std::string_view rest;
+                    if (eqIgnoreCase(val, "infinite")) as.iteration_count = -1.0f;
+                    else if (parseFloatExact(val, &num, &rest) && trimSpace(rest).empty() && num >= 0.0f) as.iteration_count = num;
+                } else if (decl.prop_id == DONG_PROP_ANIMATION_DIRECTION) {
+                    if (eqIgnoreCase(val, "normal")) as.direction = AnimationSpecV2::Direction::Normal;
+                    else if (eqIgnoreCase(val, "reverse")) as.direction = AnimationSpecV2::Direction::Reverse;
+                    else if (eqIgnoreCase(val, "alternate")) as.direction = AnimationSpecV2::Direction::Alternate;
+                    else if (eqIgnoreCase(val, "alternate-reverse")) as.direction = AnimationSpecV2::Direction::AlternateReverse;
+                } else if (decl.prop_id == DONG_PROP_ANIMATION_FILL_MODE) {
+                    if (eqIgnoreCase(val, "none")) as.fill_mode = AnimationSpecV2::FillMode::None;
+                    else if (eqIgnoreCase(val, "forwards")) as.fill_mode = AnimationSpecV2::FillMode::Forwards;
+                    else if (eqIgnoreCase(val, "backwards")) as.fill_mode = AnimationSpecV2::FillMode::Backwards;
+                    else if (eqIgnoreCase(val, "both")) as.fill_mode = AnimationSpecV2::FillMode::Both;
+                } else if (decl.prop_id == DONG_PROP_ANIMATION_PLAY_STATE) {
+                    if (eqIgnoreCase(val, "paused")) as.play_state = AnimationSpecV2::PlayState::Paused;
+                    else if (eqIgnoreCase(val, "running")) as.play_state = AnimationSpecV2::PlayState::Running;
+                }
+            }
+        }
+        break;
+    }
     default:
         break;
     }
@@ -3625,18 +4486,324 @@ bool matchesSelector(const DOMArena& arena,
 }
 
 // ============================================================================
+// CSS content string decoder & @font-face / @media helpers
+// ============================================================================
+
+namespace {
+
+inline void appendCodepointUtf8(uint32_t cp, std::string& out) {
+    if (cp == 0 || cp > 0x10FFFFu) return;
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+inline int hexDigitVal(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+inline std::string stripCssQuotes(std::string_view sv) {
+    sv = trimSpace(sv);
+    if (sv.size() >= 2 && ((sv.front() == '"' && sv.back() == '"') ||
+                           (sv.front() == '\'' && sv.back() == '\''))) {
+        sv = sv.substr(1, sv.size() - 2);
+    }
+    return std::string(sv);
+}
+
+inline std::string normalizeRelativePath(std::string_view base_dir, std::string_view rel) {
+    std::string combined;
+    if (!rel.empty() && (rel.front() == '/' || (rel.size() >= 2 && rel[1] == ':') ||
+                         startsWithCI(rel, "http://") || startsWithCI(rel, "https://") ||
+                         startsWithCI(rel, "data:"))) {
+        combined.assign(rel);
+    } else if (!base_dir.empty()) {
+        combined.assign(base_dir);
+        if (combined.back() != '/' && combined.back() != '\\') combined.push_back('/');
+        combined.append(rel);
+    } else {
+        combined.assign(rel);
+    }
+    for (char& ch : combined) {
+        if (ch == '\\') ch = '/';
+    }
+    std::vector<std::string_view> parts;
+    size_t i = 0;
+    const bool leading_slash = (!combined.empty() && combined.front() == '/');
+    while (i < combined.size()) {
+        while (i < combined.size() && combined[i] == '/') ++i;
+        const size_t s = i;
+        while (i < combined.size() && combined[i] != '/') ++i;
+        if (i == s) break;
+        const std::string_view seg = std::string_view(combined).substr(s, i - s);
+        if (seg == ".") continue;
+        if (seg == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else if (!leading_slash) parts.push_back(seg);
+        } else {
+            parts.push_back(seg);
+        }
+    }
+    std::string out;
+    if (leading_slash) out.push_back('/');
+    for (size_t k = 0; k < parts.size(); ++k) {
+        if (k > 0) out.push_back('/');
+        out.append(parts[k]);
+    }
+    return out;
+}
+
+inline bool isSupportedFontUrl(std::string_view url) noexcept {
+    // Strip ?query and #hash
+    if (const size_t q = url.find_first_of("?#"); q != std::string_view::npos) {
+        url = url.substr(0, q);
+    }
+    auto endsWithCI = [&](std::string_view suf) noexcept {
+        return url.size() >= suf.size() && eqIgnoreCase(url.substr(url.size() - suf.size()), suf);
+    };
+    return endsWithCI(".ttf") || endsWithCI(".otf") || endsWithCI(".ttc") || endsWithCI(".otc");
+}
+
+inline std::string pickFontFaceSrcUrl(std::string_view src_val, std::string_view base_dir) {
+    std::string best_url;
+    std::string first_url;
+    size_t i = 0;
+    const size_t n = src_val.size();
+    while (i < n) {
+        if (i + 4 <= n && startsWithCI(src_val.substr(i, 4), "url(")) {
+            i += 4;
+            while (i < n && isAsciiSpace(src_val[i])) ++i;
+            std::string_view u;
+            if (i < n && (src_val[i] == '"' || src_val[i] == '\'')) {
+                const char q = src_val[i++];
+                const size_t s = i;
+                while (i < n && src_val[i] != q) ++i;
+                u = src_val.substr(s, i - s);
+                if (i < n) ++i;
+                while (i < n && src_val[i] != ')') ++i;
+            } else {
+                const size_t s = i;
+                while (i < n && src_val[i] != ')') ++i;
+                u = trimSpace(src_val.substr(s, i - s));
+            }
+            if (i < n && src_val[i] == ')') ++i;
+            if (!u.empty() && !startsWithCI(u, "data:")) {
+                const std::string resolved = normalizeRelativePath(base_dir, u);
+                if (first_url.empty()) first_url = resolved;
+                if (isSupportedFontUrl(u)) {
+                    best_url = resolved;
+                    break;
+                }
+            }
+        } else {
+            ++i;
+        }
+    }
+    return !best_url.empty() ? best_url : first_url;
+}
+
+inline MediaQueryV2 parseMediaQueryHeader(std::string_view expr) {
+    MediaQueryV2 mq{};
+    std::vector<std::string_view> comma_parts;
+    splitTopLevelComma(expr, comma_parts);
+    if (comma_parts.empty()) {
+        mq.branches.push_back(MediaConditionV2{});
+        return mq;
+    }
+    for (std::string_view part : comma_parts) {
+        part = trimSpace(part);
+        MediaConditionV2 cond{};
+        if (part.empty()) {
+            mq.branches.push_back(cond);
+            continue;
+        }
+        bool negated = false;
+        if (startsWithCI(part, "not ") || startsWithCI(part, "not\t")) {
+            negated = true;
+            part = trimSpace(part.substr(4));
+        } else if (startsWithCI(part, "only ") || startsWithCI(part, "only\t")) {
+            part = trimSpace(part.substr(5));
+        }
+
+        // Check media type token before first '(' or 'and'
+        size_t i = 0;
+        const size_t n = part.size();
+        while (i < n) {
+            while (i < n && isAsciiSpace(part[i])) ++i;
+            if (i >= n) break;
+            if (part[i] == '(') {
+                ++i;
+                const size_t fs = i;
+                int depth = 1;
+                while (i < n && depth > 0) {
+                    if (part[i] == '(') ++depth;
+                    else if (part[i] == ')') --depth;
+                    ++i;
+                }
+                const std::string_view feat = trimSpace(part.substr(fs, (depth == 0 ? i - 1 : i) - fs));
+                const size_t colon = feat.find(':');
+                if (colon != std::string_view::npos) {
+                    const std::string_view fname = trimSpace(feat.substr(0, colon));
+                    const std::string_view fval = trimSpace(feat.substr(colon + 1));
+                    CompactLength cl{};
+                    if (eqIgnoreCase(fname, "min-width") && parseCompactLength(fval, &cl)) {
+                        const float px = (cl.unit() == LengthUnit::Em || cl.unit() == LengthUnit::Rem)
+                                             ? cl.value() * 16.0f : cl.value();
+                        cond.min_width = std::max(cond.min_width, px);
+                    } else if (eqIgnoreCase(fname, "max-width") && parseCompactLength(fval, &cl)) {
+                        const float px = (cl.unit() == LengthUnit::Em || cl.unit() == LengthUnit::Rem)
+                                             ? cl.value() * 16.0f : cl.value();
+                        cond.max_width = (cond.max_width < 0.0f) ? px : std::min(cond.max_width, px);
+                    } else if (eqIgnoreCase(fname, "min-height") && parseCompactLength(fval, &cl)) {
+                        const float px = (cl.unit() == LengthUnit::Em || cl.unit() == LengthUnit::Rem)
+                                             ? cl.value() * 16.0f : cl.value();
+                        cond.min_height = std::max(cond.min_height, px);
+                    } else if (eqIgnoreCase(fname, "max-height") && parseCompactLength(fval, &cl)) {
+                        const float px = (cl.unit() == LengthUnit::Em || cl.unit() == LengthUnit::Rem)
+                                             ? cl.value() * 16.0f : cl.value();
+                        cond.max_height = (cond.max_height < 0.0f) ? px : std::min(cond.max_height, px);
+                    } else if (eqIgnoreCase(fname, "prefers-reduced-motion") && eqIgnoreCase(fval, "reduce")) {
+                        cond.impossible = true;
+                    } else if (eqIgnoreCase(fname, "prefers-color-scheme") && eqIgnoreCase(fval, "light")) {
+                        // Default desktop/game rendering matches dark or unspecified; light-only queries don't fail unless needed.
+                    }
+                }
+            } else {
+                const size_t ts = i;
+                while (i < n && !isAsciiSpace(part[i]) && part[i] != '(') ++i;
+                const std::string_view tok = part.substr(ts, i - ts);
+                if (eqIgnoreCase(tok, "print") || eqIgnoreCase(tok, "speech")) {
+                    cond.impossible = true;
+                }
+            }
+        }
+        if (negated) {
+            if (cond.min_width < 0.0f && cond.max_width < 0.0f &&
+                cond.min_height < 0.0f && cond.max_height < 0.0f) {
+                cond.impossible = !cond.impossible;
+            }
+        }
+        mq.branches.push_back(cond);
+    }
+    return mq;
+}
+
+} // namespace
+
+bool decodeCssContentString(std::string_view raw, bool& out_generates_box, std::string& out_utf8) {
+    out_generates_box = false;
+    out_utf8.clear();
+    raw = trimSpace(raw);
+    if (raw.empty() || eqIgnoreCase(raw, "none") || eqIgnoreCase(raw, "normal")) {
+        return false;
+    }
+    size_t i = 0;
+    const size_t n = raw.size();
+    bool found_string = false;
+    while (i < n) {
+        while (i < n && isAsciiSpace(raw[i])) ++i;
+        if (i >= n) break;
+        if (raw[i] == '"' || raw[i] == '\'') {
+            const char q = raw[i++];
+            found_string = true;
+            while (i < n && raw[i] != q) {
+                if (raw[i] == '\\' && i + 1 < n) {
+                    ++i;
+                    if (raw[i] == '\n') {
+                        ++i;
+                    } else if (raw[i] == '\r') {
+                        ++i;
+                        if (i < n && raw[i] == '\n') ++i;
+                    } else if (hexDigitVal(raw[i]) >= 0) {
+                        uint32_t cp = 0;
+                        int digits = 0;
+                        while (i < n && digits < 6) {
+                            const int hv = hexDigitVal(raw[i]);
+                            if (hv < 0) break;
+                            cp = (cp << 4) | static_cast<uint32_t>(hv);
+                            ++digits;
+                            ++i;
+                        }
+                        // CSS Syntax §4.3.7: consume one optional trailing whitespace char after hex escape.
+                        if (i < n && raw[i] == '\r') {
+                            ++i;
+                            if (i < n && raw[i] == '\n') ++i;
+                        } else if (i < n && isAsciiSpace(raw[i])) {
+                            ++i;
+                        }
+                        appendCodepointUtf8(cp, out_utf8);
+                    } else {
+                        out_utf8.push_back(raw[i++]);
+                    }
+                } else {
+                    out_utf8.push_back(raw[i++]);
+                }
+            }
+            if (i < n && raw[i] == q) ++i;
+        } else {
+            // Skip unsupported tokens like attr(...) / counter(...)
+            while (i < n && !isAsciiSpace(raw[i]) && raw[i] != '"' && raw[i] != '\'') ++i;
+        }
+    }
+    out_generates_box = found_string;
+    return found_string;
+}
+
+bool MediaQueryV2::matches(float vp_w, float vp_h) const noexcept {
+    if (branches.empty()) return true;
+    for (const MediaConditionV2& c : branches) {
+        if (c.impossible) continue;
+        if (c.min_width >= 0.0f && vp_w < c.min_width) continue;
+        if (c.max_width >= 0.0f && vp_w > c.max_width) continue;
+        if (c.min_height >= 0.0f && vp_h < c.min_height) continue;
+        if (c.max_height >= 0.0f && vp_h > c.max_height) continue;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
 // StyleSheetV2
 // ============================================================================
 
 void StyleSheetV2::clear() {
     rules_.clear();
     declarations_.clear();
+    font_faces_.clear();
+    keyframes_.clear();
+    media_queries_.clear();
+    custom_prop_entries_.clear();
     string_arena_.clear();
     by_id_.clear();
     by_class_.clear();
     by_tag_.clear();
     universal_.clear();
     root_custom_props_.clear();
+}
+
+const KeyframesRuleV2* StyleSheetV2::findKeyframes(std::string_view name) const noexcept {
+    // Later @keyframes with the same name override earlier ones per CSS spec.
+    for (size_t i = keyframes_.size(); i > 0u; --i) {
+        if (keyframes_[i - 1u].name == name) {
+            return &keyframes_[i - 1u];
+        }
+    }
+    return nullptr;
 }
 
 void StyleSheetV2::indexRule(uint32_t rule_index) {
@@ -3652,10 +4819,18 @@ void StyleSheetV2::indexRule(uint32_t rule_index) {
     }
 }
 
-void StyleSheetV2::parse(std::string_view css_text, AtomTable& atoms) {
+void StyleSheetV2::parse(std::string_view css_text, AtomTable& atoms, std::string_view base_dir) {
+    uint32_t order = static_cast<uint32_t>(rules_.size());
+    parseBlock(css_text, atoms, base_dir, UINT32_MAX, order);
+}
+
+void StyleSheetV2::parseBlock(std::string_view css_text,
+                              AtomTable& atoms,
+                              std::string_view base_dir,
+                              uint32_t media_query_index,
+                              uint32_t& order) {
     size_t i = 0;
     const size_t n = css_text.size();
-    uint32_t order = static_cast<uint32_t>(rules_.size());
 
     while (i < n) {
         i = skipWsAndComments(css_text, i);
@@ -3713,35 +4888,143 @@ void StyleSheetV2::parse(std::string_view css_text, AtomTable& atoms) {
         const size_t body_end = (depth == 0) ? (i - 1) : i;
         const std::string_view body = css_text.substr(body_start, body_end - body_start);
 
-        if (head.empty() || head.front() == '@') {
-            continue; // Skip @media / @keyframes / @font-face in this minimal v2 core
+        if (head.empty()) continue;
+
+        if (head.front() == '@') {
+            if (startsWithCI(head, "@font-face")) {
+                std::vector<RawDeclaration> raws;
+                tokenizeDeclarations(body, raws);
+                FontFaceRuleV2 ff{};
+                for (const RawDeclaration& rd : raws) {
+                    if (eqIgnoreCase(rd.name, "font-family")) {
+                        ff.family = stripCssQuotes(rd.value);
+                    } else if (eqIgnoreCase(rd.name, "src")) {
+                        ff.src_url = pickFontFaceSrcUrl(rd.value, base_dir);
+                    } else if (eqIgnoreCase(rd.name, "font-weight")) {
+                        const std::string_view wv = trimSpace(rd.value);
+                        int32_t wi = 0;
+                        if (eqIgnoreCase(wv, "bold")) ff.weight = 700;
+                        else if (eqIgnoreCase(wv, "normal")) ff.weight = 400;
+                        else if (parseIntExact(wv, &wi) && wi >= 100 && wi <= 1000) {
+                            ff.weight = static_cast<uint16_t>(wi);
+                        }
+                    } else if (eqIgnoreCase(rd.name, "font-style")) {
+                        const std::string_view sv = trimSpace(rd.value);
+                        if (eqIgnoreCase(sv, "italic") || eqIgnoreCase(sv, "oblique")) {
+                            ff.italic = true;
+                        }
+                    }
+                }
+                if (!ff.family.empty() && !ff.src_url.empty()) {
+                    font_faces_.push_back(std::move(ff));
+                }
+            } else if (startsWithCI(head, "@media")) {
+                const std::string_view mq_expr = trimSpace(head.substr(6));
+                const uint32_t mq_idx = static_cast<uint32_t>(media_queries_.size());
+                media_queries_.push_back(parseMediaQueryHeader(mq_expr));
+                parseBlock(body, atoms, base_dir, mq_idx, order);
+            } else if (startsWithCI(head, "@keyframes") || startsWithCI(head, "@-webkit-keyframes")) {
+                const size_t pref_len = startsWithCI(head, "@-webkit-keyframes") ? 18u : 10u;
+                const std::string kf_name = stripCssQuotes(trimSpace(head.substr(pref_len)));
+                if (!kf_name.empty()) {
+                    KeyframesRuleV2 kf{};
+                    kf.name = kf_name;
+                    size_t ki = 0;
+                    const size_t kn = body.size();
+                    while (ki < kn) {
+                        ki = skipWsAndComments(body, ki);
+                        if (ki >= kn) break;
+                        const size_t ks = ki;
+                        while (ki < kn && body[ki] != '{') ++ki;
+                        if (ki >= kn) break;
+                        const std::string_view sel_str = trimSpace(body.substr(ks, ki - ks));
+                        ++ki; // skip '{'
+                        const size_t bs = ki;
+                        int kd = 1;
+                        while (ki < kn && kd > 0) {
+                            if (body[ki] == '{') ++kd;
+                            else if (body[ki] == '}') --kd;
+                            ++ki;
+                        }
+                        const size_t be = (kd == 0) ? (ki - 1) : ki;
+                        const std::string_view kbody = body.substr(bs, be - bs);
+                        const uint32_t d_off = static_cast<uint32_t>(declarations_.size());
+                        compileDeclarations(kbody, atoms, string_arena_, declarations_);
+                        const uint32_t d_cnt = static_cast<uint32_t>(declarations_.size()) - d_off;
+                        if (d_cnt > 0u) {
+                            std::vector<std::string_view> stops;
+                            splitTopLevelComma(sel_str, stops);
+                            for (std::string_view st : stops) {
+                                st = trimSpace(st);
+                                float pct = -1.0f;
+                                if (eqIgnoreCase(st, "from")) {
+                                    pct = 0.0f;
+                                } else if (eqIgnoreCase(st, "to")) {
+                                    pct = 1.0f;
+                                } else if (!st.empty() && st.back() == '%') {
+                                    float v = 0.0f;
+                                    if (parseFloatExact(st.substr(0, st.size() - 1), &v)) {
+                                        pct = std::clamp(v * 0.01f, 0.0f, 1.0f);
+                                    }
+                                }
+                                if (pct >= 0.0f) {
+                                    kf.stops.push_back(KeyframeStopV2{pct, d_off, d_cnt});
+                                }
+                            }
+                        }
+                    }
+                    if (!kf.stops.empty()) {
+                        std::stable_sort(kf.stops.begin(), kf.stops.end(),
+                                         [](const KeyframeStopV2& a, const KeyframeStopV2& b) {
+                                             return a.offset < b.offset;
+                                         });
+                        keyframes_.push_back(std::move(kf));
+                    }
+                }
+            }
+            continue;
         }
 
         std::vector<CompiledSelector> sels;
         if (!parseSelectorList(head, atoms, sels)) continue;
 
-        // Collect CSS custom properties (--var: value) from unqualified :root / html / * rules.
-        bool collects_root_vars = false;
-        for (const CompiledSelector& sel : sels) {
-            if (sel.steps.size() == 1 && sel.pseudo_element == DONG_PSEUDO_NONE) {
-                const SelectorStep& st = sel.steps[0];
-                const bool unqualified = st.id == DONG_ATOM_INVALID &&
-                                         st.classes.empty() && st.attrs.empty();
-                if (unqualified &&
-                    ((st.pseudo_mask == kPseudoRoot) ||
-                     (st.pseudo_mask == kPseudoNone &&
-                      (st.universal || st.tag == static_cast<DongAtomId>(BuiltinAtom::Html))))) {
-                    collects_root_vars = true;
-                    break;
+        // Collect CSS custom properties (--var: value) for BOTH :root fallback AND element-scoped rules.
+        uint32_t cp_off = static_cast<uint32_t>(custom_prop_entries_.size());
+        uint16_t cp_cnt = 0;
+        if (body.find("--") != std::string_view::npos) {
+            bool collects_root_vars = false;
+            if (media_query_index == UINT32_MAX) {
+                for (const CompiledSelector& sel : sels) {
+                    if (sel.steps.size() == 1 && sel.pseudo_element == DONG_PSEUDO_NONE) {
+                        const SelectorStep& st = sel.steps[0];
+                        const bool unqualified = st.id == DONG_ATOM_INVALID &&
+                                                 st.classes.empty() && st.attrs.empty();
+                        if (unqualified &&
+                            ((st.pseudo_mask == kPseudoRoot) ||
+                             (st.pseudo_mask == kPseudoNone &&
+                              (st.universal || st.tag == static_cast<DongAtomId>(BuiltinAtom::Html))))) {
+                            collects_root_vars = true;
+                            break;
+                        }
+                    }
                 }
             }
-        }
-        if (collects_root_vars && body.find("--") != std::string_view::npos) {
             std::vector<RawDeclaration> raws;
             tokenizeDeclarations(body, raws);
             for (const RawDeclaration& rd : raws) {
                 if (rd.name.size() > 2 && rd.name[0] == '-' && rd.name[1] == '-') {
-                    root_custom_props_[std::string(rd.name)] = std::string(rd.value);
+                    if (collects_root_vars) {
+                        root_custom_props_[std::string(rd.name)] = std::string(rd.value);
+                    }
+                    CustomPropEntryV2 entry{};
+                    entry.name_offset = static_cast<uint32_t>(string_arena_.size());
+                    entry.name_len = static_cast<uint16_t>(std::min<size_t>(rd.name.size(), UINT16_MAX));
+                    string_arena_.append(rd.name.data(), entry.name_len);
+                    entry.val_offset = static_cast<uint32_t>(string_arena_.size());
+                    entry.val_len = static_cast<uint32_t>(rd.value.size());
+                    string_arena_.append(rd.value.data(), rd.value.size());
+                    custom_prop_entries_.push_back(entry);
+                    if (cp_cnt < UINT16_MAX) ++cp_cnt;
                 }
             }
         }
@@ -3749,11 +5032,19 @@ void StyleSheetV2::parse(std::string_view css_text, AtomTable& atoms) {
         const uint32_t decl_off = static_cast<uint32_t>(declarations_.size());
         compileDeclarations(body, atoms, string_arena_, declarations_);
         const uint32_t decl_cnt = static_cast<uint32_t>(declarations_.size()) - decl_off;
-        if (decl_cnt == 0) continue;
+        if (decl_cnt == 0 && cp_cnt == 0) continue;
 
         for (CompiledSelector& sel : sels) {
             const uint32_t ridx = static_cast<uint32_t>(rules_.size());
-            rules_.push_back(CSSRuleV2{std::move(sel), decl_off, decl_cnt, order++});
+            CSSRuleV2 rule{};
+            rule.selector = std::move(sel);
+            rule.decl_offset = decl_off;
+            rule.decl_count = decl_cnt;
+            rule.source_order = order++;
+            rule.media_query_index = media_query_index;
+            rule.custom_prop_offset = cp_off;
+            rule.custom_prop_count = cp_cnt;
+            rules_.push_back(std::move(rule));
             indexRule(ridx);
         }
     }
@@ -3763,7 +5054,9 @@ void StyleSheetV2::collectMatchingRules(const DOMArena& arena,
                                         DongNodeHandle node,
                                         AncestorBloomFilter ancestor_bloom,
                                         std::vector<MatchedRule>& out,
-                                        MatchStats* stats) const {
+                                        MatchStats* stats,
+                                        float viewport_w,
+                                        float viewport_h) const {
     out.clear();
     const ElementData* e = arena.getElement(node);
     if (!e) return;
@@ -3773,6 +5066,12 @@ void StyleSheetV2::collectMatchingRules(const DOMArena& arena,
             const CSSRuleV2& r = rules_[ridx];
             if (stats) ++stats->candidates_checked;
             if (r.selector.pseudo_element != DONG_PSEUDO_NONE) continue;
+            if (r.media_query_index != UINT32_MAX) {
+                if (r.media_query_index >= media_queries_.size()) continue;
+                const float vw = viewport_w > 0.0f ? viewport_w : 800.0f;
+                const float vh = viewport_h > 0.0f ? viewport_h : 600.0f;
+                if (!media_queries_[r.media_query_index].matches(vw, vh)) continue;
+            }
             if (r.selector.ancestor_bloom_mask != 0 && ancestor_bloom.bits != 0 &&
                 !ancestor_bloom.mayContain(r.selector.ancestor_bloom_mask)) {
                 if (stats) ++stats->bloom_pruned;
@@ -3780,6 +5079,55 @@ void StyleSheetV2::collectMatchingRules(const DOMArena& arena,
             }
             if (matchStepRecursive(arena, node, r.selector, 0)) {
                 if (stats) ++stats->matched;
+                out.push_back(MatchedRule{ridx, r.selector.specificity, r.source_order});
+            }
+        }
+    };
+
+    if (e->id_atom != DONG_ATOM_INVALID) {
+        if (auto it = by_id_.find(e->id_atom); it != by_id_.end()) checkBucket(it->second);
+    }
+    for (DongAtomId cls : arena.classes(node)) {
+        if (auto it = by_class_.find(cls); it != by_class_.end()) checkBucket(it->second);
+    }
+    if (e->tag != DONG_ATOM_INVALID) {
+        if (auto it = by_tag_.find(e->tag); it != by_tag_.end()) checkBucket(it->second);
+    }
+    checkBucket(universal_);
+
+    std::sort(out.begin(), out.end(), [](const MatchedRule& a, const MatchedRule& b) {
+        if (a.specificity != b.specificity) return a.specificity < b.specificity;
+        return a.source_order < b.source_order;
+    });
+}
+
+void StyleSheetV2::collectMatchingPseudoRules(const DOMArena& arena,
+                                              DongNodeHandle node,
+                                              uint8_t pseudo_element,
+                                              AncestorBloomFilter ancestor_bloom,
+                                              std::vector<MatchedRule>& out,
+                                              float viewport_w,
+                                              float viewport_h) const {
+    out.clear();
+    if (pseudo_element == DONG_PSEUDO_NONE) return;
+    const ElementData* e = arena.getElement(node);
+    if (!e) return;
+
+    auto checkBucket = [&](const std::vector<uint32_t>& bucket) {
+        for (uint32_t ridx : bucket) {
+            const CSSRuleV2& r = rules_[ridx];
+            if (r.selector.pseudo_element != pseudo_element) continue;
+            if (r.media_query_index != UINT32_MAX) {
+                if (r.media_query_index >= media_queries_.size()) continue;
+                const float vw = viewport_w > 0.0f ? viewport_w : 800.0f;
+                const float vh = viewport_h > 0.0f ? viewport_h : 600.0f;
+                if (!media_queries_[r.media_query_index].matches(vw, vh)) continue;
+            }
+            if (r.selector.ancestor_bloom_mask != 0 && ancestor_bloom.bits != 0 &&
+                !ancestor_bloom.mayContain(r.selector.ancestor_bloom_mask)) {
+                continue;
+            }
+            if (matchStepRecursive(arena, node, r.selector, 0)) {
                 out.push_back(MatchedRule{ridx, r.selector.specificity, r.source_order});
             }
         }

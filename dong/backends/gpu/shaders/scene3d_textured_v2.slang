@@ -65,13 +65,13 @@ VSOutput vsMain(uint vertexID : SV_VertexID) {
 }
 
 [shader("fragment")]
-float4 fsMain(VSOutput input) : SV_Target0 {
+float4 fsMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target0 {
     // Evaluate texture sample & screen-space derivatives in uniform control flow (WGSL compliance).
     float4 texColor = screenTexture.Sample(screenSampler, input.uv);
     float2 coord1 = input.worldPos.xz;
-    float2 deriv1 = max(fwidth(coord1), float2(1e-4, 1e-4));
+    float2 deriv1 = max(abs(ddx(coord1)) + abs(ddy(coord1)), float2(1e-4, 1e-4));
     float2 coord5 = coord1 * 0.2;
-    float2 deriv5 = max(fwidth(coord5), float2(1e-4, 1e-4));
+    float2 deriv5 = max(abs(ddx(coord5)) + abs(ddy(coord5)), float2(1e-4, 1e-4));
 
     if (uHighlight.z > 0.5) {
         float2 grid1 = abs(frac(coord1 - 0.5) - 0.5) / deriv1;
@@ -96,7 +96,25 @@ float4 fsMain(VSOutput input) : SV_Target0 {
         return float4(rgb * alpha, alpha) * uColor;
     }
 
+    // 2D HUD overlay mode: pass through premultiplied texture * opacity without backface/discard effects.
+    if (uHighlight.y > 0.5) {
+        return texColor * uColor;
+    }
+
+    // 3D HTML screen: discard fully transparent pixels (rounded billboard corners) so depth isn't polluted.
     float4 c = texColor * uColor;
+    if (c.a <= 0.004) {
+        discard;
+    }
+
+    // Rear face of 3D HTML screen: sleek dark metallic backing instead of mirrored text.
+    if (!isFrontFace) {
+        float edge = min(min(input.uv.x, 1.0 - input.uv.x),
+                         min(input.uv.y, 1.0 - input.uv.y));
+        float rim = 1.0 - smoothstep(0.012, 0.032, edge);
+        float3 backRgb = lerp(float3(0.075, 0.095, 0.145), float3(0.16, 0.22, 0.34), rim);
+        return float4(backRgb * c.a, c.a);
+    }
 
     if (uHighlight.x > 0.5) {
         float edgeDist = min(min(input.uv.x, 1.0 - input.uv.x),
@@ -109,8 +127,8 @@ float4 fsMain(VSOutput input) : SV_Target0 {
         float3 blueGlow   = float3(0.18, 0.54, 1.00);
         float3 highlightRgb = lerp(blueGlow, cyanCore, borderMask);
         float mask = saturate(max(borderMask * 0.92, glowMask));
-        c.rgb = lerp(c.rgb, highlightRgb, mask);
-        c.a   = max(c.a, mask);
+        // Premultiplied-alpha preserving highlight blend along visible panel silhouette.
+        c.rgb = lerp(c.rgb, highlightRgb * c.a, mask);
     }
 
     return c;

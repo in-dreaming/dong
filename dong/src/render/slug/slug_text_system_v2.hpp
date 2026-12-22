@@ -60,6 +60,14 @@ public:
     // Append a fallback font used when the primary font returns glyph_id == 0.
     void addFallbackFont(FontHandle handle);
 
+    // Optional on-demand fallback resolver called when neither primary nor any
+    // registered fallback font covers a Unicode codepoint (prevents tofu squares).
+    using MissingCodepointResolverFn = FontHandle (*)(void* user_data,
+                                                      uint32_t codepoint,
+                                                      FontHandle primary_handle,
+                                                      bool prefer_color);
+    void setMissingCodepointResolver(MissingCodepointResolverFn fn, void* user_data) noexcept;
+
     std::shared_ptr<const FontFaceEntry> resolveFace(FontHandle handle) const;
 
     // TextShaperFn adapter for TextLayoutCoreV2 / ParagraphLayoutCache.
@@ -138,6 +146,8 @@ private:
     std::unordered_map<FontHandle, std::shared_ptr<const FontFaceEntry>> faces_by_handle_;
     std::unordered_map<FontFaceKey, FontHandle, FontFaceKeyHash> handle_by_key_;
     std::vector<FontHandle> fallback_handles_;
+    MissingCodepointResolverFn missing_cp_resolver_ = nullptr;
+    void* missing_cp_user_data_ = nullptr;
 };
 
 } // namespace dong::render::slug

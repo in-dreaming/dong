@@ -636,13 +636,13 @@ DongResult DOMArena::insertBefore(DongNodeHandle parent, DongNodeHandle child, D
     const NodeHeader& ph_check = nodes_[parent.index];
     if (ph_check.kind != DONG_NODE_DOCUMENT &&
         ph_check.kind != DONG_NODE_DOCUMENT_FRAGMENT &&
-        ph_check.kind != DONG_NODE_ELEMENT) {
+        ph_check.kind != DONG_NODE_ELEMENT &&
+        ph_check.kind != DONG_NODE_PSEUDO_ELEMENT) {
         return DONG_RESULT_ERR_TYPE_MISMATCH;
     }
     const NodeHeader& ch_check = nodes_[child.index];
     if (ch_check.kind == DONG_NODE_DOCUMENT ||
-        ch_check.kind == DONG_NODE_DOCUMENT_FRAGMENT ||
-        ch_check.kind == DONG_NODE_PSEUDO_ELEMENT) {
+        ch_check.kind == DONG_NODE_DOCUMENT_FRAGMENT) {
         return DONG_RESULT_ERR_TYPE_MISMATCH;
     }
     if (isAncestorOrSelf(child.index, parent.index)) {

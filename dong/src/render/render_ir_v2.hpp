@@ -73,6 +73,8 @@ struct ScrollSlotV2 {
 inline constexpr uint32_t kZeroRadiiIndex = 0u;
 inline constexpr uint32_t kFullUvIndex = 0u;
 inline constexpr uint32_t kIdentityTransformIndex = 0u;
+inline constexpr uint32_t kNoFilterIndex = 0xFFFFFFFFu;
+inline constexpr uint16_t kNoFilterIndexU16 = 0xFFFFu;
 inline constexpr uint16_t kIdentityScrollSlot = 0u;
 inline constexpr uint32_t kMaxUberInstancesPerBatch = 4096u;
 inline constexpr uint32_t kMaxSlugGlyphsPerBatch = 16384u;
@@ -119,6 +121,8 @@ enum class DisplayItemKindV2 : uint8_t {
     PushLayer = 12,
     PopLayer = 13,
     HostView = 14,
+    VideoFrame = 15,
+    BackdropFilter = 16,
 };
 
 enum DisplayItemFlagsV2 : uint8_t {
@@ -128,6 +132,9 @@ enum DisplayItemFlagsV2 : uint8_t {
     kItemFlagStroke = 1u << 2,
     kItemFlagTexturePremul = 1u << 3,
     kItemFlagGradStopStraight = 1u << 4,
+    kItemFlagStrokeDashed = 1u << 5,
+    kItemFlagStrokeDotted = 1u << 6,
+    kItemFlagEllipticalRadii = 1u << 7,
 };
 
 struct DisplayItemV2 {
@@ -192,11 +199,22 @@ struct DisplayItemV2 {
             uint64_t layer_id;
             float opacity;
             uint32_t transform_index;
+            uint32_t filter_index;
         } layer;
 
         struct {
             uint32_t host_view_id;
         } host_view;
+
+        struct {
+            uint32_t video_index;
+            uint32_t radii_index;
+        } video;
+
+        struct {
+            uint32_t filter_index;
+            uint32_t radii_index;
+        } backdrop_filter;
 
         uint32_t raw[6];
     } data; // offset 24..48
@@ -213,6 +231,37 @@ static_assert(std::is_standard_layout_v<DisplayItemV2>,
 // DisplayListV2: Contiguous reusable per-frame side buffers (M6-1)
 // ============================================================================
 
+struct VideoFrameMetaV2 {
+    uint32_t video_id = 0;
+    UvRectV2 uv{0.0f, 0.0f, 1.0f, 1.0f};
+    uint32_t format = 0;
+    uint32_t color_space = 0;
+    uint32_t color_range = 0;
+    uint32_t flags = 0;
+};
+
+struct FilterEffectV2 {
+    float blur_radius = 0.0f;
+    float color_row0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float color_row1[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+    float color_row2[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+    float color_offset[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool has_color_matrix = false;
+
+    bool isActive() const noexcept {
+        return blur_radius > 0.05f || has_color_matrix;
+    }
+};
+
+struct BackdropFilterDrawV2 {
+    RectF rect{};
+    CornerRadiiV2 radii{};
+    float clip_rect[4]{};
+    float clip_radii[4]{};
+    uint32_t filter_index = kNoFilterIndex;
+    uint32_t flags = 0;
+};
+
 struct DisplayListV2 {
     std::vector<DisplayItemV2> items;
     std::vector<DongSlugGlyphInstanceV2> glyphs;
@@ -223,6 +272,8 @@ struct DisplayListV2 {
     std::vector<DongNineSliceParamsV2> nine_slices;
     std::vector<Mat4V2> transforms;
     std::vector<ScrollSlotV2> scroll_slots;
+    std::vector<VideoFrameMetaV2> videos;
+    std::vector<FilterEffectV2> filters;
 
     DisplayListV2();
 
@@ -239,6 +290,8 @@ struct DisplayListV2 {
     uint32_t pushGradParams(const Float4V2& p);
     uint32_t pushNineSlice(const DongNineSliceParamsV2& ns);
     uint32_t pushTransform(const Mat4V2& mat);
+    uint32_t pushVideo(const VideoFrameMetaV2& v);
+    uint32_t pushFilter(const FilterEffectV2& f);
     uint32_t pushGradientStops(const DongGradientStopV2* stops, uint32_t count);
     uint32_t pushGlyphs(const DongSlugGlyphInstanceV2* instances, uint32_t count);
 
@@ -263,10 +316,12 @@ public:
 
     void emitRect(RectF bounds, uint32_t premul_rgba8);
     void emitRoundedRect(RectF bounds, uint32_t premul_rgba8,
-                         const CornerRadiiV2& radii, float stroke_width = 0.0f);
+                         const CornerRadiiV2& radii, float stroke_width = 0.0f,
+                         uint8_t extra_flags = 0u);
     void emitShadow(RectF caster_bounds, uint32_t premul_rgba8,
                     const CornerRadiiV2& radii, float blur, float spread,
-                    float offset_x, float offset_y, bool inset = false);
+                    float offset_x, float offset_y, bool inset = false,
+                    uint8_t extra_flags = 0u);
     void emitLinearGradient(RectF bounds, const CornerRadiiV2& radii,
                             float angle_rad, const DongGradientStopV2* stops,
                             uint32_t stop_count, uint8_t extra_flags = 0u);
@@ -281,12 +336,14 @@ public:
     void emitImage(RectF bounds, uint32_t image_id, const UvRectV2& uv,
                    uint32_t premul_tint_rgba8 = 0xFFFFFFFFu,
                    const CornerRadiiV2& radii = {},
-                   bool texture_premul = true);
+                   bool texture_premul = true,
+                   uint8_t extra_flags = 0u);
     void emitNineSlice(RectF bounds, uint32_t image_id, const UvRectV2& uv,
                        const DongNineSliceParamsV2& params,
                        uint32_t premul_tint_rgba8 = 0xFFFFFFFFu,
                        const CornerRadiiV2& radii = {},
-                       bool texture_premul = true);
+                       bool texture_premul = true,
+                       uint8_t extra_flags = 0u);
     void emitGlyphRun(RectF bounds, uint32_t font_atlas_id,
                       const DongSlugGlyphInstanceV2* glyphs, uint32_t glyph_count);
 
@@ -296,10 +353,18 @@ public:
 
     void pushLayer(uint64_t layer_id, float opacity,
                    const Mat4V2* transform = nullptr,
-                   RectF bounds = {});
+                   RectF bounds = {},
+                   const FilterEffectV2* filter = nullptr);
     void popLayer();
 
     void emitHostView(RectF bounds, uint32_t host_view_id);
+    void emitVideoFrame(RectF bounds, const VideoFrameMetaV2& video,
+                        const CornerRadiiV2& radii = {},
+                        uint32_t premul_tint_rgba8 = 0xFFFFFFFFu,
+                        uint8_t extra_flags = 0u);
+    void emitBackdropFilter(RectF bounds, const FilterEffectV2& filter,
+                            const CornerRadiiV2& radii = {},
+                            uint8_t extra_flags = 0u);
 
     DisplayListV2& list() noexcept { return target_; }
     const DisplayListV2& list() const noexcept { return target_; }
@@ -321,6 +386,8 @@ enum class GPUCommandKindV2 : uint8_t {
     BeginLayer = 4,
     EndLayer = 5,
     HostView = 6,
+    VideoYuvDraw = 7,
+    BackdropFilter = 8,
 };
 
 struct GPUCommandV2 {
@@ -363,8 +430,11 @@ struct GPUCommandStreamV2 {
     std::vector<DongNineSliceParamsV2> nine_slices;
     std::vector<DongClipRectV2> clips;
     std::vector<Mat4V2> transforms;
+    std::vector<DongVideoYuvInstanceV2> video_instances;
+    std::vector<FilterEffectV2> filters;
+    std::vector<BackdropFilterDrawV2> backdrop_filters;
 
-    uint32_t draw_call_count = 0;   // UberQuadBatch + SlugTextBatch + HostView
+    uint32_t draw_call_count = 0;   // UberQuadBatch + SlugTextBatch + HostView + VideoYuvDraw
     uint32_t culled_item_count = 0; // Items clipped to empty area
 
     void reset() noexcept;

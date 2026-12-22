@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include <godot_cpp/classes/image.hpp>
@@ -13,12 +14,15 @@
 #include <godot_cpp/classes/text_server_manager.hpp>
 #include <godot_cpp/classes/theme_db.hpp>
 #include <godot_cpp/variant/color.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/quaternion.hpp>
 #include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/transform2d.hpp>
 #include <godot_cpp/variant/vector2.hpp>
+#include <godot_cpp/variant/vector4.hpp>
 
 namespace dong::godot_ext {
 
@@ -27,21 +31,34 @@ namespace {
 constexpr const char* kRoundedRectShaderCode = R"GD(
 shader_type canvas_item;
 uniform vec2 box_size = vec2(100.0, 40.0);
-uniform float corner_radius = 4.0;
+uniform vec4 corner_radii = vec4(4.0, 4.0, 4.0, 4.0); // TL, TR, BR, BL
 uniform float stroke_width = 0.0;
+uniform int border_style = 0; // 0=solid, 1=dashed, 2=dotted
+
+float sd_round_box(vec2 p, vec2 b, vec4 r) {
+    vec2 rr = (p.x > 0.0) ? ((p.y > 0.0) ? vec2(r.z) : vec2(r.y))
+                          : ((p.y > 0.0) ? vec2(r.w) : vec2(r.x));
+    float rad = clamp(rr.x, 0.0, min(b.x, b.y));
+    vec2 q = abs(p) - b + vec2(rad);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - rad;
+}
 
 void fragment() {
     vec2 half_size = max(box_size * 0.5, vec2(0.001));
     vec2 p = (UV - 0.5) * box_size;
-    float r = clamp(corner_radius, 0.0, min(half_size.x, half_size.y));
-    vec2 q = abs(p) - (half_size - vec2(r));
-    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    float dist = sd_round_box(p, half_size, corner_radii);
     float aa = max(fwidth(dist), 0.75);
     float outer_alpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
     float alpha = outer_alpha;
     if (stroke_width > 0.0) {
         float inner_alpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist + stroke_width);
         alpha = clamp(outer_alpha - inner_alpha, 0.0, 1.0);
+        if (border_style == 1 || border_style == 2) {
+            float perim = (abs(p.x) / max(half_size.x, 1.0) > abs(p.y) / max(half_size.y, 1.0)) ? p.y : p.x;
+            float period = (border_style == 1) ? max(stroke_width * 4.0, 6.0) : max(stroke_width * 2.0, 3.0);
+            float phase = fract((perim + 1000.0) / period);
+            if (phase > 0.55) alpha = 0.0;
+        }
     }
     COLOR = vec4(COLOR.rgb, COLOR.a * alpha);
 }
@@ -50,25 +67,38 @@ void fragment() {
 constexpr const char* kShadowShaderCode = R"GD(
 shader_type canvas_item;
 uniform vec2 box_size = vec2(100.0, 40.0);
-uniform float corner_radius = 4.0;
+uniform vec4 corner_radii = vec4(4.0, 4.0, 4.0, 4.0);
 uniform float blur_radius = 8.0;
+uniform int is_inset = 0;
+
+float sd_round_box(vec2 p, vec2 b, vec4 r) {
+    vec2 rr = (p.x > 0.0) ? ((p.y > 0.0) ? vec2(r.z) : vec2(r.y))
+                          : ((p.y > 0.0) ? vec2(r.w) : vec2(r.x));
+    float rad = clamp(rr.x, 0.0, min(b.x, b.y));
+    vec2 q = abs(p) - b + vec2(rad);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - rad;
+}
 
 void fragment() {
-    float pad = max(blur_radius * 2.0, 1.0);
+    float pad = (is_inset != 0) ? 0.0 : max(blur_radius * 2.0, 1.0);
     vec2 total_size = box_size + vec2(pad * 2.0);
     vec2 p = (UV - 0.5) * total_size;
     vec2 half_size = max(box_size * 0.5, vec2(0.001));
-    float r = clamp(corner_radius, 0.0, min(half_size.x, half_size.y));
-    vec2 q = abs(p) - (half_size - vec2(r));
-    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    float dist = sd_round_box(p, half_size, corner_radii);
     float sigma = max(blur_radius * 0.6, 0.5);
-    float alpha = 1.0 - smoothstep(-sigma, sigma * 2.0, dist);
+    float alpha = 0.0;
+    if (is_inset != 0) {
+        float inside = 1.0 - smoothstep(-0.5, 0.5, dist);
+        float inner_fade = smoothstep(-sigma * 2.0, 0.0, dist);
+        alpha = inside * inner_fade;
+    } else {
+        alpha = 1.0 - smoothstep(-sigma, sigma * 2.0, dist);
+    }
     COLOR = vec4(COLOR.rgb, COLOR.a * alpha);
 }
 )GD";
 
-inline godot::Color to_godot_color(const dong_color_t& c) {
-    // DongDrawList colors are straight (non-premultiplied) RGBA floats in [0, 1].
+inline godot::Color to_godot_color(const DongDrawColorV2& c) {
     return godot::Color(
         std::clamp(c.r, 0.0f, 1.0f),
         std::clamp(c.g, 0.0f, 1.0f),
@@ -76,7 +106,7 @@ inline godot::Color to_godot_color(const dong_color_t& c) {
         std::clamp(c.a, 0.0f, 1.0f));
 }
 
-inline godot::Rect2 to_godot_rect(const dong_rect_t& r, float inv_scale) {
+inline godot::Rect2 to_godot_rect(const DongDrawRectV2& r, float inv_scale) {
     return godot::Rect2(
         r.x * inv_scale,
         r.y * inv_scale,
@@ -84,9 +114,35 @@ inline godot::Rect2 to_godot_rect(const dong_rect_t& r, float inv_scale) {
         std::max(0.0f, r.height * inv_scale));
 }
 
-godot::Color sample_gradient_stops(const dong_draw_gradient_stop_t* stops, uint32_t count, float t) {
+inline godot::Vector4 to_godot_radii(const float radii[4], float inv_scale) {
+    return godot::Vector4(
+        std::max(0.0f, radii[0] * inv_scale),
+        std::max(0.0f, radii[1] * inv_scale),
+        std::max(0.0f, radii[2] * inv_scale),
+        std::max(0.0f, radii[3] * inv_scale));
+}
+
+inline float max_radius(const float radii[4], float inv_scale) {
+    return std::max({radii[0], radii[1], radii[2], radii[3], 0.0f}) * inv_scale;
+}
+
+godot::Color sample_gradient_stops(const DongDrawGradientStopV2* stops,
+                                   uint32_t count,
+                                   float t,
+                                   bool repeating) {
     if (!stops || count == 0u) return godot::Color(0.0f, 0.0f, 0.0f, 0.0f);
-    if (count == 1u || t <= stops[0].position) return to_godot_color(stops[0].color);
+    if (count == 1u) return to_godot_color(stops[0].color);
+    if (repeating) {
+        const float first = stops[0].position;
+        const float last = stops[count - 1u].position;
+        const float span = last - first;
+        if (span > 1e-4f) {
+            float m = std::fmod(t - first, span);
+            if (m < 0.0f) m += span;
+            t = first + m;
+        }
+    }
+    if (t <= stops[0].position) return to_godot_color(stops[0].color);
     if (t >= stops[count - 1u].position) return to_godot_color(stops[count - 1u].color);
     for (uint32_t i = 0u; i + 1u < count; ++i) {
         const float p0 = stops[i].position;
@@ -129,6 +185,12 @@ bool decode_image_bytes(const godot::PackedByteArray& bytes, godot::Ref<godot::I
     return true;
 }
 
+uint64_t make_raster_glyph_key(uint32_t font_id, uint32_t glyph_id, uint32_t px_bucket) {
+    return (static_cast<uint64_t>(font_id & 0xFFFFu) << 48u) |
+           (static_cast<uint64_t>(px_bucket & 0xFFFFu) << 32u) |
+           static_cast<uint64_t>(glyph_id);
+}
+
 } // namespace
 
 DongDrawListRenderer::~DongDrawListRenderer() {
@@ -148,6 +210,8 @@ void DongDrawListRenderer::clear() {
     child_pool_cursor_ = 0u;
     texture_cache_.clear();
     font_cache_.clear();
+    raster_glyph_cache_.clear();
+    raster_scratch_.clear();
     frame_materials_.clear();
     rounded_rect_shader_.unref();
     shadow_shader_.unref();
@@ -165,8 +229,7 @@ void DongDrawListRenderer::ensure_shaders() {
         shadow_shader_->set_code(kShadowShaderCode);
     }
     if (!fallback_font_.is_valid()) {
-        godot::ThemeDB* theme_db = godot::ThemeDB::get_singleton();
-        if (theme_db) {
+        if (godot::ThemeDB* theme_db = godot::ThemeDB::get_singleton()) {
             fallback_font_ = theme_db->get_fallback_font();
         }
     }
@@ -205,7 +268,6 @@ godot::RID DongDrawListRenderer::ensure_leaf(LayerFrame& frame) {
 }
 
 godot::RID DongDrawListRenderer::acquire_ordered_child(LayerFrame& frame) {
-    // Break the active leaf batch so any subsequent direct primitives render AFTER this child.
     frame.leaf = godot::RID();
     return acquire_child_canvas_item(frame.container);
 }
@@ -222,13 +284,13 @@ void DongDrawListRenderer::release_unused_child_items(size_t used_count) {
 }
 
 godot::Ref<godot::ImageTexture> DongDrawListRenderer::resolve_texture(
-    dong_engine_t* engine,
+    DongHostContextV2* host_ctx,
     uint32_t image_id
 ) {
-    if (!engine || image_id == 0u) return godot::Ref<godot::ImageTexture>();
+    if (!host_ctx || image_id == 0u) return godot::Ref<godot::ImageTexture>();
 
-    dong_drawlist_texture_info_t info{};
-    if (!dong_engine_get_drawlist_texture_info(engine, image_id, &info)) {
+    DongDrawTextureInfoV2 info{};
+    if (!dong_host_ctx_v2_get_texture_info(host_ctx, image_id, &info)) {
         return godot::Ref<godot::ImageTexture>();
     }
     const std::string src_path = info.source_path ? info.source_path : "";
@@ -239,18 +301,27 @@ godot::Ref<godot::ImageTexture> DongDrawListRenderer::resolve_texture(
         return it->second.texture;
     }
 
-    if (src_path.empty()) {
-        return godot::Ref<godot::ImageTexture>();
-    }
-
-    const godot::String gpath = DongFileSystemBridge::normalize_godot_path(src_path.c_str());
-    godot::PackedByteArray raw;
-    if (!DongFileSystemBridge::read_file_bytes(gpath, raw)) {
-        return godot::Ref<godot::ImageTexture>();
-    }
-
     godot::Ref<godot::Image> img;
-    if (!decode_image_bytes(raw, img)) {
+    if (info.rgba_pixels != nullptr && info.width > 0u && info.height > 0u &&
+        info.rgba_byte_len >= info.width * info.height * 4u) {
+        godot::PackedByteArray pba;
+        pba.resize(static_cast<int64_t>(info.width * info.height * 4u));
+        std::memcpy(pba.ptrw(), info.rgba_pixels, static_cast<size_t>(pba.size()));
+        img = godot::Image::create_from_data(
+            static_cast<int32_t>(info.width),
+            static_cast<int32_t>(info.height),
+            false,
+            godot::Image::FORMAT_RGBA8,
+            pba);
+    } else if (!src_path.empty()) {
+        const godot::String gpath = DongFileSystemBridge::normalize_godot_path(src_path.c_str());
+        godot::PackedByteArray raw;
+        if (DongFileSystemBridge::read_file_bytes(gpath, raw)) {
+            (void)decode_image_bytes(raw, img);
+        }
+    }
+
+    if (!img.is_valid() || img->is_empty()) {
         return godot::Ref<godot::ImageTexture>();
     }
 
@@ -265,15 +336,17 @@ godot::Ref<godot::ImageTexture> DongDrawListRenderer::resolve_texture(
     entry.source_path = src_path;
     entry.texture = tex;
     texture_cache_[image_id] = entry;
+    dong_host_ctx_v2_set_external_image_dimensions(host_ctx, image_id, entry.width, entry.height);
     return tex;
 }
 
-godot::RID DongDrawListRenderer::resolve_font_rid(dong_engine_t* engine, uint32_t font_id) {
-    if (!engine || font_id == 0u) {
+godot::RID DongDrawListRenderer::resolve_font_rid(DongHostContextV2* host_ctx, uint32_t font_id) {
+    if (!host_ctx || font_id == 0u) {
         return godot::RID();
     }
-    const char* raw_path = dong_engine_get_drawlist_font_path(engine, font_id);
-    if (!raw_path || !raw_path[0]) {
+    const char* raw_path = dong_host_ctx_v2_get_font_path(host_ctx, font_id);
+    if (!raw_path || !raw_path[0] || std::strncmp(raw_path, "memory://", 9) == 0 ||
+        std::strncmp(raw_path, "host://", 7) == 0) {
         return godot::RID();
     }
     const std::string key(raw_path);
@@ -292,15 +365,76 @@ godot::RID DongDrawListRenderer::resolve_font_rid(dong_engine_t* engine, uint32_
         return godot::RID();
     }
     const godot::TypedArray<godot::RID> rids = it->second->get_rids();
-    if (rids.is_empty()) {
-        return godot::RID();
+    return rids.is_empty() ? godot::RID() : godot::RID(rids[0]);
+}
+
+const DongDrawListRenderer::CachedRasterGlyph* DongDrawListRenderer::resolve_raster_glyph(
+    DongHostContextV2* host_ctx,
+    uint32_t font_id,
+    uint32_t glyph_id,
+    uint32_t px_size_bucket
+) {
+    if (!host_ctx || font_id == 0u) return nullptr;
+    const uint64_t key = make_raster_glyph_key(font_id, glyph_id, px_size_bucket);
+    auto it = raster_glyph_cache_.find(key);
+    if (it != raster_glyph_cache_.end()) {
+        return it->second.texture.is_valid() ? &it->second : nullptr;
     }
-    return rids[0];
+
+    DongGlyphBitmapInfoV2 info{};
+    if (raster_scratch_.size() < 65536u) {
+        raster_scratch_.resize(65536u);
+    }
+    DongBool ok = dong_host_ctx_v2_rasterize_glyph(
+        host_ctx, font_id, glyph_id, static_cast<float>(px_size_bucket),
+        raster_scratch_.data(), static_cast<uint32_t>(raster_scratch_.size()), &info);
+    if (!ok && info.required_bytes > raster_scratch_.size()) {
+        raster_scratch_.resize(info.required_bytes);
+        ok = dong_host_ctx_v2_rasterize_glyph(
+            host_ctx, font_id, glyph_id, static_cast<float>(px_size_bucket),
+            raster_scratch_.data(), static_cast<uint32_t>(raster_scratch_.size()), &info);
+    }
+
+    CachedRasterGlyph entry{};
+    if (ok && info.width > 0u && info.height > 0u) {
+        godot::PackedByteArray rgba;
+        rgba.resize(static_cast<int64_t>(info.width * info.height * 4u));
+        uint8_t* dst = rgba.ptrw();
+        if (info.is_rgba) {
+            std::memcpy(dst, raster_scratch_.data(), static_cast<size_t>(rgba.size()));
+            entry.is_rgba = true;
+        } else {
+            const uint32_t count = info.width * info.height;
+            for (uint32_t i = 0u; i < count; ++i) {
+                dst[i * 4u + 0u] = 255u;
+                dst[i * 4u + 1u] = 255u;
+                dst[i * 4u + 2u] = 255u;
+                dst[i * 4u + 3u] = raster_scratch_[i];
+            }
+            entry.is_rgba = false;
+        }
+        godot::Ref<godot::Image> img = godot::Image::create_from_data(
+            static_cast<int32_t>(info.width),
+            static_cast<int32_t>(info.height),
+            false,
+            godot::Image::FORMAT_RGBA8,
+            rgba);
+        if (img.is_valid()) {
+            entry.texture = godot::ImageTexture::create_from_image(img);
+            entry.width = info.width;
+            entry.height = info.height;
+            entry.bearing_x = info.bearing_x;
+            entry.bearing_y = info.bearing_y;
+        }
+    }
+
+    auto inserted = raster_glyph_cache_.emplace(key, std::move(entry)).first;
+    return inserted->second.texture.is_valid() ? &inserted->second : nullptr;
 }
 
 void DongDrawListRenderer::draw_rounded_rect(
     LayerFrame& frame,
-    const dong_draw_cmd_t& cmd,
+    const DongDrawCmdV2& cmd,
     float inv_scale
 ) {
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
@@ -309,9 +443,12 @@ void DongDrawListRenderer::draw_rounded_rect(
     if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
 
     const godot::Color color = to_godot_color(cmd.color);
-    const float radius = cmd.radius * inv_scale;
+    const float max_r = max_radius(cmd.radii, inv_scale);
     const float stroke = cmd.stroke_width * inv_scale;
-    if (radius <= 0.25f && stroke <= 0.0f) {
+    const int32_t bstyle = (cmd.flags & DONG_DRAW_V2_FLAG_BORDER_DASHED) ? 1
+                         : (cmd.flags & DONG_DRAW_V2_FLAG_BORDER_DOTTED) ? 2 : 0;
+
+    if (max_r <= 0.25f && stroke <= 0.0f && bstyle == 0) {
         rs->canvas_item_add_rect(ensure_leaf(frame), rect, color);
         return;
     }
@@ -322,8 +459,9 @@ void DongDrawListRenderer::draw_rounded_rect(
     mat.instantiate();
     mat->set_shader(rounded_rect_shader_);
     mat->set_shader_parameter("box_size", rect.size);
-    mat->set_shader_parameter("corner_radius", radius);
+    mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
     mat->set_shader_parameter("stroke_width", stroke);
+    mat->set_shader_parameter("border_style", bstyle);
     frame_materials_.push_back(mat);
 
     rs->canvas_item_set_material(child, mat->get_rid());
@@ -332,7 +470,7 @@ void DongDrawListRenderer::draw_rounded_rect(
 
 void DongDrawListRenderer::draw_shadow(
     LayerFrame& frame,
-    const dong_draw_cmd_t& cmd,
+    const DongDrawCmdV2& cmd,
     float inv_scale
 ) {
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
@@ -340,9 +478,10 @@ void DongDrawListRenderer::draw_shadow(
     const godot::Rect2 base = to_godot_rect(cmd.rect, inv_scale);
     if (base.size.x <= 0.0f || base.size.y <= 0.0f) return;
 
+    const bool is_inset = (cmd.flags & DONG_DRAW_V2_FLAG_INSET_SHADOW) != 0u;
     const float blur = std::max(0.5f, cmd.blur * inv_scale);
-    const float pad = blur * 2.0f;
-    const godot::Rect2 expanded(
+    const float pad = is_inset ? 0.0f : (blur * 2.0f);
+    const godot::Rect2 quad(
         base.position.x - pad,
         base.position.y - pad,
         base.size.x + pad * 2.0f,
@@ -354,43 +493,44 @@ void DongDrawListRenderer::draw_shadow(
     mat.instantiate();
     mat->set_shader(shadow_shader_);
     mat->set_shader_parameter("box_size", base.size);
-    mat->set_shader_parameter("corner_radius", cmd.radius * inv_scale);
+    mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
     mat->set_shader_parameter("blur_radius", blur);
+    mat->set_shader_parameter("is_inset", is_inset ? 1 : 0);
     frame_materials_.push_back(mat);
 
     rs->canvas_item_set_material(child, mat->get_rid());
-    rs->canvas_item_add_rect(child, expanded, to_godot_color(cmd.color));
+    rs->canvas_item_add_rect(child, quad, to_godot_color(cmd.color));
 }
 
 void DongDrawListRenderer::draw_linear_gradient(
     LayerFrame& frame,
-    const dong_draw_cmd_t& cmd,
+    const DongDrawListV2& list,
+    const DongDrawCmdV2& cmd,
     float inv_scale
 ) {
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
     if (!rs) return;
-    uint32_t stop_count = 0u;
-    const dong_draw_gradient_stop_t* stops = dong_draw_cmd_get_gradient_stops(&cmd, &stop_count);
     const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
     if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
 
-    const float radius = cmd.radius * inv_scale;
-    if (!stops || stop_count == 0u || stop_count == 1u) {
-        dong_draw_cmd_t solid = cmd;
-        if (stops && stop_count == 1u) {
-            solid.color = stops[0].color;
-        }
+    const bool has_stops = list.stops && cmd.stop_count > 0u &&
+                           (cmd.stop_offset + cmd.stop_count <= list.stop_count);
+    const DongDrawGradientStopV2* stops = has_stops ? (list.stops + cmd.stop_offset) : nullptr;
+    const uint32_t stop_count = has_stops ? cmd.stop_count : 0u;
+    const bool repeating = (cmd.flags & DONG_DRAW_V2_FLAG_REPEATING) != 0u;
+
+    if (!stops || stop_count <= 1u) {
+        DongDrawCmdV2 solid = cmd;
+        if (stops && stop_count == 1u) solid.color = stops[0].color;
         solid.stroke_width = 0.0f;
         draw_rounded_rect(frame, solid, inv_scale);
         return;
     }
 
-    // CSS linear-gradient angle convention: 0 deg = up (0, -1), 90 deg = right (1, 0), 180 deg = down (0, 1).
     const float rad = cmd.gradient_angle * (3.14159265358979323846f / 180.0f);
     const godot::Vector2 dir(std::sin(rad), -std::cos(rad));
     const godot::Vector2 center = rect.position + rect.size * 0.5f;
-    const float half_proj =
-        0.5f * (std::abs(dir.x) * rect.size.x + std::abs(dir.y) * rect.size.y);
+    const float half_proj = 0.5f * (std::abs(dir.x) * rect.size.x + std::abs(dir.y) * rect.size.y);
     const float denom = std::max(1e-4f, half_proj * 2.0f);
 
     const uint32_t grid = std::clamp<uint32_t>(stop_count * 4u, 8u, 32u);
@@ -414,7 +554,7 @@ void DongDrawListRenderer::draw_linear_gradient(
             const int64_t idx = static_cast<int64_t>(iy * (grid + 1u) + ix);
             pts.set(idx, p);
             uvs.set(idx, godot::Vector2(fx, fy));
-            cols.set(idx, sample_gradient_stops(stops, stop_count, t));
+            cols.set(idx, sample_gradient_stops(stops, stop_count, t, repeating));
         }
     }
 
@@ -436,15 +576,108 @@ void DongDrawListRenderer::draw_linear_gradient(
     }
 
     godot::RID target;
-    if (radius > 0.25f) {
+    if (max_radius(cmd.radii, inv_scale) > 0.25f) {
         ensure_shaders();
         target = acquire_ordered_child(frame);
         godot::Ref<godot::ShaderMaterial> mat;
         mat.instantiate();
         mat->set_shader(rounded_rect_shader_);
         mat->set_shader_parameter("box_size", rect.size);
-        mat->set_shader_parameter("corner_radius", radius);
+        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
         mat->set_shader_parameter("stroke_width", 0.0f);
+        mat->set_shader_parameter("border_style", 0);
+        frame_materials_.push_back(mat);
+        rs->canvas_item_set_material(target, mat->get_rid());
+    } else {
+        target = ensure_leaf(frame);
+    }
+
+    rs->canvas_item_add_triangle_array(target, indices, pts, cols, uvs);
+}
+
+void DongDrawListRenderer::draw_radial_gradient(
+    LayerFrame& frame,
+    const DongDrawListV2& list,
+    const DongDrawCmdV2& cmd,
+    float inv_scale
+) {
+    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
+    if (!rs) return;
+    const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
+    if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
+
+    const bool has_stops = list.stops && cmd.stop_count > 0u &&
+                           (cmd.stop_offset + cmd.stop_count <= list.stop_count);
+    const DongDrawGradientStopV2* stops = has_stops ? (list.stops + cmd.stop_offset) : nullptr;
+    const uint32_t stop_count = has_stops ? cmd.stop_count : 0u;
+    const bool repeating = (cmd.flags & DONG_DRAW_V2_FLAG_REPEATING) != 0u;
+
+    if (!stops || stop_count <= 1u) {
+        DongDrawCmdV2 solid = cmd;
+        if (stops && stop_count == 1u) solid.color = stops[0].color;
+        solid.stroke_width = 0.0f;
+        draw_rounded_rect(frame, solid, inv_scale);
+        return;
+    }
+
+    const float cx = cmd.grad_cx;
+    const float cy = cmd.grad_cy;
+    const float rx = std::max(1e-4f, cmd.grad_rx);
+    const float ry = std::max(1e-4f, cmd.grad_ry);
+    const uint32_t grid = std::clamp<uint32_t>(stop_count * 5u, 16u, 36u);
+    const int64_t vert_count = static_cast<int64_t>((grid + 1u) * (grid + 1u));
+
+    godot::PackedVector2Array pts;
+    godot::PackedVector2Array uvs;
+    godot::PackedColorArray cols;
+    godot::PackedInt32Array indices;
+    pts.resize(vert_count);
+    uvs.resize(vert_count);
+    cols.resize(vert_count);
+
+    for (uint32_t iy = 0u; iy <= grid; ++iy) {
+        const float fy = static_cast<float>(iy) / static_cast<float>(grid);
+        for (uint32_t ix = 0u; ix <= grid; ++ix) {
+            const float fx = static_cast<float>(ix) / static_cast<float>(grid);
+            const float dx = (fx - cx) / rx;
+            const float dy = (fy - cy) / ry;
+            const float t = std::sqrt(dx * dx + dy * dy);
+            const int64_t idx = static_cast<int64_t>(iy * (grid + 1u) + ix);
+            pts.set(idx, godot::Vector2(rect.position.x + fx * rect.size.x,
+                                        rect.position.y + fy * rect.size.y));
+            uvs.set(idx, godot::Vector2(fx, fy));
+            cols.set(idx, sample_gradient_stops(stops, stop_count, t, repeating));
+        }
+    }
+
+    indices.resize(static_cast<int64_t>(grid * grid * 6u));
+    int64_t wi = 0;
+    for (uint32_t iy = 0u; iy < grid; ++iy) {
+        for (uint32_t ix = 0u; ix < grid; ++ix) {
+            const int32_t v00 = static_cast<int32_t>(iy * (grid + 1u) + ix);
+            const int32_t v10 = v00 + 1;
+            const int32_t v01 = v00 + static_cast<int32_t>(grid + 1u);
+            const int32_t v11 = v01 + 1;
+            indices.set(wi++, v00);
+            indices.set(wi++, v10);
+            indices.set(wi++, v11);
+            indices.set(wi++, v00);
+            indices.set(wi++, v11);
+            indices.set(wi++, v01);
+        }
+    }
+
+    godot::RID target;
+    if (max_radius(cmd.radii, inv_scale) > 0.25f) {
+        ensure_shaders();
+        target = acquire_ordered_child(frame);
+        godot::Ref<godot::ShaderMaterial> mat;
+        mat.instantiate();
+        mat->set_shader(rounded_rect_shader_);
+        mat->set_shader_parameter("box_size", rect.size);
+        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+        mat->set_shader_parameter("stroke_width", 0.0f);
+        mat->set_shader_parameter("border_style", 0);
         frame_materials_.push_back(mat);
         rs->canvas_item_set_material(target, mat->get_rid());
     } else {
@@ -456,51 +689,54 @@ void DongDrawListRenderer::draw_linear_gradient(
 
 void DongDrawListRenderer::draw_conic_gradient(
     LayerFrame& frame,
-    const dong_draw_cmd_t& cmd,
+    const DongDrawListV2& list,
+    const DongDrawCmdV2& cmd,
     float inv_scale
 ) {
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
     if (!rs) return;
-    uint32_t stop_count = 0u;
-    const dong_draw_gradient_stop_t* stops = dong_draw_cmd_get_gradient_stops(&cmd, &stop_count);
     const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
     if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
-    if (!stops || stop_count == 0u || stop_count == 1u) {
-        dong_draw_cmd_t solid = cmd;
-        if (stops && stop_count == 1u) {
-            solid.color = stops[0].color;
-        }
+
+    const bool has_stops = list.stops && cmd.stop_count > 0u &&
+                           (cmd.stop_offset + cmd.stop_count <= list.stop_count);
+    const DongDrawGradientStopV2* stops = has_stops ? (list.stops + cmd.stop_offset) : nullptr;
+    const uint32_t stop_count = has_stops ? cmd.stop_count : 0u;
+    const bool repeating = (cmd.flags & DONG_DRAW_V2_FLAG_REPEATING) != 0u;
+
+    if (!stops || stop_count <= 1u) {
+        DongDrawCmdV2 solid = cmd;
+        if (stops && stop_count == 1u) solid.color = stops[0].color;
         solid.stroke_width = 0.0f;
         draw_rounded_rect(frame, solid, inv_scale);
         return;
     }
 
-    // Clip conic fan to rect via an ordered child canvas item.
     godot::RID clipped = acquire_ordered_child(frame);
     rs->canvas_item_set_clip(clipped, true);
     rs->canvas_item_set_custom_rect(clipped, true, rect);
 
-    const float radius = cmd.radius * inv_scale;
-    if (radius > 0.25f) {
+    if (max_radius(cmd.radii, inv_scale) > 0.25f) {
         ensure_shaders();
         godot::Ref<godot::ShaderMaterial> mat;
         mat.instantiate();
         mat->set_shader(rounded_rect_shader_);
         mat->set_shader_parameter("box_size", rect.size);
-        mat->set_shader_parameter("corner_radius", radius);
+        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
         mat->set_shader_parameter("stroke_width", 0.0f);
+        mat->set_shader_parameter("border_style", 0);
         frame_materials_.push_back(mat);
         rs->canvas_item_set_material(clipped, mat->get_rid());
     }
 
-    const godot::Vector2 center = rect.position + rect.size * 0.5f;
+    const godot::Vector2 center(rect.position.x + rect.size.x * cmd.grad_cx,
+                                rect.position.y + rect.size.y * cmd.grad_cy);
     const float rad_max = std::hypot(rect.size.x, rect.size.y);
     const uint32_t slices = 64u;
     const float start_rad = (cmd.gradient_angle - 90.0f) * (3.14159265358979323846f / 180.0f);
     const float inv_w = 1.0f / std::max(1e-4f, rect.size.x);
     const float inv_h = 1.0f / std::max(1e-4f, rect.size.y);
 
-    // Use 3 distinct vertices per slice so the center apex carries each slice's own angular color.
     godot::PackedVector2Array pts;
     godot::PackedVector2Array uvs;
     godot::PackedColorArray cols;
@@ -526,13 +762,13 @@ void DongDrawListRenderer::draw_conic_gradient(
         pts.set(base + 1, p1);
         pts.set(base + 2, p2);
 
-        uvs.set(base + 0, godot::Vector2(0.5f, 0.5f));
+        uvs.set(base + 0, godot::Vector2(cmd.grad_cx, cmd.grad_cy));
         uvs.set(base + 1, godot::Vector2((p1.x - rect.position.x) * inv_w, (p1.y - rect.position.y) * inv_h));
         uvs.set(base + 2, godot::Vector2((p2.x - rect.position.x) * inv_w, (p2.y - rect.position.y) * inv_h));
 
-        cols.set(base + 0, sample_gradient_stops(stops, stop_count, t_mid));
-        cols.set(base + 1, sample_gradient_stops(stops, stop_count, t0));
-        cols.set(base + 2, sample_gradient_stops(stops, stop_count, t1));
+        cols.set(base + 0, sample_gradient_stops(stops, stop_count, t_mid, repeating));
+        cols.set(base + 1, sample_gradient_stops(stops, stop_count, t0, repeating));
+        cols.set(base + 2, sample_gradient_stops(stops, stop_count, t1, repeating));
 
         indices.set(base + 0, static_cast<int32_t>(base + 0));
         indices.set(base + 1, static_cast<int32_t>(base + 1));
@@ -544,8 +780,8 @@ void DongDrawListRenderer::draw_conic_gradient(
 
 void DongDrawListRenderer::draw_image(
     LayerFrame& frame,
-    dong_engine_t* engine,
-    const dong_draw_cmd_t& cmd,
+    DongHostContextV2* host_ctx,
+    const DongDrawCmdV2& cmd,
     float inv_scale
 ) {
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
@@ -553,10 +789,8 @@ void DongDrawListRenderer::draw_image(
     const godot::Rect2 dst = to_godot_rect(cmd.rect, inv_scale);
     if (dst.size.x <= 0.0f || dst.size.y <= 0.0f) return;
 
-    godot::Ref<godot::ImageTexture> tex = resolve_texture(engine, cmd.image_id);
-    if (!tex.is_valid()) {
-        return;
-    }
+    godot::Ref<godot::ImageTexture> tex = resolve_texture(host_ctx, cmd.image_id);
+    if (!tex.is_valid()) return;
 
     const float tw = static_cast<float>(tex->get_width());
     const float th = static_cast<float>(tex->get_height());
@@ -572,26 +806,26 @@ void DongDrawListRenderer::draw_image(
 
 void DongDrawListRenderer::draw_text(
     LayerFrame& frame,
-    dong_engine_t* engine,
-    const dong_draw_cmd_t& cmd,
+    DongHostContextV2* host_ctx,
+    const DongDrawListV2& list,
+    const DongDrawCmdV2& cmd,
     float inv_scale
 ) {
-    uint32_t glyph_count = 0u;
-    const dong_draw_glyph_t* glyphs = dong_draw_cmd_get_glyphs(&cmd, &glyph_count);
-    if (!glyphs || glyph_count == 0u) return;
+    if (!list.glyphs || cmd.glyph_count == 0u || (cmd.glyph_offset + cmd.glyph_count > list.glyph_count)) {
+        return;
+    }
+    const DongDrawGlyphV2* glyphs = list.glyphs + cmd.glyph_offset;
+    const uint32_t glyph_count = cmd.glyph_count;
 
     ensure_shaders();
+    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
     godot::TextServerManager* tsm = godot::TextServerManager::get_singleton();
-    if (!tsm) return;
-    godot::Ref<godot::TextServer> ts = tsm->get_primary_interface();
-    if (!ts.is_valid()) return;
+    godot::Ref<godot::TextServer> ts = tsm ? tsm->get_primary_interface() : godot::Ref<godot::TextServer>();
 
     godot::RID fallback_rid;
     if (fallback_font_.is_valid()) {
         const godot::TypedArray<godot::RID> font_rids = fallback_font_->get_rids();
-        if (!font_rids.is_empty()) {
-            fallback_rid = font_rids[0];
-        }
+        if (!font_rids.is_empty()) fallback_rid = font_rids[0];
     }
 
     const bool has_metrics = cmd.text_font_size > 0.0f;
@@ -600,6 +834,7 @@ void DongDrawListRenderer::draw_text(
         : std::max(8.0f, cmd.rect.height * 0.85f);
     const float font_px = std::max(1.0f, raw_font_px * inv_scale);
     const int64_t font_px_i = std::max<int64_t>(1, static_cast<int64_t>(std::round(font_px)));
+    const uint32_t px_bucket = static_cast<uint32_t>(std::clamp<int64_t>(font_px_i, 6, 256));
     const godot::Color color = to_godot_color(cmd.color);
     const float base_x = (has_metrics ? cmd.text_baseline_x : cmd.rect.x) * inv_scale;
     const float base_y = (has_metrics ? cmd.text_baseline_y : (cmd.rect.y + cmd.rect.height * 0.8f)) * inv_scale;
@@ -609,27 +844,53 @@ void DongDrawListRenderer::draw_text(
     godot::RID cached_font_rid;
 
     for (uint32_t i = 0u; i < glyph_count; ++i) {
-        const dong_draw_glyph_t& g = glyphs[i];
-        if (g.font_path_index != cached_font_id) {
-            cached_font_id = g.font_path_index;
-            cached_font_rid = resolve_font_rid(engine, cached_font_id);
-            if (!cached_font_rid.is_valid()) {
-                cached_font_rid = fallback_rid;
-            }
-        }
-        if (!cached_font_rid.is_valid()) continue;
-
+        const DongDrawGlyphV2& g = glyphs[i];
         const float scale = (g.units_per_em > 0u)
             ? (font_px / static_cast<float>(g.units_per_em))
             : inv_scale;
-        const godot::Vector2 pos(base_x + g.pen_x_units * scale, base_y + g.pen_y_units * scale);
-        ts->font_draw_glyph(cached_font_rid, target, font_px_i, pos, static_cast<int32_t>(g.glyph_id), color);
+        const float gx = base_x + g.pen_x * scale;
+        const float gy = base_y + g.pen_y * scale;
+
+        if (g.font_id != cached_font_id) {
+            cached_font_id = g.font_id;
+            cached_font_rid = resolve_font_rid(host_ctx, cached_font_id);
+        }
+
+        const bool is_color_emoji = (g.flags & DONG_GLYPH_V2_COLOR_EMOJI) != 0u;
+        const bool is_host_cp = (g.flags & DONG_GLYPH_V2_HOST_CODEPOINT) != 0u;
+
+        // Prefer Dong's pure HarfBuzz-lean analytical Bezier / COLRv0 / CBDT rasterizer
+        // for color emoji or memory-registered fonts (where no OS FontFile path exists).
+        if (rs && (is_color_emoji || (!cached_font_rid.is_valid() && !is_host_cp))) {
+            if (const CachedRasterGlyph* rg = resolve_raster_glyph(host_ctx, g.font_id, g.glyph_id, px_bucket)) {
+                const godot::Rect2 dst(
+                    gx + static_cast<float>(rg->bearing_x),
+                    gy - static_cast<float>(rg->bearing_y),
+                    static_cast<float>(rg->width),
+                    static_cast<float>(rg->height));
+                const godot::Color tint = rg->is_rgba
+                    ? godot::Color(1.0f, 1.0f, 1.0f, color.a)
+                    : color;
+                rs->canvas_item_add_texture_rect(target, dst, rg->texture->get_rid(), false, tint);
+                continue;
+            }
+        }
+
+        if (!ts.is_valid()) continue;
+        godot::RID use_rid = cached_font_rid.is_valid() ? cached_font_rid : fallback_rid;
+        if (!use_rid.is_valid()) continue;
+        int32_t draw_gid = static_cast<int32_t>(g.glyph_id);
+        if (is_host_cp) {
+            draw_gid = ts->font_get_glyph_index(use_rid, font_px_i, static_cast<int64_t>(g.glyph_id), 0);
+        }
+        ts->font_draw_glyph(use_rid, target, font_px_i, godot::Vector2(gx, gy), draw_gid, color);
     }
 }
 
 void DongDrawListRenderer::render(
     godot::RID root_canvas_item,
-    dong_engine_t* engine,
+    DongHostContextV2* host_ctx,
+    DongView* view,
     float inv_scale
 ) {
     last_command_count_ = 0u;
@@ -637,54 +898,58 @@ void DongDrawListRenderer::render(
     frame_materials_.clear();
 
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
-    if (!rs || !root_canvas_item.is_valid() || !engine) {
+    if (!rs || !root_canvas_item.is_valid() || !host_ctx || !view) {
         release_unused_child_items(0u);
         return;
     }
 
-    uint32_t cmd_count = 0u;
-    const dong_draw_cmd_t* cmds = dong_drawlist_get_commands(engine, &cmd_count);
-    last_command_count_ = cmd_count;
-    if (!cmds || cmd_count == 0u) {
+    DongDrawListV2 list{};
+    if (dong_host_ctx_v2_get_drawlist(host_ctx, view, &list) != DONG_RESULT_OK ||
+        !list.commands || list.command_count == 0u) {
         release_unused_child_items(0u);
         return;
     }
+
+    last_command_count_ = list.command_count;
 
     std::vector<LayerFrame> stack;
     stack.reserve(16u);
     stack.push_back(LayerFrame{root_canvas_item, godot::RID(), false});
 
-    for (uint32_t i = 0u; i < cmd_count; ++i) {
-        const dong_draw_cmd_t& cmd = cmds[i];
+    for (uint32_t i = 0u; i < list.command_count; ++i) {
+        const DongDrawCmdV2& cmd = list.commands[i];
         LayerFrame& top = stack.back();
 
         switch (cmd.type) {
-            case DONG_DRAW_CMD_RECT: {
+            case DONG_DRAW_V2_RECT: {
                 const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
                 if (rect.size.x > 0.0f && rect.size.y > 0.0f) {
                     rs->canvas_item_add_rect(ensure_leaf(top), rect, to_godot_color(cmd.color));
                 }
                 break;
             }
-            case DONG_DRAW_CMD_ROUNDED_RECT:
+            case DONG_DRAW_V2_ROUNDED_RECT:
                 draw_rounded_rect(top, cmd, inv_scale);
                 break;
-            case DONG_DRAW_CMD_SHADOW:
+            case DONG_DRAW_V2_SHADOW:
                 draw_shadow(top, cmd, inv_scale);
                 break;
-            case DONG_DRAW_CMD_GRADIENT:
-                draw_linear_gradient(top, cmd, inv_scale);
+            case DONG_DRAW_V2_LINEAR_GRADIENT:
+                draw_linear_gradient(top, list, cmd, inv_scale);
                 break;
-            case DONG_DRAW_CMD_CONIC_GRADIENT:
-                draw_conic_gradient(top, cmd, inv_scale);
+            case DONG_DRAW_V2_RADIAL_GRADIENT:
+                draw_radial_gradient(top, list, cmd, inv_scale);
                 break;
-            case DONG_DRAW_CMD_IMAGE:
-                draw_image(top, engine, cmd, inv_scale);
+            case DONG_DRAW_V2_CONIC_GRADIENT:
+                draw_conic_gradient(top, list, cmd, inv_scale);
                 break;
-            case DONG_DRAW_CMD_TEXT:
-                draw_text(top, engine, cmd, inv_scale);
+            case DONG_DRAW_V2_IMAGE:
+                draw_image(top, host_ctx, cmd, inv_scale);
                 break;
-            case DONG_DRAW_CMD_CLIP_PUSH: {
+            case DONG_DRAW_V2_TEXT:
+                draw_text(top, host_ctx, list, cmd, inv_scale);
+                break;
+            case DONG_DRAW_V2_CLIP_PUSH: {
                 const godot::Rect2 clip_rect = to_godot_rect(cmd.rect, inv_scale);
                 godot::RID child = acquire_ordered_child(top);
                 rs->canvas_item_set_clip(child, true);
@@ -692,27 +957,31 @@ void DongDrawListRenderer::render(
                 stack.push_back(LayerFrame{child, godot::RID(), true});
                 break;
             }
-            case DONG_DRAW_CMD_CLIP_POP:
+            case DONG_DRAW_V2_CLIP_POP:
                 if (stack.size() > 1u && stack.back().is_clip) {
                     stack.pop_back();
                 }
                 break;
-            case DONG_DRAW_CMD_LAYER_PUSH: {
+            case DONG_DRAW_V2_LAYER_PUSH: {
                 godot::RID child = acquire_ordered_child(top);
                 const float op = std::clamp(cmd.opacity, 0.0f, 1.0f);
                 rs->canvas_item_set_modulate(child, godot::Color(1.0f, 1.0f, 1.0f, op));
+                if ((cmd.flags & DONG_DRAW_V2_FLAG_HAS_TRANSFORM) != 0u) {
+                    godot::Transform2D xform(
+                        godot::Vector2(cmd.transform[0], cmd.transform[1]),
+                        godot::Vector2(cmd.transform[2], cmd.transform[3]),
+                        godot::Vector2(cmd.transform[4] * inv_scale, cmd.transform[5] * inv_scale));
+                    rs->canvas_item_set_transform(child, xform);
+                }
                 stack.push_back(LayerFrame{child, godot::RID(), false});
                 break;
             }
-            case DONG_DRAW_CMD_LAYER_POP:
+            case DONG_DRAW_V2_LAYER_POP:
                 if (stack.size() > 1u && !stack.back().is_clip) {
                     stack.pop_back();
                 }
                 break;
-            case DONG_DRAW_CMD_HOST_VIEW:
-            case DONG_DRAW_CMD_DECAL:
-            case DONG_DRAW_CMD_WORLD_TEXT:
-            case DONG_DRAW_CMD_WORLD_OVERLAY:
+            case DONG_DRAW_V2_HOST_VIEW:
             default:
                 break;
         }

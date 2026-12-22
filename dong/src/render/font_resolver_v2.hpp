@@ -1,11 +1,11 @@
 #pragma once
 
+#include "../core/dong_mutex.hpp"
 #include "font_face_registry.hpp"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -80,6 +80,14 @@ public:
     // Register a single custom font file (TTF/OTF/TTC/OTC) with real parsed metadata.
     // Returns number of faces added from the file.
     size_t addCustomFontPath(std::string_view file_path);
+
+    // Register an in-memory TTF/OTF/TTC font (for @font-face, Web VFS/CDN, or engine resources).
+    // Returns number of faces added.
+    size_t addCustomFontMemory(std::string_view family_override,
+                               const uint8_t* bytes,
+                               size_t size,
+                               uint16_t weight_override = 0,
+                               bool italic_override = false);
 
     // Register all fonts recursively inside a custom directory.
     size_t addCustomFontDirectory(std::string_view dir_path);
@@ -158,7 +166,7 @@ private:
 
     FontFaceRegistry& registry_;
 
-    mutable std::shared_mutex mutex_;
+    mutable dong::SharedMutex mutex_;
     bool system_scanned_ = false;
     double last_scan_ms_ = 0.0;
     std::unordered_set<std::string> indexed_files_;
@@ -167,6 +175,7 @@ private:
     std::unordered_map<std::string, std::vector<size_t>> family_map_;
     // Memoization cache for resolve() and script-bucket fallback hints.
     mutable std::unordered_map<MemoKey, ResolvedFont, MemoKeyHash> memo_cache_;
+    std::atomic<uint64_t> memory_font_seq_{0};
     mutable std::atomic<uint64_t> memo_hits_{0};
     mutable std::atomic<uint64_t> memo_misses_{0};
 };

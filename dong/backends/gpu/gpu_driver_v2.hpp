@@ -23,6 +23,8 @@ enum class DongGpuTextureFormatV2 : uint8_t {
     RGBA8_UNORM  = 0,
     RGBA16_FLOAT = 1,
     RG16_UINT    = 2,
+    R8_UNORM     = 3,
+    RG8_UNORM    = 4,
 };
 
 enum class DongGpuBlendModeV2 : uint8_t {
@@ -122,6 +124,11 @@ struct DongGpuOpsV2 {
     void (*upload_texture_subrect)(void* ctx, DongGpuHandleV2 tex,
                                    uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                    const void* data, size_t row_pitch_bytes) = nullptr;
+    // Optional GPU-to-GPU subrect copy (used for CSS backdrop-filter snapshots).
+    void (*copy_texture_subrect)(void* ctx,
+                                 DongGpuHandleV2 src_tex, uint32_t src_x, uint32_t src_y,
+                                 DongGpuHandleV2 dst_tex, uint32_t dst_x, uint32_t dst_y,
+                                 uint32_t w, uint32_t h) = nullptr;
     void (*end_copy_pass)(void* ctx) = nullptr;
 
     void (*begin_render_pass)(void* ctx, DongGpuHandleV2 target_rt,
@@ -157,6 +164,8 @@ struct GpuDriverV2Config {
     size_t gradient_stop_ring_bytes = 64u * 1024u;
     size_t nine_slice_ring_bytes = 16u * 1024u;
     size_t clip_ring_bytes = 16u * 1024u;
+    size_t video_instance_ring_bytes = 16u * 1024u;
+    size_t filter_uniform_ring_bytes = 32u * 1024u;
     size_t buffer_offset_alignment = 256u;
 };
 
@@ -200,6 +209,13 @@ public:
     void setTextureResolver(ResolveTextureFn fn, void* user) noexcept {
         resolve_tex_fn_ = fn;
         resolve_tex_user_ = user;
+    }
+
+    // Optional resolver mapping video_id -> 3 planar GPU textures (Y, U/UV, V).
+    using ResolveVideoPlanesFn = bool (*)(void* user, uint32_t video_id, DongGpuHandleV2 out_planes[3]);
+    void setVideoPlanesResolver(ResolveVideoPlanesFn fn, void* user) noexcept {
+        resolve_video_fn_ = fn;
+        resolve_video_user_ = user;
     }
 
     // Optional callback invoked for HostView commands inside the stream.
@@ -284,6 +300,10 @@ private:
         bool is_pool_rt = false;
         size_t pool_index = 0;
         size_t composite_uber_offset = 0; // pre-allocated in frame uber upload slice
+        bool has_filter = false;
+        bool filter_has_blur = false;
+        size_t filter_pass1_offset = 0;
+        size_t filter_pass2_offset = 0;
     };
 
     bool createPipelines();
@@ -307,8 +327,12 @@ private:
 
     const embedded_shaders::EmbeddedShader* uber_shader_ = nullptr;
     const embedded_shaders::EmbeddedShader* slug_shader_ = nullptr;
+    const embedded_shaders::EmbeddedShader* video_yuv_shader_ = nullptr;
+    const embedded_shaders::EmbeddedShader* filter_blur_shader_ = nullptr;
     DongGpuHandleV2 uber_pipeline_ = kInvalidGpuHandleV2;
     DongGpuHandleV2 slug_pipeline_ = kInvalidGpuHandleV2;
+    DongGpuHandleV2 video_yuv_pipeline_ = kInvalidGpuHandleV2;
+    DongGpuHandleV2 filter_blur_pipeline_ = kInvalidGpuHandleV2;
     DongGpuHandleV2 atlas_sampler_ = kInvalidGpuHandleV2;
     DongGpuHandleV2 white_atlas_tex_ = kInvalidGpuHandleV2;
     DongGpuHandleV2 image_atlas_tex_ = kInvalidGpuHandleV2;
@@ -327,6 +351,8 @@ private:
     RingBuffer stop_ring_;
     RingBuffer nine_slice_ring_;
     RingBuffer clip_ring_;
+    RingBuffer video_ring_;
+    RingBuffer filter_uniform_ring_;
 
     // Reusable dummy 1-element storage uploads for empty auxiliary buffers.
     DongGpuHandleV2 dummy_stop_buf_ = kInvalidGpuHandleV2;
@@ -346,6 +372,8 @@ private:
 
     ResolveTextureFn resolve_tex_fn_ = nullptr;
     void* resolve_tex_user_ = nullptr;
+    ResolveVideoPlanesFn resolve_video_fn_ = nullptr;
+    void* resolve_video_user_ = nullptr;
     HostViewFn host_view_fn_ = nullptr;
     void* host_view_user_ = nullptr;
 

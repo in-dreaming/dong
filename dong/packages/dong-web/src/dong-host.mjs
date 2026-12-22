@@ -14,8 +14,8 @@ import {
 } from "./tsfg-host.mjs";
 import { TextProvider, extractPrimaryFontFamily } from "./text-provider.mjs";
 
-export const DONG_WEB_ABI_VERSION = 1;
-export const DONG_DRAWLIST_ABI_VERSION = 1;
+export const DONG_WEB_ABI_VERSION = 2;
+export const DONG_DRAWLIST_ABI_VERSION = 2;
 
 export const DONG_DRAW_CMD = Object.freeze({
   RECT: 0,
@@ -23,89 +23,105 @@ export const DONG_DRAW_CMD = Object.freeze({
   IMAGE: 2,
   TEXT: 3,
   SHADOW: 4,
+  LINEAR_GRADIENT: 5,
   GRADIENT: 5,
-  CONIC_GRADIENT: 6,
+  RADIAL_GRADIENT: 6,
+  CONIC_GRADIENT: 7,
   CLIP_PUSH: 10,
   CLIP_POP: 11,
   LAYER_PUSH: 12,
   LAYER_POP: 13,
   HOST_VIEW: 20,
-  DECAL: 21,
-  WORLD_TEXT: 22,
-  WORLD_OVERLAY: 23,
+});
+
+export const DONG_DRAW_FLAG = Object.freeze({
+  NONE: 0,
+  INSET_SHADOW: 1 << 0,
+  BORDER_DASHED: 1 << 1,
+  BORDER_DOTTED: 1 << 2,
+  HAS_TRANSFORM: 1 << 3,
+  REPEATING: 1 << 4,
 });
 
 /**
- * Expected wasm32 binary layout matching `include/dong_drawlist.h` & `dong_web_exports.cpp`.
+ * Expected wasm32 binary layout matching `include/dong_drawlist_v2.h` & `dong_web_exports_v2.cpp`.
  */
 export const EXPECTED_DRAWLIST_LAYOUT = Object.freeze({
   abiVersion: DONG_DRAWLIST_ABI_VERSION,
-  cmdSize: 160,
+  listSize: 32,
+  cmdSize: 168,
   cmdType: 0,
-  cmdRect: 4,
-  cmdColor: 20,
-  cmdRadius: 36,
-  cmdStrokeWidth: 40,
-  cmdBlur: 44,
-  cmdOpacity: 48,
-  cmdImageId: 52,
-  cmdUv: 56,
-  cmdGlyphCount: 72,
-  cmdGlyphData: 76,
-  cmdGradientAngle: 80,
-  cmdStopCount: 84,
-  cmdStopData: 88,
-  cmdHostViewId: 92,
-  cmdTextFontSize: 144,
-  cmdTextBaselineX: 148,
-  cmdTextBaselineY: 152,
-  glyphSize: 20,
+  cmdFlags: 4,
+  cmdRect: 8,
+  cmdColor: 24,
+  cmdRadii: 40,
+  cmdStrokeWidth: 56,
+  cmdBlur: 60,
+  cmdSpread: 64,
+  cmdOpacity: 68,
+  cmdImageId: 72,
+  cmdUv: 76,
+  cmdGlyphOffset: 92,
+  cmdGlyphCount: 96,
+  cmdGradientAngle: 100,
+  cmdGradCx: 104,
+  cmdGradCy: 108,
+  cmdGradRx: 112,
+  cmdGradRy: 116,
+  cmdStopOffset: 120,
+  cmdStopCount: 124,
+  cmdHostViewId: 128,
+  cmdTextFontSize: 132,
+  cmdTextBaselineX: 136,
+  cmdTextBaselineY: 140,
+  cmdTransform: 144,
+  glyphSize: 24,
   stopSize: 20,
-  texInfoSize: 28,
+  texInfoSize: 24,
   glyphBitmapInfoSize: 32,
   glyphIdOffset: 0,
   glyphPenXOffset: 4,
-  glyphPenYOffset: 8,
-  glyphFontPathIndexOffset: 12,
-  glyphUnitsPerEmOffset: 16,
-  stopColorOffset: 4,
-  texInfoSourcePathOffset: 12,
-  glyphBitmapRequiredBytesOffset: 24,
+  glyphFontIdOffset: 12,
+  glyphFlagsOffset: 20,
 });
 
 const LAYOUT_FIELD_KEYS = [
   "abiVersion",
+  "listSize",
   "cmdSize",
   "cmdType",
+  "cmdFlags",
   "cmdRect",
   "cmdColor",
-  "cmdRadius",
+  "cmdRadii",
   "cmdStrokeWidth",
   "cmdBlur",
+  "cmdSpread",
   "cmdOpacity",
   "cmdImageId",
   "cmdUv",
+  "cmdGlyphOffset",
   "cmdGlyphCount",
-  "cmdGlyphData",
   "cmdGradientAngle",
+  "cmdGradCx",
+  "cmdGradCy",
+  "cmdGradRx",
+  "cmdGradRy",
+  "cmdStopOffset",
   "cmdStopCount",
-  "cmdStopData",
   "cmdHostViewId",
   "cmdTextFontSize",
   "cmdTextBaselineX",
   "cmdTextBaselineY",
+  "cmdTransform",
   "glyphSize",
   "stopSize",
   "texInfoSize",
   "glyphBitmapInfoSize",
   "glyphIdOffset",
   "glyphPenXOffset",
-  "glyphPenYOffset",
-  "glyphFontPathIndexOffset",
-  "glyphUnitsPerEmOffset",
-  "stopColorOffset",
-  "texInfoSourcePathOffset",
-  "glyphBitmapRequiredBytesOffset",
+  "glyphFontIdOffset",
+  "glyphFlagsOffset",
 ];
 
 /**
@@ -166,16 +182,21 @@ export function validateDrawListLayout(exports, memoryView) {
  * @param {Readonly<typeof EXPECTED_DRAWLIST_LAYOUT>} [layout]
  */
 export function readDrawListCommands(exports, memoryView, enginePtr, layout = EXPECTED_DRAWLIST_LAYOUT) {
-  if (!enginePtr || typeof exports.dong_drawlist_get_commands !== "function") return [];
-  return withWasmBytes(exports, memoryView, 4, (countPtr) => {
-    const cmdsPtr = exports.dong_drawlist_get_commands(enginePtr >>> 0, countPtr) >>> 0;
+  if (!enginePtr || typeof exports.dong_web_get_drawlist !== "function") return [];
+  return withWasmBytes(exports, memoryView, layout.listSize, (listPtr) => {
+    const rc = exports.dong_web_get_drawlist(enginePtr >>> 0, listPtr) | 0;
+    if (rc !== 0) return [];
     const dv = memoryView.dv();
-    const count = dv.getUint32(countPtr, true);
+    const cmdsPtr = dv.getUint32(listPtr + 0, true);
+    const count = dv.getUint32(listPtr + 4, true);
+    const glyphsPtr = dv.getUint32(listPtr + 8, true);
+    const stopsPtr = dv.getUint32(listPtr + 16, true);
     if (!cmdsPtr || count === 0) return [];
     const out = new Array(count);
     for (let i = 0; i < count; i += 1) {
       const base = cmdsPtr + i * layout.cmdSize;
-      const type = dv.getInt32(base + layout.cmdType, true);
+      const type = dv.getUint32(base + layout.cmdType, true);
+      const flags = dv.getUint32(base + layout.cmdFlags, true);
       const rect = {
         x: dv.getFloat32(base + layout.cmdRect + 0, true),
         y: dv.getFloat32(base + layout.cmdRect + 4, true),
@@ -188,13 +209,26 @@ export function readDrawListCommands(exports, memoryView, enginePtr, layout = EX
         b: dv.getFloat32(base + layout.cmdColor + 8, true),
         a: dv.getFloat32(base + layout.cmdColor + 12, true),
       };
+      const radii = [
+        dv.getFloat32(base + layout.cmdRadii + 0, true),
+        dv.getFloat32(base + layout.cmdRadii + 4, true),
+        dv.getFloat32(base + layout.cmdRadii + 8, true),
+        dv.getFloat32(base + layout.cmdRadii + 12, true),
+      ];
+      const glyphOffset = dv.getUint32(base + layout.cmdGlyphOffset, true);
+      const glyphCount = dv.getUint32(base + layout.cmdGlyphCount, true);
+      const stopOffset = dv.getUint32(base + layout.cmdStopOffset, true);
+      const stopCount = dv.getUint32(base + layout.cmdStopCount, true);
       out[i] = {
         type,
+        flags,
         rect,
         color,
-        radius: dv.getFloat32(base + layout.cmdRadius, true),
+        radii,
+        radius: Math.max(radii[0], radii[1], radii[2], radii[3]),
         strokeWidth: dv.getFloat32(base + layout.cmdStrokeWidth, true),
         blur: dv.getFloat32(base + layout.cmdBlur, true),
+        spread: dv.getFloat32(base + layout.cmdSpread, true),
         opacity: dv.getFloat32(base + layout.cmdOpacity, true),
         imageId: dv.getUint32(base + layout.cmdImageId, true),
         uv: [
@@ -203,15 +237,29 @@ export function readDrawListCommands(exports, memoryView, enginePtr, layout = EX
           dv.getFloat32(base + layout.cmdUv + 8, true),
           dv.getFloat32(base + layout.cmdUv + 12, true),
         ],
-        glyphCount: dv.getUint32(base + layout.cmdGlyphCount, true),
-        glyphDataPtr: dv.getUint32(base + layout.cmdGlyphData, true),
+        glyphOffset,
+        glyphCount,
+        glyphDataPtr: glyphsPtr ? (glyphsPtr + glyphOffset * layout.glyphSize) >>> 0 : 0,
         gradientAngle: dv.getFloat32(base + layout.cmdGradientAngle, true),
-        stopCount: dv.getUint32(base + layout.cmdStopCount, true),
-        stopDataPtr: dv.getUint32(base + layout.cmdStopData, true),
+        gradCx: dv.getFloat32(base + layout.cmdGradCx, true),
+        gradCy: dv.getFloat32(base + layout.cmdGradCy, true),
+        gradRx: dv.getFloat32(base + layout.cmdGradRx, true),
+        gradRy: dv.getFloat32(base + layout.cmdGradRy, true),
+        stopOffset,
+        stopCount,
+        stopDataPtr: stopsPtr ? (stopsPtr + stopOffset * layout.stopSize) >>> 0 : 0,
         hostViewId: dv.getUint32(base + layout.cmdHostViewId, true),
         textFontSize: dv.getFloat32(base + layout.cmdTextFontSize, true),
         textBaselineX: dv.getFloat32(base + layout.cmdTextBaselineX, true),
         textBaselineY: dv.getFloat32(base + layout.cmdTextBaselineY, true),
+        transform: [
+          dv.getFloat32(base + layout.cmdTransform + 0, true),
+          dv.getFloat32(base + layout.cmdTransform + 4, true),
+          dv.getFloat32(base + layout.cmdTransform + 8, true),
+          dv.getFloat32(base + layout.cmdTransform + 12, true),
+          dv.getFloat32(base + layout.cmdTransform + 16, true),
+          dv.getFloat32(base + layout.cmdTransform + 20, true),
+        ],
       };
     }
     return out;
@@ -300,8 +348,8 @@ export function createDongHost(options) {
       );
     }
     if (rc === 0) {
-      if (enginePtr && typeof wasmExports.dong_engine_invalidate_commands === "function") {
-        wasmExports.dong_engine_invalidate_commands(enginePtr >>> 0);
+      if (enginePtr && typeof wasmExports.dong_web_invalidate_commands === "function") {
+        wasmExports.dong_web_invalidate_commands(enginePtr >>> 0);
       }
       if (typeof options.onFontRegistered === "function") {
         options.onFontRegistered(cleanFamily, { weight: weight | 0, italic: italic !== 0 });

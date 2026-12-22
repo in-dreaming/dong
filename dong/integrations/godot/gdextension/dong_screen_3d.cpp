@@ -246,17 +246,18 @@ void DongScreen3D::on_area_input_event(
         if (btn == godot::MOUSE_BUTTON_WHEEL_DOWN || btn == godot::MOUSE_BUTTON_WHEEL_UP) {
             if (mb->is_pressed()) {
                 const float factor = std::max(1.0f, static_cast<float>(mb->get_factor()));
-                const float dy = (btn == godot::MOUSE_BUTTON_WHEEL_DOWN) ? (40.0f * factor) : (-40.0f * factor);
+                const float dy = (btn == godot::MOUSE_BUTTON_WHEEL_DOWN) ? (48.0f * factor) : (-48.0f * factor);
+                view_control_->inject_mouse_move(px);
                 view_control_->inject_mouse_wheel(0.0f, dy);
             }
             return;
         }
-        // Dong Core mouse button convention (1-based): 1 = LEFT, 2 = RIGHT, 3 = MIDDLE.
-        int32_t dong_btn = 0;
-        if (btn == godot::MOUSE_BUTTON_LEFT) dong_btn = 1;
+        // Dong v2 W3C 0-based mouse button convention: 0 = LEFT, 1 = MIDDLE, 2 = RIGHT.
+        int32_t dong_btn = -1;
+        if (btn == godot::MOUSE_BUTTON_LEFT) dong_btn = 0;
+        else if (btn == godot::MOUSE_BUTTON_MIDDLE) dong_btn = 1;
         else if (btn == godot::MOUSE_BUTTON_RIGHT) dong_btn = 2;
-        else if (btn == godot::MOUSE_BUTTON_MIDDLE) dong_btn = 3;
-        if (dong_btn > 0) {
+        if (dong_btn >= 0) {
             view_control_->inject_mouse_button(dong_btn, mb->is_pressed(), px);
         }
     }

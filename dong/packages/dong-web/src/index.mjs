@@ -5,6 +5,7 @@
 
 import {
   DONG_DRAW_CMD,
+  DONG_DRAW_FLAG,
   DONG_DRAWLIST_ABI_VERSION,
   DONG_WEB_ABI_VERSION,
   EXPECTED_DRAWLIST_LAYOUT,
@@ -30,6 +31,7 @@ import { ShelfAtlas, WebGL2DrawListRenderer } from "./webgl2-renderer.mjs";
 
 export {
   DONG_DRAW_CMD,
+  DONG_DRAW_FLAG,
   DONG_DRAWLIST_ABI_VERSION,
   DONG_KEY,
   DONG_WEB_ABI_VERSION,

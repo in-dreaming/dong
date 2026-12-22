@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
-project(dong_godot VERSION 0.1.0 LANGUAGES C CXX)
+project(dong_godot VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,9 +11,9 @@ if(ANDROID)
     add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
-# Paths to Dong Core static build (`zig build dong-core -Dbackend=none -Doptimize=ReleaseFast`)
+# Paths to Dong v2 static build (`zig build dong-core -Dvulkan=false -Doptimize=ReleaseFast`)
 set(DONG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "Path to dong/ root directory")
-set(DONG_LIB_DIR "${DONG_ROOT}/zig-out/lib" CACHE PATH "Directory containing libdong_core.a and pure-Zig deps")
+set(DONG_LIB_DIR "${DONG_ROOT}/zig-out/lib" CACHE PATH "Directory containing libdong.a, libharfbuzz_lean.a, and libdong_taffy.a")
 set(TSFG_SDK_DIR "${DONG_ROOT}/third_party/tsfg_sdk" CACHE PATH "Directory containing unpacked tsfg Binary SDK")
 set(GODOT_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/godot-cpp" CACHE PATH "Path to godot-cpp 4.3+ checkout")
 
@@ -41,7 +41,20 @@ target_compile_definitions(dong_godot PRIVATE DONG_STATIC)
 target_include_directories(dong_godot PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/gdextension"
     "${DONG_ROOT}/include"
+    "${DONG_ROOT}/deps/taffy_ffi/include"
 )
+
+function(_dong_resolve_archive out_var base_name)
+    if(EXISTS "${DONG_LIB_DIR}/${base_name}.lib")
+        set(${out_var} "${DONG_LIB_DIR}/${base_name}.lib" PARENT_SCOPE)
+    else()
+        set(${out_var} "${DONG_LIB_DIR}/lib${base_name}.a" PARENT_SCOPE)
+    endif()
+endfunction()
+
+_dong_resolve_archive(DONG_CORE_ARCHIVE "dong")
+_dong_resolve_archive(DONG_HB_ARCHIVE "harfbuzz_lean")
+_dong_resolve_archive(DONG_TAFFY_ARCHIVE "dong_taffy")
 
 if(WIN32)
     set(DONG_GODOT_TSFG_RUNTIME_LIB "${TSFG_SDK_DIR}/lib/tsfg_runtime.lib")
@@ -96,13 +109,9 @@ endif()
 
 if(WIN32)
     set(DONG_CORE_LIBS
-        "${DONG_LIB_DIR}/dong_core.lib"
-        "${DONG_LIB_DIR}/yogacore.lib"
-        "${DONG_LIB_DIR}/lexbor_static.lib"
-        "${DONG_LIB_DIR}/harfbuzz.lib"
-        "${DONG_LIB_DIR}/freetype.lib"
-        "${DONG_LIB_DIR}/msdfgen-core.lib"
-        "${DONG_LIB_DIR}/msdfgen-ext.lib"
+        "${DONG_CORE_ARCHIVE}"
+        "${DONG_HB_ARCHIVE}"
+        "${DONG_TAFFY_ARCHIVE}"
         "${DONG_GODOT_TSFG_RUNTIME_LIB}"
         bcrypt
         ntdll
@@ -115,12 +124,9 @@ if(WIN32)
     )
 elseif(APPLE)
     set(DONG_CORE_LIBS
-        "${DONG_LIB_DIR}/libdong_core.a"
-        "${DONG_LIB_DIR}/libyogacore.a"
-        "${DONG_LIB_DIR}/liblexbor_static.a"
-        "${DONG_LIB_DIR}/libharfbuzz.a"
-        "${DONG_LIB_DIR}/libfreetype.a"
-        "${DONG_LIB_DIR}/libmsdfgen.a"
+        "${DONG_CORE_ARCHIVE}"
+        "${DONG_HB_ARCHIVE}"
+        "${DONG_TAFFY_ARCHIVE}"
         "${DONG_GODOT_TSFG_RUNTIME_LIB}"
         "-framework CoreFoundation"
         "-framework CoreText"
@@ -128,12 +134,9 @@ elseif(APPLE)
 elseif(ANDROID)
     set(DONG_CORE_LIBS
         "-Wl,--start-group"
-        "${DONG_LIB_DIR}/libdong_core.a"
-        "${DONG_LIB_DIR}/libyogacore.a"
-        "${DONG_LIB_DIR}/liblexbor_static.a"
-        "${DONG_LIB_DIR}/libharfbuzz.a"
-        "${DONG_LIB_DIR}/libfreetype.a"
-        "${DONG_LIB_DIR}/libmsdfgen.a"
+        "${DONG_CORE_ARCHIVE}"
+        "${DONG_HB_ARCHIVE}"
+        "${DONG_TAFFY_ARCHIVE}"
         "${DONG_GODOT_TSFG_RUNTIME_LIB}"
         "-Wl,--end-group"
         dl
@@ -142,12 +145,9 @@ elseif(ANDROID)
 else()
     set(DONG_CORE_LIBS
         "-Wl,--start-group"
-        "${DONG_LIB_DIR}/libdong_core.a"
-        "${DONG_LIB_DIR}/libyogacore.a"
-        "${DONG_LIB_DIR}/liblexbor_static.a"
-        "${DONG_LIB_DIR}/libharfbuzz.a"
-        "${DONG_LIB_DIR}/libfreetype.a"
-        "${DONG_LIB_DIR}/libmsdfgen.a"
+        "${DONG_CORE_ARCHIVE}"
+        "${DONG_HB_ARCHIVE}"
+        "${DONG_TAFFY_ARCHIVE}"
         "${DONG_GODOT_TSFG_RUNTIME_LIB}"
         "-Wl,--end-group"
         dl

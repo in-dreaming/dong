@@ -23,6 +23,9 @@ static const uint MAT_NINE_SLICE          = 9u;
 static const uint FLAG_REPEATING          = 1u << 0;
 static const uint FLAG_TEXTURE_PREMUL     = 1u << 1;
 static const uint FLAG_GRAD_STOP_STRAIGHT = 1u << 2;
+static const uint FLAG_STROKE_DASHED      = 1u << 3;
+static const uint FLAG_STROKE_DOTTED      = 1u << 4;
+static const uint FLAG_ELLIPTICAL_RADII   = 1u << 5;
 
 static const float kPi    = 3.14159265358979323846;
 static const float kTwoPi = 6.28318530717958647692;
@@ -186,7 +189,7 @@ VSOutput vsMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
     o.position = float4(ndc, 0.0, 1.0);
     o.local = local;
     o.pos_in_rect = pos - inst.rect.xy;
-    o.pixel = px;
+    o.pixel = pos;
     o.instance_id = instanceID;
     return o;
 }
@@ -200,7 +203,12 @@ float4 fsMain(VSOutput input) : SV_Target0 {
     float2 rectSize = max(inst.rect.zw, float2(1e-5, 1e-5));
     float2 halfSize = rectSize * 0.5;
     float2 p = input.pos_in_rect - halfSize;
-    float outerDist = sdRoundedBox4(p, halfSize, inst.radii);
+    bool isEllip = (inst.flags & FLAG_ELLIPTICAL_RADII) != 0u;
+    float minDim = min(rectSize.x, rectSize.y);
+    float2 eScale = isEllip ? float2(minDim / rectSize.x, minDim / rectSize.y) : float2(1.0, 1.0);
+    float2 pSdf = p * eScale;
+    float2 halfSdf = halfSize * eScale;
+    float outerDist = sdRoundedBox4(pSdf, halfSdf, inst.radii);
     float outerAA = max(fwidth(outerDist), 1e-4);
 
     if (clipCov <= 0.0) {
@@ -219,13 +227,56 @@ float4 fsMain(VSOutput input) : SV_Target0 {
     } else if (mat == MAT_ROUNDED_RECT_STROKE) {
         float stroke = max(inst.params.y, 0.0);
         float cov = clamp(0.5 - outerDist / outerAA, 0.0, 1.0);
+        float ringDist = outerDist;
         if (stroke > 0.0) {
             float2 innerHalf = halfSize - stroke;
             if (innerHalf.x > 0.0 && innerHalf.y > 0.0) {
                 float4 innerRadii = max(inst.radii - stroke, float4(0.0, 0.0, 0.0, 0.0));
-                float innerDist = sdRoundedBox4(p, innerHalf, innerRadii);
-                float ringDist = max(outerDist, -innerDist);
+                float innerDist = sdRoundedBox4(pSdf, innerHalf * eScale, innerRadii);
+                ringDist = max(outerDist, -innerDist);
                 cov = clamp(0.5 - ringDist / outerAA, 0.0, 1.0);
+            }
+            bool isDashed = (inst.flags & FLAG_STROKE_DASHED) != 0u;
+            bool isDotted = (inst.flags & FLAG_STROKE_DOTTED) != 0u;
+            if ((isDashed || isDotted) && cov > 0.0) {
+                float totalPerim = max(2.0 * (rectSize.x + rectSize.y), 1.0);
+                float dxEdge = halfSize.x - abs(p.x);
+                float dyEdge = halfSize.y - abs(p.y);
+                float s = 0.0;
+                if (dyEdge <= dxEdge) {
+                    if (p.y <= 0.0) {
+                        s = p.x + halfSize.x;
+                    } else {
+                        s = rectSize.x + rectSize.y + (halfSize.x - p.x);
+                    }
+                } else {
+                    if (p.x >= 0.0) {
+                        s = rectSize.x + (p.y + halfSize.y);
+                    } else {
+                        s = 2.0 * rectSize.x + rectSize.y + (halfSize.y - p.y);
+                    }
+                }
+                if (isDashed) {
+                    float nomPeriod = max(stroke * 5.0, 7.0);
+                    float segs = max(round(totalPerim / nomPeriod), 4.0);
+                    float period = totalPerim / segs;
+                    float dashW = period * 0.6;
+                    float phase = frac(s / period) * period;
+                    float dDash = (phase <= dashW)
+                                      ? max(-phase, phase - dashW)
+                                      : min(phase - dashW, period - phase);
+                    float patCov = clamp(0.5 - dDash / max(outerAA, 1.0), 0.0, 1.0);
+                    cov *= patCov;
+                } else {
+                    float nomPeriod = max(stroke * 2.1, 3.0);
+                    float segs = max(round(totalPerim / nomPeriod), 4.0);
+                    float period = totalPerim / segs;
+                    float phase = (frac(s / period) - 0.5) * period;
+                    float radial = outerDist + stroke * 0.5;
+                    float dotDist = length(float2(phase, radial)) - stroke * 0.48;
+                    float dotCov = clamp(0.5 - dotDist / max(outerAA, 0.75), 0.0, 1.0);
+                    cov *= dotCov;
+                }
             }
         }
         outPremul = inst.color * cov;
@@ -238,7 +289,7 @@ float4 fsMain(VSOutput input) : SV_Target0 {
             outPremul = float4(0.0, 0.0, 0.0, 0.0);
         } else {
             float4 shadowRadii = max(inst.radii + spread, float4(0.0, 0.0, 0.0, 0.0));
-            float dShadow = sdRoundedBox4(p - offset, shadowHalf, shadowRadii);
+            float dShadow = sdRoundedBox4((p - offset) * eScale, shadowHalf * eScale, shadowRadii);
             float shadowAlpha = gaussianFalloff(dShadow, blur);
             // Cut out caster box interior so transparent/translucent boxes don't show shadow bleed.
             float outsideMask = clamp(0.5 + outerDist / outerAA, 0.0, 1.0);
@@ -252,7 +303,7 @@ float4 fsMain(VSOutput input) : SV_Target0 {
         float outerMask = clamp(0.5 - outerDist / outerAA, 0.0, 1.0);
         float2 innerHalf = max(halfSize - spread, float2(0.0, 0.0));
         float4 innerRadii = max(inst.radii - spread, float4(0.0, 0.0, 0.0, 0.0));
-        float dCutout = sdRoundedBox4(p - offset, innerHalf, innerRadii);
+        float dCutout = sdRoundedBox4((p - offset) * eScale, innerHalf * eScale, innerRadii);
         // Shadow is 1 outside the inner cutout (dCutout > 0), fading inside (dCutout < 0).
         float insetAlpha = (innerHalf.x <= 0.0 || innerHalf.y <= 0.0)
                                ? 1.0

@@ -204,7 +204,10 @@ DONG_API DongResult dong_dom_set_attr(DongView* view,
     std::string_view sv;
     if (!toSv(value, &sv)) return DONG_RESULT_ERR_INVALID_ARG;
     const DongResult r = view->impl.arena().setAttr(node, name_atom, sv);
-    if (r == DONG_RESULT_OK) view->impl.markStylesDirty();
+    if (r == DONG_RESULT_OK) {
+        view->impl.syncElementAttrSideEffects(node, name_atom, sv, false);
+        view->impl.markStylesDirty();
+    }
     return r;
 }
 
@@ -224,7 +227,10 @@ DONG_API DongResult dong_dom_remove_attr(DongView* view,
                                          DongAtomId name_atom) {
     if (!view) return DONG_RESULT_ERR_INVALID_ARG;
     const DongResult r = view->impl.arena().removeAttr(node, name_atom);
-    if (r == DONG_RESULT_OK) view->impl.markStylesDirty();
+    if (r == DONG_RESULT_OK) {
+        view->impl.syncElementAttrSideEffects(node, name_atom, {}, true);
+        view->impl.markStylesDirty();
+    }
     return r;
 }
 

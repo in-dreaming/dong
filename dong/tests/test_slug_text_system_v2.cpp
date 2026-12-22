@@ -1,3 +1,4 @@
+#include "../src/render/font_resolver_v2.hpp"
 #include "../src/render/slug/slug_text_system_v2.hpp"
 
 #include <cmath>
@@ -25,15 +26,21 @@ int g_failures = 0;
 
 int main() {
     SlugTextSystemV2 sys;
+    FontResolverV2 resolver(sys.registry());
+    resolver.ensureSystemFontsScanned();
 
-    const FontHandle h_latin = sys.registerFontFile("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0);
-    const FontHandle h_cjk = sys.registerFontFile("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2); // SC
-    const FontHandle h_emoji = sys.registerFontFile("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 0);
+    const ResolvedFont latin_rf = resolver.resolve("sans-serif", 400, false);
+    const ResolvedFont cjk_rf = resolver.findFallbackForCodepoint(0x6E38u, "sans-serif", 400, false);
+    const ResolvedFont emoji_rf = resolver.findFallbackForCodepoint(0x1F600u, "emoji", 400, false);
 
-    CHECK(h_latin != kInvalidFontHandle, "loaded DejaVuSans.ttf");
-    CHECK(h_cjk != kInvalidFontHandle, "loaded NotoSansCJK-Regular.ttc face 2");
-    CHECK(h_emoji != kInvalidFontHandle, "loaded NotoColorEmoji.ttf");
-    CHECK(sys.registerFontFile("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0) == h_latin,
+    const FontHandle h_latin = sys.registerFontFile(latin_rf.path, latin_rf.face_index);
+    const FontHandle h_cjk = sys.registerFontFile(cjk_rf.path, cjk_rf.face_index);
+    const FontHandle h_emoji = sys.registerFontFile(emoji_rf.path, emoji_rf.face_index);
+
+    CHECK(h_latin != kInvalidFontHandle, "loaded system Latin font");
+    CHECK(h_cjk != kInvalidFontHandle, "loaded system CJK font");
+    CHECK(h_emoji != kInvalidFontHandle, "loaded system Emoji font");
+    CHECK(sys.registerFontFile(latin_rf.path, latin_rf.face_index) == h_latin,
           "re-register deduplicates handle");
 
     sys.addFallbackFont(h_cjk);
@@ -93,18 +100,25 @@ int main() {
 
     CHECK(layout_cache.stats().shaping_passes == 1, "emitGlyphInstances shaped 0 times");
     CHECK(s1.slug_glyphs_emitted >= 14, "emitted Latin + CJK Slug glyphs");
-    CHECK(s1.emoji_glyphs_emitted == 1, "routed U+1F600 CBDT emoji to ColorEmojiDrawV2");
-    CHECK(emojis.size() == 1 && emojis[0].clip_index == 7u && emojis[0].width > 0.0f && emojis[0].height > 0.0f,
-          "valid emoji draw record");
+    const bool has_cbdt_emoji = (s1.emoji_glyphs_emitted == 1);
+    const bool has_colr_emoji = (s1.colr_layers_emitted >= 1);
+    CHECK(has_cbdt_emoji || has_colr_emoji, "routed U+1F600 emoji to ColorEmojiDrawV2 or COLRv0 layers");
+    if (has_cbdt_emoji) {
+        CHECK(emojis.size() == 1 && emojis[0].clip_index == 7u && emojis[0].width > 0.0f && emojis[0].height > 0.0f,
+              "valid emoji draw record");
+    }
     CHECK(instances.size() == s1.slug_glyphs_emitted, "instance vector count matches stats");
     CHECK(sizeof(DongSlugGlyphInstanceV2) == 64, "instance size == 64 B");
 
     // Verify premultiplication of span 0 color (0xFFFFFF80 -> 0x80808080) and clip_index
-    CHECK(instances[0].color_rgba8 == premultiplyRgba8(0xFFFFFF80u), "straight color premultiplied");
-    CHECK(instances[0].clip_index == 7u, "clip_index forwarded");
-    CHECK(std::isfinite(instances[0].rect[0]) && std::isfinite(instances[0].rect[1]) &&
-              instances[0].rect[2] > 0.0f && instances[0].rect[3] > 0.0f,
-          "finite positive glyph quad bounds");
+    CHECK(!instances.empty(), "instances non-empty");
+    if (!instances.empty()) {
+        CHECK(instances[0].color_rgba8 == premultiplyRgba8(0xFFFFFF80u), "straight color premultiplied");
+        CHECK(instances[0].clip_index == 7u, "clip_index forwarded");
+        CHECK(std::isfinite(instances[0].rect[0]) && std::isfinite(instances[0].rect[1]) &&
+                  instances[0].rect[2] > 0.0f && instances[0].rect[3] > 0.0f,
+              "finite positive glyph quad bounds");
+    }
 
     // Verify dirty row ranges populated on frame 1
     const DirtyRowRange cd1 = sys.getCurveDirtyRange();
@@ -125,7 +139,8 @@ int main() {
     emojis.clear();
     const SlugEmitStats s2 = sys.emitGlyphInstances(*ro, 10.0f, 20.0f, 7u, instances, &emojis);
     CHECK(s2.slug_glyphs_emitted == s1.slug_glyphs_emitted, "frame 2 emits same Slug glyph count");
-    CHECK(s2.emoji_glyphs_emitted == 1, "frame 2 emits same emoji count");
+    CHECK(s2.emoji_glyphs_emitted == s1.emoji_glyphs_emitted &&
+          s2.colr_layers_emitted == s1.colr_layers_emitted, "frame 2 emits same emoji count");
     CHECK(s2.cache_inserts == 0, "frame 2 has 0 Slug cache inserts");
     CHECK(sys.getCurveDirtyRange().empty() && sys.getBandDirtyRange().empty(),
           "frame 2 dirty row ranges stay EMPTY (0 GPU uploads!)");

@@ -48,14 +48,25 @@
 #undef HB_NO_METRICS       /* hb_ot_metrics_get_position */
 #undef HB_NO_STYLE         /* hb_style_get_value (weight/width/italic/slant) */
 
+#if defined(__wasm__)
+#ifndef HB_NO_OPEN
+#define HB_NO_OPEN          /* Wasm loads fonts from memory blobs via registerMemoryBlob */
+#endif
+#ifndef HB_NO_MMAP
+#define HB_NO_MMAP
+#endif
+#ifndef HB_NO_MT
+#define HB_NO_MT            /* Single-threaded Wasm reactor */
+#endif
+#undef HB_NO_ERRNO          /* wasm-wasi-musl + libc++ requires real <cerrno> */
+#else
 #undef HB_NO_OPEN          /* hb_blob_create_from_file_or_fail */
 #undef HB_NO_MMAP          /* zero-copy mmap / MapViewOfFile font loading */
-
+#undef HB_NO_MT            /* Thread safety is mandatory for shared FontFaceRegistry */
+#endif
 #undef HB_NO_COLOR         /* hb_ot_color_has_layers / get_layers / has_png / reference_png */
 #undef HB_NO_BITMAP        /* CBDT/sbix bitmap tables for color emoji fallback */
 #undef HB_NO_OT_FONT_BITMAP
-
-#undef HB_NO_MT            /* Thread safety is mandatory for shared FontFaceRegistry */
 #undef HB_NO_ATEXIT        /* Clean up static lazy loaders on exit (ASan/LSan clean) */
 
 /* --------------------------------------------------------------------------
@@ -73,8 +84,10 @@
 #ifndef HB_NO_BUFFER_VERIFY
 #define HB_NO_BUFFER_VERIFY
 #endif
+#if !defined(__wasm__)
 #ifndef HB_NO_ERRNO
 #define HB_NO_ERRNO
+#endif
 #endif
 #ifndef HB_NO_FACE_COLLECT_UNICODES
 #define HB_NO_FACE_COLLECT_UNICODES

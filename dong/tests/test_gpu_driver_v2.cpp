@@ -346,9 +346,11 @@ int main() {
     CHECK(driver.init(makeMockOps(gpu), cfg));
 
     // 1. Verify precompiled SPIR-V bytecode & exact BindingDesc slots (0 runtime compiler).
-    CHECK(gpu.pipelines.size() == 2);
+    CHECK(gpu.pipelines.size() == 4);
     bool saw_uber = false;
     bool saw_slug = false;
+    bool saw_video = false;
+    bool saw_filter = false;
     for (const auto& [_, p] : gpu.pipelines) {
         CHECK(p.vs_magic == 0x07230203u && p.fs_magic == 0x07230203u);
         CHECK(p.blend_mode == DongGpuBlendModeV2::PremulAlpha);
@@ -370,9 +372,15 @@ int main() {
             CHECK(p.bindings[2].slot == 2 && p.bindings[2].kind == BindingKind::Buffer);
             CHECK(p.bindings[3].slot == 3 && p.bindings[3].kind == BindingKind::Texture);
             CHECK(p.bindings[4].slot == 4 && p.bindings[4].kind == BindingKind::Texture);
+        } else if (p.name == "video_yuv_v2") {
+            saw_video = true;
+            CHECK(p.binding_count == 6);
+        } else if (p.name == "filter_blur_v2") {
+            saw_filter = true;
+            CHECK(p.binding_count == 3);
         }
     }
-    CHECK(saw_uber && saw_slug);
+    CHECK(saw_uber && saw_slug && saw_video && saw_filter);
 
     // 2. SlugCacheV2 + game_ui2 single render pass & <= 3 instanced draws.
     SlugCacheConfig scfg{};

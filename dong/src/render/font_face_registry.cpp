@@ -224,7 +224,11 @@ struct ThreadLocalBuffer {
 };
 
 hb_buffer_t* acquireThreadBuffer() {
+#if defined(__wasm__)
+    static ThreadLocalBuffer holder;
+#else
     thread_local ThreadLocalBuffer holder;
+#endif
     if (!holder.buf || !hb_buffer_allocation_successful(holder.buf)) {
         if (holder.buf) hb_buffer_destroy(holder.buf);
         holder.buf = hb_buffer_create();
@@ -403,6 +407,9 @@ FontFaceEntry::~FontFaceEntry() {
 // =============================================================================
 
 std::shared_ptr<OwnedHbBlob> FontFaceRegistry::getOrMapBlobLocked(const std::string& path) {
+    if (auto mit = memory_blobs_.find(path); mit != memory_blobs_.end()) {
+        return mit->second;
+    }
     auto it = blob_cache_.find(path);
     if (it != blob_cache_.end()) {
         if (auto existing = it->second.lock()) {
@@ -411,6 +418,9 @@ std::shared_ptr<OwnedHbBlob> FontFaceRegistry::getOrMapBlobLocked(const std::str
         blob_cache_.erase(it);
     }
 
+#if defined(__wasm__)
+    return nullptr;
+#else
     hb_blob_t* raw_blob = hb_blob_create_from_file_or_fail(path.c_str());
     if (!raw_blob) {
         return nullptr;
@@ -420,6 +430,35 @@ std::shared_ptr<OwnedHbBlob> FontFaceRegistry::getOrMapBlobLocked(const std::str
     auto blob = std::make_shared<OwnedHbBlob>(raw_blob);
     blob_cache_.emplace(path, blob);
     return blob;
+#endif
+}
+
+uint32_t FontFaceRegistry::registerMemoryBlob(std::string_view virtual_key,
+                                              const uint8_t* bytes,
+                                              size_t size) {
+    if (virtual_key.empty() || !bytes || size == 0u) return 0u;
+    hb_blob_t* raw_blob = hb_blob_create(
+        reinterpret_cast<const char*>(bytes),
+        static_cast<unsigned int>(size),
+        HB_MEMORY_MODE_DUPLICATE,
+        nullptr,
+        nullptr);
+    if (!raw_blob || raw_blob == hb_blob_get_empty()) {
+        if (raw_blob) hb_blob_destroy(raw_blob);
+        return 0u;
+    }
+    hb_blob_make_immutable(raw_blob);
+    const uint32_t face_count = hb_face_count(raw_blob);
+    if (face_count == 0u) {
+        hb_blob_destroy(raw_blob);
+        return 0u;
+    }
+    auto blob = std::make_shared<OwnedHbBlob>(raw_blob);
+    std::string key(virtual_key);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
+    memory_blobs_[key] = blob;
+    blob_cache_[key] = blob;
+    return face_count;
 }
 
 std::shared_ptr<const FontFaceEntry> FontFaceRegistry::getOrLoadFace(std::string_view path,
@@ -430,7 +469,7 @@ std::shared_ptr<const FontFaceEntry> FontFaceRegistry::getOrLoadFace(std::string
 
     // Fast path: shared read lock lookup.
     {
-        std::shared_lock<std::shared_mutex> read_lock(mutex_);
+        dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
         auto it = face_cache_.find(key);
         if (it != face_cache_.end()) {
             return it->second;
@@ -438,7 +477,7 @@ std::shared_ptr<const FontFaceEntry> FontFaceRegistry::getOrLoadFace(std::string
     }
 
     // Slow path: exclusive write lock + double-check.
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     if (auto it = face_cache_.find(key); it != face_cache_.end()) {
         return it->second;
     }
@@ -485,7 +524,7 @@ std::shared_ptr<const FontFaceEntry> FontFaceRegistry::findFace(std::string_view
                                                                 uint32_t face_index) const {
     if (path.empty()) return nullptr;
     FontFaceKey key{std::string(path), face_index};
-    std::shared_lock<std::shared_mutex> read_lock(mutex_);
+    dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
     auto it = face_cache_.find(key);
     return (it != face_cache_.end()) ? it->second : nullptr;
 }
@@ -493,7 +532,7 @@ std::shared_ptr<const FontFaceEntry> FontFaceRegistry::findFace(std::string_view
 bool FontFaceRegistry::evictFace(std::string_view path, uint32_t face_index) {
     if (path.empty()) return false;
     FontFaceKey key{std::string(path), face_index};
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     const size_t erased = face_cache_.erase(key);
     if (erased > 0) {
         auto bit = blob_cache_.find(key.path);
@@ -505,18 +544,19 @@ bool FontFaceRegistry::evictFace(std::string_view path, uint32_t face_index) {
 }
 
 void FontFaceRegistry::clear() {
-    std::unique_lock<std::shared_mutex> write_lock(mutex_);
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
     face_cache_.clear();
     blob_cache_.clear();
+    memory_blobs_.clear();
 }
 
 size_t FontFaceRegistry::faceCount() const {
-    std::shared_lock<std::shared_mutex> read_lock(mutex_);
+    dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
     return face_cache_.size();
 }
 
 size_t FontFaceRegistry::blobCount() const {
-    std::shared_lock<std::shared_mutex> read_lock(mutex_);
+    dong::SharedLock<dong::SharedMutex> read_lock(mutex_);
     size_t live = 0;
     for (const auto& [_, weak_blob] : blob_cache_) {
         if (!weak_blob.expired()) ++live;

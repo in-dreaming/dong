@@ -89,7 +89,8 @@ public:
     DongGpuOpsV2 ops() noexcept;
 
     DongGpuHandleV2 createOffscreenTarget(uint32_t width, uint32_t height,
-                                          DongGpuTextureFormatV2 format = DongGpuTextureFormatV2::RGBA8_UNORM);
+                                          DongGpuTextureFormatV2 format = DongGpuTextureFormatV2::RGBA8_UNORM,
+                                          bool enable_mipmaps = false);
     void destroyOffscreenTarget(DongGpuHandleV2 handle);
 
     // Synchronous readback of an RGBA8_UNORM texture into out_rgba (row-major, w*h*4 bytes).
@@ -99,6 +100,7 @@ public:
                               uint32_t& out_h);
 
     // Optional native surface & swapchain presentation (zero libX11 linkage in libdong).
+    void setVsync(bool enabled) noexcept;
     bool attachXlibWindow(void* display, unsigned long window, uint32_t width, uint32_t height);
     bool attachWin32Window(void* hinstance, void* hwnd, uint32_t width, uint32_t height);
     bool resizeSwapchain(uint32_t width, uint32_t height);
@@ -139,6 +141,10 @@ private:
     static void sUploadTextureSubrect(void* ctx, DongGpuHandleV2 tex,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                       const void* data, size_t row_pitch_bytes);
+    static void sCopyTextureSubrect(void* ctx,
+                                    DongGpuHandleV2 src_tex, uint32_t src_x, uint32_t src_y,
+                                    DongGpuHandleV2 dst_tex, uint32_t dst_x, uint32_t dst_y,
+                                    uint32_t w, uint32_t h);
     static void sEndCopyPass(void* ctx);
     static void sBeginRenderPass(void* ctx, DongGpuHandleV2 target_rt,
                                  const float clear_color[4], bool clear,

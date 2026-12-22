@@ -236,7 +236,7 @@ VSOutput vsMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
     o.position = float4(ndc, 0.0, 1.0);
     o.texcoord = float2(lerp(g.em_rect.x, g.em_rect.z, local.x),
                         lerp(g.em_rect.y, g.em_rect.w, local.y));
-    o.pixel = px;
+    o.pixel = pos;
     o.color = unpackPremulRgba8(g.color_rgba8);
     o.banding = g.band_transform;
     o.glyph = int4(locX, locY, vbandMax, hbandMaxAndFlags);
@@ -246,8 +246,8 @@ VSOutput vsMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
 
 [shader("fragment")]
 float4 fsMain(VSOutput input) : SV_Target0 {
-    // Compute derivatives in uniform control flow for strict WGSL compatibility.
-    float2 emsPerPixel = fwidth(input.texcoord);
+    // Compute derivatives in uniform control flow for strict WGSL/MSL compatibility.
+    float2 emsPerPixel = abs(ddx(input.texcoord)) + abs(ddy(input.texcoord));
     float2 pixelsPerEm = 1.0 / max(emsPerPixel, float2(1e-10, 1e-10));
 
     float clipCov = clipCoverage4(input.pixel, input.clip_idx);

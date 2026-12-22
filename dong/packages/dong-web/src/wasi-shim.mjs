@@ -130,6 +130,22 @@ export function createWasiShim(memoryView, options = {}) {
       return WASI_ESUCCESS;
     },
 
+    fd_fdstat_set_flags() {
+      return WASI_EBADF;
+    },
+
+    fd_prestat_get() {
+      return WASI_EBADF;
+    },
+
+    fd_prestat_dir_name() {
+      return WASI_EBADF;
+    },
+
+    path_open() {
+      return WASI_EBADF;
+    },
+
     environ_sizes_get(countPtr, bufSizePtr) {
       const dv = memoryView.dv();
       dv.setUint32(countPtr >>> 0, 0, true);

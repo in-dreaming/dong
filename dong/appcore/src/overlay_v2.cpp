@@ -3,6 +3,7 @@
 
 #include "dong_overlay.h"
 #include "dong_render_v2.h"
+#include "dong_script_v2.h"
 #include "dong_view_v2.h"
 
 #include <cstdint>
@@ -53,6 +54,7 @@ struct dong_overlay_t {
     dong_app_t* app = nullptr;
     DongRenderContextV2* ctx = nullptr;
     DongView* view = nullptr;
+    DongScriptEngineV2* script = nullptr;
     DongRenderTargetV2 target = DONG_INVALID_RENDER_TARGET_V2;
 
     uint32_t width = 0u;
@@ -64,6 +66,7 @@ struct dong_overlay_t {
     float opacity = 1.0f;
     int enabled = 1;
     bool rendered_once = false;
+    bool props_dirty = false;
 
     int32_t last_mouse_x = 0;
     int32_t last_mouse_y = 0;
@@ -72,6 +75,14 @@ struct dong_overlay_t {
 };
 
 namespace dong::appcore_v2 {
+
+uint32_t translateAppKeyToHid(uint32_t app_key) noexcept;
+int32_t translateAppMouseButtonToW3c(int32_t app_btn) noexcept;
+
+void clearOverlayHover(dong_overlay_t* ov) noexcept {
+    if (!ov || !ov->view) return;
+    (void)dong_view_v2_send_mouse_move(ov->view, -1, -1);
+}
 
 bool getOverlayDrawInfo(dong_overlay_t* ov,
                         DongRenderTargetV2& out_target,
@@ -93,18 +104,26 @@ bool getOverlayDrawInfo(dong_overlay_t* ov,
 }
 
 bool updateOverlayAndCheckDirty(dong_overlay_t* ov, float dt) {
-    (void)dt;
-    if (!ov || !ov->enabled || !ov->ctx || !ov->view ||
+    if (!ov) return false;
+    const bool had_prop_change = ov->props_dirty;
+    ov->props_dirty = false;
+    if (!ov->enabled || !ov->ctx || !ov->view ||
         ov->target == DONG_INVALID_RENDER_TARGET_V2) {
-        return false;
+        return had_prop_change;
+    }
+    if (dt >= 0.0f) {
+        (void)dong_view_v2_tick(ov->view, static_cast<double>(dt));
+    }
+    if (ov->script && dt >= 0.0f) {
+        (void)dong_script_v2_tick_view(ov->script, ov->view, dt * 1000.0f);
     }
     if (ov->rendered_once && !dong_view_v2_is_dirty(ov->view)) {
-        return false;
+        return had_prop_change;
     }
     const float clear_transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (dong_render_ctx_v2_render_view(ov->ctx, ov->view, ov->target,
                                        clear_transparent, DONG_TRUE, nullptr) != DONG_RESULT_OK) {
-        return false;
+        return had_prop_change;
     }
     ov->rendered_once = true;
     return true;
@@ -176,6 +195,10 @@ DONG_APPCORE_API dong_overlay_t* dong_overlay_create(dong_app_t* app, uint32_t w
 
 DONG_APPCORE_API void dong_overlay_destroy(dong_overlay_t* overlay) {
     if (!overlay) return;
+    if (overlay->script) {
+        dong_script_v2_destroy(overlay->script);
+        overlay->script = nullptr;
+    }
     if (overlay->ctx) {
         if (overlay->target != DONG_INVALID_RENDER_TARGET_V2) {
             dong_render_ctx_v2_destroy_target(overlay->ctx, overlay->target);
@@ -194,9 +217,17 @@ DONG_APPCORE_API void dong_overlay_destroy(dong_overlay_t* overlay) {
 
 DONG_APPCORE_API int dong_overlay_load_html(dong_overlay_t* overlay, const char* html) {
     if (!overlay || !overlay->view || !html) return 0;
+    if (overlay->script) {
+        dong_script_v2_destroy(overlay->script);
+        overlay->script = nullptr;
+    }
     DongStringView sv{html, std::strlen(html)};
     if (dong_view_v2_load_html(overlay->view, sv) != DONG_RESULT_OK) {
         return 0;
+    }
+    overlay->script = dong_script_v2_create(overlay->view, "overlay");
+    if (overlay->script) {
+        (void)dong_script_v2_load_scripts_from_view(overlay->script, overlay->view);
     }
     overlay->rendered_once = false;
     dong_view_v2_mark_dirty(overlay->view);
@@ -268,7 +299,9 @@ DONG_APPCORE_API void dong_overlay_send_mouse_move(dong_overlay_t* overlay, int3
 
 DONG_APPCORE_API void dong_overlay_send_mouse_button(dong_overlay_t* overlay, int32_t button, int pressed) {
     if (!overlay || !overlay->view) return;
-    (void)dong_view_v2_send_mouse_button(overlay->view, button, pressed,
+    (void)dong_view_v2_send_mouse_button(overlay->view,
+                                         dong::appcore_v2::translateAppMouseButtonToW3c(button),
+                                         pressed,
                                          overlay->last_mouse_x, overlay->last_mouse_y);
 }
 
@@ -280,7 +313,9 @@ DONG_APPCORE_API void dong_overlay_send_mouse_wheel(dong_overlay_t* overlay, flo
 
 DONG_APPCORE_API void dong_overlay_send_key(dong_overlay_t* overlay, uint32_t key_code, int pressed) {
     if (!overlay || !overlay->view) return;
-    (void)dong_view_v2_send_key(overlay->view, key_code, pressed);
+    (void)dong_view_v2_send_key(overlay->view,
+                                dong::appcore_v2::translateAppKeyToHid(key_code),
+                                pressed);
 }
 
 DONG_APPCORE_API void dong_overlay_send_text(dong_overlay_t* overlay, const char* text) {
@@ -301,20 +336,30 @@ DONG_APPCORE_API void dong_overlay_send_text_editing(dong_overlay_t* overlay,
 
 DONG_APPCORE_API void dong_overlay_set_position(dong_overlay_t* overlay, int32_t x, int32_t y) {
     if (!overlay) return;
-    overlay->pos_x = x;
-    overlay->pos_y = y;
+    if (overlay->pos_x != x || overlay->pos_y != y) {
+        overlay->pos_x = x;
+        overlay->pos_y = y;
+        overlay->props_dirty = true;
+    }
 }
 
 DONG_APPCORE_API void dong_overlay_set_opacity(dong_overlay_t* overlay, float opacity) {
     if (!overlay) return;
     if (opacity < 0.0f) opacity = 0.0f;
     if (opacity > 1.0f) opacity = 1.0f;
-    overlay->opacity = opacity;
+    if (overlay->opacity != opacity) {
+        overlay->opacity = opacity;
+        overlay->props_dirty = true;
+    }
 }
 
 DONG_APPCORE_API void dong_overlay_set_enabled(dong_overlay_t* overlay, int enabled) {
     if (!overlay) return;
-    overlay->enabled = enabled ? 1 : 0;
+    const int e = enabled ? 1 : 0;
+    if (overlay->enabled != e) {
+        overlay->enabled = e;
+        overlay->props_dirty = true;
+    }
 }
 
 DONG_APPCORE_API void* dong_overlay_get_texture(dong_overlay_t* overlay) {

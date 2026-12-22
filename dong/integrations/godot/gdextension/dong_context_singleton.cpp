@@ -6,7 +6,7 @@
 namespace dong::godot_ext {
 
 std::mutex DongContextSingleton::mutex_{};
-dong_context_t* DongContextSingleton::context_ = nullptr;
+DongHostContextV2* DongContextSingleton::context_ = nullptr;
 uint32_t DongContextSingleton::ref_count_ = 0u;
 bool DongContextSingleton::initialized_ = false;
 
@@ -16,15 +16,9 @@ bool DongContextSingleton::initialize() {
         return true;
     }
 
-    dong_context_desc_t desc{};
-    desc.api_version = DONG_API_VERSION;
-    desc.gpu_driver = nullptr; // Stage A uses DrawList -> Godot RenderingServer/CanvasItem
-
-    dong_context_t* ctx = nullptr;
-    const dong_result_t rc = dong_context_create(&desc, &ctx);
-    if (rc != DONG_OK || ctx == nullptr) {
-        godot::UtilityFunctions::push_error(
-            "[DongGodot] Failed to create shared dong_context_t (rc=", static_cast<int32_t>(rc), ")");
+    DongHostContextV2* ctx = dong_host_ctx_v2_create();
+    if (ctx == nullptr) {
+        godot::UtilityFunctions::push_error("[DongGodot] Failed to create shared DongHostContextV2");
         return false;
     }
 
@@ -36,21 +30,18 @@ bool DongContextSingleton::initialize() {
 void DongContextSingleton::shutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (context_ != nullptr) {
-        dong_context_destroy(context_);
+        dong_host_ctx_v2_destroy(context_);
         context_ = nullptr;
     }
     ref_count_ = 0u;
     initialized_ = false;
 }
 
-dong_context_t* DongContextSingleton::acquire() {
+DongHostContextV2* DongContextSingleton::acquire() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_ || context_ == nullptr) {
-        dong_context_desc_t desc{};
-        desc.api_version = DONG_API_VERSION;
-        desc.gpu_driver = nullptr;
-        dong_context_t* ctx = nullptr;
-        if (dong_context_create(&desc, &ctx) == DONG_OK && ctx != nullptr) {
+        DongHostContextV2* ctx = dong_host_ctx_v2_create();
+        if (ctx != nullptr) {
             context_ = ctx;
             initialized_ = true;
         }
@@ -68,18 +59,30 @@ void DongContextSingleton::release() {
     }
 }
 
-dong_context_t* DongContextSingleton::get_context() {
+DongHostContextV2* DongContextSingleton::get_context() {
     std::lock_guard<std::mutex> lock(mutex_);
     return context_;
 }
 
-bool DongContextSingleton::get_stats(dong_context_stats_t& out_stats) {
+bool DongContextSingleton::get_stats(DongHostContextStatsV2& out_stats) {
     std::lock_guard<std::mutex> lock(mutex_);
     out_stats = {};
     if (context_ == nullptr) {
         return false;
     }
-    return dong_context_get_stats(context_, &out_stats) == DONG_OK;
+    return dong_host_ctx_v2_get_stats(context_, &out_stats) == DONG_RESULT_OK;
+}
+
+bool DongContextSingleton::register_memory_font(const char* family,
+                                                int32_t weight,
+                                                int32_t italic,
+                                                const uint8_t* data,
+                                                size_t len) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!context_ || !data || len == 0u) {
+        return false;
+    }
+    return dong_host_ctx_v2_register_memory_font(context_, family, weight, italic, data, len) == DONG_RESULT_OK;
 }
 
 } // namespace dong::godot_ext

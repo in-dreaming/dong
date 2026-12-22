@@ -30,6 +30,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif !DONG_TSFG_NO_DYNAMIC_AOT
 #include <dlfcn.h>
@@ -257,7 +260,7 @@ std::string tsfgFormatExceptionUtf8(TsfgEngineHandle eng, const TsfgVal& exc) {
 void captureTsfgTrapInfo(TsfgEngineHandle eng,
                          int32_t trap_code,
                          const char* fallback_fn,
-                         dong_tsfg_trap_info_t& out_info) {
+                         DongTsfgTrapInfoV2& out_info) {
     out_info = {};
     if (trap_code == TSFG_TRAP_NONE) return;
 

@@ -50,10 +50,19 @@ int main() {
         FontFaceRegistry reg;
         FontResolverV2 res(reg);
 
-        const std::string custom_src = "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf";
+        std::string custom_src;
+        std::string expected_family;
         std::error_code ec;
-        if (std::filesystem::exists(custom_src, ec)) {
-            const std::filesystem::path tmp_dir = "/tmp/hb_slug_test/custom_fonts";
+        if (std::filesystem::exists("/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf", ec)) {
+            custom_src = "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf";
+            expected_family = "'Liberation Sans', sans-serif";
+        } else if (std::filesystem::exists("C:/Windows/Fonts/arialbi.ttf", ec)) {
+            custom_src = "C:/Windows/Fonts/arialbi.ttf";
+            expected_family = "'Arial', sans-serif";
+        }
+        if (!custom_src.empty()) {
+            const std::filesystem::path tmp_dir =
+                std::filesystem::temp_directory_path() / "hb_slug_test" / "custom_fonts";
             std::filesystem::create_directories(tmp_dir, ec);
             const std::filesystem::path dst = tmp_dir / "MyCustomCopy.ttf";
             std::filesystem::copy_file(
@@ -64,7 +73,7 @@ int main() {
             CHECK(added == 1, "Expected 1 face added from custom font, got %zu", added);
 
             // Requesting the actual parsed family MUST resolve to our custom font path.
-            ResolvedFont rf = res.resolve("'Liberation Sans', sans-serif", 700, true, false);
+            ResolvedFont rf = res.resolve(expected_family, 700, true, false);
             CHECK(rf.valid() && rf.path == dst.string(),
                   "Custom font resolution mismatch: got '%s'", rf.path.c_str());
 

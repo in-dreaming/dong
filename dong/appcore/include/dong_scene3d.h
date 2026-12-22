@@ -191,6 +191,9 @@ DONG_APPCORE_API int dong_scene3d_dump_frame(dong_scene3d_t* scene, const char* 
 // Get the index of the currently hovered 3D screen, or -1 if none.
 DONG_APPCORE_API int dong_scene3d_get_hovered_screen_index(dong_scene3d_t* scene);
 
+// Returns non-zero when an editable <input> or <textarea> inside an overlay or 3D screen has keyboard focus.
+DONG_APPCORE_API int dong_scene3d_is_text_input_focused(dong_scene3d_t* scene);
+
 #ifdef __cplusplus
 }
 #endif

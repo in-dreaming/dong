@@ -356,6 +356,14 @@ pub type DongTaffyMeasureFn = Option<
     ),
 >;
 
+pub type DongTaffyBaselineFn = Option<
+    unsafe extern "C" fn(
+        node_context: *mut c_void,
+        measured_width: f32,
+        measured_height: f32,
+    ) -> f32,
+>;
+
 // Compile-time ABI layout verification matching dong_taffy.h
 const _: () = {
     assert!(size_of::<DongTaffyLength>() == 8);
@@ -384,6 +392,7 @@ pub struct DongTaffyTree {
     slots: Vec<Slot>,
     free_list: Vec<u32>,
     measure_fn: DongTaffyMeasureFn,
+    baseline_fn: DongTaffyBaselineFn,
 }
 
 #[inline]
@@ -417,6 +426,7 @@ impl DongTaffyTree {
             slots: Vec::new(),
             free_list: Vec::new(),
             measure_fn: None,
+            baseline_fn: None,
         }
     }
 
@@ -497,11 +507,13 @@ impl DongTaffyTree {
             height: float_to_available_space(avail_h),
         };
 
+        let baseline_fn = self.baseline_fn;
         let res = self.tree.compute_layout_with_measure(
             root_id,
             available,
             |inputs, _node_id, node_context, style| {
-                taffy::compute_leaf_layout(
+                let ctx_ptr: *mut c_void = node_context.map(|c| *c).unwrap_or(ptr::null_mut());
+                let mut output = taffy::compute_leaf_layout(
                     inputs,
                     style,
                     |_, _| 0.0,
@@ -509,11 +521,7 @@ impl DongTaffyTree {
                         let Some(cb) = measure_fn else {
                             return Size::ZERO;
                         };
-                        let Some(ctx_ref) = node_context else {
-                            return Size::ZERO;
-                        };
-                        let ctx = *ctx_ref;
-                        if ctx.is_null() {
+                        if ctx_ptr.is_null() {
                             return Size::ZERO;
                         }
                         let (avail_w_val, w_kind) = available_to_c(available_space.width);
@@ -526,7 +534,7 @@ impl DongTaffyTree {
                         };
                         unsafe {
                             cb(
-                                ctx,
+                                ctx_ptr,
                                 known_w,
                                 known_h,
                                 avail_w_val,
@@ -541,7 +549,17 @@ impl DongTaffyTree {
                             height: sanitize_non_neg(out.height),
                         }
                     },
-                )
+                );
+                if let Some(bfn) = baseline_fn {
+                    if !ctx_ptr.is_null() {
+                        let bl = unsafe { bfn(ctx_ptr, output.size.width, output.size.height) };
+                        if bl.is_finite() && bl >= 0.0 {
+                            output.baselines.first = Some(bl);
+                            output.baselines.last = Some(bl);
+                        }
+                    }
+                }
+                output
             },
         );
 
@@ -1164,6 +1182,16 @@ pub unsafe extern "C" fn dong_taffy_set_measure_fn(
 ) {
     if let Some(dt) = unsafe { tree.as_mut() } {
         dt.measure_fn = measure_fn;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dong_taffy_set_baseline_fn(
+    tree: *mut DongTaffyTree,
+    baseline_fn: DongTaffyBaselineFn,
+) {
+    if let Some(dt) = unsafe { tree.as_mut() } {
+        dt.baseline_fn = baseline_fn;
     }
 }
 
