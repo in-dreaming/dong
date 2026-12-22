@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build-and-test-windows:
-    name: Windows (x64, in-dreaming/gpu)
+    name: Windows (x64, Dong v2)
     runs-on: windows-latest
     defaults:
       run:
@@ -22,6 +22,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Setup Rust (for taffy_ffi)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -33,34 +36,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python test dependencies
-        run: python -m pip install --upgrade pip pillow
-
-      - name: Build Dong (core, in-dreaming/gpu backend, AppCore, examples, tsfg-ui)
-        run: zig build
-
-      - name: Run core C++ unit tests
-        run: zig build run-core-unit-tests
-
-      - name: Run tsfg VM + AOT unit tests
-        run: zig build run-tsfg-unit-tests
-
-      - name: Run headless render smoke test
-        run: |
-          zig build run-html-test -- data/tests/background_clip_test.html zig-out/tmp/ci_smoke.bmp 800 600
-          if (!(Test-Path "zig-out/tmp/ci_smoke.bmp")) { throw "Smoke BMP was not created" }
-
-      - name: Run headless multi-frame determinism check
-        run: |
-          python scripts/tools/run_multiframe_regress.py `
-            --case background_clip_test `
-            --case cursor_test `
-            --frames 4 `
-            --frame-ms 0 `
-            --out-dir zig-out/tmp/ci_multiframe
+      - name: Build Dong v2 (core, AppCore v2, flagship examples)
+        run: zig build -Doptimize=ReleaseSmall -Dvulkan=false dong-core
 
   build-and-test-linux:
-    name: Linux (x64, in-dreaming/gpu + Lavapipe)
+    name: Linux (x64, Dong v2 + Lavapipe Vulkan)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -75,20 +55,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake \
-            ninja-build \
-            clang \
             mesa-vulkan-drivers \
             libvulkan-dev \
             vulkan-tools \
+            vulkan-validationlayers \
             xvfb \
             libx11-dev \
-            libxext-dev \
-            libxrandr-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libwayland-dev \
-            libxkbcommon-dev
+            fonts-dejavu-core \
+            fonts-noto-color-emoji
+
+      - name: Setup Rust (for taffy_ffi)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -100,27 +77,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python test dependencies
-        run: python3 -m pip install --upgrade pip pillow
+      - name: Build Dong v2 (libdong, libdong_appcore, 4 flagship apps)
+        run: zig build -Doptimize=ReleaseSmall
 
-      - name: Build Dong (core, in-dreaming/gpu backend, AppCore, examples, tsfg-ui)
-        run: zig build
-
-      - name: Run core C++ unit tests
-        run: zig build run-core-unit-tests
-
-      - name: Run tsfg VM + AOT unit tests
-        run: zig build run-tsfg-unit-tests
-
-      - name: Run headless render and determinism regression checks (Lavapipe)
+      - name: Run Dong v2 test suite (19/19, including Vulkan E2E)
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: zig build -Doptimize=ReleaseSmall test-v2
+
+      - name: Run headless 2D HTML & 3D multi-screen smoke tests (Lavapipe)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
         run: |
-          xvfb-run -a zig build run-html-test -- data/tests/background_clip_test.html zig-out/tmp/ci_smoke.bmp 800 600
-          test -s zig-out/tmp/ci_smoke.bmp
-          xvfb-run -a python3 scripts/tools/run_multiframe_regress.py \
-            --case background_clip_test \
-            --case cursor_test \
-            --frames 4 \
-            --frame-ms 0 \
-            --out-dir zig-out/tmp/ci_multiframe
+          mkdir -p zig-out/tmp
+          ./zig-out/bin/html_render_test examples/data/tests/background_clip_test.html zig-out/tmp/ci_smoke.png 800 600
+          test -s zig-out/tmp/ci_smoke.png
+          xvfb-run -a ./zig-out/bin/3d_screens_simple --frames 2 --dump zig-out/tmp/ci_3d.png
+          test -s zig-out/tmp/ci_3d.png

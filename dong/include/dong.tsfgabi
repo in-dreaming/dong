@@ -1,0 +1,3243 @@
+{
+  "format": "tsfgabi",
+  "format_version": "0.1.0-draft",
+  "status": "draft",
+  "note": "Draft canonical JSON schema aligned with xuelongling/tsfg docs/tsfg-architecture.md (Memory Model & Zig ABI, ADR 0003/0007). xuelongling/tsfg contracts/registry.json is currently empty and does not yet define a frozen .tsfgabi syntax.",
+  "targets": [
+    "x86_64-pc-linux-gnu",
+    "x86_64-pc-windows-msvc"
+  ],
+  "headers": [
+    "dong_dom_abi.h",
+    "dong_tsfg_abi.h"
+  ],
+  "schema_hash_algorithm": "fnv1a-64",
+  "schema_hash": "0x5573A77C6A2F3493",
+  "schema_sha256": "f3378dec16847edacc0207d6446ad48b3f38f00d756ca4d23ddd8375035c887c",
+  "contract_family": "dong.tsfg.ui",
+  "contract_version": "0.1.0-dev.0",
+  "abi_version": 1,
+  "calling_convention": "c",
+  "endianness": "little",
+  "pointer_size": 8,
+  "scalars": {
+    "u8": {
+      "size": 1,
+      "align": 1,
+      "kind": "unsigned"
+    },
+    "i8": {
+      "size": 1,
+      "align": 1,
+      "kind": "signed"
+    },
+    "u16": {
+      "size": 2,
+      "align": 2,
+      "kind": "unsigned"
+    },
+    "i16": {
+      "size": 2,
+      "align": 2,
+      "kind": "signed"
+    },
+    "u32": {
+      "size": 4,
+      "align": 4,
+      "kind": "unsigned"
+    },
+    "i32": {
+      "size": 4,
+      "align": 4,
+      "kind": "signed"
+    },
+    "u64": {
+      "size": 8,
+      "align": 8,
+      "kind": "unsigned"
+    },
+    "i64": {
+      "size": 8,
+      "align": 8,
+      "kind": "signed"
+    },
+    "usize": {
+      "size": 8,
+      "align": 8,
+      "kind": "unsigned"
+    },
+    "f32": {
+      "size": 4,
+      "align": 4,
+      "kind": "float"
+    },
+    "f64": {
+      "size": 8,
+      "align": 8,
+      "kind": "float"
+    }
+  },
+  "aliases": {
+    "DongBool": {
+      "type": "u8",
+      "valid_values": [
+        0,
+        1
+      ],
+      "size": 1,
+      "align": 1
+    },
+    "DongAtomId": {
+      "type": "u32",
+      "invalid_sentinel": 0,
+      "size": 4,
+      "align": 4
+    },
+    "DongColorRgba8": {
+      "type": "u32",
+      "encoding": "0xRRGGBBAA",
+      "size": 4,
+      "align": 4
+    },
+    "DongResult": {
+      "type": "i32",
+      "enum": "DongResultCode",
+      "size": 4,
+      "align": 4
+    },
+    "DongNodeKind": {
+      "type": "u8",
+      "enum": "DongNodeKindValue",
+      "size": 1,
+      "align": 1
+    },
+    "DongPropertyId": {
+      "type": "u16",
+      "enum": "DongPropertyIdValue",
+      "size": 2,
+      "align": 2
+    },
+    "DongDomMutationOp": {
+      "type": "u16",
+      "enum": "DongDomMutationOpValue",
+      "size": 2,
+      "align": 2
+    },
+    "DongUiEventKind": {
+      "type": "u16",
+      "enum": "DongUiEventKindValue",
+      "size": 2,
+      "align": 2
+    },
+    "DongEventPhase": {
+      "type": "u8",
+      "enum": "DongEventPhaseValue",
+      "size": 1,
+      "align": 1
+    },
+    "DongKeyMods": {
+      "type": "u8",
+      "enum": "DongKeyModsMask",
+      "size": 1,
+      "align": 1
+    },
+    "DongPointerType": {
+      "type": "u8",
+      "enum": "DongPointerTypeValue",
+      "size": 1,
+      "align": 1
+    },
+    "DongKeyCode": {
+      "type": "u32",
+      "enum": "DongKeyCodeValue",
+      "encoding": "usb-hid-page-0x07",
+      "size": 4,
+      "align": 4
+    },
+    "DongScenePropId": {
+      "type": "u16",
+      "enum": "DongScenePropIdValue",
+      "size": 2,
+      "align": 2
+    },
+    "DongQuadMaterial": {
+      "type": "u16",
+      "enum": "DongQuadMaterialValue",
+      "size": 2,
+      "align": 2
+    }
+  },
+  "opaque_handles": [
+    "DongView"
+  ],
+  "enums": {
+    "DongResultCode": {
+      "underlying_type": "i32",
+      "values": {
+        "DONG_RESULT_OK": 0,
+        "DONG_RESULT_ERR_INVALID_ARG": 1,
+        "DONG_RESULT_ERR_VERSION_MISMATCH": 2,
+        "DONG_RESULT_ERR_PLUGIN_MISSING_CAP": 3,
+        "DONG_RESULT_ERR_NOT_IMPLEMENTED": 4,
+        "DONG_RESULT_ERR_STALE_HANDLE": 5,
+        "DONG_RESULT_ERR_INVALID_HANDLE": 6,
+        "DONG_RESULT_ERR_OUT_OF_BOUNDS": 7,
+        "DONG_RESULT_ERR_NOT_FOUND": 8,
+        "DONG_RESULT_ERR_OUT_OF_MEMORY": 9,
+        "DONG_RESULT_ERR_BUFFER_TOO_SMALL": 10,
+        "DONG_RESULT_ERR_CYCLE_DETECTED": 11,
+        "DONG_RESULT_ERR_WRONG_VIEW": 12,
+        "DONG_RESULT_ERR_INVALID_PROPERTY": 13,
+        "DONG_RESULT_ERR_TYPE_MISMATCH": 14,
+        "DONG_RESULT_ERR_READ_ONLY": 15,
+        "DONG_RESULT_ERR_ABI_HASH_MISMATCH": 16,
+        "DONG_RESULT_ERR_INTERNAL": 255
+      }
+    },
+    "DongNodeKindValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_NODE_INVALID": 0,
+        "DONG_NODE_DOCUMENT": 1,
+        "DONG_NODE_ELEMENT": 2,
+        "DONG_NODE_TEXT": 3,
+        "DONG_NODE_COMMENT": 4,
+        "DONG_NODE_DOCUMENT_FRAGMENT": 5,
+        "DONG_NODE_PSEUDO_ELEMENT": 6
+      }
+    },
+    "DongPropertyIdValue": {
+      "underlying_type": "u16",
+      "values": {
+        "DONG_PROP_NONE": 0,
+        "DONG_PROP_DISPLAY": 1,
+        "DONG_PROP_POSITION": 2,
+        "DONG_PROP_WIDTH": 3,
+        "DONG_PROP_HEIGHT": 4,
+        "DONG_PROP_MIN_WIDTH": 5,
+        "DONG_PROP_MAX_WIDTH": 6,
+        "DONG_PROP_MIN_HEIGHT": 7,
+        "DONG_PROP_MAX_HEIGHT": 8,
+        "DONG_PROP_MARGIN": 9,
+        "DONG_PROP_MARGIN_TOP": 10,
+        "DONG_PROP_MARGIN_RIGHT": 11,
+        "DONG_PROP_MARGIN_BOTTOM": 12,
+        "DONG_PROP_MARGIN_LEFT": 13,
+        "DONG_PROP_MARGIN_INLINE_START": 14,
+        "DONG_PROP_MARGIN_INLINE_END": 15,
+        "DONG_PROP_MARGIN_BLOCK_START": 16,
+        "DONG_PROP_MARGIN_BLOCK_END": 17,
+        "DONG_PROP_MARGIN_INLINE": 18,
+        "DONG_PROP_MARGIN_BLOCK": 19,
+        "DONG_PROP_PADDING": 20,
+        "DONG_PROP_PADDING_TOP": 21,
+        "DONG_PROP_PADDING_RIGHT": 22,
+        "DONG_PROP_PADDING_BOTTOM": 23,
+        "DONG_PROP_PADDING_LEFT": 24,
+        "DONG_PROP_PADDING_INLINE_START": 25,
+        "DONG_PROP_PADDING_INLINE_END": 26,
+        "DONG_PROP_PADDING_BLOCK_START": 27,
+        "DONG_PROP_PADDING_BLOCK_END": 28,
+        "DONG_PROP_PADDING_INLINE": 29,
+        "DONG_PROP_PADDING_BLOCK": 30,
+        "DONG_PROP_TOP": 31,
+        "DONG_PROP_RIGHT": 32,
+        "DONG_PROP_BOTTOM": 33,
+        "DONG_PROP_LEFT": 34,
+        "DONG_PROP_INSET": 35,
+        "DONG_PROP_Z_INDEX": 36,
+        "DONG_PROP_COLOR": 37,
+        "DONG_PROP_BACKGROUND_COLOR": 38,
+        "DONG_PROP_BACKGROUND_IMAGE": 39,
+        "DONG_PROP_BACKGROUND": 40,
+        "DONG_PROP_BACKGROUND_SIZE": 41,
+        "DONG_PROP_BACKGROUND_REPEAT": 42,
+        "DONG_PROP_BACKGROUND_POSITION": 43,
+        "DONG_PROP_BACKGROUND_ATTACHMENT": 44,
+        "DONG_PROP_BACKGROUND_CLIP": 45,
+        "DONG_PROP_BACKGROUND_ORIGIN": 46,
+        "DONG_PROP_OBJECT_FIT": 47,
+        "DONG_PROP_OBJECT_POSITION": 48,
+        "DONG_PROP_IMAGE_RENDERING": 49,
+        "DONG_PROP_OPACITY": 50,
+        "DONG_PROP_BORDER": 51,
+        "DONG_PROP_BORDER_WIDTH": 52,
+        "DONG_PROP_BORDER_COLOR": 53,
+        "DONG_PROP_BORDER_STYLE": 54,
+        "DONG_PROP_BORDER_TOP": 55,
+        "DONG_PROP_BORDER_RIGHT": 56,
+        "DONG_PROP_BORDER_BOTTOM": 57,
+        "DONG_PROP_BORDER_LEFT": 58,
+        "DONG_PROP_BORDER_INLINE": 59,
+        "DONG_PROP_BORDER_BLOCK": 60,
+        "DONG_PROP_BORDER_INLINE_START": 61,
+        "DONG_PROP_BORDER_INLINE_END": 62,
+        "DONG_PROP_BORDER_BLOCK_START": 63,
+        "DONG_PROP_BORDER_BLOCK_END": 64,
+        "DONG_PROP_BORDER_INLINE_START_WIDTH": 65,
+        "DONG_PROP_BORDER_INLINE_END_WIDTH": 66,
+        "DONG_PROP_BORDER_BLOCK_START_WIDTH": 67,
+        "DONG_PROP_BORDER_BLOCK_END_WIDTH": 68,
+        "DONG_PROP_BORDER_INLINE_START_COLOR": 69,
+        "DONG_PROP_BORDER_INLINE_END_COLOR": 70,
+        "DONG_PROP_BORDER_BLOCK_START_COLOR": 71,
+        "DONG_PROP_BORDER_BLOCK_END_COLOR": 72,
+        "DONG_PROP_BORDER_INLINE_START_STYLE": 73,
+        "DONG_PROP_BORDER_INLINE_END_STYLE": 74,
+        "DONG_PROP_BORDER_BLOCK_START_STYLE": 75,
+        "DONG_PROP_BORDER_BLOCK_END_STYLE": 76,
+        "DONG_PROP_BORDER_TOP_WIDTH": 77,
+        "DONG_PROP_BORDER_RIGHT_WIDTH": 78,
+        "DONG_PROP_BORDER_BOTTOM_WIDTH": 79,
+        "DONG_PROP_BORDER_LEFT_WIDTH": 80,
+        "DONG_PROP_BORDER_TOP_COLOR": 81,
+        "DONG_PROP_BORDER_RIGHT_COLOR": 82,
+        "DONG_PROP_BORDER_BOTTOM_COLOR": 83,
+        "DONG_PROP_BORDER_LEFT_COLOR": 84,
+        "DONG_PROP_BORDER_TOP_STYLE": 85,
+        "DONG_PROP_BORDER_RIGHT_STYLE": 86,
+        "DONG_PROP_BORDER_BOTTOM_STYLE": 87,
+        "DONG_PROP_BORDER_LEFT_STYLE": 88,
+        "DONG_PROP_BORDER_RADIUS": 89,
+        "DONG_PROP_BORDER_TOP_LEFT_RADIUS": 90,
+        "DONG_PROP_BORDER_TOP_RIGHT_RADIUS": 91,
+        "DONG_PROP_BORDER_BOTTOM_LEFT_RADIUS": 92,
+        "DONG_PROP_BORDER_BOTTOM_RIGHT_RADIUS": 93,
+        "DONG_PROP_BORDER_IMAGE": 94,
+        "DONG_PROP_BORDER_IMAGE_SOURCE": 95,
+        "DONG_PROP_BORDER_IMAGE_SLICE": 96,
+        "DONG_PROP_BORDER_IMAGE_WIDTH": 97,
+        "DONG_PROP_BORDER_IMAGE_REPEAT": 98,
+        "DONG_PROP_BORDER_IMAGE_FILL": 99,
+        "DONG_PROP_MASK_IMAGE": 100,
+        "DONG_PROP_WEBKIT_MASK_IMAGE": 101,
+        "DONG_PROP_MASK_MODE": 102,
+        "DONG_PROP_MASK_REPEAT": 103,
+        "DONG_PROP_MASK_POSITION": 104,
+        "DONG_PROP_MASK_SIZE": 105,
+        "DONG_PROP_MASK_CLIP": 106,
+        "DONG_PROP_MASK": 107,
+        "DONG_PROP_WEBKIT_MASK": 108,
+        "DONG_PROP_NAV_UP": 109,
+        "DONG_PROP_NAV_DOWN": 110,
+        "DONG_PROP_NAV_LEFT": 111,
+        "DONG_PROP_NAV_RIGHT": 112,
+        "DONG_PROP_GRID_TEMPLATE_COLUMNS": 113,
+        "DONG_PROP_GRID_TEMPLATE_ROWS": 114,
+        "DONG_PROP_GRID_COLUMN": 115,
+        "DONG_PROP_GRID_ROW": 116,
+        "DONG_PROP_GRID_COLUMN_START": 117,
+        "DONG_PROP_GRID_COLUMN_END": 118,
+        "DONG_PROP_GRID_ROW_START": 119,
+        "DONG_PROP_GRID_ROW_END": 120,
+        "DONG_PROP_GRID_GAP": 121,
+        "DONG_PROP_GRID_AUTO_FLOW": 122,
+        "DONG_PROP_GRID_AUTO_COLUMNS": 123,
+        "DONG_PROP_GRID_AUTO_ROWS": 124,
+        "DONG_PROP_GRID_TEMPLATE_AREAS": 125,
+        "DONG_PROP_GRID_AREA": 126,
+        "DONG_PROP_OUTLINE": 127,
+        "DONG_PROP_OUTLINE_WIDTH": 128,
+        "DONG_PROP_OUTLINE_COLOR": 129,
+        "DONG_PROP_OUTLINE_STYLE": 130,
+        "DONG_PROP_OUTLINE_OFFSET": 131,
+        "DONG_PROP_OVERFLOW": 132,
+        "DONG_PROP_OVERFLOW_X": 133,
+        "DONG_PROP_OVERFLOW_Y": 134,
+        "DONG_PROP_OVERSCROLL_BEHAVIOR": 135,
+        "DONG_PROP_OVERSCROLL_BEHAVIOR_X": 136,
+        "DONG_PROP_OVERSCROLL_BEHAVIOR_Y": 137,
+        "DONG_PROP_SCROLL_BEHAVIOR": 138,
+        "DONG_PROP_VISIBILITY": 139,
+        "DONG_PROP_CURSOR": 140,
+        "DONG_PROP_BOX_SIZING": 141,
+        "DONG_PROP_ASPECT_RATIO": 142,
+        "DONG_PROP_BOX_SHADOW": 143,
+        "DONG_PROP_FILTER": 144,
+        "DONG_PROP_BACKDROP_FILTER": 145,
+        "DONG_PROP_MIX_BLEND_MODE": 146,
+        "DONG_PROP_BACKGROUND_BLEND_MODE": 147,
+        "DONG_PROP_FONT_FAMILY": 148,
+        "DONG_PROP_FONT_SIZE": 149,
+        "DONG_PROP_FONT_WEIGHT": 150,
+        "DONG_PROP_FONT_STYLE": 151,
+        "DONG_PROP_FONT_VARIANT": 152,
+        "DONG_PROP_FONT": 153,
+        "DONG_PROP_TEXT_ALIGN": 154,
+        "DONG_PROP_TEXT_ALIGN_LAST": 155,
+        "DONG_PROP_TEXT_DECORATION": 156,
+        "DONG_PROP_TEXT_DECORATION_LINE": 157,
+        "DONG_PROP_TEXT_DECORATION_COLOR": 158,
+        "DONG_PROP_TEXT_DECORATION_STYLE": 159,
+        "DONG_PROP_TEXT_DECORATION_THICKNESS": 160,
+        "DONG_PROP_LETTER_SPACING": 161,
+        "DONG_PROP_WORD_SPACING": 162,
+        "DONG_PROP_LINE_HEIGHT": 163,
+        "DONG_PROP_TEXT_TRANSFORM": 164,
+        "DONG_PROP_TEXT_OVERFLOW": 165,
+        "DONG_PROP_WHITE_SPACE": 166,
+        "DONG_PROP_WORD_BREAK": 167,
+        "DONG_PROP_OVERFLOW_WRAP": 168,
+        "DONG_PROP_WORD_WRAP": 169,
+        "DONG_PROP_HYPHENS": 170,
+        "DONG_PROP_VERTICAL_ALIGN": 171,
+        "DONG_PROP_DIRECTION": 172,
+        "DONG_PROP_UNICODE_BIDI": 173,
+        "DONG_PROP_TEXT_INDENT": 174,
+        "DONG_PROP_TAB_SIZE": 175,
+        "DONG_PROP_WEBKIT_LINE_CLAMP": 176,
+        "DONG_PROP_TEXT_SHADOW": 177,
+        "DONG_PROP_FLEX_DIRECTION": 178,
+        "DONG_PROP_FLEX_WRAP": 179,
+        "DONG_PROP_FLEX_FLOW": 180,
+        "DONG_PROP_JUSTIFY_CONTENT": 181,
+        "DONG_PROP_JUSTIFY_ITEMS": 182,
+        "DONG_PROP_JUSTIFY_SELF": 183,
+        "DONG_PROP_ALIGN_ITEMS": 184,
+        "DONG_PROP_ALIGN_CONTENT": 185,
+        "DONG_PROP_ALIGN_SELF": 186,
+        "DONG_PROP_PLACE_ITEMS": 187,
+        "DONG_PROP_PLACE_CONTENT": 188,
+        "DONG_PROP_PLACE_SELF": 189,
+        "DONG_PROP_FLEX": 190,
+        "DONG_PROP_FLEX_GROW": 191,
+        "DONG_PROP_FLEX_SHRINK": 192,
+        "DONG_PROP_FLEX_BASIS": 193,
+        "DONG_PROP_ORDER": 194,
+        "DONG_PROP_GAP": 195,
+        "DONG_PROP_ROW_GAP": 196,
+        "DONG_PROP_COLUMN_GAP": 197,
+        "DONG_PROP_LIST_STYLE_TYPE": 198,
+        "DONG_PROP_LIST_STYLE_POSITION": 199,
+        "DONG_PROP_LIST_STYLE": 200,
+        "DONG_PROP_ACCENT_COLOR": 201,
+        "DONG_PROP_APPEARANCE": 202,
+        "DONG_PROP_WEBKIT_APPEARANCE": 203,
+        "DONG_PROP_RESIZE": 204,
+        "DONG_PROP_WILL_CHANGE": 205,
+        "DONG_PROP_CONTAIN": 206,
+        "DONG_PROP_CONTENT_VISIBILITY": 207,
+        "DONG_PROP_CONTAINER_TYPE": 208,
+        "DONG_PROP_CONTAINER_NAME": 209,
+        "DONG_PROP_CONTAINER": 210,
+        "DONG_PROP_SCROLL_SNAP_TYPE": 211,
+        "DONG_PROP_SCROLL_SNAP_ALIGN": 212,
+        "DONG_PROP_SCROLL_SNAP_STOP": 213,
+        "DONG_PROP_BORDER_COLLAPSE": 214,
+        "DONG_PROP_COLOR_SCHEME": 215,
+        "DONG_PROP_BORDER_SPACING": 216,
+        "DONG_PROP_TABLE_LAYOUT": 217,
+        "DONG_PROP_CAPTION_SIDE": 218,
+        "DONG_PROP_TRANSFORM": 219,
+        "DONG_PROP_TRANSFORM_ORIGIN": 220,
+        "DONG_PROP_TRANSFORM_STYLE": 221,
+        "DONG_PROP_PERSPECTIVE": 222,
+        "DONG_PROP_PERSPECTIVE_ORIGIN": 223,
+        "DONG_PROP_BACKFACE_VISIBILITY": 224,
+        "DONG_PROP_TRANSITION": 225,
+        "DONG_PROP_TRANSITION_PROPERTY": 226,
+        "DONG_PROP_TRANSITION_DURATION": 227,
+        "DONG_PROP_TRANSITION_TIMING_FUNCTION": 228,
+        "DONG_PROP_TRANSITION_DELAY": 229,
+        "DONG_PROP_ANIMATION": 230,
+        "DONG_PROP_ANIMATION_NAME": 231,
+        "DONG_PROP_ANIMATION_DURATION": 232,
+        "DONG_PROP_ANIMATION_TIMING_FUNCTION": 233,
+        "DONG_PROP_ANIMATION_DELAY": 234,
+        "DONG_PROP_ANIMATION_ITERATION_COUNT": 235,
+        "DONG_PROP_ANIMATION_DIRECTION": 236,
+        "DONG_PROP_ANIMATION_FILL_MODE": 237,
+        "DONG_PROP_ANIMATION_PLAY_STATE": 238,
+        "DONG_PROP_CLIP_PATH": 239,
+        "DONG_PROP_POINTER_EVENTS": 240,
+        "DONG_PROP_USER_SELECT": 241,
+        "DONG_PROP_TOUCH_ACTION": 242,
+        "DONG_PROP_CARET_COLOR": 243,
+        "DONG_PROP_FLOAT": 244,
+        "DONG_PROP_CLEAR": 245,
+        "DONG_PROP_ISOLATION": 246,
+        "DONG_PROP_COUNTER_RESET": 247,
+        "DONG_PROP_COUNTER_INCREMENT": 248,
+        "DONG_PROP_QUOTES": 249,
+        "DONG_PROP_CONTENT": 250,
+        "DONG_PROP_COUNT": 251
+      }
+    },
+    "DongDisplayValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_DISPLAY_BLOCK": 0,
+        "DONG_DISPLAY_INLINE": 1,
+        "DONG_DISPLAY_INLINE_BLOCK": 2,
+        "DONG_DISPLAY_FLEX": 3,
+        "DONG_DISPLAY_INLINE_FLEX": 4,
+        "DONG_DISPLAY_NONE": 5,
+        "DONG_DISPLAY_FLOW_ROOT": 6,
+        "DONG_DISPLAY_CONTENTS": 7,
+        "DONG_DISPLAY_TABLE": 8,
+        "DONG_DISPLAY_INLINE_TABLE": 9,
+        "DONG_DISPLAY_TABLE_CAPTION": 10,
+        "DONG_DISPLAY_TABLE_ROW": 11,
+        "DONG_DISPLAY_TABLE_CELL": 12,
+        "DONG_DISPLAY_TABLE_ROW_GROUP": 13,
+        "DONG_DISPLAY_TABLE_HEADER_GROUP": 14,
+        "DONG_DISPLAY_TABLE_FOOTER_GROUP": 15,
+        "DONG_DISPLAY_TABLE_COLUMN_GROUP": 16,
+        "DONG_DISPLAY_TABLE_COLUMN": 17,
+        "DONG_DISPLAY_LIST_ITEM": 18,
+        "DONG_DISPLAY_GRID": 19,
+        "DONG_DISPLAY_INLINE_GRID": 20
+      }
+    },
+    "DongPositionValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_POSITION_STATIC": 0,
+        "DONG_POSITION_RELATIVE": 1,
+        "DONG_POSITION_ABSOLUTE": 2,
+        "DONG_POSITION_FIXED": 3,
+        "DONG_POSITION_STICKY": 4
+      }
+    },
+    "DongBoxSizingValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BOX_SIZING_CONTENT_BOX": 0,
+        "DONG_BOX_SIZING_BORDER_BOX": 1
+      }
+    },
+    "DongFloatValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_FLOAT_NONE": 0,
+        "DONG_FLOAT_LEFT": 1,
+        "DONG_FLOAT_RIGHT": 2
+      }
+    },
+    "DongClearValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_CLEAR_NONE": 0,
+        "DONG_CLEAR_LEFT": 1,
+        "DONG_CLEAR_RIGHT": 2,
+        "DONG_CLEAR_BOTH": 3
+      }
+    },
+    "DongFlexDirectionValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_FLEX_DIR_ROW": 0,
+        "DONG_FLEX_DIR_ROW_REVERSE": 1,
+        "DONG_FLEX_DIR_COLUMN": 2,
+        "DONG_FLEX_DIR_COLUMN_REVERSE": 3
+      }
+    },
+    "DongFlexWrapValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_FLEX_WRAP_NOWRAP": 0,
+        "DONG_FLEX_WRAP_WRAP": 1,
+        "DONG_FLEX_WRAP_WRAP_REVERSE": 2
+      }
+    },
+    "DongJustifyContentValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_JUSTIFY_FLEX_START": 0,
+        "DONG_JUSTIFY_FLEX_END": 1,
+        "DONG_JUSTIFY_CENTER": 2,
+        "DONG_JUSTIFY_SPACE_BETWEEN": 3,
+        "DONG_JUSTIFY_SPACE_AROUND": 4,
+        "DONG_JUSTIFY_SPACE_EVENLY": 5,
+        "DONG_JUSTIFY_START": 6,
+        "DONG_JUSTIFY_END": 7
+      }
+    },
+    "DongAlignItemsValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_ALIGN_ITEMS_STRETCH": 0,
+        "DONG_ALIGN_ITEMS_NORMAL": 1,
+        "DONG_ALIGN_ITEMS_FLEX_START": 2,
+        "DONG_ALIGN_ITEMS_FLEX_END": 3,
+        "DONG_ALIGN_ITEMS_CENTER": 4,
+        "DONG_ALIGN_ITEMS_BASELINE": 5,
+        "DONG_ALIGN_ITEMS_START": 6,
+        "DONG_ALIGN_ITEMS_END": 7
+      }
+    },
+    "DongAlignContentValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_ALIGN_CONTENT_STRETCH": 0,
+        "DONG_ALIGN_CONTENT_NORMAL": 1,
+        "DONG_ALIGN_CONTENT_FLEX_START": 2,
+        "DONG_ALIGN_CONTENT_FLEX_END": 3,
+        "DONG_ALIGN_CONTENT_CENTER": 4,
+        "DONG_ALIGN_CONTENT_SPACE_BETWEEN": 5,
+        "DONG_ALIGN_CONTENT_SPACE_AROUND": 6,
+        "DONG_ALIGN_CONTENT_START": 7,
+        "DONG_ALIGN_CONTENT_END": 8
+      }
+    },
+    "DongAlignSelfValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_ALIGN_SELF_AUTO": 0,
+        "DONG_ALIGN_SELF_STRETCH": 1,
+        "DONG_ALIGN_SELF_FLEX_START": 2,
+        "DONG_ALIGN_SELF_FLEX_END": 3,
+        "DONG_ALIGN_SELF_CENTER": 4,
+        "DONG_ALIGN_SELF_BASELINE": 5,
+        "DONG_ALIGN_SELF_START": 6,
+        "DONG_ALIGN_SELF_END": 7
+      }
+    },
+    "DongOverflowValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_OVERFLOW_VISIBLE": 0,
+        "DONG_OVERFLOW_HIDDEN": 1,
+        "DONG_OVERFLOW_SCROLL": 2,
+        "DONG_OVERFLOW_AUTO": 3,
+        "DONG_OVERFLOW_CLIP": 4
+      }
+    },
+    "DongOverscrollBehaviorValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_OVERSCROLL_AUTO": 0,
+        "DONG_OVERSCROLL_CONTAIN": 1,
+        "DONG_OVERSCROLL_NONE": 2
+      }
+    },
+    "DongScrollBehaviorValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_SCROLL_BEHAVIOR_AUTO": 0,
+        "DONG_SCROLL_BEHAVIOR_SMOOTH": 1
+      }
+    },
+    "DongBorderStyleValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BORDER_STYLE_NONE": 0,
+        "DONG_BORDER_STYLE_HIDDEN": 1,
+        "DONG_BORDER_STYLE_SOLID": 2,
+        "DONG_BORDER_STYLE_DASHED": 3,
+        "DONG_BORDER_STYLE_DOTTED": 4,
+        "DONG_BORDER_STYLE_DOUBLE": 5,
+        "DONG_BORDER_STYLE_GROOVE": 6,
+        "DONG_BORDER_STYLE_RIDGE": 7,
+        "DONG_BORDER_STYLE_INSET": 8,
+        "DONG_BORDER_STYLE_OUTSET": 9,
+        "DONG_BORDER_STYLE_UNSET": 255
+      }
+    },
+    "DongTextAlignValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TEXT_ALIGN_LEFT": 0,
+        "DONG_TEXT_ALIGN_RIGHT": 1,
+        "DONG_TEXT_ALIGN_CENTER": 2,
+        "DONG_TEXT_ALIGN_JUSTIFY": 3,
+        "DONG_TEXT_ALIGN_START": 4,
+        "DONG_TEXT_ALIGN_END": 5
+      }
+    },
+    "DongTextAlignLastValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TEXT_ALIGN_LAST_AUTO": 0,
+        "DONG_TEXT_ALIGN_LAST_LEFT": 1,
+        "DONG_TEXT_ALIGN_LAST_RIGHT": 2,
+        "DONG_TEXT_ALIGN_LAST_CENTER": 3,
+        "DONG_TEXT_ALIGN_LAST_JUSTIFY": 4,
+        "DONG_TEXT_ALIGN_LAST_START": 5,
+        "DONG_TEXT_ALIGN_LAST_END": 6
+      }
+    },
+    "DongTextDecorationMask": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TEXT_DECO_NONE": 0,
+        "DONG_TEXT_DECO_UNDERLINE": 1,
+        "DONG_TEXT_DECO_OVERLINE": 2,
+        "DONG_TEXT_DECO_LINE_THROUGH": 4
+      }
+    },
+    "DongTextDecorationStyleValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TEXT_DECO_STYLE_SOLID": 0,
+        "DONG_TEXT_DECO_STYLE_DOUBLE": 1,
+        "DONG_TEXT_DECO_STYLE_DOTTED": 2,
+        "DONG_TEXT_DECO_STYLE_DASHED": 3,
+        "DONG_TEXT_DECO_STYLE_WAVY": 4
+      }
+    },
+    "DongTextTransformValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TEXT_TRANSFORM_NONE": 0,
+        "DONG_TEXT_TRANSFORM_UPPERCASE": 1,
+        "DONG_TEXT_TRANSFORM_LOWERCASE": 2,
+        "DONG_TEXT_TRANSFORM_CAPITALIZE": 3
+      }
+    },
+    "DongTextOverflowValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TEXT_OVERFLOW_CLIP": 0,
+        "DONG_TEXT_OVERFLOW_ELLIPSIS": 1
+      }
+    },
+    "DongWhiteSpaceValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_WHITE_SPACE_NORMAL": 0,
+        "DONG_WHITE_SPACE_NOWRAP": 1,
+        "DONG_WHITE_SPACE_PRE": 2,
+        "DONG_WHITE_SPACE_PRE_WRAP": 3,
+        "DONG_WHITE_SPACE_PRE_LINE": 4,
+        "DONG_WHITE_SPACE_BREAK_SPACES": 5
+      }
+    },
+    "DongWordBreakValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_WORD_BREAK_NORMAL": 0,
+        "DONG_WORD_BREAK_BREAK_ALL": 1,
+        "DONG_WORD_BREAK_KEEP_ALL": 2,
+        "DONG_WORD_BREAK_BREAK_WORD": 3
+      }
+    },
+    "DongOverflowWrapValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_OVERFLOW_WRAP_NORMAL": 0,
+        "DONG_OVERFLOW_WRAP_BREAK_WORD": 1,
+        "DONG_OVERFLOW_WRAP_ANYWHERE": 2
+      }
+    },
+    "DongHyphensValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_HYPHENS_NONE": 0,
+        "DONG_HYPHENS_MANUAL": 1,
+        "DONG_HYPHENS_AUTO": 2
+      }
+    },
+    "DongDirectionValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_DIRECTION_LTR": 0,
+        "DONG_DIRECTION_RTL": 1
+      }
+    },
+    "DongUnicodeBidiValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_UNICODE_BIDI_NORMAL": 0,
+        "DONG_UNICODE_BIDI_EMBED": 1,
+        "DONG_UNICODE_BIDI_ISOLATE": 2,
+        "DONG_UNICODE_BIDI_BIDI_OVERRIDE": 3,
+        "DONG_UNICODE_BIDI_ISOLATE_OVERRIDE": 4,
+        "DONG_UNICODE_BIDI_PLAINTEXT": 5
+      }
+    },
+    "DongVerticalAlignValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_VERTICAL_ALIGN_BASELINE": 0,
+        "DONG_VERTICAL_ALIGN_TOP": 1,
+        "DONG_VERTICAL_ALIGN_BOTTOM": 2,
+        "DONG_VERTICAL_ALIGN_MIDDLE": 3,
+        "DONG_VERTICAL_ALIGN_SUB": 4,
+        "DONG_VERTICAL_ALIGN_SUPER": 5,
+        "DONG_VERTICAL_ALIGN_TEXT_TOP": 6,
+        "DONG_VERTICAL_ALIGN_TEXT_BOTTOM": 7
+      }
+    },
+    "DongVisibilityValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_VISIBILITY_VISIBLE": 0,
+        "DONG_VISIBILITY_HIDDEN": 1,
+        "DONG_VISIBILITY_COLLAPSE": 2
+      }
+    },
+    "DongImageRenderingValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_IMAGE_RENDERING_AUTO": 0,
+        "DONG_IMAGE_RENDERING_PIXELATED": 1,
+        "DONG_IMAGE_RENDERING_CRISP_EDGES": 2
+      }
+    },
+    "DongColorSchemeValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_COLOR_SCHEME_NORMAL": 0,
+        "DONG_COLOR_SCHEME_LIGHT": 1,
+        "DONG_COLOR_SCHEME_DARK": 2
+      }
+    },
+    "DongBlendModeValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BLEND_NORMAL": 0,
+        "DONG_BLEND_MULTIPLY": 1,
+        "DONG_BLEND_SCREEN": 2,
+        "DONG_BLEND_OVERLAY": 3,
+        "DONG_BLEND_DARKEN": 4,
+        "DONG_BLEND_LIGHTEN": 5,
+        "DONG_BLEND_COLOR_DODGE": 6,
+        "DONG_BLEND_COLOR_BURN": 7,
+        "DONG_BLEND_HARD_LIGHT": 8,
+        "DONG_BLEND_SOFT_LIGHT": 9,
+        "DONG_BLEND_DIFFERENCE": 10,
+        "DONG_BLEND_EXCLUSION": 11
+      }
+    },
+    "DongBackgroundRepeatValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BG_REPEAT_REPEAT": 0,
+        "DONG_BG_REPEAT_NO_REPEAT": 1,
+        "DONG_BG_REPEAT_REPEAT_X": 2,
+        "DONG_BG_REPEAT_REPEAT_Y": 3,
+        "DONG_BG_REPEAT_SPACE": 4,
+        "DONG_BG_REPEAT_ROUND": 5
+      }
+    },
+    "DongBackgroundAttachmentValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BG_ATTACHMENT_SCROLL": 0,
+        "DONG_BG_ATTACHMENT_FIXED": 1,
+        "DONG_BG_ATTACHMENT_LOCAL": 2
+      }
+    },
+    "DongBackgroundBoxValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BG_BOX_BORDER_BOX": 0,
+        "DONG_BG_BOX_PADDING_BOX": 1,
+        "DONG_BG_BOX_CONTENT_BOX": 2
+      }
+    },
+    "DongObjectFitValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_OBJECT_FIT_FILL": 0,
+        "DONG_OBJECT_FIT_CONTAIN": 1,
+        "DONG_OBJECT_FIT_COVER": 2,
+        "DONG_OBJECT_FIT_NONE": 3,
+        "DONG_OBJECT_FIT_SCALE_DOWN": 4
+      }
+    },
+    "DongBorderCollapseValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BORDER_COLLAPSE_SEPARATE": 0,
+        "DONG_BORDER_COLLAPSE_COLLAPSE": 1
+      }
+    },
+    "DongTableLayoutValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TABLE_LAYOUT_AUTO": 0,
+        "DONG_TABLE_LAYOUT_FIXED": 1
+      }
+    },
+    "DongCaptionSideValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_CAPTION_SIDE_TOP": 0,
+        "DONG_CAPTION_SIDE_BOTTOM": 1
+      }
+    },
+    "DongPointerEventsValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_POINTER_EVENTS_AUTO": 0,
+        "DONG_POINTER_EVENTS_NONE": 1
+      }
+    },
+    "DongUserSelectValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_USER_SELECT_AUTO": 0,
+        "DONG_USER_SELECT_NONE": 1,
+        "DONG_USER_SELECT_TEXT": 2,
+        "DONG_USER_SELECT_ALL": 3
+      }
+    },
+    "DongTouchActionValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TOUCH_ACTION_AUTO": 0,
+        "DONG_TOUCH_ACTION_NONE": 1,
+        "DONG_TOUCH_ACTION_PAN_X": 2,
+        "DONG_TOUCH_ACTION_PAN_Y": 3,
+        "DONG_TOUCH_ACTION_MANIPULATION": 4
+      }
+    },
+    "DongCursorValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_CURSOR_AUTO": 0,
+        "DONG_CURSOR_DEFAULT": 1,
+        "DONG_CURSOR_POINTER": 2,
+        "DONG_CURSOR_TEXT": 3,
+        "DONG_CURSOR_MOVE": 4,
+        "DONG_CURSOR_NOT_ALLOWED": 5,
+        "DONG_CURSOR_CROSSHAIR": 6,
+        "DONG_CURSOR_WAIT": 7,
+        "DONG_CURSOR_HELP": 8,
+        "DONG_CURSOR_E_RESIZE": 9,
+        "DONG_CURSOR_W_RESIZE": 10,
+        "DONG_CURSOR_N_RESIZE": 11,
+        "DONG_CURSOR_S_RESIZE": 12,
+        "DONG_CURSOR_GRAB": 13,
+        "DONG_CURSOR_GRABBING": 14
+      }
+    },
+    "DongAppearanceValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_APPEARANCE_AUTO": 0,
+        "DONG_APPEARANCE_NONE": 1
+      }
+    },
+    "DongResizeValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_RESIZE_NONE": 0,
+        "DONG_RESIZE_BOTH": 1,
+        "DONG_RESIZE_HORIZONTAL": 2,
+        "DONG_RESIZE_VERTICAL": 3
+      }
+    },
+    "DongFontStyleValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_FONT_STYLE_NORMAL": 0,
+        "DONG_FONT_STYLE_ITALIC": 1,
+        "DONG_FONT_STYLE_OBLIQUE": 2
+      }
+    },
+    "DongFontWeightValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_FONT_WEIGHT_NORMAL": 0,
+        "DONG_FONT_WEIGHT_BOLD": 1,
+        "DONG_FONT_WEIGHT_BOLDER": 2,
+        "DONG_FONT_WEIGHT_LIGHTER": 3,
+        "DONG_FONT_WEIGHT_100": 4,
+        "DONG_FONT_WEIGHT_200": 5,
+        "DONG_FONT_WEIGHT_300": 6,
+        "DONG_FONT_WEIGHT_400": 7,
+        "DONG_FONT_WEIGHT_500": 8,
+        "DONG_FONT_WEIGHT_600": 9,
+        "DONG_FONT_WEIGHT_700": 10,
+        "DONG_FONT_WEIGHT_800": 11,
+        "DONG_FONT_WEIGHT_900": 12
+      }
+    },
+    "DongFontVariantValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_FONT_VARIANT_NORMAL": 0,
+        "DONG_FONT_VARIANT_SMALL_CAPS": 1
+      }
+    },
+    "DongTransformStyleValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_TRANSFORM_STYLE_FLAT": 0,
+        "DONG_TRANSFORM_STYLE_PRESERVE_3D": 1
+      }
+    },
+    "DongBackfaceVisibilityValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BACKFACE_VISIBILITY_VISIBLE": 0,
+        "DONG_BACKFACE_VISIBILITY_HIDDEN": 1
+      }
+    },
+    "DongListStyleTypeValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_LIST_STYLE_NONE": 0,
+        "DONG_LIST_STYLE_DISC": 1,
+        "DONG_LIST_STYLE_CIRCLE": 2,
+        "DONG_LIST_STYLE_SQUARE": 3,
+        "DONG_LIST_STYLE_DECIMAL": 4,
+        "DONG_LIST_STYLE_LOWER_ALPHA": 5,
+        "DONG_LIST_STYLE_UPPER_ALPHA": 6,
+        "DONG_LIST_STYLE_LOWER_ROMAN": 7,
+        "DONG_LIST_STYLE_UPPER_ROMAN": 8
+      }
+    },
+    "DongListStylePositionValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_LIST_STYLE_OUTSIDE": 0,
+        "DONG_LIST_STYLE_INSIDE": 1
+      }
+    },
+    "DongPseudoTypeValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_PSEUDO_NONE": 0,
+        "DONG_PSEUDO_BEFORE": 1,
+        "DONG_PSEUDO_AFTER": 2,
+        "DONG_PSEUDO_MARKER": 3,
+        "DONG_PSEUDO_PLACEHOLDER": 4,
+        "DONG_PSEUDO_SELECTION": 5,
+        "DONG_PSEUDO_BACKDROP": 6
+      }
+    },
+    "DongBorderImageRepeatValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_BORDER_IMAGE_REPEAT_STRETCH": 0,
+        "DONG_BORDER_IMAGE_REPEAT_REPEAT": 1,
+        "DONG_BORDER_IMAGE_REPEAT_ROUND": 2
+      }
+    },
+    "DongMaskModeValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_MASK_MODE_ALPHA": 0,
+        "DONG_MASK_MODE_LUMINANCE": 1
+      }
+    },
+    "DongMaskClipValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_MASK_CLIP_BORDER_BOX": 0,
+        "DONG_MASK_CLIP_PADDING_BOX": 1,
+        "DONG_MASK_CLIP_CONTENT_BOX": 2
+      }
+    },
+    "DongDomMutationOpValue": {
+      "underlying_type": "u16",
+      "values": {
+        "DONG_MUT_NOP": 0,
+        "DONG_MUT_CREATE_ELEMENT": 1,
+        "DONG_MUT_CREATE_TEXT": 2,
+        "DONG_MUT_DESTROY_NODE": 3,
+        "DONG_MUT_SET_TEXT": 4,
+        "DONG_MUT_SET_ATTR": 5,
+        "DONG_MUT_REMOVE_ATTR": 6,
+        "DONG_MUT_APPEND_CHILD": 7,
+        "DONG_MUT_INSERT_BEFORE": 8,
+        "DONG_MUT_REMOVE": 9,
+        "DONG_MUT_CLEAR_CHILDREN": 10,
+        "DONG_MUT_STYLE_SET_PX": 16,
+        "DONG_MUT_STYLE_SET_PERCENT": 17,
+        "DONG_MUT_STYLE_SET_F32": 18,
+        "DONG_MUT_STYLE_SET_I32": 19,
+        "DONG_MUT_STYLE_SET_COLOR_RGBA8": 20,
+        "DONG_MUT_STYLE_SET_ENUM": 21,
+        "DONG_MUT_STYLE_SET_AUTO": 22,
+        "DONG_MUT_STYLE_UNSET": 23,
+        "DONG_MUT_STYLE_SET_CLASS_ATOMS": 24,
+        "DONG_MUT_STYLE_ADD_CLASS_ATOM": 25,
+        "DONG_MUT_STYLE_REMOVE_CLASS_ATOM": 26,
+        "DONG_MUT_STYLE_SET_RAW_VALUE": 27
+      }
+    },
+    "DongUiEventKindValue": {
+      "underlying_type": "u16",
+      "values": {
+        "DONG_EVT_NONE": 0,
+        "DONG_EVT_CLICK": 1,
+        "DONG_EVT_DOUBLE_CLICK": 2,
+        "DONG_EVT_MOUSE_MOVE": 3,
+        "DONG_EVT_MOUSE_DOWN": 4,
+        "DONG_EVT_MOUSE_UP": 5,
+        "DONG_EVT_MOUSE_ENTER": 6,
+        "DONG_EVT_MOUSE_LEAVE": 7,
+        "DONG_EVT_WHEEL": 8,
+        "DONG_EVT_POINTER_DOWN": 16,
+        "DONG_EVT_POINTER_UP": 17,
+        "DONG_EVT_POINTER_MOVE": 18,
+        "DONG_EVT_POINTER_ENTER": 19,
+        "DONG_EVT_POINTER_LEAVE": 20,
+        "DONG_EVT_POINTER_OVER": 21,
+        "DONG_EVT_POINTER_OUT": 22,
+        "DONG_EVT_POINTER_CANCEL": 23,
+        "DONG_EVT_KEY_DOWN": 32,
+        "DONG_EVT_KEY_UP": 33,
+        "DONG_EVT_KEY_PRESS": 34,
+        "DONG_EVT_TEXT_INPUT": 35,
+        "DONG_EVT_FOCUS": 48,
+        "DONG_EVT_BLUR": 49,
+        "DONG_EVT_CHANGE": 50,
+        "DONG_EVT_INPUT": 51,
+        "DONG_EVT_BEFORE_INPUT": 52,
+        "DONG_EVT_SUBMIT": 53,
+        "DONG_EVT_COPY": 64,
+        "DONG_EVT_CUT": 65,
+        "DONG_EVT_PASTE": 66,
+        "DONG_EVT_SCROLL": 72,
+        "DONG_EVT_RESIZE": 73,
+        "DONG_EVT_DOM_CONTENT_LOADED": 74,
+        "DONG_EVT_TOGGLE": 75,
+        "DONG_EVT_CLOSE": 76,
+        "DONG_EVT_CANCEL": 77,
+        "DONG_EVT_DRAG_START": 88,
+        "DONG_EVT_DRAG": 89,
+        "DONG_EVT_DRAG_ENTER": 90,
+        "DONG_EVT_DRAG_LEAVE": 91,
+        "DONG_EVT_DRAG_OVER": 92,
+        "DONG_EVT_DROP": 93,
+        "DONG_EVT_DRAG_END": 94,
+        "DONG_EVT_GAMEPAD_BUTTON": 104,
+        "DONG_EVT_CUSTOM": 128
+      }
+    },
+    "DongEventPhaseValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_EVT_PHASE_NONE": 0,
+        "DONG_EVT_PHASE_CAPTURING": 1,
+        "DONG_EVT_PHASE_AT_TARGET": 2,
+        "DONG_EVT_PHASE_BUBBLING": 3
+      }
+    },
+    "DongEventPhaseMask": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_EVT_MASK_CAPTURE": 1,
+        "DONG_EVT_MASK_TARGET": 2,
+        "DONG_EVT_MASK_BUBBLE": 4,
+        "DONG_EVT_MASK_ALL": 7
+      }
+    },
+    "DongEventFlags": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_EVT_FLAG_TRUSTED": 1,
+        "DONG_EVT_FLAG_REPEAT": 2,
+        "DONG_EVT_FLAG_BUBBLES": 4,
+        "DONG_EVT_FLAG_CANCELABLE": 8,
+        "DONG_EVT_FLAG_PREVENTED": 16,
+        "DONG_EVT_FLAG_STOPPED": 32,
+        "DONG_EVT_FLAG_STOPPED_IMMEDIATE": 64,
+        "DONG_EVT_FLAG_IS_PRIMARY": 128
+      }
+    },
+    "DongEventDispatchAction": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_EVT_ACTION_NONE": 0,
+        "DONG_EVT_ACTION_PREVENT_DEFAULT": 1,
+        "DONG_EVT_ACTION_STOP_PROPAGATION": 2,
+        "DONG_EVT_ACTION_STOP_IMMEDIATE": 4
+      }
+    },
+    "DongKeyModsMask": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_MOD_NONE": 0,
+        "DONG_MOD_SHIFT": 1,
+        "DONG_MOD_CTRL": 2,
+        "DONG_MOD_ALT": 4,
+        "DONG_MOD_META": 8,
+        "DONG_MOD_CAPS": 16,
+        "DONG_MOD_NUM": 32
+      }
+    },
+    "DongPointerTypeValue": {
+      "underlying_type": "u8",
+      "values": {
+        "DONG_POINTER_MOUSE": 0,
+        "DONG_POINTER_TOUCH": 1,
+        "DONG_POINTER_PEN": 2
+      }
+    },
+    "DongKeyCodeValue": {
+      "underlying_type": "u32",
+      "values": {
+        "DONG_KEY_UNKNOWN": 0,
+        "DONG_KEY_A": 4,
+        "DONG_KEY_B": 5,
+        "DONG_KEY_C": 6,
+        "DONG_KEY_D": 7,
+        "DONG_KEY_E": 8,
+        "DONG_KEY_F": 9,
+        "DONG_KEY_G": 10,
+        "DONG_KEY_H": 11,
+        "DONG_KEY_I": 12,
+        "DONG_KEY_J": 13,
+        "DONG_KEY_K": 14,
+        "DONG_KEY_L": 15,
+        "DONG_KEY_M": 16,
+        "DONG_KEY_N": 17,
+        "DONG_KEY_O": 18,
+        "DONG_KEY_P": 19,
+        "DONG_KEY_Q": 20,
+        "DONG_KEY_R": 21,
+        "DONG_KEY_S": 22,
+        "DONG_KEY_T": 23,
+        "DONG_KEY_U": 24,
+        "DONG_KEY_V": 25,
+        "DONG_KEY_W": 26,
+        "DONG_KEY_X": 27,
+        "DONG_KEY_Y": 28,
+        "DONG_KEY_Z": 29,
+        "DONG_KEY_1": 30,
+        "DONG_KEY_2": 31,
+        "DONG_KEY_3": 32,
+        "DONG_KEY_4": 33,
+        "DONG_KEY_5": 34,
+        "DONG_KEY_6": 35,
+        "DONG_KEY_7": 36,
+        "DONG_KEY_8": 37,
+        "DONG_KEY_9": 38,
+        "DONG_KEY_0": 39,
+        "DONG_KEY_ENTER": 40,
+        "DONG_KEY_ESCAPE": 41,
+        "DONG_KEY_BACKSPACE": 42,
+        "DONG_KEY_TAB": 43,
+        "DONG_KEY_SPACE": 44,
+        "DONG_KEY_MINUS": 45,
+        "DONG_KEY_EQUAL": 46,
+        "DONG_KEY_LBRACKET": 47,
+        "DONG_KEY_RBRACKET": 48,
+        "DONG_KEY_BACKSLASH": 49,
+        "DONG_KEY_SEMICOLON": 51,
+        "DONG_KEY_APOSTROPHE": 52,
+        "DONG_KEY_GRAVE": 53,
+        "DONG_KEY_COMMA": 54,
+        "DONG_KEY_PERIOD": 55,
+        "DONG_KEY_SLASH": 56,
+        "DONG_KEY_CAPS_LOCK": 57,
+        "DONG_KEY_F1": 58,
+        "DONG_KEY_F2": 59,
+        "DONG_KEY_F3": 60,
+        "DONG_KEY_F4": 61,
+        "DONG_KEY_F5": 62,
+        "DONG_KEY_F6": 63,
+        "DONG_KEY_F7": 64,
+        "DONG_KEY_F8": 65,
+        "DONG_KEY_F9": 66,
+        "DONG_KEY_F10": 67,
+        "DONG_KEY_F11": 68,
+        "DONG_KEY_F12": 69,
+        "DONG_KEY_INSERT": 73,
+        "DONG_KEY_HOME": 74,
+        "DONG_KEY_PAGE_UP": 75,
+        "DONG_KEY_DELETE": 76,
+        "DONG_KEY_END": 77,
+        "DONG_KEY_PAGE_DOWN": 78,
+        "DONG_KEY_RIGHT": 79,
+        "DONG_KEY_LEFT": 80,
+        "DONG_KEY_DOWN": 81,
+        "DONG_KEY_UP": 82,
+        "DONG_KEY_LEFT_CTRL": 224,
+        "DONG_KEY_LEFT_SHIFT": 225,
+        "DONG_KEY_LEFT_ALT": 226,
+        "DONG_KEY_LEFT_META": 227,
+        "DONG_KEY_RIGHT_CTRL": 228,
+        "DONG_KEY_RIGHT_SHIFT": 229,
+        "DONG_KEY_RIGHT_ALT": 230,
+        "DONG_KEY_RIGHT_META": 231
+      }
+    },
+    "DongScenePropIdValue": {
+      "underlying_type": "u16",
+      "values": {
+        "DONG_SCENE_PROP_NONE": 0,
+        "DONG_SCENE_PROP_X": 1,
+        "DONG_SCENE_PROP_Y": 2,
+        "DONG_SCENE_PROP_WIDTH": 3,
+        "DONG_SCENE_PROP_HEIGHT": 4,
+        "DONG_SCENE_PROP_Z_ORDER": 5,
+        "DONG_SCENE_PROP_BORDER_WIDTH": 6,
+        "DONG_SCENE_PROP_BORDER_TOP_WIDTH": 7,
+        "DONG_SCENE_PROP_BORDER_RIGHT_WIDTH": 8,
+        "DONG_SCENE_PROP_BORDER_BOTTOM_WIDTH": 9,
+        "DONG_SCENE_PROP_BORDER_LEFT_WIDTH": 10,
+        "DONG_SCENE_PROP_BORDER_RADIUS": 11,
+        "DONG_SCENE_PROP_OPACITY": 12,
+        "DONG_SCENE_PROP_FONT_SIZE": 13,
+        "DONG_SCENE_PROP_LINE_HEIGHT": 14,
+        "DONG_SCENE_PROP_BACKGROUND_COLOR": 16,
+        "DONG_SCENE_PROP_BORDER_COLOR": 17,
+        "DONG_SCENE_PROP_BORDER_TOP_COLOR": 18,
+        "DONG_SCENE_PROP_BORDER_RIGHT_COLOR": 19,
+        "DONG_SCENE_PROP_BORDER_BOTTOM_COLOR": 20,
+        "DONG_SCENE_PROP_BORDER_LEFT_COLOR": 21,
+        "DONG_SCENE_PROP_TEXT_COLOR": 22,
+        "DONG_SCENE_PROP_TEXT": 24,
+        "DONG_SCENE_PROP_NAME": 25,
+        "DONG_SCENE_PROP_FONT_FAMILY": 26,
+        "DONG_SCENE_PROP_FONT_WEIGHT": 27,
+        "DONG_SCENE_PROP_TEXT_ALIGN": 28,
+        "DONG_SCENE_PROP_IMAGE_SRC": 29,
+        "DONG_SCENE_PROP_VISIBLE": 32
+      }
+    },
+    "DongQuadMaterialValue": {
+      "underlying_type": "u16",
+      "values": {
+        "DONG_QUAD_MAT_SOLID": 0,
+        "DONG_QUAD_MAT_ROUNDED": 1,
+        "DONG_QUAD_MAT_SHADOW": 2,
+        "DONG_QUAD_MAT_TEXTURED": 3,
+        "DONG_QUAD_MAT_ROUNDED4": 4,
+        "DONG_QUAD_MAT_SDF_GLYPH": 5
+      }
+    },
+    "DongQuadFlagsMask": {
+      "underlying_type": "u16",
+      "values": {
+        "DONG_QUAD_FLAG_NONE": 0,
+        "DONG_QUAD_FLAG_ADDITIVE": 1,
+        "DONG_QUAD_FLAG_PIXELATED": 2,
+        "DONG_QUAD_FLAG_INSET": 4,
+        "DONG_QUAD_FLAG_SCREEN_ABS": 8
+      }
+    }
+  },
+  "structs": {
+    "DongNodeHandle": {
+      "kind": "struct",
+      "size": 8,
+      "align": 4,
+      "fields": [
+        {
+          "name": "index",
+          "type": "u32",
+          "offset": 0,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "generation",
+          "type": "u32",
+          "offset": 4,
+          "size": 4,
+          "align": 4
+        }
+      ]
+    },
+    "DongSceneNodeHandle": {
+      "kind": "struct",
+      "size": 8,
+      "align": 4,
+      "fields": [
+        {
+          "name": "index",
+          "type": "u32",
+          "offset": 0,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "generation",
+          "type": "u32",
+          "offset": 4,
+          "size": 4,
+          "align": 4
+        }
+      ]
+    },
+    "DongStringView": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const u8",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_u8": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut u8",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_u8": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const u8",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_char": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut u8",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_char": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const u8",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_i32": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut i32",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_i32": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const i32",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_u32": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut u32",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_u32": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const u32",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_f32": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut f32",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_f32": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const f32",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_AtomId": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut DongAtomId",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_AtomId": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const DongAtomId",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_NodeHandle": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut DongNodeHandle",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_NodeHandle": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const DongNodeHandle",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_StringView": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut DongStringView",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_StringView": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const DongStringView",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongDomSlice32": {
+      "kind": "struct",
+      "size": 8,
+      "align": 4,
+      "fields": [
+        {
+          "name": "offset",
+          "type": "u32",
+          "offset": 0,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "len",
+          "type": "u32",
+          "offset": 4,
+          "size": 4,
+          "align": 4
+        }
+      ]
+    },
+    "DongDomMutationPayload": {
+      "kind": "union",
+      "size": 8,
+      "align": 8,
+      "fields": [
+        {
+          "name": "f32",
+          "type": "f32",
+          "offset": 0,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "i32",
+          "type": "i32",
+          "offset": 0,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "u32",
+          "type": "u32",
+          "offset": 0,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "handle",
+          "type": "DongNodeHandle",
+          "offset": 0,
+          "size": 8,
+          "align": 4
+        },
+        {
+          "name": "slice",
+          "type": "DongDomSlice32",
+          "offset": 0,
+          "size": 8,
+          "align": 4
+        },
+        {
+          "name": "raw_u64",
+          "type": "u64",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongDomMutation": {
+      "kind": "struct",
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {
+          "name": "op",
+          "type": "DongDomMutationOp",
+          "offset": 0,
+          "size": 2,
+          "align": 2
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId",
+          "offset": 2,
+          "size": 2,
+          "align": 2
+        },
+        {
+          "name": "atom",
+          "type": "DongAtomId",
+          "offset": 4,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "target",
+          "type": "DongNodeHandle",
+          "offset": 8,
+          "size": 8,
+          "align": 4
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle",
+          "offset": 16,
+          "size": 8,
+          "align": 4
+        },
+        {
+          "name": "payload",
+          "type": "DongDomMutationPayload",
+          "offset": 24,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongSpan_DomMutation": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut DongDomMutation",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_DomMutation": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const DongDomMutation",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongDomMutationBatch": {
+      "kind": "struct",
+      "size": 64,
+      "align": 8,
+      "fields": [
+        {
+          "name": "mutations",
+          "type": "DongReadSpan_DomMutation",
+          "offset": 0,
+          "size": 16,
+          "align": 8
+        },
+        {
+          "name": "string_data",
+          "type": "DongReadSpan_u8",
+          "offset": 16,
+          "size": 16,
+          "align": 8
+        },
+        {
+          "name": "atom_data",
+          "type": "DongReadSpan_AtomId",
+          "offset": 32,
+          "size": 16,
+          "align": 8
+        },
+        {
+          "name": "out_handles",
+          "type": "DongSpan_NodeHandle",
+          "offset": 48,
+          "size": 16,
+          "align": 8
+        }
+      ]
+    },
+    "DongUiEvent": {
+      "kind": "struct",
+      "size": 64,
+      "align": 4,
+      "fields": [
+        {
+          "name": "kind",
+          "type": "DongUiEventKind",
+          "offset": 0,
+          "size": 2,
+          "align": 2
+        },
+        {
+          "name": "phase",
+          "type": "DongEventPhase",
+          "offset": 2,
+          "size": 1,
+          "align": 1
+        },
+        {
+          "name": "flags",
+          "type": "u8",
+          "offset": 3,
+          "size": 1,
+          "align": 1
+        },
+        {
+          "name": "modifiers",
+          "type": "DongKeyMods",
+          "offset": 4,
+          "size": 1,
+          "align": 1
+        },
+        {
+          "name": "pointer_type",
+          "type": "DongPointerType",
+          "offset": 5,
+          "size": 1,
+          "align": 1
+        },
+        {
+          "name": "button",
+          "type": "i8",
+          "offset": 6,
+          "size": 1,
+          "align": 1
+        },
+        {
+          "name": "buttons",
+          "type": "u8",
+          "offset": 7,
+          "size": 1,
+          "align": 1
+        },
+        {
+          "name": "target",
+          "type": "DongNodeHandle",
+          "offset": 8,
+          "size": 8,
+          "align": 4
+        },
+        {
+          "name": "current_target",
+          "type": "DongNodeHandle",
+          "offset": 16,
+          "size": 8,
+          "align": 4
+        },
+        {
+          "name": "related_target",
+          "type": "DongNodeHandle",
+          "offset": 24,
+          "size": 8,
+          "align": 4
+        },
+        {
+          "name": "x",
+          "type": "f32",
+          "offset": 32,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "y",
+          "type": "f32",
+          "offset": 36,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "offset_x",
+          "type": "f32",
+          "offset": 40,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "offset_y",
+          "type": "f32",
+          "offset": 44,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "delta_x",
+          "type": "f32",
+          "offset": 48,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "delta_y",
+          "type": "f32",
+          "offset": 52,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "key_code",
+          "type": "DongKeyCode",
+          "offset": 56,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "codepoint_or_id",
+          "type": "u32",
+          "offset": 60,
+          "size": 4,
+          "align": 4
+        }
+      ]
+    },
+    "DongSpan_UiEvent": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut DongUiEvent",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_UiEvent": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const DongUiEvent",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongQuadInstance": {
+      "kind": "struct",
+      "size": 64,
+      "align": 4,
+      "fields": [
+        {
+          "name": "rect",
+          "type": "[4]f32",
+          "offset": 0,
+          "size": 16,
+          "align": 4
+        },
+        {
+          "name": "uv",
+          "type": "[4]f32",
+          "offset": 16,
+          "size": 16,
+          "align": 4
+        },
+        {
+          "name": "color",
+          "type": "DongColorRgba8",
+          "offset": 32,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "texture_id",
+          "type": "u32",
+          "offset": 36,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "material",
+          "type": "DongQuadMaterial",
+          "offset": 40,
+          "size": 2,
+          "align": 2
+        },
+        {
+          "name": "flags",
+          "type": "u16",
+          "offset": 42,
+          "size": 2,
+          "align": 2
+        },
+        {
+          "name": "rotation",
+          "type": "f32",
+          "offset": 44,
+          "size": 4,
+          "align": 4
+        },
+        {
+          "name": "params",
+          "type": "[4]f32",
+          "offset": 48,
+          "size": 16,
+          "align": 4
+        }
+      ]
+    },
+    "DongSpan_QuadInstance": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*mut DongQuadInstance",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    },
+    "DongReadSpan_QuadInstance": {
+      "kind": "struct",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "ptr",
+          "type": "*const DongQuadInstance",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "len",
+          "type": "usize",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    }
+  },
+  "callbacks": {
+    "DongUiEventCallback": {
+      "calling_convention": "c",
+      "return_type": "uint8_t",
+      "params": [
+        {
+          "name": "user_data",
+          "type": "void*"
+        },
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "event",
+          "type": "const DongUiEvent*"
+        }
+      ]
+    }
+  },
+  "functions": [
+    {
+      "name": "dong_tsfg_get_abi_version",
+      "calling_convention": "c",
+      "return_type": "uint32_t",
+      "params": []
+    },
+    {
+      "name": "dong_tsfg_get_abi_hash",
+      "calling_convention": "c",
+      "return_type": "uint64_t",
+      "params": []
+    },
+    {
+      "name": "dong_tsfg_verify_abi",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "expected_version",
+          "type": "uint32_t"
+        },
+        {
+          "name": "expected_hash",
+          "type": "uint64_t"
+        }
+      ]
+    },
+    {
+      "name": "dong_atom_intern",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "text",
+          "type": "DongStringView"
+        },
+        {
+          "name": "out_atom",
+          "type": "DongAtomId*"
+        }
+      ]
+    },
+    {
+      "name": "dong_atom_resolve",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "atom",
+          "type": "DongAtomId"
+        },
+        {
+          "name": "out_text",
+          "type": "DongStringView*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_document",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "out_node",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_root",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "out_node",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_is_alive",
+      "calling_convention": "c",
+      "return_type": "DongBool",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_node_kind",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "out_kind",
+          "type": "DongNodeKind*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_create_element",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "tag_atom",
+          "type": "DongAtomId"
+        },
+        {
+          "name": "out_node",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_create_text",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "text",
+          "type": "DongStringView"
+        },
+        {
+          "name": "out_node",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_destroy_node",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_set_text",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "text",
+          "type": "DongStringView"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_text",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "out_text",
+          "type": "DongStringView*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_set_attr",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "name_atom",
+          "type": "DongAtomId"
+        },
+        {
+          "name": "value",
+          "type": "DongStringView"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_attr",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "name_atom",
+          "type": "DongAtomId"
+        },
+        {
+          "name": "out_value",
+          "type": "DongStringView*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_remove_attr",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "name_atom",
+          "type": "DongAtomId"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_append_child",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "parent",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "child",
+          "type": "DongNodeHandle"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_insert_before",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "parent",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "child",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "ref_child",
+          "type": "DongNodeHandle"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_remove",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_clear_children",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "parent",
+          "type": "DongNodeHandle"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_parent",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "out_parent",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_first_child",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "out_child",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_get_next_sibling",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "out_sibling",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_query_id",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "id_atom",
+          "type": "DongAtomId"
+        },
+        {
+          "name": "out_node",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_query_id_str",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "id_utf8",
+          "type": "DongStringView"
+        },
+        {
+          "name": "out_node",
+          "type": "DongNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_px",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        },
+        {
+          "name": "value_px",
+          "type": "float"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_percent",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        },
+        {
+          "name": "value_percent",
+          "type": "float"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_f32",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        },
+        {
+          "name": "value",
+          "type": "float"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_i32",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        },
+        {
+          "name": "value",
+          "type": "int32_t"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_color_rgba8",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        },
+        {
+          "name": "rgba8",
+          "type": "DongColorRgba8"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_enum",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        },
+        {
+          "name": "enum_value",
+          "type": "uint16_t"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_auto",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_unset",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_class_atoms",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "class_atoms",
+          "type": "DongReadSpan_AtomId"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_add_class_atom",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "class_atom",
+          "type": "DongAtomId"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_remove_class_atom",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "class_atom",
+          "type": "DongAtomId"
+        }
+      ]
+    },
+    {
+      "name": "dong_style_set_raw_value",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongPropertyId"
+        },
+        {
+          "name": "css_value",
+          "type": "DongStringView"
+        }
+      ]
+    },
+    {
+      "name": "dong_dom_apply_mutations",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "batch",
+          "type": "const DongDomMutationBatch*"
+        },
+        {
+          "name": "out_failed_index",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "name": "dong_event_set_callback",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "callback",
+          "type": "DongUiEventCallback"
+        },
+        {
+          "name": "user_data",
+          "type": "void*"
+        }
+      ]
+    },
+    {
+      "name": "dong_event_listen",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "kind",
+          "type": "DongUiEventKind"
+        },
+        {
+          "name": "phase_mask",
+          "type": "uint8_t"
+        },
+        {
+          "name": "out_listener_id",
+          "type": "uint64_t*"
+        }
+      ]
+    },
+    {
+      "name": "dong_event_unlisten",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongNodeHandle"
+        },
+        {
+          "name": "listener_id",
+          "type": "uint64_t"
+        }
+      ]
+    },
+    {
+      "name": "dong_event_poll",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "out_events",
+          "type": "DongSpan_UiEvent"
+        },
+        {
+          "name": "out_count",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "name": "dong_event_dispatch",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "event",
+          "type": "const DongUiEvent*"
+        },
+        {
+          "name": "out_action_flags",
+          "type": "uint8_t*"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_create_node",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "parent",
+          "type": "DongSceneNodeHandle"
+        },
+        {
+          "name": "out_node",
+          "type": "DongSceneNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_destroy_node",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongSceneNodeHandle"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_clear",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_find_by_name",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "const DongView*"
+        },
+        {
+          "name": "name",
+          "type": "DongStringView"
+        },
+        {
+          "name": "out_node",
+          "type": "DongSceneNodeHandle*"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_set_f32",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongSceneNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongScenePropId"
+        },
+        {
+          "name": "value",
+          "type": "float"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_set_color",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongSceneNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongScenePropId"
+        },
+        {
+          "name": "rgba8",
+          "type": "DongColorRgba8"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_set_text",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongSceneNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongScenePropId"
+        },
+        {
+          "name": "text",
+          "type": "DongStringView"
+        }
+      ]
+    },
+    {
+      "name": "dong_scene_set_bool",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "node",
+          "type": "DongSceneNodeHandle"
+        },
+        {
+          "name": "prop_id",
+          "type": "DongScenePropId"
+        },
+        {
+          "name": "value",
+          "type": "DongBool"
+        }
+      ]
+    },
+    {
+      "name": "dong_direct_draw_clear",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        }
+      ]
+    },
+    {
+      "name": "dong_direct_draw_quads",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "quads",
+          "type": "DongReadSpan_QuadInstance"
+        }
+      ]
+    },
+    {
+      "name": "dong_direct_draw_quads_layered",
+      "calling_convention": "c",
+      "return_type": "DongResult",
+      "params": [
+        {
+          "name": "view",
+          "type": "DongView*"
+        },
+        {
+          "name": "layer_z",
+          "type": "int32_t"
+        },
+        {
+          "name": "clip_id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "quads",
+          "type": "DongReadSpan_QuadInstance"
+        }
+      ]
+    }
+  ]
+}

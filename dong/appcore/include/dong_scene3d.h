@@ -90,14 +90,8 @@ DONG_APPCORE_API void dong_screen3d_set_yaw(dong_screen3d_t* screen, float yaw);
 // Set screen pitch (rotation around X axis, radians).
 DONG_APPCORE_API void dong_screen3d_set_pitch(dong_screen3d_t* screen, float pitch);
 
-// Load a precompiled tsfg module (.tbc or AOT .dll/.so) on a screen.
-DONG_APPCORE_API int dong_screen3d_load_tsfg_module(dong_screen3d_t* screen, const char* module_path);
-
-// Call an exported tsfg function on a screen.
-DONG_APPCORE_API int dong_screen3d_call_tsfg(dong_screen3d_t* screen,
-                                             const char* export_name,
-                                             const dong_script_arg_t* args,
-                                             uint32_t argc);
+// Execute JavaScript on a screen.
+DONG_APPCORE_API int dong_screen3d_eval_script(dong_screen3d_t* screen, const char* script);
 
 // Get the dong_engine pointer for a screen (for advanced use).
 DONG_APPCORE_API void* dong_screen3d_get_view(dong_screen3d_t* screen);
@@ -189,6 +183,13 @@ DONG_APPCORE_API void dong_scene3d_set_resource_root(dong_scene3d_t* scene, cons
 // spacing_y: vertical spacing between screens (default 2.8)
 // max_per_row: maximum screens per row (default 5)
 DONG_APPCORE_API void dong_scene3d_arrange_screens(dong_scene3d_t* scene, float spacing_x, float spacing_y, int max_per_row);
+
+// Dump the rendered 3D world + HUD frame to a PNG (.png) or BMP (.bmp) file.
+// Returns non-zero on success, 0 on failure.
+DONG_APPCORE_API int dong_scene3d_dump_frame(dong_scene3d_t* scene, const char* path);
+
+// Get the index of the currently hovered 3D screen, or -1 if none.
+DONG_APPCORE_API int dong_scene3d_get_hovered_screen_index(dong_scene3d_t* scene);
 
 #ifdef __cplusplus
 }

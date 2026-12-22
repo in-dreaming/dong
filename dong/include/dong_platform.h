@@ -47,7 +47,6 @@ typedef struct DongImageDecoder DongImageDecoder;
 #include "dong_image_decoder.h"
 #include "dong_clipboard.h"
 #include "dong_http_client.h"
-#include "dong_host_text.h"
 
 
 // Platform singleton (opaque)
@@ -91,9 +90,6 @@ DONG_PLATFORM_API void dong_platform_set_clipboard(DongPlatform* platform, DongC
 // Register HTTP client implementation.
 DONG_PLATFORM_API void dong_platform_set_http_client(DongPlatform* platform, DongHttpClient* client);
 
-// Register Host Text Provider implementation (optional; 0-KB Web/Minigame system fonts).
-DONG_PLATFORM_API void dong_platform_set_host_text_provider(DongPlatform* platform, DongHostTextProvider* provider);
-
 // =============================================================================
 // Subsystem Access
 // =============================================================================
@@ -119,9 +115,6 @@ DONG_PLATFORM_API DongClipboard* dong_platform_get_clipboard(DongPlatform* platf
 // Get registered HTTP client (may be NULL if not registered).
 DONG_PLATFORM_API DongHttpClient* dong_platform_get_http_client(DongPlatform* platform);
 
-// Get registered Host Text Provider (may be NULL if not registered).
-DONG_PLATFORM_API DongHostTextProvider* dong_platform_get_host_text_provider(DongPlatform* platform);
-
 // =============================================================================
 // Convenience Macros (C++)
 // =============================================================================
@@ -135,7 +128,6 @@ DONG_PLATFORM_API DongHostTextProvider* dong_platform_get_host_text_provider(Don
 #define DONG_IMAGE_DECODER()  dong_platform_get_image_decoder(dong_platform_get())
 #define DONG_CLIPBOARD()      dong_platform_get_clipboard(dong_platform_get())
 #define DONG_HTTP()           dong_platform_get_http_client(dong_platform_get())
-#define DONG_HOST_TEXT()      dong_platform_get_host_text_provider(dong_platform_get())
 #endif
 
 #ifdef __cplusplus

@@ -1,3 +1,4 @@
+.zig-cache/
 zig-cache/
 zig-out/
 zig-out-*/
@@ -55,4 +56,5 @@ integrations/godot/build*/
 integrations/godot/demo_project/.godot/
 integrations/godot/demo_project/addons/dong_ui/bin/
 
-
+# Rust FFI build artifacts
+deps/taffy_ffi/target/

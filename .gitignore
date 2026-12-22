@@ -51,10 +51,9 @@ dong/third_party/tsfg_sdk.tmp.*/
 dong/third_party/tsfg_sdk.old.*/
 .tsfg-cache/
 packages/dong-ui/.tsfg-cache/
-.codebuddy/chats/
+.codebuddy/
 *.backup
 *.backup.*
 *.working
 *.fixed
 *.pyc
-

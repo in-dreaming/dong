@@ -1,8 +1,8 @@
 #include "resource_loader.hpp"
 #include "log.h"
 #include "dong_platform.h"
-#include "dong_path_utils.hpp"
 
+#include <filesystem>
 #include <cctype>
 
 namespace dong {
@@ -11,11 +11,23 @@ bool isHttpUrl(const std::string& url) {
     return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
 }
 
+static bool isAbsolutePath(const std::string& p) {
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':')
+        return true;
+    if (!p.empty() && (p[0] == '/' || p[0] == '\\'))
+        return true;
+    return false;
+}
+
 static ResourceLoadResult loadFromFileSystem(const std::string& path,
                                              const std::string& resource_root) {
     ResourceLoadResult result;
 
-    std::string resolved = dong::path::joinAndNormalize(resource_root, path);
+    std::string resolved = path;
+    if (!resource_root.empty() && !isAbsolutePath(path)) {
+        namespace fs = std::filesystem;
+        resolved = (fs::path(resource_root) / fs::path(path)).lexically_normal().string();
+    }
 
     DongPlatform* platform = dong_platform_get();
     DongFileSystem* fs = platform ? dong_platform_get_file_system(platform) : nullptr;

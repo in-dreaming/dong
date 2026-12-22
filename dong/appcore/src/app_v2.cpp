@@ -1,0 +1,928 @@
+// DongApp v2 Implementation - Native X11/Win32 window + headless fallback + VulkanOpsV2.
+// Zero SDL3, zero QuickJS, zero exceptions, zero RTTI.
+
+#include "dong_app.h"
+#include "dong_render_v2.h"
+#include "dong_view_v2.h"
+#include "dong_gpu_vk_ops_v2.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#elif !defined(__APPLE__)
+#include <time.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#else
+#include <time.h>
+#endif
+
+using dong::gpu_backend::v2::VulkanOpsV2;
+
+namespace {
+
+bool envFlagTrue(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return false;
+    return !(v[0] == '0' && v[1] == '\0');
+}
+
+bool endsWithPng(const char* path) noexcept {
+    if (!path) return false;
+    const size_t len = std::strlen(path);
+    if (len < 4u) return false;
+    const char* ext = path + (len - 4u);
+    return ext[0] == '.' &&
+           (ext[1] == 'p' || ext[1] == 'P') &&
+           (ext[2] == 'n' || ext[2] == 'N') &&
+           (ext[3] == 'g' || ext[3] == 'G');
+}
+
+void extractDirFromPath(const char* path, std::string& out_dir) {
+    out_dir.clear();
+    if (!path || !path[0]) return;
+    const char* slash = std::strrchr(path, '/');
+    const char* bslash = std::strrchr(path, '\\');
+    const char* sep = slash;
+    if (!sep || (bslash && bslash > sep)) sep = bslash;
+    if (!sep) return;
+    out_dir.assign(path, static_cast<size_t>(sep - path));
+}
+
+bool readWholeFile(const char* path, std::string& out) {
+    out.clear();
+    if (!path || !path[0]) return false;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    const long sz = std::ftell(f);
+    if (sz < 0) {
+        std::fclose(f);
+        return false;
+    }
+    std::fseek(f, 0, SEEK_SET);
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0) {
+        const size_t n = std::fread(out.data(), 1u, static_cast<size_t>(sz), f);
+        out.resize(n);
+    }
+    std::fclose(f);
+    return true;
+}
+
+uint64_t monotonicNowNs() noexcept {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq{};
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (freq.QuadPart <= 0) return 0u;
+    return static_cast<uint64_t>((static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart)) * 1e9);
+#else
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+#endif
+}
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+uint32_t translateX11KeySym(KeySym ks) noexcept {
+    switch (ks) {
+        case XK_Escape:    return DONG_APP_KEY_ESCAPE;
+        case XK_F1:        return DONG_APP_KEY_F1;
+        case XK_Shift_L:
+        case XK_Shift_R:   return DONG_APP_KEY_SHIFT;
+        case XK_Control_L:
+        case XK_Control_R: return DONG_APP_KEY_CTRL;
+        case XK_Left:      return DONG_APP_KEY_LEFT;
+        case XK_Up:        return DONG_APP_KEY_UP;
+        case XK_Right:     return DONG_APP_KEY_RIGHT;
+        case XK_Down:      return DONG_APP_KEY_DOWN;
+        case XK_BackSpace: return DONG_APP_KEY_BACKSPACE;
+        case XK_Tab:       return DONG_APP_KEY_TAB;
+        case XK_Return:
+        case XK_KP_Enter:  return DONG_APP_KEY_ENTER;
+        case XK_space:     return DONG_APP_KEY_SPACE;
+        case XK_Delete:    return DONG_APP_KEY_DELETE;
+        default:
+            break;
+    }
+    if (ks >= 'A' && ks <= 'Z') {
+        return static_cast<uint32_t>(ks + ('a' - 'A'));
+    }
+    if (ks >= 0x20u && ks <= 0x7Eu) {
+        return static_cast<uint32_t>(ks);
+    }
+    return static_cast<uint32_t>(ks & 0xFFFFu);
+}
+#endif
+
+#if defined(_WIN32)
+uint32_t translateWin32VKey(WPARAM vk) noexcept {
+    switch (vk) {
+        case VK_ESCAPE:   return DONG_APP_KEY_ESCAPE;
+        case VK_F1:       return DONG_APP_KEY_F1;
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:   return DONG_APP_KEY_SHIFT;
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL: return DONG_APP_KEY_CTRL;
+        case VK_LEFT:     return DONG_APP_KEY_LEFT;
+        case VK_UP:       return DONG_APP_KEY_UP;
+        case VK_RIGHT:    return DONG_APP_KEY_RIGHT;
+        case VK_DOWN:     return DONG_APP_KEY_DOWN;
+        case VK_BACK:     return DONG_APP_KEY_BACKSPACE;
+        case VK_TAB:      return DONG_APP_KEY_TAB;
+        case VK_RETURN:   return DONG_APP_KEY_ENTER;
+        case VK_SPACE:    return DONG_APP_KEY_SPACE;
+        case VK_DELETE:   return DONG_APP_KEY_DELETE;
+        default:
+            break;
+    }
+    if (vk >= 'A' && vk <= 'Z') {
+        return static_cast<uint32_t>(vk + ('a' - 'A'));
+    }
+    if (vk >= '0' && vk <= '9') {
+        return static_cast<uint32_t>(vk);
+    }
+    return static_cast<uint32_t>(vk);
+}
+#endif
+
+} // namespace
+
+struct dong_app_t {
+    uint32_t width = 800u;
+    uint32_t height = 600u;
+    int enable_dong = 0;
+    int vsync = 0;
+    int resizable = 1;
+    int headless = 0;
+    int running = 1;
+    int text_input_enabled = 1;
+
+    std::string base_title;
+
+    DongRenderContextV2* ctx = nullptr;
+    VulkanOpsV2* vk_ops = nullptr;
+
+    // Lazily created primary view + target (used by dong_app_load_html / minimal_gpu / dong_app_gpu).
+    DongView* main_view = nullptr;
+    DongRenderTargetV2 main_target = DONG_INVALID_RENDER_TARGET_V2;
+    uint32_t main_target_w = 0u;
+    uint32_t main_target_h = 0u;
+    bool main_rendered_once = false;
+
+    // Tracks last presented offscreen target (also updated by Scene3D for dong_app_dump_frame).
+    DongRenderTargetV2 last_presented_target = DONG_INVALID_RENDER_TARGET_V2;
+
+    dong_app_event_callback_t event_callback = nullptr;
+    void* event_callback_user_data = nullptr;
+
+    int32_t mouse_x = 0;
+    int32_t mouse_y = 0;
+
+    uint64_t last_frame_ns = 0u;
+    float delta_time = 0.016f;
+    uint64_t fps_last_ns = 0u;
+    uint32_t fps_frames = 0u;
+
+    uint64_t total_frames = 0u;
+    uint64_t auto_quit_frames = 0u;
+    bool env_frame_dumped = false;
+
+#if defined(_WIN32)
+    HINSTANCE hinstance = nullptr;
+    HWND hwnd = nullptr;
+#elif !defined(__APPLE__)
+    Display* x_display = nullptr;
+    Window x_window = 0ul;
+    Atom wm_delete_window = 0ul;
+#endif
+};
+
+namespace dong::appcore_v2 {
+
+void setLastPresentedTarget(dong_app_t* app, DongRenderTargetV2 target) noexcept {
+    if (app) {
+        app->last_presented_target = target;
+    }
+}
+
+} // namespace dong::appcore_v2
+
+namespace {
+
+void closeNativeWindow(dong_app_t* app) {
+    if (!app) return;
+    if (app->vk_ops) {
+        app->vk_ops->detachSwapchain();
+    }
+#if defined(_WIN32)
+    if (app->hwnd) {
+        DestroyWindow(app->hwnd);
+        app->hwnd = nullptr;
+    }
+#elif !defined(__APPLE__)
+    if (app->x_display) {
+        if (app->x_window) {
+            XDestroyWindow(app->x_display, app->x_window);
+            app->x_window = 0ul;
+        }
+        XCloseDisplay(app->x_display);
+        app->x_display = nullptr;
+    }
+#endif
+}
+
+bool ensureMainView(dong_app_t* app) {
+    if (!app || !app->ctx) return false;
+    if (!app->main_view) {
+        app->main_view = dong_view_v2_create(app->width, app->height);
+        if (!app->main_view) return false;
+        if (dong_render_ctx_v2_attach_view(app->ctx, app->main_view) != DONG_RESULT_OK) {
+            dong_view_v2_destroy(app->main_view);
+            app->main_view = nullptr;
+            return false;
+        }
+    }
+    if (app->main_target == DONG_INVALID_RENDER_TARGET_V2 ||
+        app->main_target_w != app->width ||
+        app->main_target_h != app->height) {
+        if (app->main_target != DONG_INVALID_RENDER_TARGET_V2) {
+            dong_render_ctx_v2_destroy_target(app->ctx, app->main_target);
+            app->main_target = DONG_INVALID_RENDER_TARGET_V2;
+        }
+        app->main_target = dong_render_ctx_v2_create_target(app->ctx, app->width, app->height);
+        if (app->main_target == DONG_INVALID_RENDER_TARGET_V2) return false;
+        app->main_target_w = app->width;
+        app->main_target_h = app->height;
+        app->main_rendered_once = false;
+    }
+    return true;
+}
+
+void forwardEventToMainView(dong_app_t* app, const dong_app_event_t& ev) {
+    if (!app || !app->main_view) return;
+    switch (ev.type) {
+        case DONG_APP_EVENT_WINDOW_RESIZED:
+            (void)dong_view_v2_resize(app->main_view, ev.window_resized.width, ev.window_resized.height);
+            break;
+        case DONG_APP_EVENT_MOUSE_MOVE:
+            (void)dong_view_v2_send_mouse_move(app->main_view, ev.mouse_move.x, ev.mouse_move.y);
+            break;
+        case DONG_APP_EVENT_MOUSE_BUTTON:
+            (void)dong_view_v2_send_mouse_button(app->main_view, ev.mouse_button.button,
+                                                 ev.mouse_button.pressed,
+                                                 ev.mouse_button.x, ev.mouse_button.y);
+            break;
+        case DONG_APP_EVENT_MOUSE_WHEEL:
+            (void)dong_view_v2_send_mouse_wheel(app->main_view, ev.mouse_wheel.x, ev.mouse_wheel.y,
+                                                ev.mouse_wheel.delta_x, ev.mouse_wheel.delta_y);
+            break;
+        case DONG_APP_EVENT_KEY:
+            (void)dong_view_v2_send_key(app->main_view, ev.key.key_code, ev.key.pressed);
+            break;
+        case DONG_APP_EVENT_TEXT:
+            if (ev.text.text && ev.text.text[0]) {
+                DongStringView sv{ev.text.text, std::strlen(ev.text.text)};
+                (void)dong_view_v2_send_text(app->main_view, sv);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void dispatchAppEvent(dong_app_t* app, const dong_app_event_t& ev) {
+    if (!app || ev.type == DONG_APP_EVENT_NONE) return;
+    if (ev.type == DONG_APP_EVENT_QUIT) {
+        app->running = 0;
+    } else if (ev.type == DONG_APP_EVENT_WINDOW_RESIZED) {
+        if (ev.window_resized.width > 0u && ev.window_resized.height > 0u) {
+            app->width = ev.window_resized.width;
+            app->height = ev.window_resized.height;
+            if (app->vk_ops && app->vk_ops->hasSwapchain()) {
+                (void)app->vk_ops->resizeSwapchain(app->width, app->height);
+            }
+            if (app->main_view) {
+                (void)dong_view_v2_resize(app->main_view, app->width, app->height);
+                app->main_rendered_once = false;
+            }
+        }
+    } else if (ev.type == DONG_APP_EVENT_MOUSE_MOVE) {
+        app->mouse_x = ev.mouse_move.x;
+        app->mouse_y = ev.mouse_move.y;
+    } else if (ev.type == DONG_APP_EVENT_MOUSE_BUTTON) {
+        app->mouse_x = ev.mouse_button.x;
+        app->mouse_y = ev.mouse_button.y;
+    } else if (ev.type == DONG_APP_EVENT_MOUSE_WHEEL) {
+        app->mouse_x = ev.mouse_wheel.x;
+        app->mouse_y = ev.mouse_wheel.y;
+    }
+
+    if (app->event_callback) {
+        app->event_callback(app->event_callback_user_data, &ev);
+    } else {
+        if (ev.type == DONG_APP_EVENT_KEY && ev.key.pressed && ev.key.key_code == DONG_APP_KEY_ESCAPE) {
+            app->running = 0;
+            return;
+        }
+        forwardEventToMainView(app, ev);
+    }
+}
+
+bool renderMainViewIfNeeded(dong_app_t* app) {
+    if (!app || !app->ctx || !app->main_view) return false;
+    if (!ensureMainView(app)) return false;
+    if (!app->main_rendered_once || dong_view_v2_is_dirty(app->main_view)) {
+        const float clear_white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (dong_render_ctx_v2_render_view(app->ctx, app->main_view, app->main_target,
+                                           clear_white, DONG_TRUE, nullptr) != DONG_RESULT_OK) {
+            return false;
+        }
+        app->main_rendered_once = true;
+    }
+    app->last_presented_target = app->main_target;
+    return true;
+}
+
+#if defined(_WIN32)
+LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* app = reinterpret_cast<dong_app_t*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
+    if (!app) {
+        return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+    dong_app_event_t ev{};
+    switch (msg) {
+        case WM_CLOSE:
+        case WM_DESTROY:
+            ev.type = DONG_APP_EVENT_QUIT;
+            dispatchAppEvent(app, ev);
+            return 0;
+        case WM_SIZE: {
+            const uint32_t nw = LOWORD(lp);
+            const uint32_t nh = HIWORD(lp);
+            if (nw > 0u && nh > 0u && (nw != app->width || nh != app->height)) {
+                ev.type = DONG_APP_EVENT_WINDOW_RESIZED;
+                ev.window_resized.width = nw;
+                ev.window_resized.height = nh;
+                dispatchAppEvent(app, ev);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            ev.type = DONG_APP_EVENT_MOUSE_MOVE;
+            ev.mouse_move.x = GET_X_LPARAM(lp);
+            ev.mouse_move.y = GET_Y_LPARAM(lp);
+            dispatchAppEvent(app, ev);
+            return 0;
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+            ev.type = DONG_APP_EVENT_MOUSE_BUTTON;
+            ev.mouse_button.x = GET_X_LPARAM(lp);
+            ev.mouse_button.y = GET_Y_LPARAM(lp);
+            if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ev.mouse_button.button = 1;
+            else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) ev.mouse_button.button = 2;
+            else ev.mouse_button.button = 3;
+            ev.mouse_button.pressed = (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN) ? 1 : 0;
+            dispatchAppEvent(app, ev);
+            return 0;
+        case WM_MOUSEWHEEL: {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            ev.type = DONG_APP_EVENT_MOUSE_WHEEL;
+            ev.mouse_wheel.x = pt.x;
+            ev.mouse_wheel.y = pt.y;
+            ev.mouse_wheel.delta_x = 0.0f;
+            ev.mouse_wheel.delta_y = -static_cast<float>(delta) / 120.0f;
+            dispatchAppEvent(app, ev);
+            return 0;
+        }
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+            ev.type = DONG_APP_EVENT_KEY;
+            ev.key.key_code = translateWin32VKey(wp);
+            ev.key.scancode = static_cast<uint32_t>((lp >> 16) & 0xFFu);
+            ev.key.pressed = (msg == WM_KEYDOWN) ? 1 : 0;
+            ev.key.repeat = (msg == WM_KEYDOWN && ((lp & 0x40000000) != 0)) ? 1 : 0;
+            dispatchAppEvent(app, ev);
+            return 0;
+        case WM_CHAR:
+            if (app->text_input_enabled && wp >= 0x20u && wp < 0x7Fu) {
+                char buf[2] = {static_cast<char>(wp), '\0'};
+                ev.type = DONG_APP_EVENT_TEXT;
+                ev.text.text = buf;
+                dispatchAppEvent(app, ev);
+            }
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+#endif
+
+} // namespace
+
+extern "C" {
+
+DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
+    if (!config) return nullptr;
+
+    auto* app = new dong_app_t();
+    app->width = (config->width > 0u) ? config->width : 800u;
+    app->height = (config->height > 0u) ? config->height : 600u;
+    app->enable_dong = config->enable_dong;
+    app->vsync = config->vsync;
+    app->resizable = config->resizable;
+    app->base_title = (config->title && config->title[0]) ? config->title : "Dong Application";
+    app->headless = (config->headless || envFlagTrue("DONG_HEADLESS")) ? 1 : 0;
+
+    if (const char* aq = std::getenv("DONG_AUTO_QUIT")) {
+        const long v = std::strtol(aq, nullptr, 10);
+        if (v > 0) app->auto_quit_frames = static_cast<uint64_t>(v);
+    }
+
+    // Attempt to open a native OS window when not explicitly headless.
+    if (!app->headless) {
+#if defined(_WIN32)
+        app->hinstance = GetModuleHandleA(nullptr);
+        WNDCLASSA wc{};
+        wc.lpfnWndProc = dongWin32WndProc;
+        wc.hInstance = app->hinstance;
+        wc.lpszClassName = "DongAppV2WindowClass";
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        RegisterClassA(&wc);
+
+        DWORD style = WS_OVERLAPPEDWINDOW;
+        if (!app->resizable) {
+            style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+        }
+        RECT rc{0, 0, static_cast<LONG>(app->width), static_cast<LONG>(app->height)};
+        AdjustWindowRect(&rc, style, FALSE);
+        app->hwnd = CreateWindowExA(
+            0, wc.lpszClassName, app->base_title.c_str(), style,
+            CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+            nullptr, nullptr, app->hinstance, nullptr);
+        if (!app->hwnd) {
+            app->headless = 1;
+        } else {
+            SetWindowLongPtrA(app->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+            ShowWindow(app->hwnd, SW_SHOW);
+        }
+#elif !defined(__APPLE__)
+        app->x_display = XOpenDisplay(nullptr);
+        if (!app->x_display) {
+            std::fprintf(stderr, "[DongApp/v2] No X11 DISPLAY available; falling back to headless mode\n");
+            app->headless = 1;
+        } else {
+            const int screen = DefaultScreen(app->x_display);
+            Window root = RootWindow(app->x_display, screen);
+            app->x_window = XCreateSimpleWindow(
+                app->x_display, root, 0, 0, app->width, app->height, 0,
+                BlackPixel(app->x_display, screen), BlackPixel(app->x_display, screen));
+            if (!app->x_window) {
+                XCloseDisplay(app->x_display);
+                app->x_display = nullptr;
+                app->headless = 1;
+            } else {
+                XStoreName(app->x_display, app->x_window, app->base_title.c_str());
+                if (!app->resizable) {
+                    XSizeHints hints{};
+                    hints.flags = PMinSize | PMaxSize;
+                    hints.min_width = hints.max_width = static_cast<int>(app->width);
+                    hints.min_height = hints.max_height = static_cast<int>(app->height);
+                    XSetWMNormalHints(app->x_display, app->x_window, &hints);
+                }
+                app->wm_delete_window = XInternAtom(app->x_display, "WM_DELETE_WINDOW", False);
+                XSetWMProtocols(app->x_display, app->x_window, &app->wm_delete_window, 1);
+                XSelectInput(app->x_display, app->x_window,
+                             ExposureMask | StructureNotifyMask |
+                             KeyPressMask | KeyReleaseMask |
+                             ButtonPressMask | ButtonReleaseMask |
+                             PointerMotionMask);
+                XMapWindow(app->x_display, app->x_window);
+                XFlush(app->x_display);
+            }
+        }
+#else
+        app->headless = 1;
+#endif
+    }
+
+    DongRenderCtxVulkanConfigV2 vk_cfg{};
+    vk_cfg.prefer_software_device = envFlagTrue("DONG_PREFER_SOFTWARE") ? 1u : 0u;
+    vk_cfg.enable_surface = app->headless ? 0u : 1u;
+    app->ctx = dong_render_ctx_v2_create_vulkan(&vk_cfg);
+    if (!app->ctx) {
+        std::fprintf(stderr, "[DongApp/v2] dong_render_ctx_v2_create_vulkan failed\n");
+        closeNativeWindow(app);
+        delete app;
+        return nullptr;
+    }
+
+    app->vk_ops = static_cast<VulkanOpsV2*>(dong_render_ctx_v2_get_vulkan_ops(app->ctx));
+    if (!app->headless && app->vk_ops) {
+        bool attached = false;
+#if defined(_WIN32)
+        if (app->hwnd) {
+            attached = app->vk_ops->attachWin32Window(app->hinstance, app->hwnd, app->width, app->height);
+        }
+#elif !defined(__APPLE__)
+        if (app->x_display && app->x_window) {
+            attached = app->vk_ops->attachXlibWindow(
+                app->x_display, static_cast<unsigned long>(app->x_window), app->width, app->height);
+        }
+#endif
+        if (!attached) {
+            std::fprintf(stderr, "[DongApp/v2] Vulkan swapchain attach unavailable; continuing headless\n");
+            closeNativeWindow(app);
+            app->headless = 1;
+        }
+    }
+
+    app->last_frame_ns = monotonicNowNs();
+    app->fps_last_ns = app->last_frame_ns;
+    app->delta_time = 0.016f;
+    app->running = 1;
+
+    std::printf("[DongApp/v2] Created %ux%u (device=%s, mode=%s)\n",
+                app->width, app->height,
+                dong_render_ctx_v2_device_name(app->ctx),
+                app->headless ? "headless" : "windowed");
+    return app;
+}
+
+DONG_APPCORE_API void dong_app_destroy(dong_app_t* app) {
+    if (!app) return;
+    if (app->ctx) {
+        if (app->main_target != DONG_INVALID_RENDER_TARGET_V2) {
+            dong_render_ctx_v2_destroy_target(app->ctx, app->main_target);
+            app->main_target = DONG_INVALID_RENDER_TARGET_V2;
+        }
+        if (app->main_view) {
+            (void)dong_render_ctx_v2_detach_view(app->ctx, app->main_view);
+            dong_view_v2_destroy(app->main_view);
+            app->main_view = nullptr;
+        }
+    }
+    // Detach swapchain BEFORE destroying X11/Win32 window and BEFORE destroying Vulkan instance!
+    closeNativeWindow(app);
+    if (app->ctx) {
+        dong_render_ctx_v2_destroy(app->ctx);
+        app->ctx = nullptr;
+        app->vk_ops = nullptr;
+    }
+    delete app;
+}
+
+DONG_APPCORE_API int dong_app_is_running(dong_app_t* app) {
+    return app ? app->running : 0;
+}
+
+DONG_APPCORE_API void dong_app_quit(dong_app_t* app) {
+    if (app) app->running = 0;
+}
+
+DONG_APPCORE_API int dong_app_is_headless(dong_app_t* app) {
+    return app ? app->headless : 1;
+}
+
+DONG_APPCORE_API void dong_app_run(dong_app_t* app, dong_app_tick_fn tick, void* user_data) {
+    if (!app) return;
+    while (app->running) {
+        if (!dong_app_poll_events(app)) {
+            break;
+        }
+        const float dt = dong_app_get_delta_time(app);
+        if (tick) {
+            tick(app, dt, user_data);
+        }
+        dong_app_present(app);
+    }
+}
+
+DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
+    if (!app) return 0;
+
+#if defined(_WIN32)
+    if (!app->headless && app->hwnd) {
+        MSG msg{};
+        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                app->running = 0;
+                return 0;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
+#elif !defined(__APPLE__)
+    if (!app->headless && app->x_display) {
+        while (XPending(app->x_display) > 0) {
+            XEvent xev{};
+            XNextEvent(app->x_display, &xev);
+            dong_app_event_t ev{};
+            switch (xev.type) {
+                case ClientMessage:
+                    if (static_cast<Atom>(xev.xclient.data.l[0]) == app->wm_delete_window) {
+                        ev.type = DONG_APP_EVENT_QUIT;
+                        dispatchAppEvent(app, ev);
+                        return 0;
+                    }
+                    break;
+                case ConfigureNotify: {
+                    const uint32_t nw = static_cast<uint32_t>(std::max(xev.xconfigure.width, 0));
+                    const uint32_t nh = static_cast<uint32_t>(std::max(xev.xconfigure.height, 0));
+                    if (nw > 0u && nh > 0u && (nw != app->width || nh != app->height)) {
+                        ev.type = DONG_APP_EVENT_WINDOW_RESIZED;
+                        ev.window_resized.width = nw;
+                        ev.window_resized.height = nh;
+                        dispatchAppEvent(app, ev);
+                    }
+                    break;
+                }
+                case MotionNotify:
+                    ev.type = DONG_APP_EVENT_MOUSE_MOVE;
+                    ev.mouse_move.x = xev.xmotion.x;
+                    ev.mouse_move.y = xev.xmotion.y;
+                    dispatchAppEvent(app, ev);
+                    break;
+                case ButtonPress:
+                case ButtonRelease: {
+                    const unsigned int btn = xev.xbutton.button;
+                    if (btn >= 4u && btn <= 7u) {
+                        if (xev.type == ButtonPress) {
+                            ev.type = DONG_APP_EVENT_MOUSE_WHEEL;
+                            ev.mouse_wheel.x = xev.xbutton.x;
+                            ev.mouse_wheel.y = xev.xbutton.y;
+                            // Convention: positive delta_y = scroll down (content moves up).
+                            if (btn == 4u) ev.mouse_wheel.delta_y = -1.0f;
+                            else if (btn == 5u) ev.mouse_wheel.delta_y = 1.0f;
+                            else if (btn == 6u) ev.mouse_wheel.delta_x = -1.0f;
+                            else if (btn == 7u) ev.mouse_wheel.delta_x = 1.0f;
+                            dispatchAppEvent(app, ev);
+                        }
+                    } else if (btn >= 1u && btn <= 3u) {
+                        ev.type = DONG_APP_EVENT_MOUSE_BUTTON;
+                        ev.mouse_button.button = static_cast<int32_t>(btn);
+                        ev.mouse_button.pressed = (xev.type == ButtonPress) ? 1 : 0;
+                        ev.mouse_button.x = xev.xbutton.x;
+                        ev.mouse_button.y = xev.xbutton.y;
+                        dispatchAppEvent(app, ev);
+                    }
+                    break;
+                }
+                case KeyPress:
+                case KeyRelease: {
+                    char text_buf[32]{};
+                    KeySym ks = NoSymbol;
+                    const int nchars = XLookupString(&xev.xkey, text_buf,
+                                                     static_cast<int>(sizeof(text_buf) - 1u),
+                                                     &ks, nullptr);
+                    ev.type = DONG_APP_EVENT_KEY;
+                    ev.key.key_code = translateX11KeySym(ks);
+                    ev.key.scancode = static_cast<uint32_t>(xev.xkey.keycode);
+                    ev.key.pressed = (xev.type == KeyPress) ? 1 : 0;
+                    ev.key.repeat = 0;
+                    dispatchAppEvent(app, ev);
+
+                    if (xev.type == KeyPress && app->text_input_enabled && nchars > 0) {
+                        text_buf[nchars] = '\0';
+                        const unsigned char c0 = static_cast<unsigned char>(text_buf[0]);
+                        if (c0 >= 0x20u && c0 != 0x7Fu) {
+                            dong_app_event_t tev{};
+                            tev.type = DONG_APP_EVENT_TEXT;
+                            tev.text.text = text_buf;
+                            dispatchAppEvent(app, tev);
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+#endif
+
+    const uint64_t now_ns = monotonicNowNs();
+    if (app->last_frame_ns > 0u && now_ns >= app->last_frame_ns) {
+        const double sec = static_cast<double>(now_ns - app->last_frame_ns) * 1e-9;
+        app->delta_time = static_cast<float>(std::clamp(sec, 0.0, 0.25));
+    } else {
+        app->delta_time = 0.016f;
+    }
+    app->last_frame_ns = now_ns;
+
+    ++app->fps_frames;
+    if (now_ns > app->fps_last_ns && (now_ns - app->fps_last_ns) >= 1000000000ULL) {
+        const double elapsed = static_cast<double>(now_ns - app->fps_last_ns) * 1e-9;
+        const double fps = static_cast<double>(app->fps_frames) / elapsed;
+        app->fps_frames = 0u;
+        app->fps_last_ns = now_ns;
+#if !defined(_WIN32) && !defined(__APPLE__)
+        if (!app->headless && app->x_display && app->x_window) {
+            char title_buf[320];
+            std::snprintf(title_buf, sizeof(title_buf), "%s  |  %.1f fps", app->base_title.c_str(), fps);
+            XStoreName(app->x_display, app->x_window, title_buf);
+        }
+#else
+        (void)fps;
+#endif
+    }
+
+    return app->running;
+}
+
+DONG_APPCORE_API float dong_app_get_delta_time(dong_app_t* app) {
+    return app ? app->delta_time : 0.016f;
+}
+
+DONG_APPCORE_API int dong_app_begin_frame(dong_app_t* app) {
+    return (app && app->running) ? 1 : 0;
+}
+
+DONG_APPCORE_API void dong_app_present(dong_app_t* app) {
+    if (!app) return;
+
+    if (app->main_view) {
+        if (renderMainViewIfNeeded(app)) {
+            if (!app->headless && app->vk_ops && app->vk_ops->hasSwapchain()) {
+                (void)app->vk_ops->presentTexture(app->main_target);
+            }
+        }
+    }
+
+    if (!app->env_frame_dumped) {
+        const char* dump_path = std::getenv("DONG_DUMP_FRAME");
+        if (dump_path && dump_path[0]) {
+            if (dong_app_dump_frame(app, dump_path)) {
+                app->env_frame_dumped = true;
+            }
+        }
+    }
+
+    ++app->total_frames;
+    if (app->auto_quit_frames > 0u && app->total_frames >= app->auto_quit_frames) {
+        app->running = 0;
+    }
+}
+
+DONG_APPCORE_API int dong_app_dump_frame(dong_app_t* app, const char* path) {
+    if (!app || !app->ctx || !path || !path[0]) return 0;
+
+    DongRenderTargetV2 target = DONG_INVALID_RENDER_TARGET_V2;
+    if (app->main_view) {
+        if (!renderMainViewIfNeeded(app)) return 0;
+        target = app->main_target;
+    } else {
+        target = app->last_presented_target;
+    }
+    if (target == DONG_INVALID_RENDER_TARGET_V2) return 0;
+
+    const DongResult r = endsWithPng(path)
+                             ? dong_render_ctx_v2_save_png(app->ctx, target, path)
+                             : dong_render_ctx_v2_save_bmp(app->ctx, target, path);
+    return (r == DONG_RESULT_OK) ? 1 : 0;
+}
+
+DONG_APPCORE_API void dong_app_get_size(dong_app_t* app, uint32_t* out_width, uint32_t* out_height) {
+    if (out_width) *out_width = app ? app->width : 0u;
+    if (out_height) *out_height = app ? app->height : 0u;
+}
+
+DONG_APPCORE_API void dong_app_get_mouse_position(dong_app_t* app, int32_t* out_x, int32_t* out_y) {
+    if (out_x) *out_x = app ? app->mouse_x : 0;
+    if (out_y) *out_y = app ? app->mouse_y : 0;
+}
+
+DONG_APPCORE_API DongRenderContextV2* dong_app_get_render_context(dong_app_t* app) {
+    return app ? app->ctx : nullptr;
+}
+
+DONG_APPCORE_API DongView* dong_app_get_view(dong_app_t* app) {
+    if (!app) return nullptr;
+    if (!app->main_view && app->enable_dong) {
+        (void)ensureMainView(app);
+    }
+    return app->main_view;
+}
+
+DONG_APPCORE_API dong_renderer_t* dong_app_get_renderer(dong_app_t* app) {
+    (void)app;
+    return nullptr;
+}
+
+DONG_APPCORE_API void* dong_app_get_gpu_device(dong_app_t* app) {
+    return app ? static_cast<void*>(app->vk_ops) : nullptr;
+}
+
+DONG_APPCORE_API void* dong_app_get_window(dong_app_t* app) {
+    if (!app || app->headless) return nullptr;
+#if defined(_WIN32)
+    return static_cast<void*>(app->hwnd);
+#elif !defined(__APPLE__)
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(app->x_window));
+#else
+    return nullptr;
+#endif
+}
+
+DONG_APPCORE_API void* dong_app_get_gpu_surface(dong_app_t* app) {
+    (void)app;
+    return nullptr;
+}
+
+DONG_APPCORE_API void* dong_app_get_gpu_queue(dong_app_t* app) {
+    (void)app;
+    return nullptr;
+}
+
+DONG_APPCORE_API uint32_t dong_app_get_gpu_surface_format(dong_app_t* app) {
+    (void)app;
+    return 0u;
+}
+
+DONG_APPCORE_API void* dong_app_get_dong_engine(dong_app_t* app) {
+    return static_cast<void*>(dong_app_get_view(app));
+}
+
+DONG_APPCORE_API int dong_app_is_hdr_enabled(dong_app_t* app) {
+    (void)app;
+    return 0;
+}
+
+DONG_APPCORE_API float dong_app_get_hdr_max_luminance(dong_app_t* app) {
+    (void)app;
+    return 0.0f;
+}
+
+DONG_APPCORE_API int dong_app_load_html(dong_app_t* app, const char* html) {
+    if (!app || !html) return 0;
+    if (!ensureMainView(app)) return 0;
+    DongStringView sv{html, std::strlen(html)};
+    if (dong_view_v2_load_html(app->main_view, sv) != DONG_RESULT_OK) {
+        return 0;
+    }
+    app->main_rendered_once = false;
+    return 1;
+}
+
+DONG_APPCORE_API int dong_app_load_html_file(dong_app_t* app, const char* path) {
+    if (!app || !path || !path[0]) return 0;
+    if (!ensureMainView(app)) return 0;
+
+    std::string dir;
+    extractDirFromPath(path, dir);
+    if (!dir.empty()) {
+        DongStringView root_sv{dir.c_str(), dir.size()};
+        (void)dong_view_v2_set_resource_root(app->main_view, root_sv);
+    }
+
+    std::string html;
+    if (!readWholeFile(path, html)) {
+        std::fprintf(stderr, "[DongApp/v2] Failed to open HTML file: %s\n", path);
+        return 0;
+    }
+    return dong_app_load_html(app, html.c_str());
+}
+
+DONG_APPCORE_API void dong_app_enable_text_input(dong_app_t* app, int enable) {
+    if (app) app->text_input_enabled = enable ? 1 : 0;
+}
+
+DONG_APPCORE_API void dong_app_set_event_callback(dong_app_t* app,
+                                                  dong_app_event_callback_t callback,
+                                                  void* user_data) {
+    if (!app) return;
+    app->event_callback = callback;
+    app->event_callback_user_data = user_data;
+}
+
+} // extern "C"

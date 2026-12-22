@@ -17,6 +17,8 @@
 #if defined(_WIN32) || defined(_WIN64)
     #ifdef DONG_BUILDING_DLL
         #define DONG_PROFILER_API __declspec(dllexport)
+    #elif defined(DONG_STATIC)
+        #define DONG_PROFILER_API
     #else
         #define DONG_PROFILER_API __declspec(dllimport)
     #endif
