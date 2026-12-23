@@ -62,6 +62,7 @@ const web_core_cpp_sources = [_][]const u8{
     "src/dom/css/style_v2.cpp",
     "src/dom/css/animation_v2.cpp",
     "src/media/video_controller_v2.cpp",
+    "src/media/video_provider_mf.cpp",
     "src/render/embedded_fallback_font.cpp",
     "src/render/stb_image_impl.cpp",
     "src/render/font_face_registry.cpp",

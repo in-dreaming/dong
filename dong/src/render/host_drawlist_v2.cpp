@@ -3,16 +3,7 @@
 #include "../../include/dong_platform.h"
 #include "../core/dong_runtime_v2.hpp"
 
-#define STB_IMAGE_STATIC
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_STDIO
-#define STBI_NO_HDR
-#define STBI_NO_LINEAR
-#define STBI_NO_PSD
-#define STBI_NO_PIC
-#define STBI_NO_PNM
-#define STBI_MAX_DIMENSIONS 8192
-#include "../../third_party/gpu_texture_compress/external/stb/stb_image.h"
+#include "stb_image_impl.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -434,16 +425,16 @@ uint32_t HostDrawListContextV2::loadOrInternImage(DongView* view,
         std::vector<uint8_t> encoded;
         if (readFileViaPlatformOrDisk(resolved_key, encoded) && !encoded.empty()) {
             int w = 0, h = 0, comp = 0;
-            unsigned char* rgba = stbi_load_from_memory(
-                encoded.data(), static_cast<int>(encoded.size()), &w, &h, &comp, 4);
+            uint8_t* rgba = dong::render::stbiLoadFromMemory(
+                encoded.data(), encoded.size(), &w, &h, &comp, 4);
             if (rgba && w > 0 && h > 0) {
                 slot.width = static_cast<uint32_t>(w);
                 slot.height = static_cast<uint32_t>(h);
                 const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
                 slot.rgba_pixels.assign(rgba, rgba + bytes);
-                stbi_image_free(rgba);
+                dong::render::stbiImageFree(rgba);
             } else if (rgba) {
-                stbi_image_free(rgba);
+                dong::render::stbiImageFree(rgba);
             }
         }
     }

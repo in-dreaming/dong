@@ -1,6 +1,13 @@
 // Platform singleton implementation
 // This file provides the global Platform instance for dependency injection.
 
+#if !defined(_WIN32) && !defined(_WIN64)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <sys/types.h>
+#endif
+
 #include "dong_platform.h"
 
 #include <stdatomic.h>
