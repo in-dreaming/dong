@@ -587,46 +587,4 @@ SlugEmitStats SlugTextSystemV2::emitGlyphInstances(
     return stats;
 }
 
-void reverseGlyphClustersToLogical(std::vector<RegistryShapedGlyph>& glyphs) {
-    if (glyphs.size() <= 1u) return;
-    // Reverse order of cluster groups while keeping intra-cluster glyph order intact,
-    // so L2 cluster reversal during line layout restores HarfBuzz's exact visual glyph order.
-    struct Range { size_t begin; size_t end; };
-    std::vector<Range> ranges;
-    size_t i = 0;
-    while (i < glyphs.size()) {
-        size_t j = i + 1u;
-        const uint32_t cl = glyphs[i].cluster;
-        while (j < glyphs.size() && glyphs[j].cluster == cl) {
-            ++j;
-        }
-        ranges.push_back(Range{i, j});
-        i = j;
-    }
-    if (ranges.size() <= 1u) return;
-    std::vector<RegistryShapedGlyph> reordered;
-    reordered.reserve(glyphs.size());
-    for (size_t ri = ranges.size(); ri > 0u; --ri) {
-        const auto& r = ranges[ri - 1u];
-        for (size_t k = r.begin; k < r.end; ++k) {
-            reordered.push_back(glyphs[k]);
-        }
-    }
-    glyphs.swap(reordered);
-}
-
-uint64_t makeCacheFontId(FontHandle handle, const FontFaceEntry& face,
-                         const FontVariationParams* vars) noexcept {
-    if (!vars || !face.isVariable()) {
-        return handle;
-    }
-    const uint64_t vh = hashFontVariation(*vars);
-    // Derive a deterministic distinct cache namespace preserving high entropy from handle & variation.
-    uint64_t mixed = handle ^ (vh * 0x9e3779b97f4a7c15ULL);
-    mixed ^= mixed >> 30;
-    mixed *= 0xbf58476d1ce4e5b9ULL;
-    mixed ^= mixed >> 27;
-    return mixed | (1ULL << 63); // keep variable instances separated from static handle space
-}
-
 } // namespace dong::render::slug

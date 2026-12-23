@@ -596,6 +596,35 @@ void testBidiMultiLineRtlAndMixed() {
     auto li = lineCodepoints(layout, layout.lines[0]);
     std::vector<uint32_t> expi = {'A', ' ', 0x05D1, 0x05D0, ' ', 'B'};
     CHECK(li == expi);
+
+    // 6. Visual-order (descending-cluster) RTL shaper (matching raw HarfBuzz HB_DIRECTION_RTL
+    //    as returned by HostDrawListContextV2::textShaperCallback): shapePiece must normalize
+    //    to logical ascending cluster order once so wrapping & L2 reversal do not double-reverse.
+    auto visualRtlMockShape = [](void* ud, std::string_view slice, const FontRequestParams& params,
+                                 std::vector<ShapedGlyphV2>& out_glyphs) -> bool {
+        if (!mockShape(ud, slice, params, out_glyphs)) return false;
+        if (params.is_rtl && out_glyphs.size() > 1u) {
+            std::vector<ShapedGlyphV2> rev;
+            rev.reserve(out_glyphs.size());
+            size_t end = out_glyphs.size();
+            while (end > 0u) {
+                size_t start = end - 1u;
+                const uint32_t cl = out_glyphs[start].cluster;
+                while (start > 0u && out_glyphs[start - 1u].cluster == cl) --start;
+                for (size_t k = start; k < end; ++k) rev.push_back(out_glyphs[k]);
+                end = start;
+            }
+            out_glyphs.swap(rev);
+        }
+        return true;
+    };
+    style.direction = TextDirectionMode::Auto;
+    sp.utf8_text = "\xD7\x90\xD7\x91\xD7\x92 \xD7\x93\xD7\x94\xD7\x95 \xD7\x96\xD7\x97\xD7\x98 \xD7\x99\xD7\x9B\xD7\x9C";
+    CHECK(prepareParagraph(style, &sp, 1, visualRtlMockShape, &st, prep));
+    layoutParagraph(prep, 35.0f, layout);
+    CHECK(layout.lines.size() == 2);
+    CHECK(lineCodepoints(layout, layout.lines[0]) == exp0);
+    CHECK(lineCodepoints(layout, layout.lines[1]) == exp1);
 }
 
 void testInvisibleCharsSoftHyphenAndCaseAndSea() {

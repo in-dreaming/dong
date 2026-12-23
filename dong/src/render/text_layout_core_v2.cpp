@@ -913,6 +913,32 @@ bool prepareParagraph(const ParagraphStyle& style,
         if (!shaper(user_data, piece, req, raw_glyphs) || raw_glyphs.empty()) {
             return;
         }
+        // Normalize visual-order RTL shaper output (descending cluster byte offsets,
+        // e.g. raw HarfBuzz HB_DIRECTION_RTL) back into logical ascending cluster order,
+        // preserving intra-cluster glyph order so L2 reversal restores exact visual order.
+        if (raw_glyphs.size() > 1u && raw_glyphs.front().cluster > raw_glyphs.back().cluster) {
+            struct ClusterRange { size_t begin; size_t end; };
+            std::vector<ClusterRange> ranges;
+            size_t ci = 0;
+            while (ci < raw_glyphs.size()) {
+                size_t cj = ci + 1u;
+                const uint32_t cl = raw_glyphs[ci].cluster;
+                while (cj < raw_glyphs.size() && raw_glyphs[cj].cluster == cl) ++cj;
+                ranges.push_back(ClusterRange{ci, cj});
+                ci = cj;
+            }
+            if (ranges.size() > 1u) {
+                std::vector<ShapedGlyphV2> reordered;
+                reordered.reserve(raw_glyphs.size());
+                for (size_t ri = ranges.size(); ri > 0u; --ri) {
+                    const auto& r = ranges[ri - 1u];
+                    for (size_t k = r.begin; k < r.end; ++k) {
+                        reordered.push_back(raw_glyphs[k]);
+                    }
+                }
+                raw_glyphs.swap(reordered);
+            }
+        }
 
         auto& meta = out_prepared.spans[span_idx];
         size_t g_idx = 0;
