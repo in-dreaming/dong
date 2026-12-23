@@ -46,7 +46,9 @@ DONG_APPCORE_API int dong_overlay_load_file(dong_overlay_t* overlay, const char*
 // Set the base directory for resolving relative resource paths.
 DONG_APPCORE_API void dong_overlay_set_resource_root(dong_overlay_t* overlay, const char* root);
 
-// Execute JavaScript in the overlay.
+// Legacy JavaScript hook (unsupported no-op in Dong v2 — zero QuickJS runtime).
+// Always returns 0 without crashing; use dong_overlay_get_view() with dong_dom_* /
+// dong_style_* C ABI or attached tsfg scripts instead.
 DONG_APPCORE_API int dong_overlay_eval_script(dong_overlay_t* overlay, const char* script);
 
 // =============================================================================
