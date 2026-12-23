@@ -229,22 +229,8 @@ struct BgGradientLayerV2 {
     float ry = 0.5f;
 };
 
-struct GridTrackRecord {
-    enum class Kind : uint8_t { Length, MinMax, Auto, MinContent, MaxContent };
-    Kind kind = Kind::Auto;
-    uint8_t repeat_count = 1; // 0 = auto-fill/auto-fit sentinel
-    uint8_t flags = 0;
-    uint8_t pad = 0;
-    CompactLength min_size = CompactLength::autoLen();
-    CompactLength max_size = CompactLength::autoLen();
-};
-
-struct GridPlacementRecord {
-    int16_t start = 0; // 0 = auto, >0 = line, <0 = negative line
-    int16_t end = 0;
-    uint8_t is_span_start = 0;
-    uint8_t is_span_end = 0;
-    uint16_t pad = 0;
+enum ElementStateExtFlags : uint32_t {
+    kElemStateFocusVisible = 1u << 8,
 };
 
 struct StyleRareData {
@@ -257,8 +243,24 @@ struct StyleRareData {
     CompactLength min_height = CompactLength::autoLen();
     CompactLength max_height = CompactLength::noneLen();
     CompactLength inset[4]{}; // top, right, bottom, left (Auto)
+    float border_radius_px[4]{}; // full float radii when any corner exceeds uint16_t 1/16px cap
     float aspect_ratio = 0.0f;
     int32_t order = 0;
+
+    // Extended alignment & box keywords
+    uint8_t justify_items = DONG_ALIGN_ITEMS_NORMAL;
+    uint8_t justify_self = DONG_ALIGN_SELF_AUTO;
+    uint8_t has_justify_items = 0;
+    uint8_t has_justify_self = 0;
+    uint8_t css_float = DONG_FLOAT_NONE;
+    uint8_t css_clear = DONG_CLEAR_NONE;
+    uint8_t overscroll_behavior_x = DONG_OVERSCROLL_AUTO;
+    uint8_t overscroll_behavior_y = DONG_OVERSCROLL_AUTO;
+    uint8_t scroll_behavior = DONG_SCROLL_BEHAVIOR_AUTO;
+    uint8_t touch_action = DONG_TOUCH_ACTION_AUTO;
+    uint8_t resize = DONG_RESIZE_NONE;
+    uint8_t appearance = DONG_APPEARANCE_AUTO;
+    uint8_t color_scheme = DONG_COLOR_SCHEME_NORMAL;
 
     // Per-side border color overrides
     StyleColor border_side_color[4]{};
@@ -269,6 +271,12 @@ struct StyleRareData {
     float outline_offset = 0.0f;
     StyleColor outline_color = StyleColor::black();
     uint8_t outline_style = DONG_BORDER_STYLE_NONE;
+
+    // Form colors
+    StyleColor caret_color = StyleColor::black();
+    StyleColor accent_color = StyleColor::fromRgba(0x1E, 0x88, 0xE5, 0xFF);
+    uint8_t has_caret_color = 0;
+    uint8_t has_accent_color = 0;
 
     // Background / replaced media
     static constexpr uint8_t kBgClipText = 3u;
@@ -284,29 +292,25 @@ struct StyleRareData {
     uint8_t image_rendering = DONG_IMAGE_RENDERING_AUTO;
     float object_pos_x = 50.0f;
     float object_pos_y = 50.0f;
-
-    // Grid
-    std::vector<GridTrackRecord> grid_template_columns;
-    std::vector<GridTrackRecord> grid_template_rows;
-    std::vector<GridTrackRecord> grid_auto_columns;
-    std::vector<GridTrackRecord> grid_auto_rows;
-    GridPlacementRecord grid_column{};
-    GridPlacementRecord grid_row{};
-    DongAtomId grid_template_areas = DONG_ATOM_INVALID;
-    uint8_t grid_auto_flow = 0; // 0=row, 1=col, 2=row-dense, 3=col-dense
+    uint8_t object_pos_x_pct = 1;
+    uint8_t object_pos_y_pct = 1;
 
     // Border image (nine-slice)
+    // border_image_width_unit: 0 = multiple of border-width, 1 = px, 2 = %, 3 = auto
     DongAtomId border_image_source = DONG_ATOM_INVALID;
-    float border_image_slice[4]{};
-    float border_image_width[4]{};
+    float border_image_slice[4] = {100.0f, 100.0f, 100.0f, 100.0f};
+    uint8_t border_image_slice_pct[4] = {1, 1, 1, 1};
+    float border_image_width[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    uint8_t border_image_width_unit[4] = {0, 0, 0, 0};
     uint8_t border_image_repeat_h = DONG_BORDER_IMAGE_REPEAT_STRETCH;
     uint8_t border_image_repeat_v = DONG_BORDER_IMAGE_REPEAT_STRETCH;
-    uint8_t border_image_fill = 1;
+    uint8_t border_image_fill = 0;
 
-    // Mask
+    // Mask & clip
     DongAtomId mask_image = DONG_ATOM_INVALID;
     DongAtomId mask_size = DONG_ATOM_INVALID;
     DongAtomId mask_position = DONG_ATOM_INVALID;
+    DongAtomId clip_path = DONG_ATOM_INVALID;
     uint8_t mask_mode = DONG_MASK_MODE_ALPHA;
     uint8_t mask_clip = DONG_MASK_CLIP_BORDER_BOX;
     uint8_t mask_repeat = DONG_BG_REPEAT_NO_REPEAT;
@@ -333,11 +337,26 @@ struct StyleRareData {
     float letter_spacing = 0.0f;
     float word_spacing = 0.0f;
     float text_indent = 0.0f;
+    float tab_size = 8.0f;
+    int32_t line_clamp = 0;
+    StyleColor text_decoration_color = StyleColor::black();
+    float text_decoration_thickness = 0.0f;
+    uint8_t has_text_decoration_color = 0;
+    uint8_t text_decoration_style = DONG_TEXT_DECO_STYLE_SOLID;
+    uint8_t tab_size_is_px = 0;
     uint8_t text_transform = DONG_TEXT_TRANSFORM_NONE;
     uint8_t overflow_wrap = DONG_OVERFLOW_WRAP_NORMAL;
     uint8_t vertical_align = DONG_VERTICAL_ALIGN_BASELINE;
+    uint8_t text_align_last = DONG_TEXT_ALIGN_LAST_AUTO;
+    uint8_t font_variant = DONG_FONT_VARIANT_NORMAL;
+    uint8_t hyphens = DONG_HYPHENS_MANUAL;
+    uint8_t unicode_bidi = DONG_UNICODE_BIDI_NORMAL;
 
-    // Transform / 3D
+    // Transform / 2D 3x2 affine matrix [a, b, c, d, e, f] + % translation basis coeffs
+    float transform_matrix[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    float transform_e_pct[2] = {0.0f, 0.0f}; // e += e_pct[0] * box_w + e_pct[1] * box_h
+    float transform_f_pct[2] = {0.0f, 0.0f}; // f += f_pct[0] * box_w + f_pct[1] * box_h
+    uint8_t has_transform_matrix = 0;
     float transform_tx = 0.0f;
     float transform_ty = 0.0f;
     uint8_t transform_tx_pct = 0;
@@ -352,6 +371,8 @@ struct StyleRareData {
     uint8_t transform_origin_x_pct = 1;
     uint8_t transform_origin_y_pct = 1;
     float perspective = 0.0f;
+    float perspective_origin_x = 50.0f;
+    float perspective_origin_y = 50.0f;
     uint8_t transform_style = DONG_TRANSFORM_STYLE_FLAT;
     uint8_t backface_visibility = DONG_BACKFACE_VISIBILITY_VISIBLE;
 
@@ -377,9 +398,18 @@ struct StyleRareData {
     DongAtomId content_atom = DONG_ATOM_INVALID;
 
     // Containment / scroll snap / spatial nav
+    DongAtomId will_change = DONG_ATOM_INVALID;
     DongAtomId contain = DONG_ATOM_INVALID;
+    DongAtomId content_visibility = DONG_ATOM_INVALID;
+    DongAtomId container_type = DONG_ATOM_INVALID;
     DongAtomId container_name = DONG_ATOM_INVALID;
+    DongAtomId scroll_snap_type = DONG_ATOM_INVALID;
+    DongAtomId scroll_snap_align = DONG_ATOM_INVALID;
+    DongAtomId scroll_snap_stop = DONG_ATOM_INVALID;
     DongAtomId nav_target[4]{}; // up, down, left, right
+
+    // Evaluate resolved 2D 3x2 affine transform matrix [a, b, c, d, e, f] for box dimensions.
+    void evalTransformMatrix(float box_w, float box_h, float out_m[6]) const noexcept;
 
     // Returns the process-wide immortal default StyleRareData (zero heap alloc).
     static const StyleRareData& defaultInstance() noexcept;
@@ -404,6 +434,7 @@ enum StyleCoreFlags : uint16_t {
     kStyleFlagRadiusTrPct   = 1u << 6,
     kStyleFlagRadiusBrPct   = 1u << 7,
     kStyleFlagRadiusBlPct   = 1u << 8,
+    kStyleFlagLargeRadius   = 1u << 9,
 };
 
 struct ComputedStyleCore {
@@ -506,7 +537,7 @@ struct ComputedStyleCore {
 };
 static_assert(sizeof(ComputedStyleCore) <= 160, "ComputedStyleCore must be <= 160 bytes");
 
-// Optional context for resolving relative CSS units (em/rem/vw/vh/vmin/vmax), calc(), and var().
+// Optional context for resolving relative CSS units (em/rem/vw/vh/vmin/vmax), calc(), var(), and global keywords.
 struct StyleResolveContext {
     float parent_font_size = 16.0f;
     float root_font_size = 16.0f;
@@ -515,6 +546,9 @@ struct StyleResolveContext {
     float percent_basis_w = 0.0f;
     float percent_basis_h = 0.0f;
     const std::unordered_map<std::string, std::string>* custom_props = nullptr;
+    const ComputedStyleCore* parent_style = nullptr;
+    const ComputedStyleCore* ua_style = nullptr;
+    mutable bool* out_used_pct_calc = nullptr;
 };
 
 // ============================================================================
@@ -522,8 +556,10 @@ struct StyleResolveContext {
 // ============================================================================
 
 DongPropertyId parsePropertyId(std::string_view name) noexcept;
+bool parseEnumKeyword(DongPropertyId prop, std::string_view val, uint16_t* out) noexcept;
 bool parseColorRgba8(std::string_view text, StyleColor* out_color) noexcept;
 bool parseCompactLength(std::string_view text, CompactLength* out_len) noexcept;
+bool isInheritedProperty(DongPropertyId prop) noexcept;
 
 enum class DeclValueKind : uint8_t {
     RawString = 0,
@@ -532,7 +568,7 @@ enum class DeclValueKind : uint8_t {
     Enum = 3,
     Float = 4,
     Int = 5,
-    GlobalKeyword = 6, // v.enum_val: 0=initial, 1=inherit, 2=unset
+    GlobalKeyword = 6, // v.enum_val: 0=initial, 1=inherit, 2=unset, 3=revert
 };
 
 enum DeclFlags : uint8_t {
@@ -609,6 +645,8 @@ enum class AttrMatchOp : uint8_t {
     Prefix = 2,
     Suffix = 3,
     Substring = 4,
+    Includes = 5,  // ~= whitespace-separated word
+    DashMatch = 6, // |= exact or prefix-
 };
 
 struct AttrSelector {
@@ -618,17 +656,28 @@ struct AttrSelector {
 };
 
 enum PseudoClassBits : uint16_t {
-    kPseudoNone       = 0,
-    kPseudoHover      = 1u << 0,
-    kPseudoFocus      = 1u << 1,
-    kPseudoActive     = 1u << 2,
-    kPseudoDisabled   = 1u << 3,
-    kPseudoChecked    = 1u << 4,
-    kPseudoFirstChild = 1u << 5,
-    kPseudoLastChild  = 1u << 6,
-    kPseudoEmpty      = 1u << 7,
-    kPseudoRoot       = 1u << 8,
+    kPseudoNone         = 0,
+    kPseudoHover        = 1u << 0,
+    kPseudoFocus        = 1u << 1,
+    kPseudoActive       = 1u << 2,
+    kPseudoDisabled     = 1u << 3,
+    kPseudoChecked      = 1u << 4,
+    kPseudoFirstChild   = 1u << 5,
+    kPseudoLastChild    = 1u << 6,
+    kPseudoEmpty        = 1u << 7,
+    kPseudoRoot         = 1u << 8,
+    kPseudoFirstOfType  = 1u << 9,
+    kPseudoLastOfType   = 1u << 10,
+    kPseudoFocusVisible = 1u << 11,
 };
+
+struct NthSelector {
+    int32_t a = 0;
+    int32_t b = 0;
+    uint8_t of_type = 0;
+};
+
+struct CompiledSelector;
 
 struct SelectorStep {
     SelectorCombinator combinator = SelectorCombinator::None; // Relation to the step BEFORE it (to its right)
@@ -638,6 +687,9 @@ struct SelectorStep {
     DongAtomId id = DONG_ATOM_INVALID;
     std::vector<DongAtomId> classes;
     std::vector<AttrSelector> attrs;
+    std::vector<NthSelector> nth_rules;
+    std::vector<CompiledSelector> not_selectors;
+    std::vector<std::vector<CompiledSelector>> is_groups;
 };
 
 struct CompiledSelector {
@@ -692,12 +744,14 @@ struct MediaConditionV2 {
     float max_width = -1.0f;
     float min_height = -1.0f;
     float max_height = -1.0f;
+    uint8_t color_scheme = 0; // 0 = any, 1 = light, 2 = dark
+    bool negated = false;
     bool impossible = false;
 };
 
 struct MediaQueryV2 {
     std::vector<MediaConditionV2> branches;
-    bool matches(float vp_w, float vp_h) const noexcept;
+    bool matches(float vp_w, float vp_h, bool prefer_dark = false) const noexcept;
 };
 
 struct CustomPropEntryV2 {
@@ -759,16 +813,24 @@ public:
                               std::vector<MatchedRule>& out,
                               MatchStats* stats = nullptr,
                               float viewport_w = -1.0f,
-                              float viewport_h = -1.0f) const;
+                              float viewport_h = -1.0f,
+                              bool prefer_dark = false) const;
 
-    // Collect matching pseudo-element rules (DONG_PSEUDO_BEFORE / DONG_PSEUDO_AFTER) for `node`.
+    // Collect matching pseudo-element rules (DONG_PSEUDO_BEFORE / AFTER / MARKER / PLACEHOLDER / SELECTION / BACKDROP) for `node`.
     void collectMatchingPseudoRules(const DOMArena& arena,
                                     DongNodeHandle node,
                                     uint8_t pseudo_element,
                                     AncestorBloomFilter ancestor_bloom,
                                     std::vector<MatchedRule>& out,
                                     float viewport_w = -1.0f,
-                                    float viewport_h = -1.0f) const;
+                                    float viewport_h = -1.0f,
+                                    bool prefer_dark = false) const;
+
+    // Incremental invalidation metadata
+    uint16_t ancestorPseudoMask() const noexcept { return ancestor_pseudo_mask_; }
+    bool hasAncestorCombinators() const noexcept { return has_ancestor_combinators_; }
+    bool hasStructuralOrSiblingSelectors() const noexcept { return has_structural_or_sibling_; }
+    bool hasMediaQueries() const noexcept { return !media_queries_.empty(); }
 
     // Full cascade computation onto `out_style`.
     void computeCascade(const DOMArena& arena,
@@ -801,6 +863,108 @@ private:
     std::unordered_map<DongAtomId, std::vector<uint32_t>> by_tag_;
     std::vector<uint32_t> universal_;
     std::unordered_map<std::string, std::string> root_custom_props_;
+    uint16_t ancestor_pseudo_mask_ = kPseudoNone;
+    bool has_ancestor_combinators_ = false;
+    bool has_structural_or_sibling_ = false;
 };
+
+// Internal cross-TU helpers shared solely across style_v2.cpp, style_parser_v2.cpp, style_selectors_v2.cpp.
+namespace css_detail {
+inline bool isAsciiSpace(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+inline char asciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+inline bool isIdentChar(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+           static_cast<unsigned char>(c) >= 0x80u;
+}
+inline uint8_t clampByte(float v) noexcept {
+    if (!(v > 0.0f)) return 0;
+    if (v >= 255.0f) return 255;
+    return static_cast<uint8_t>(v + 0.5f);
+}
+inline uint16_t packPx16(float px) noexcept {
+    if (!(px > 0.0f)) return 0;
+    const float scaled = px * 16.0f + 0.5f;
+    if (scaled >= 65535.0f) return 65535;
+    return static_cast<uint16_t>(scaled);
+}
+std::string_view trimSpace(std::string_view sv) noexcept;
+bool eqIgnoreCase(std::string_view a, std::string_view b) noexcept;
+bool startsWithCI(std::string_view sv, std::string_view prefix) noexcept;
+size_t skipWsAndComments(std::string_view s, size_t i) noexcept;
+void splitWhitespace(std::string_view sv, std::vector<std::string_view>& out);
+void splitTopLevelComma(std::string_view sv, std::vector<std::string_view>& out);
+bool parseFloatExact(std::string_view sv, float* out, std::string_view* rest = nullptr) noexcept;
+bool parseIntExact(std::string_view sv, int32_t* out) noexcept;
+bool parseAngleDeg(std::string_view tok, float* out_deg) noexcept;
+bool isColorProperty(DongPropertyId prop) noexcept;
+bool isLengthProperty(DongPropertyId prop) noexcept;
+float resolveLengthPxCtx(CompactLength l, float cur_font_size, const StyleResolveContext* ctx) noexcept;
+bool tryEvalCalcToLength(std::string_view raw,
+                         DongPropertyId prop_id,
+                         float font_size,
+                         const StyleResolveContext* ctx,
+                         CompactLength* out_len);
+bool parseLengthOrCalc(std::string_view tok,
+                       DongPropertyId prop_id,
+                       float font_size,
+                       const StyleResolveContext* ctx,
+                       CompactLength* out_len);
+bool substituteCssVars(std::string_view raw,
+                       const std::unordered_map<std::string, std::string>& vars,
+                       std::string& out);
+bool parsePosKeywordOrPct(std::string_view tok, bool is_y, float* out_norm) noexcept;
+bool parseSingleGradientFunction(std::string_view fn,
+                                 GradientKind& out_kind,
+                                 uint8_t& out_repeating,
+                                 float& out_angle_deg,
+                                 float& out_cx,
+                                 float& out_cy,
+                                 float& out_rx,
+                                 float& out_ry,
+                                 std::vector<GradientStopRecord>& out_stops);
+bool parseBorderStyleKeyword(std::string_view tok, uint8_t* out_style) noexcept;
+bool parseBorderWidthToken(std::string_view tok,
+                           float cur_font_size,
+                           const StyleResolveContext* ctx,
+                           float* out_px) noexcept;
+bool parseShadowSingle(std::string_view part,
+                       StyleColor fallback_color,
+                       float cur_font_size,
+                       const StyleResolveContext* ctx,
+                       ShadowRecord* out);
+void parseTransformValue(std::string_view raw,
+                         float cur_font_size,
+                         const StyleResolveContext* ctx,
+                         StyleRareData& r);
+void syncTransformMatrixFromScalars(StyleRareData& r) noexcept;
+void parseBorderImageSliceValue(std::string_view raw, StyleRareData& r, bool allow_fill_reset);
+void parseBorderImageWidthValue(std::string_view raw,
+                                float cur_font_size,
+                                const StyleResolveContext* ctx,
+                                StyleRareData& r);
+void parseBorderImageRepeatValue(std::string_view raw, StyleRareData& r);
+void parseBorderImageShorthand(std::string_view raw,
+                               AtomTable& atoms,
+                               float cur_font_size,
+                               const StyleResolveContext* ctx,
+                               StyleRareData& r);
+void parseObjectPositionValue(std::string_view raw,
+                              float cur_font_size,
+                              const StyleResolveContext* ctx,
+                              StyleRareData& r);
+bool parseTimeSec(std::string_view sv, float& out_s) noexcept;
+bool parseTimingFn(std::string_view sv, TimingFunctionV2& out_tf);
+std::string stripCssQuotes(std::string_view sv);
+std::string pickFontFaceSrcUrl(std::string_view src_val, std::string_view base_dir);
+MediaQueryV2 parseMediaQueryHeader(std::string_view expr);
+bool matchSelectorIgnoringPseudoElem(const DOMArena& arena,
+                                     DongNodeHandle node,
+                                     const CompiledSelector& sel) noexcept;
+} // namespace css_detail
 
 } // namespace dong::dom

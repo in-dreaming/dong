@@ -761,18 +761,23 @@ enum DongColorSchemeValue {
 };
 
 enum DongBlendModeValue {
-    DONG_BLEND_NORMAL      = 0,
-    DONG_BLEND_MULTIPLY    = 1,
-    DONG_BLEND_SCREEN      = 2,
-    DONG_BLEND_OVERLAY     = 3,
-    DONG_BLEND_DARKEN      = 4,
-    DONG_BLEND_LIGHTEN     = 5,
-    DONG_BLEND_COLOR_DODGE = 6,
-    DONG_BLEND_COLOR_BURN  = 7,
-    DONG_BLEND_HARD_LIGHT  = 8,
-    DONG_BLEND_SOFT_LIGHT  = 9,
-    DONG_BLEND_DIFFERENCE  = 10,
-    DONG_BLEND_EXCLUSION   = 11
+    DONG_BLEND_NORMAL       = 0,
+    DONG_BLEND_MULTIPLY     = 1,
+    DONG_BLEND_SCREEN       = 2,
+    DONG_BLEND_OVERLAY      = 3,
+    DONG_BLEND_DARKEN       = 4,
+    DONG_BLEND_LIGHTEN      = 5,
+    DONG_BLEND_COLOR_DODGE  = 6,
+    DONG_BLEND_COLOR_BURN   = 7,
+    DONG_BLEND_HARD_LIGHT   = 8,
+    DONG_BLEND_SOFT_LIGHT   = 9,
+    DONG_BLEND_DIFFERENCE   = 10,
+    DONG_BLEND_EXCLUSION    = 11,
+    DONG_BLEND_HUE          = 12,
+    DONG_BLEND_SATURATION   = 13,
+    DONG_BLEND_COLOR        = 14,
+    DONG_BLEND_LUMINOSITY   = 15,
+    DONG_BLEND_PLUS_LIGHTER = 16
 };
 
 enum DongBackgroundRepeatValue {
@@ -854,7 +859,18 @@ enum DongCursorValue {
     DONG_CURSOR_N_RESIZE    = 11,
     DONG_CURSOR_S_RESIZE    = 12,
     DONG_CURSOR_GRAB        = 13,
-    DONG_CURSOR_GRABBING    = 14
+    DONG_CURSOR_GRABBING    = 14,
+    DONG_CURSOR_NE_RESIZE   = 15,
+    DONG_CURSOR_NW_RESIZE   = 16,
+    DONG_CURSOR_SE_RESIZE   = 17,
+    DONG_CURSOR_SW_RESIZE   = 18,
+    DONG_CURSOR_EW_RESIZE   = 19,
+    DONG_CURSOR_NS_RESIZE   = 20,
+    DONG_CURSOR_COL_RESIZE  = 21,
+    DONG_CURSOR_ROW_RESIZE  = 22,
+    DONG_CURSOR_ZOOM_IN     = 23,
+    DONG_CURSOR_ZOOM_OUT    = 24,
+    DONG_CURSOR_NONE        = 25
 };
 
 enum DongAppearanceValue {
@@ -936,7 +952,13 @@ enum DongPseudoTypeValue {
 enum DongBorderImageRepeatValue {
     DONG_BORDER_IMAGE_REPEAT_STRETCH = 0,
     DONG_BORDER_IMAGE_REPEAT_REPEAT  = 1,
-    DONG_BORDER_IMAGE_REPEAT_ROUND   = 2
+    DONG_BORDER_IMAGE_REPEAT_ROUND   = 2,
+    DONG_BORDER_IMAGE_REPEAT_SPACE   = 3
+};
+
+enum DongIsolationValue {
+    DONG_ISOLATION_AUTO    = 0,
+    DONG_ISOLATION_ISOLATE = 1
 };
 
 enum DongMaskModeValue {

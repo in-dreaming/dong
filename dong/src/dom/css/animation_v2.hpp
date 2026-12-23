@@ -41,6 +41,22 @@ public:
                           AnimEventEmitFn emit_fn,
                           void* emit_user);
 
+    // Incremental O(K) reconciliation for ONLY the slots recomputed during a partial cascade.
+    struct DirtySlotPrevStyle {
+        uint32_t slot = 0;
+        bool had_prev = false;
+        ComputedStyleCore prev_style;
+    };
+    void syncDirtySlotsAfterCascade(const DOMArena& arena,
+                                    const std::vector<DirtySlotPrevStyle>& dirty_slots,
+                                    const std::vector<ComputedStyleCore>& base_styles,
+                                    std::vector<ComputedStyleCore>& target_styles,
+                                    const StyleSheetV2& sheet,
+                                    AtomTable& atoms,
+                                    const StyleResolveContext& resolve_ctx,
+                                    AnimEventEmitFn emit_fn,
+                                    void* emit_user);
+
     // Advance active animations & transitions by `dt_seconds` and apply interpolated
     // values onto `styles` (reading baseline properties from `base_styles`).
     AnimationTickResultV2 tick(double dt_seconds,
