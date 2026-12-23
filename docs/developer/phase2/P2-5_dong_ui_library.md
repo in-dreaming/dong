@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P2-5 — `dong-ui` 官方组件库
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 2 P2-5
-> 灵感：[`docs/developer/design/frame.md`](../ideal/frame.md)（mui/base-ui）
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 2 P2-5
+> 灵感：[`docs/developer/design/frame.md`](../design/frame.md)（mui/base-ui）
 >
 > 状态：方案 v1 / 2026-04-17
 

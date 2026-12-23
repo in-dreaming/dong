@@ -19,9 +19,9 @@ Dong GPU backend 基于 [in-dreaming/gpu](https://github.com/in-dreaming/gpu)（
 
 ## 关键 API
 
-- [`dong/include/dong_ui_graph.h`](../../dong/include/dong_ui_graph.h)
-- [`dong/include/dong_gtc.h`](../../dong/include/dong_gtc.h)
-- [`dong/backends/gpu/`](../../dong/backends/gpu/)
+- ``dong/include/dong_ui_graph.h`` (removed legacy reference `../../dong/include/dong_ui_graph.h`)
+- ``dong/include/dong_gtc.h`` (removed legacy reference `../../dong/include/dong_gtc.h`)
+- [`dong/backends/gpu/`](../../../dong/backends/gpu/)
 
 ## 构建
 
@@ -61,7 +61,7 @@ zig build -Dbackend=gpu
 
 上述两个 bug 修复后，中间 RT 的 GPU readback 已验证 pixel-perfect，但用户反馈窗口**仍然黑屏**。说明问题在"中间 RT 渲染完成"之后、"呈现到屏幕"之前的这一段——此前从未被独立验证过（`maybeDumpWindowFrame` 只读回中间 RT，不读回真正呈现的 backbuffer）。
 
-**排查方法**：在 [`gpu/platform/gpu_surface.{h,cpp}`](../../dong/third_party/gpu/src/gpu/platform/gpu_surface.cpp) 新增 `gpuSurfaceTextureReadbackRGBA()`，用 slang-rhi 的 `IDevice::readTexture()` 对**已 acquire、已跑完 blit pass、尚未 present** 的 backbuffer 做同步 CPU 读回（BGRA→RGBA 转换）。在 `execute()` 里于 `gpuSurfacePresent`/`gpuSurfaceTextureRelease` 之前，用与中间 RT 相同的 `frame_index` 同时导出两张 BMP（`gpu_gpu_driver_execute.cpp::maybeDumpBackbuffer`），确保是同一帧的两个阶段快照。
+**排查方法**：在 ``gpu/platform/gpu_surface.{h,cpp}`` (removed legacy reference `../../dong/third_party/gpu/src/gpu/platform/gpu_surface.cpp`) 新增 `gpuSurfaceTextureReadbackRGBA()`，用 slang-rhi 的 `IDevice::readTexture()` 对**已 acquire、已跑完 blit pass、尚未 present** 的 backbuffer 做同步 CPU 读回（BGRA→RGBA 转换）。在 `execute()` 里于 `gpuSurfacePresent`/`gpuSurfaceTextureRelease` 之前，用与中间 RT 相同的 `frame_index` 同时导出两张 BMP（`gpu_gpu_driver_execute.cpp::maybeDumpBackbuffer`），确保是同一帧的两个阶段快照。
 
 结果：中间 RT 有正常像素（`extrema=(6,255)/(22,255)/(42,255)`），但 backbuffer **纯黑**（`extrema=(0,0)/(0,0)/(0,0)`）——证实 `executeSwapchainBlitPass` 的绘制没有在 backbuffer 上留下任何像素，问题被锁定在 blit draw call 本身。
 

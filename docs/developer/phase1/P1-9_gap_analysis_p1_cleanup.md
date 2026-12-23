@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-9 — `gap_analysis.md` P1 清账
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-9
-> 来源清单：[`docs/developer/gap-analysis.md`](../specific/html_css_dom_gap_analysis.md)
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-9
+> 来源清单：[`docs/developer/gap-analysis.md`](../gap-analysis.md)
 > 上轮清账：[P0-8](../phase0/P0-8_gap_analysis_p0_cleanup.md)
 >
 > 状态：方案 v1 / 2026-04-17
@@ -17,7 +20,7 @@
 - `position: fixed` 视口语义。
 - `performance.now()` / `DOMRect` / `FormData`。
 
-仍按 [`positioning.md`](../positioning.md) Ultralight 路线裁剪，**只补游戏 editor / runtime / React 生态需要的**。
+仍按 [`positioning.md`](../../overview/positioning.md) Ultralight 路线裁剪，**只补游戏 editor / runtime / React 生态需要的**。
 
 ---
 
@@ -36,7 +39,7 @@
 
 ### 3.1 第一批：DOM Observer JS 绑定
 
-C++ 已有；仅 JS 绑定缺失（[`gap_analysis.md`](../specific/html_css_dom_gap_analysis.md) § 4.7）。
+C++ 已有；仅 JS 绑定缺失（[`gap_analysis.md`](../gap-analysis.md) § 4.7）。
 
 | API | 影响 |
 |---|---|

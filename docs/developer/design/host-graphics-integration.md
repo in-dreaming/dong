@@ -54,4 +54,4 @@ dong_ui_graph_set_host_view_callback(&ui, my_host_view_draw, userdata);
 
 ## 示例
 
-[`dong/examples/gpu_ui_inject/main.c`](../../dong/examples/gpu_ui_inject/main.c)（Tier-2 骨架）。
+``dong/examples/gpu_ui_inject/main.c`` (removed legacy reference `../../dong/examples/gpu_ui_inject/main.c`)（Tier-2 骨架）。

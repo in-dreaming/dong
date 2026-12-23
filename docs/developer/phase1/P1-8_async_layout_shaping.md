@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-8 — Async Layout / Shaping（实验）
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-8
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 3.2（首屏阻塞 < 50 ms）
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-8
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 3.2（首屏阻塞 < 50 ms）
 >
 > 状态：方案 v1（**实验性**）/ 2026-04-17
 
@@ -25,7 +28,7 @@
 |---|---|
 | Layout 线程 | 主线程（Yoga 同步） |
 | Shaping 线程 | 主线程（HarfBuzz 同步） |
-| 缓存 | TextShaper 有 static cache（[`docs/developer/arch/text-rendering-spec.md`](../arch/arch_font.md) § 9） |
+| 缓存 | TextShaper 有 static cache（[`docs/developer/arch/text-rendering-spec.md`](../arch/text-rendering-spec.md) § 9） |
 | QuickJS | 严格单线程（不允许跨线程访问 JS context） |
 | `prepare_resources / execute` | 已分离阶段；准备阶段可异步 |
 
@@ -180,7 +183,7 @@ ShapeTask 可并发（多 text run 互不影响），但每 key 只一份 inflig
 ### 3.9 内存与 lifetime
 
 - LayoutSnapshot 用 `unique_ptr` 持有；worker 完成后释放。
-- ShapeResult 直接写入 TextShaper static cache（线程安全 cache，参考 [`docs/developer/arch/text-rendering-spec.md`](../arch/arch_font.md)）。
+- ShapeResult 直接写入 TextShaper static cache（线程安全 cache，参考 [`docs/developer/arch/text-rendering-spec.md`](../arch/text-rendering-spec.md)）。
 - Worker 析构：dong_engine_destroy 时给 worker 发 stop signal + join。
 
 ---
@@ -209,7 +212,7 @@ ShapeTask 可并发（多 text run 互不影响），但每 key 只一份 inflig
 | `dong_engine_destroy` 不泄漏 worker thread | 必须 |
 | Worker 异常不影响主线程崩溃 | 必须 |
 | `DONG_ASYNC_LAYOUT=0`（默认）行为与现状完全一致 | 必须 |
-| 首次 React bundle eval 后的首屏布局阻塞 ≤ 50 ms | 必须（[`perf_budget.md`](../perf_budget.md) § 3.2） |
+| 首次 React bundle eval 后的首屏布局阻塞 ≤ 50 ms | 必须（[`perf_budget.md`](../perf-budget.md) § 3.2） |
 | 1000 节点 resize 时主线程帧不掉到 30 FPS 以下 | 必须 |
 
 ### 5.2 Soft

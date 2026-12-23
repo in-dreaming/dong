@@ -1,8 +1,11 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P2-3 — `dong_world_overlay_t`：世界空间任意 Quad UI
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 2 P2-3
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 2 P2-3
 > 与 P2-1 / P2-2 互补：[`P2-1`](./P2-1_world_text.md) 是 billboard 文字，[`P2-2`](./P2-2_decal.md) 是表面贴花，本任务是**任意朝向的 world quad**。
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 3.5 S5
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 3.5 S5
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -209,7 +212,7 @@ present
 
 | 项 | 阈值 |
 |---|---|
-| 5 个 1024×768 overlay 同帧 | ≥ 60 FPS（[`perf_budget.md`](../perf_budget.md) § 3.5） |
+| 5 个 1024×768 overlay 同帧 | ≥ 60 FPS（[`perf_budget.md`](../perf-budget.md) § 3.5） |
 | Offscreen view 内的 HTML 像素与"主 view 同 HTML"比对一致 | < 1% diff |
 | Ray-cast 命中后输入正确路由到 view 的 DOM 事件 | demo + 单元 |
 | Overlay 之间深度遮挡正确（前后两个 overlay） | 像素 |

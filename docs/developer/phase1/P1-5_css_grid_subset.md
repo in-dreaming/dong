@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-5 — CSS Grid 子集
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-5
-> 既有讨论：[`docs/developer/wip/backlog.md`](../specific/wip项.md) § grid
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-5
+> 既有讨论：[`docs/developer/wip/backlog.md`](../wip/backlog.md) § grid
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -26,7 +29,7 @@
 
 | 项 | 状态 |
 |---|---|
-| `display: grid` | ❌（[`html_css_dom_草案.md`](../specific/html_css_dom_草案.md) § 3.3） |
+| `display: grid` | ❌（[`html_css_dom_草案.md`](../../reference/css-subset.md) § 3.3） |
 | Yoga 上游 PR #1865 | 进行中，未合 |
 | Flex / Block / Inline 已有 | ✅ |
 

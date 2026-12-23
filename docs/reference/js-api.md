@@ -1,21 +1,65 @@
-# 脚本 API 参考（tsfg & `@dong/ui`）
+# 脚本 API 参考（`tsfg v1.0.0-rc.8` 与零封送 `dong_tsfg_abi.h`）
 
-Dong 使用 **`tsfg v1.0.0-rc.8`** 静态 TypeScript 引擎作为唯一脚本运行时，支持开发态字节码 VM（`.tbc`）与发布态 AOT 原生动态库（`hot-dll` / `hot-so`）统一单通道执行，并通过官方标准库 **`@dong/ui`**（`dong_ui.tpkg`，内嵌源码模块原生链接）与 `tsfgc bindgen --lang cpp` 自动生成的 C++ 宿主绑定层提供强类型 DOM、响应式信号、Scene Graph 与零拷贝零 GC Direct Draw API。
+Dong v2 使用 **`tsfg v1.0.0-rc.8`** 静态 TypeScript 引擎作为唯一脚本运行时，全面迁移至零封送 C11/C++20 契约 **`include/dong_tsfg_abi.h`**（旧版序列化协议 `tsfg_cmd_protocol.h` 已彻底删除）与 **`include/dong_script_v2.h`**。
 
-## 1. 在 HTML 中加载 tsfg 模块
+## 1. 零封送契约（`dong_tsfg_abi.h`）
 
-在 HTML `<head>` 或 `<body>` 中使用 `<script type="application/tsfg">` 声明预编译模块：
+- 契约版本：`DONG_TSFG_ABI_VERSION = 1u`
+- 精确模式哈希：`DONG_TSFG_ABI_SCHEMA_HASH = 0x19099AE5896FD006`（启动时通过 `dong_tsfg_verify_abi` 强校验）
+
+五大纯值/句柄契约族（无 GC 裸指针跨边界、无 C++ 异常）：
+
+1. **DOM 树操作（`dong_dom_*`）**：基于代际句柄 `DongNodeHandle` 直接操作 `DOMArena`（`create_element`/`create_text`/`destroy_node`/`set_text`/`set_attr`/`append_child`/`insert_before`/`remove`/`clear_children`/`query_id*`）。
+2. **强类型样式快路径（`dong_style_*`）**：绕过 CSS 字符串解析直接设置 `px`/`percent`/`f32`/`i32`/`color_rgba8`/`enum`/`auto`/`unset`/class atoms（复杂语法保留 `dong_style_set_raw_value` 逃生口）。
+3. **32 B 批量 DOM 变更命令缓冲（`DongDomMutation` / `dong_dom_apply_mutations`）**：
+   - `sizeof(DongDomMutation) == 32`（`op`、`prop_id`、`atom`、`target`、`node`、8 B `payload`），零指针、可重定位，配合 companion buffer 描述符 `DongDomMutationBatch`（64 位 `64 B` / 32 位 `32 B`：`mutations`、`string_data`、`atom_data`、`out_handles`）单次 FFI 跨界提交。
+   - 支持临时句柄槽位（`DONG_NODE_HANDLE_TEMP_GEN`）在同一批次内引用新建节点。
+   - 操作码覆盖树变更（1–15：`CREATE_ELEMENT` 至 `DOM_ACTION`）与强类型样式/滚动（16–29：`STYLE_SET_PX` 至 `SET_SCROLL`）。
+4. **64 B 扁平事件流（`DongUiEvent` / `dong_event_*`）**：单缓存行记录，C++ 核心执行单遍 Capture → Target → Bubble 分发，键码使用平台无关 USB HID Page 0x07 Usage ID（`DongKeyCode`）。
+5. **SceneGraph 与 DirectDraw（`dong_scene_*`、`dong_direct_draw_*`）**：`DongQuadInstance` 固定 `64 B`，零堆分配提交实例化四边形（`SOLID`/`ROUNDED`/`SHADOW`/`TEXTURED`/`ROUNDED4`/`SDF_GLYPH`）。
+
+## 2. 脚本引擎公共 C API（`dong_script_v2.h`）
+
+`DongScriptEngineV2` 支持四种执行等级 `DongScriptTierV2`：
+
+- `DONG_SCRIPT_TIER_NONE` (0)
+- `DONG_SCRIPT_TIER_VM` (1)：`.tbc` 字节码
+- `DONG_SCRIPT_TIER_AOT_DYNAMIC` (2)：原生 `hot-dll` / `hot-so`
+- `DONG_SCRIPT_TIER_AOT_STATIC` (3)：多模块静态合链 `.o`
+
+关键函数清单：
+
+| 函数 | 用途 |
+|------|------|
+| `dong_script_v2_create` / `destroy` | 创建/销毁脚本引擎实例（可经 `attach_view`/`detach_view` 共享至多视图） |
+| `dong_script_v2_set_default_heap_quota` / `set_allocator` | 堆与 Arena 配额及自定义分配器 |
+| `dong_script_v2_load_scripts_from_view` | 自动发现并加载 HTML `<script type="application/tsfg">` |
+| `dong_script_v2_load_module` / `load_bytecode` | 加载文件模块或内存 `.tbc` 字节码 |
+| `dong_script_v2_register_static_modules` / `load_static_module` | 注册与按 slug 加载静态 AOT `.o` 模块 |
+| `dong_script_v2_get_module_count` / `get_loaded_tier` | 查询已加载模块数量与实际执行等级（用于强校验 VM vs `AOT_DYNAMIC` vs `AOT_STATIC`） |
+| `dong_script_v2_call` | 调用导出函数（`I32`/`I64`/`U32`/`U64`/`F32`/`F64`/`BOOL`/`STRING`） |
+| `dong_script_v2_tick` / `tick_view` | 驱动定时器、`requestAnimationFrame` 与帧回调 |
+| `dong_script_v2_set_tpak_public_key` / `set_tpak_base_hash` / `mount_tpak` / `mount_tpak_file` / `rollback_tpak` / `get_tpak_status` | Ed25519 签名 `.tpak` 在线热补丁、版本校验与原子回滚 |
+| `dong_script_v2_has_pending_hot_reload` / `commit_pending_hot_reload` / `discard_pending_hot_reload` | 帧末静默热重载提交与丢弃 |
+| `dong_script_v2_get_gc_alloc_count` | 零 GC 热路径验证 |
+| `dong_script_v2_get_last_trap` / `get_last_trap_info` / `get_last_error` / `clear_last_error` | 精确 Trap 与错误诊断读取及清除（避免粘滞错误） |
+| `dong_script_v2_export_profile_json` | `DONG_PROFILER=1` 时导出 Chrome Trace JSON |
+
+## 3. Per-Slot 模块隔离（`tsfg_module_slot.{hpp,cpp}`）
+
+每个加载的 `tsfg` 模块拥有独立的 `TsfgModuleSlot`：
+
+- 独立的重定向表绑定（`ensureModuleRedirectBound` / `active_redirect_owner_`），切换模块调用时自动激活归属槽位，防止跨模块 `.tpak` 补丁串扰。
+- 独立的 Trap 状态与诊断记录（`recordModuleDiagnostics`、`slot.lastTrapCode()`），配合 `dong_script_v2_clear_last_error` 在下一轮执行前隔离历史错误。
+- 支持通过 `ScopedActiveModule` 维护嵌套生命周期调用栈与捕获阶段事件路由。
+
+## 4. 在 HTML 中声明与 `@dong/ui` 使用
 
 ```html
 <script type="application/tsfg" src="counter.tbc" data-aot="counter.dll"></script>
 ```
 
-- 默认加载 `src` 指向的 `.tbc` 字节码模块；设置 `DONG_TSFG_PREFER_AOT=1` 时自动优先加载对应平台的 AOT 原生动态库（按宿主平台扩展名 `.dll` / `.so` / `.dylib` 解析），找不到时回退到 `.tbc`。
-- 传统内联 `<script>` 与 `onclick="..."` 等 JS 处理器已移除，引擎解析时仅输出 `DONG_LOG_WARN` 并忽略。
-
-## 2. `@dong/ui` 标准库
-
-应用模块通过 `tsfg.project.json` 原生链接 `dong_ui.tpkg` 依赖，只需导入所需的 `@dong/ui` 类型与函数并导出 `main(): i32`（`compile_tsfg_apps.py` 构建阶段会自动补齐 9 个统一生命周期桥接导出）：
+设置环境变量 `DONG_TSFG_PREFER_AOT=1` 时优先加载对应平台的 AOT 动态库（`.dll` / `.so` / `.dylib`），未找到时回退至 `.tbc`。构建期加 `-Dtsfg=false` 会自动链接 `src/script/tsfg_script_stub_v2.cpp` 安全桩。
 
 ```ts
 import { Document, Signal, UiEvent, registerApp } from "@dong/ui";
@@ -24,11 +68,9 @@ export function main(): i32 {
   registerApp((doc: Document): void => {
     const count = new Signal<i32>(0);
     const label = doc.mustById("count-label");
-
     count.subscribe((val: i32): void => {
       label.setText(`${val}`);
     });
-
     doc.mustById("btn-inc").on("click", (_ev: UiEvent): void => {
       count.set(count.get() + 1);
     });
@@ -37,125 +79,20 @@ export function main(): i32 {
 }
 ```
 
-### 2.1 应用入口与视图（`Document`）
+## 5. 测试验证（48 项）
 
-| API | 说明 |
-|-----|------|
-| `registerApp(setup: (doc: Document) => void)` | 初始化宿主命令缓冲并绑定默认视图，退出时自动 flush |
-| `getDocument(): Document` | 获取默认视图的 `Document` 句柄 |
-| `getView(name: string): Document \| null` | 多 View 共享脚本引擎时按名称获取目标视图 |
-| `doc.getById(id)` / `doc.mustById(id)` | 按元素 ID 查找 `Element`（`mustById` 缺失时抛出 `Error`） |
-| `doc.query(sel)` / `doc.queryAll(sel)` | 完整 CSS 选择器查询（VM 与 AOT 统一直连 `dong_host_query_selector*`） |
-| `doc.createElement(tag)` / `doc.createTextNode(text)` | 创建动态 DOM 元素与文本节点 |
-| `doc.setTimeout(fn, ms)` / `doc.clearTimeout(id)` | 单次定时器 |
-| `doc.setInterval(fn, ms)` / `doc.clearInterval(id)` | 周期定时器 |
-| `doc.requestAnimationFrame(fn)` / `doc.cancelAnimationFrame(id)` | 下一帧回调 |
-| `doc.onFrame(fn: (dtMs: f32) => void)` / `doc.clearFrameHandler()` | 按视图独立注册每帧更新回调 |
-| `doc.measureText(text, fontSize, maxWidth): Vec2f` | 快速文本测量 |
-| `doc.fetch(url, handler)` | 异步请求并回调 `FetchResponse` |
-| `doc.flush()` / `hostFlushCmds()` | 立即提交当前批量命令缓冲 |
+`dong/examples/tsfg_unit_tests.cpp` 包含 **24 个测试函数**，在 VM（`.tbc`）与 `AOT_DYNAMIC` 双模式下各执行一次，合计 **48 项测试**：
 
-### 2.2 DOM 元素操作（`Element`）
-
-批量写操作写入预分配二进制命令缓冲（Channel 2），在事件返回或显式 `flush()` 时批量提交至 C++：
-
-| 分类 | API |
-|------|-----|
-| 文本与表单值 | `setText(text)`、`getText()`、`setValue(val)`、`getValue()`、`setChecked(b)`、`isChecked()`、`setDisabled(b)`、`isDisabled()` |
-| 样式与属性 | `setStyle(prop, val)`、`getStyle(prop)`、`getComputedStyle(prop)`、`setAttr(k, v)`、`getAttr(k)`、`removeAttr(k)`、`hasAttr(k)` |
-| 类名 | `addClass(cls)`、`removeClass(cls)`、`toggleClass(cls)`、`hasClass(cls)`、`className()` |
-| 树操作 | `appendChild(child)`、`insertBefore(node, ref)`、`remove()`、`setInnerHTML(html)`、`clone(deep)`、`query(sel)`、`queryAll(sel)` |
-| 交互与弹窗 | `focus()`、`blur()`、`click()`、`setScroll(top, left)`、`showDialog()`、`showModal()`、`closeDialog()`、`isDialogOpen()` |
-| 布局度量 | `getRect(): DomRect`、`offsetWidth/Height/Top/Left()`、`clientWidth/Height()`、`scrollWidth/Height/Top/Left()` |
-| 事件监听 | `el.on(eventType, (ev: UiEvent) => void): () => void`（返回取消监听函数） |
-
-### 2.3 事件（`UiEvent`）
-
-`UiEvent` 采用可重入事件栈隔离嵌套同步触发（如点击处理内同步调用 `otherBtn.click()`），提供：
-- 字段：`targetId`、`currentTargetId`、`relatedId`、`type`、`x`、`y`、`offsetX`、`offsetY`、`button`、`deltaX`、`deltaY`、`keyCode`、`key`、`code`、`inputType`、`data`
-- 控制：`preventDefault()`、`stopPropagation()`、`stopImmediatePropagation()`（同步回传至 C++ DOM 事件系统）
-- 修饰键：`shiftKey()`、`ctrlKey()`、`altKey()`、`metaKey()`、`repeat()`、`isTrusted()`
-
-### 2.4 响应式信号（`Signal<T>` / `Computed<T>`）
-
-| API | 说明 |
-|-----|------|
-| `new Signal<T>(initial)` | 创建细粒度响应式状态；提供 `get()`、`peek()`、`set(v)`、`forceSet(v)`、`update(fn)`、`subscribe(cb)`、`subscribeLazy(cb)`、`subscriberCount()`；取消订阅时原地压缩释放闭包 |
-| `computedFrom(src, fn)` / `computedFrom2(a, b, fn)` | 创建派生 `Computed<R>`，支持 `dispose()` 清理依赖 |
-
-### 2.5 Scene Graph 与零 GC Direct Draw
-
-- **Scene Graph**：`getSceneGraph()`、`addBox/addText/addImage(parentId, name)`、`SceneNode.setTransform/setTransformVec/setColor/setVisible/remove()`，以及 `@no_alloc @no_gc @no_host_io` 的 `sceneWriteTransform/Color/Visible/Remove/Clear`。
-- **Direct Draw**：`getDirectDraw()`、`clear()`、`rect/rectVec()`、`circle/circleVec()`、`text()`；以及面向每帧零拷贝零堆分配热循环的 `packRgba`、`ddWriteClear`、`ddWriteRect/Vec`、`ddWriteCircle/Vec`、`ddWriteText`（内置 `w.writeUtf8()`，支持 `@no_alloc @no_gc @no_host_io`）、`ddWriteTextBytes`、`ddWriteTextInt`、`ddFlushScratch` / `hostFlushScratch` 配合 `withScratch` / `ScratchSpan<u8>` / `ScratchByteWriter`（`scratchByteWriter(span)`、`writeUtf8`、`reset`）与无状态 `scratchWriteU8`/`U16LE`/`U32LE`/`U64LE`/`F32LE`/`F64LE`/`Utf8` 内建原语（直接通过 `tsfg_rt_scratch_span_bytes` 零拷贝提交至 C++，VM 与 AOT 均 0 次 `GenGc` 分配）。
-
-## 3. 公共 C API v3（`include/dong.h`）
-
-`DONG_API_VERSION` 为 `3u`，宿主通过以下接口驱动 tsfg 脚本与多视图：
-
-```c
-// 加载 .tbc 字节码或 AOT .dll/.so 模块（支持按 DONG_TSFG_PREFER_AOT 自动解析）
-dong_result_t dong_engine_load_tsfg_module(dong_engine_t* engine, const char* module_path);
-
-// 直接从内存加载 .tbc 字节码
-dong_result_t dong_engine_load_tsfg_bytecode(
-    dong_engine_t* engine, const char* module_name,
-    const uint8_t* bytecode_ptr, size_t bytecode_len);
-
-// 调用导出函数（支持 I32 / I64 / F64 / BOOL / UTF8 参数及可选 i64 返回值）
-dong_result_t dong_engine_call_tsfg(
-    dong_engine_t* engine, const char* export_name,
-    const dong_script_arg_t* args, uint32_t argc, int64_t* out_i64_result);
-
-// 查询 tsfg 运行时累计 GC 分配次数（零 GC 验证）
-uint64_t dong_engine_get_gc_alloc_count(dong_engine_t* engine);
-
-// 查询最近一次脚本调用的精确 Trap 码（0=NONE, 1=FUEL, 4=BOUNDS 等，VM 与 AOT 一致）
-int32_t dong_engine_get_last_tsfg_trap(dong_engine_t* engine);
-
-// 查询最近一次脚本 Trap 的完整结构化诊断（trap_name / function_name / pc / line / column / message）
-int dong_engine_get_last_tsfg_trap_info(
-    dong_engine_t* engine, dong_tsfg_trap_info_t* out_info);
-
-// 查询最近一次脚本 Trap 或未捕获托管异常的格式化 UTF-8 文本（支持 out_buf=NULL 仅查询长度）
-dong_result_t dong_engine_get_last_tsfg_error(
-    dong_engine_t* engine, char* out_buf, size_t out_cap, size_t* out_len);
-
-// 在 DONG_PROFILER=1 时导出 tsfg Chrome Trace JSON（支持 out_buf=NULL 仅查询长度）
-dong_result_t dong_engine_export_tsfg_profile_json(
-    dong_engine_t* engine, char* out_buf, size_t out_cap, size_t* out_len);
-
-// 创建共享同一 tsfg ScriptEngine 的附加视图
-dong_result_t dong_engine_create_shared_script(
-    const dong_engine_desc_t* desc, dong_engine_t* script_source,
-    const char* view_name, dong_engine_t** out_engine);
+```bash
+cd dong
+zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast
 ```
 
-AppCore 同步提供 `dong_overlay_call_tsfg(overlay, export_name, args, argc)` 用于驱动 3D HUD 叠加层。
-
-## 4. HTML 自定义元素与扩展属性
-
-| 特性 | 说明 |
-|------|------|
-| `<host-view data-host-view-id="N">` | 宿主引擎渲染区域占位（详见 [Dong 扩展](./extensions.md)） |
-| `nav-up/down/left/right` | 空间导航显式覆盖 |
-| `--dong-hdr-boost` | HDR 亮度增益 |
-| `data-nav-trap` / `data-dong-native-tooltip` | 空间导航容器限定 / 原生 tooltip hint |
-
-## 5. 示例与回归测试
-
-| 领域 | 路径 / 命令 |
-|------|-------------|
-| 计数器 / Todo / 零 GC 游戏 HUD | `examples/tsfg-counter`、`examples/tsfg-todo`、`examples/tsfg-game-hud` |
-| C++ 单元回归（VM + AOT 双模） | `zig build run-tsfg-unit-tests`（`examples/tsfg_unit_tests.cpp`） |
-| 核心 tsfg 测试页 | `examples/data/tests/tsfg/test_{dom_mutation,closure_events,signals,timers_raf,fuel_trap,exception_isolation,zero_gc_direct_draw,multiview,reentrant_unicode}.html` |
-| 表单与空间导航 | `tests/test_select_keyboard.html`、`tests/test_spatial_nav_grid.html`、`tests/test_host_view.html` |
-
-完整 Case 索引见 [features-index.md](./features-index.md)。
+覆盖燃料/越界 Trap、异常隔离、零 GC DirectDraw、可重入点击与 Unicode、多视图共享、传播与子树移除、DomMetrics、Profiler Chrome Trace、Scratch 读写重置、AutoInit 一致性、命中测试与实时样式、RPG HUD `VirtualList`、DevTools Overlay、宿主事件与生命周期、混合等级与确定性数学、签名 `.tpak` 热补丁与回滚、宿主分配器与静默热重载、能力拒绝 Trap 与动态 AOT 检查、多模块隔离与捕获阶段、`.tpak` 生命周期回调、Flush 后粘滞 Trap、`LargeMutation`、虚拟列表翻页键以及 DevTools 实时样式编辑。
 
 ## 相关文档
 
-- [CSS 子集](./css-subset.md)
 - [渲染模式](../guide/render-modes.md)
+- [CSS 子集](./css-subset.md)
 - [Dong 扩展](./extensions.md)
 - [环境变量](./env-vars.md)
-- [tsfg 脚本引擎重构设计](../developer/design/tsfg-script-engine-refactor.md)

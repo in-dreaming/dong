@@ -1,11 +1,8 @@
-# CSS 子集参考
+# CSS 子集参考（Dong v2）
 
-> Dong 走 [Ultralight 路线](../overview/positioning.md)：按**游戏 UI 需求**裁剪 CSS，不追求浏览器完整兼容。  
-> 本文档列出**当前已实现或部分实现**的 CSS 能力；完整 Case 索引见 [features-index.md](./features-index.md)。
+> Dong v2 按**游戏与实时应用 UI 需求**实现精简高速 CSS 子集（`dong/include/dong_dom_abi.h` 共定义 251 项 `DONG_PROP_*` 属性，`DONG_PROP_COUNT = 251`），由 `src/dom/css/style_v2.cpp`、`style_parser_v2.cpp` 与 `style_selectors_v2.cpp` 解析并增量级联。
 
 **图例**：✅ 已支持 · ⚠️ 部分支持 · ❌ 不支持
-
-**测试路径**：下文 Case 均相对于 `dong/zig-out/bin/data/`（或 `examples/data/` 源码目录）。
 
 ---
 
@@ -14,268 +11,129 @@
 | 模式 | CSS 支持范围 |
 |------|-------------|
 | **DOM**（默认） | 本文档全部适用 |
-| **Scene Graph** | 仅 `position: absolute` + 显式像素/`transform`；不支持 `%` 宽度、`margin`、`inline-block` 等 |
-| **Direct Draw** | 无 CSS，走 `dong.drawRect` 等 JS API |
+| **Scene Graph** | 轻量场景节点属性（`dong_scene_*`），跳过 CSS 选择器与布局重算 |
+| **Direct Draw** | 无 CSS，直接提交 64 B `DongQuadInstance` |
 
 ---
 
-## 2. 布局
+## 2. 级联、全局关键字与选择器
 
-### 2.1 Flexbox（Yoga）
+### 2.1 全局级联关键字与增量更新
 
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `display: flex` / `inline-flex` | ✅ | Yoga 核心 |
-| `flex-direction` / `flex-wrap` / `flex-flow` | ✅ | |
-| `justify-content` / `align-items` / `align-content` | ✅ | |
-| `align-self` / `flex` / `flex-grow` / `flex-shrink` / `flex-basis` | ✅ | |
-| `order` | ✅ | |
-| `gap` / `row-gap` / `column-gap` | ✅ | Flex 上下文 |
+- **全局关键字**：`initial`、`inherit`、`unset`、`revert` 均已在 `style_parser_v2.cpp` 完整接入 `StyleResolveContext`。
+- **增量脏标记**：`kNodeFlagDirtyStyle` / `kNodeFlagDirtyLayout` / `kNodeFlagDirtyPaint` 与 `InlineStyleStore` `unset`/`replace`/`freeRange` 联动，避免无关子树重算。
+- **自定义属性与计算**：作用域 `var(--*)`、`calc()`（含百分比父基准）、`min()`/`max()`/`clamp()`。
 
-### 2.2 Grid
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `display: grid` | ✅ | 自研 Grid 引擎 |
-| `grid-template-columns` / `rows` | ✅ | `fr` / `px` / `%` / `auto` |
-| `grid-column` / `grid-row` | ✅ | |
-| `repeat()` | ✅ | |
-| `gap` | ✅ | Grid 上下文 |
-
-Case：`tests/test_grid_basic.html`
-
-### 2.3 定位
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `position: static` / `relative` / `absolute` | ✅ | |
-| `position: fixed` | ✅ | 视口语义，滚动时固定 |
-| `position: sticky` | ✅ | 布局占位 + 渲染时视觉调整；支持嵌套与 containing block 夹紧 |
-| `top` / `right` / `bottom` / `left` / `inset` | ✅ | |
-| `z-index` | ⚠️ | 基础堆叠；`auto` 与 `0` 语义可能不完全一致 |
-
-Case：`test_sticky_scroll_top.html`、`test_sticky_scroll_bottom.html`、`test_sticky_parent_clamp.html`、`test_sticky_nested.html`、`test_position_fixed.html`
-
-### 2.4 Display 与 BFC
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `display: block` / `inline` / `inline-block` / `none` | ✅ | |
-| `display: flex` / `grid` | ✅ | 见上 |
-| `display: contents` | ✅ | Yoga 树透传，子节点挂到祖父 |
-| `display: flow-root` | ✅ | 阻断 margin collapse |
-| `display: list-item` | ✅ | 配合 `::marker` |
-| `float` / `clear` | ⚠️ | 基础左右浮动，非完整 BFC |
-| `overflow` / `overflow-x` / `overflow-y` | ✅ | 裁剪 + 滚动 |
-| `visibility` | ✅ | `visible` / `hidden` |
-
-Case：`test_display_contents_layout.html`、`test_flow_root_margin_collapse.html`
-
-### 2.5 尺寸与比例
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `width` / `height` | ✅ | |
-| `min-width` / `max-width` / `min-height` / `max-height` | ✅ | |
-| `aspect-ratio` | ✅ | Yoga 前预解析；支持 min/max、replaced elements、flex 约束 |
-| `box-sizing` | ✅ | |
-
-Case：`test_aspect_ratio_width_auto_height.html`、`test_aspect_ratio_min_max.html`、`test_aspect_ratio_flex.html`
-
-### 2.6 盒模型
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `margin` / `margin-*` | ✅ | |
-| `padding` / `padding-*` | ✅ | |
-| `border` / `border-width` / `border-color` | ✅ | |
-| `border-style` | ⚠️ | `solid` / `dashed` / `dotted` / `none` |
-| `border-radius` | ✅ | px 与百分比 |
-| `border-image` | ✅ | 9-slice GPU 渲染，四角不变形 |
-| `box-shadow` | ✅ | |
-| `outline` / `outline-*` | ✅ | |
-
-Case：`test_border_radius_percent.html`、`test_nineslice_basic.html`
-
-### 2.7 逻辑属性
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `margin-inline` / `margin-block` 等 | ⚠️ | 部分逻辑属性已支持 |
-| `padding-inline` / `padding-block` 等 | ⚠️ | |
-| `inset-inline` / `inset-block` 等 | ⚠️ | |
-
-Case：`test_logical_properties.html`、`test_logical_properties_basic.html`
-
----
-
-## 3. 排版与文本
-
-| 属性 / 特性 | 状态 | 说明 |
-|-------------|------|------|
-| `color` | ✅ | |
-| `font-family` / `font-size` / `font-weight` / `font-style` | ✅ | 字重 100–900 |
-| `line-height` / `letter-spacing` | ✅ | |
-| `text-align` / `vertical-align` | ✅ | |
-| `text-decoration` | ⚠️ | 基础 underline 等 |
-| `text-shadow` | ✅ | |
-| `text-overflow: ellipsis` | ✅ | |
-| `white-space` | ⚠️ | 常用值；见各 `test_white_space_*` |
-| `word-break` / `overflow-wrap` | ⚠️ | |
-| `hyphens` / 软连字符 | ✅ | |
-| `-webkit-line-clamp` 等 | ⚠️ | 部分多行截断场景 |
-
-Case：`text_shadow_test.html`、`test_text_overflow_ellipsis.html`、`test_css_hyphens_soft_hyphen.html`、`test_font_weight_100_900.html`
-
-### 3.1 列表
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `list-style-type` | ✅ | disc / circle / square / decimal / alpha / roman 等 |
-| `list-style-position` | ✅ | `outside` / `inside` |
-| `list-style` | ✅ | 简写 |
-| `::marker` | ✅ | 独立样式 |
-
-Case：`test_list_markers_basic.html`、`test_list_style_types.html`、`test_marker_pseudo.html`、`test_list_nested.html`
-
----
-
-## 4. 颜色
-
-| 语法 / 属性 | 状态 | 说明 |
-|-------------|------|------|
-| `#rgb` / `#rrggbb` / `rgb()` / `rgba()` / `hsl()` | ✅ | |
-| `oklab()` / `oklch()` | ✅ | |
-| `color-mix()` | ✅ | |
-| `light-dark()` | ⚠️ | 部分场景 |
-| `currentColor` | ✅ | |
-
-Case：`test_oklab_color.html`、`test_oklch_color.html`、`test_color_mix.html`、`test_light_dark_function.html`
-
----
-
-## 5. 背景与渐变
-
-| 属性 / 函数 | 状态 | 说明 |
-|-------------|------|------|
-| `background-color` / `background-image` | ✅ | |
-| `background-position` / `background-size` / `background-repeat` | ✅ | `cover` / `contain` |
-| `background-clip` / `background-origin` | ✅ | |
-| `linear-gradient()` | ✅ | |
-| `radial-gradient()` | ✅ | |
-| `conic-gradient()` | ✅ | 亦可用作 mask 快速路径 |
-| `repeating-*-gradient()` | ✅ | |
-| `opacity` | ✅ | |
-| `mix-blend-mode` | ⚠️ | 基础模式；mask 合成等 |
-
-Case：`gradient_test.html`、`test_conic_from_at.html`、`test_conic_basic.html`
-
----
-
-## 6. 变换、滤镜与遮罩
-
-| 属性 | 状态 | 说明 |
-|------|------|------|
-| `transform` | ✅ | 2D 变换 |
-| `transform-origin` | ✅ | |
-| `filter` | ⚠️ | 部分滤镜 |
-| `backdrop-filter` | ⚠️ | 部分场景 |
-| `mask` / `mask-image` | ✅ | conic 快速路径 + 通用 multiply 合成 |
-| `clip-path` | ⚠️ | 基础形状 |
-| `object-fit` | ✅ | 替换元素 |
-| `object-position` | ⚠️ | |
-
-Case：`transform_test.html`、`test_mask_conic_cooldown.html`、`test_mask_general.html`
-
----
-
-## 7. 层叠、选择与伪类
-
-### 7.1 At-rules
+### 2.2 At-rules
 
 | 规则 | 状态 | 说明 |
 |------|------|------|
-| `@media` | ✅ | 基础媒体查询 |
-| `@layer` | ✅ | 层叠层 |
-| `@supports` | ✅ | 特性查询 |
-| `@keyframes` | ⚠️ | 部分动画路径；亦可用 Web Animations API |
+| `@media` | ✅ | 支持 `screen`/`all`/`print`、`not`、`min-width`/`max-width`/`min-height`/`max-height`、`color`/`pointer`、`prefers-color-scheme`、`prefers-reduced-motion` |
+| `@font-face` | ✅ | 接入 `FontFaceRegistry`（支持可变字体轴） |
+| `@keyframes` | ✅ | 配合 `animation*` 与 `transition*`（`animation_v2.cpp`） |
+| `@layer` / `@supports` | ✅ | 层叠层与特性查询 |
 | `@page` | ❌ | 无打印需求 |
-| `@import` | ⚠️ | 外部 stylesheet 部分支持 |
 
-Case：`test_css_layer_basic.html`、`test_css_supports.html`、`test_external_stylesheet_basic.html`
-
-### 7.2 伪类 / 伪元素（常用）
+### 2.3 选择器与伪类/伪元素
 
 | 选择器 | 状态 | 说明 |
 |--------|------|------|
-| `:hover` / `:active` / `:focus` / `:focus-visible` | ✅ | |
-| `:disabled` / `:enabled` / `:checked` | ✅ | |
-| `:first-child` / `:last-child` / `:nth-child()` | ✅ | |
-| `::before` / `::after` | ✅ | |
-| `::marker` | ✅ | 见列表 |
-| `::selection` | ⚠️ | |
+| 基础与组合 | ✅ | `*`、元素、`.class`、`#id`、后代、子 `>`、相邻 `+`、通用兄弟 `~`、`[attr]`/`[attr=val]`/`[attr~=val]`/`^=`/`$=`/`*=` |
+| 逻辑伪类 | ✅ | `:not()`、`:is()`、`:where()`、`:empty` |
+| 结构伪类 | ✅ | `:first-child`、`:last-child`、`:only-child`、`:nth-child()`、`:first-of-type`、`:last-of-type`、`:only-of-type`、`:nth-of-type()` |
+| 交互与表单伪类 | ✅ | `:hover`、`:active`、`:focus`、`:focus-visible`、`:focus-within`、`:disabled`、`:checked`、`:root` |
+| 伪元素 | ✅ | `::before`、`::after`、`::marker`、`::placeholder`、`::selection`、`::backdrop` |
 | `:visited` | ❌ | 故意不支持 |
-| `:dir()` | ⚠️ | |
-
-Case：`test_pseudo_classes_new.html`、`test_selection_pseudo.html`
 
 ---
 
-## 8. 动画
+## 3. 布局（Taffy 0.17 Rust FFI）
 
-| 机制 | 状态 | 说明 |
+底层由 `deps/taffy_ffi/` 持久化 `DongTaffyNode` 句柄树驱动，每个 DOM 槽位按脏标记增量同步：
+
+### 3.1 Flexbox 与 CSS Grid
+
+| 属性 | 状态 | 说明 |
 |------|------|------|
-| `Element.animate()`（Web Animations API） | ✅ | JS 驱动 |
-| CSS `@keyframes` + `animation` | ⚠️ | 部分属性动画 |
-| `transition` | ⚠️ | 常用属性 |
+| `display: flex` / `inline-flex` | ✅ | 完整 `flex-direction`、`flex-wrap`、`justify-content`、`align-items`、`align-content`、`align-self`、`flex`、`flex-grow`/`shrink`/`basis`、`order`、`gap`/`row-gap`/`column-gap` |
+| `display: grid` | ✅ | `grid-template-columns`/`rows`、`grid-template-areas`/`grid-area`、`grid-column`/`row`、`repeat()`、`fr`/`px`/`%`/`em`/`rem`/`vw`/`vh`/`var()`/`auto`、`gap` |
+| `display: contents` / `flow-root` / `list-item` | ✅ | `contents` 透传子节点；`flow-root` 阻断外边距合并；`list-item` 配合 `::marker` |
+| `display: block` / `inline` / `inline-block` / `none` | ✅ | `inline-block` 支持 shrink-to-fit、垂直堆叠与基线对齐 |
+| `aspect-ratio` | ✅ | 支持 min/max、替换元素与 flex 约束 |
+| `box-sizing` / `width` / `height` / `min-*` / `max-*` | ✅ | 完整盒模型与约束解析 |
+
+### 3.2 原生表格（`<table>`）
+
+| 特性 | 状态 | 说明 |
+|------|------|------|
+| `<table>` / `<thead>` / `<tbody>` / `<tfoot>` / `<tr>` / `<th>` / `<td>` | ✅ | 映射为 2D Taffy Grid |
+| `colspan` / `rowspan` | ✅ | 跨行跨列网格映射 |
+| `<caption>` / `<col>` / `border-collapse: collapse` | ✅ | 标题布局、列宽定义与折叠边框 |
+
+### 3.3 定位与溢出
+
+| 属性 | 状态 | 说明 |
+|------|------|------|
+| `position: static` / `relative` / `absolute` | ✅ | 支持 `top`/`right`/`bottom`/`left`/`inset` |
+| `position: fixed` | ✅ | 视口级附着，滚动与祖先裁剪豁免（`SharedPaintFrontendV2` 与 `PainterV2` 统一处理） |
+| `position: sticky` | ✅ | 布局占位 + 滚动吸附夹紧 |
+| `z-index` / `isolation` | ✅ | CSS 2.2 Appendix E 层叠上下文 |
+| `overflow` / `overflow-x` / `overflow-y` | ✅ | 裁剪与叠加滚动条 |
+| `float` / `clear` / `visibility` | ✅ | 基础浮动清除与可见性控制 |
 
 ---
 
-## 9. Dong 私有 CSS 扩展
+## 4. 盒模型、65+ 新增属性与 9-Slice `border-image`
 
-详见 [extensions.md](./extensions.md)。
+Wave 2 在 `style_parser_v2.cpp` 接通了 65+ 项此前静默的 CSS 属性（总数达到 `DONG_PROP_COUNT = 251`），涵盖：
 
-| 属性 | 用途 |
-|------|------|
-| `nav-up` / `nav-down` / `nav-left` / `nav-right` | 手柄空间导航覆盖 |
-| `--dong-hdr-boost` | HDR 亮度增益 |
-
-Case：`test_spatial_nav_explicit.html`、`test_gamepad_full_flow.html`
-
----
-
-## 10. 明确不支持（CSS 相关）
-
-| 类别 | 不支持项 |
-|------|----------|
-| 打印 | `@page`、打印专用布局 |
-| 多列 | `column-count` / `columns` / `column-rule` 等 |
-| 历史/安全 | `:visited` |
-| 表单外观 | 完整 `appearance` 重置（部分控件仍用 UA 样式） |
-| 级联关键字 | `inherit` / `initial` / `unset` / `revert` — ⚠️ 部分或缺失 |
-| 优先级 | `!important` — ⚠️ 可能未完全生效 |
-
-HTML 侧不支持项（`<iframe>`、Shadow DOM 等）见 [定位文档](../overview/positioning.md) § 能力边界。
+- **9-slice `border-image*`**：`border-image`、`border-image-source`、`border-image-slice`、`border-image-width`、`border-image-repeat`、`border-image-fill`，在原生 GPU（`uber_quad_v2.slang`）与 `DongDrawListV2` ABI v3（`DONG_DRAW_V2_NINE_SLICE`）全链路一致渲染。
+- **圆角与边框**：`border-radius` 支持椭圆百分比及超过 `4096px` 的大半径（如胶囊形），`border-style` 支持 `solid`/`dashed`/`dotted`/`none`，完整支持 `outline*`。
+- **阴影与逻辑属性**：多层 `box-shadow`（含 `inset`）、`margin-*`/`padding-*`/`border-*`/`inset-*` 逻辑与物理属性。
+- **动画与过渡属性**：`transition*`、`animation*`（`name`/`duration`/`timing-function`/`delay`/`iteration-count`/`direction`/`fill-mode`/`play-state`）。
+- **交互与计数器**：`clip-path`、`pointer-events`、`user-select`、`touch-action`、`caret-color`、`counter-reset`、`counter-increment`、`quotes`、`content`。
 
 ---
 
-## 11. 验证方式
+## 5. 排版、多段 IFC、Bidi 与字体
+
+| 特性 | 状态 | 说明 |
+|------|------|------|
+| **多段内联格式上下文（Multi-span IFC）** | ✅ | 支持混排不同字号/字重/颜色的内联 `<span>`、`inline-block` 与真实字母基线 `baseline` |
+| **Unicode UAX #9 Bidi** | ✅ | `text_layout_core_v2.cpp` 支持嵌入深度 0 至 125 的双向重排（`direction: ltr \| rtl`） |
+| **HarfBuzz 可变字体（Variable Fonts）** | ✅ | 解析 `fvar` 变化轴并按 `(weight, width, italic, opsz)` 缓存整形实例 |
+| **COLRv1 / COLRv0 / CBDT / sbix Emoji** | ✅ | 内置软件 COLRv1 `hb_paint_funcs_t` 光栅化器 |
+| **文本装饰与阴影** | ✅ | `letter-spacing`、`word-spacing`、`text-transform`、`overflow-wrap`、`word-break`、`text-indent`、`text-decoration`、多层 `text-shadow`、`text-overflow: ellipsis`、`white-space` |
+| **列表与 `::marker`** | ✅ | `list-style-type`、`list-style-position`、`list-style` 与 `::marker` |
+
+详见 [文本渲染](../architecture/text-rendering.md)。
+
+---
+
+## 6. 颜色、渐变、变换与 Dual-Kawase 滤镜
+
+| 特性 | 状态 | 说明 |
+|------|------|------|
+| 颜色 | ✅ | `#rgb`/`#rrggbb`/`rgb()`/`rgba()`/`hsl()`/`oklab()`/`oklch()`/`color-mix()`/`currentColor` |
+| 渐变 | ✅ | `linear-gradient()`、`radial-gradient()`、`conic-gradient()` 及 `repeating-*-gradient()`（原生与 Godot/WebGL2 均为 GPU 着色器执行） |
+| 2D 变换 | ✅ | 完整 3x2 仿射矩阵合成（`translate`/`rotate`/`scale`/`skew`/`matrix`/`transform-origin`）与逆变换命中测试 |
+| `filter` / `backdrop-filter` | ✅ | 原生 GPU HAL 走 **Dual-Kawase** 多级模糊降/升采样链（小半径走 13-tap Gaussian），`DrawList` ABI v3 通过 `DONG_DRAW_V2_BACKDROP_FILTER` 与 `filter_color_mtx` 传导 |
+| `object-fit` / `object-position` | ✅ | 替换元素（`<img>`、`<video>`）裁剪与对齐 |
+
+---
+
+## 7. 验证方式
 
 ```bash
 cd dong
-zig build examples
-zig build run-feature-tests
-zig build render-all-tests
-
-# 单页截图对比
-zig build run-html-test -- data/tests/test_grid_basic.html out.bmp 800 600
+zig build test-v2 -Doptimize=ReleaseFast
+./zig-out/bin/html_render_test examples/data/gamelikeui/game_ui_offline.html out.png 1280 860
 ```
-
----
 
 ## 相关文档
 
-- [渲染模式](../guide/render-modes.md)
+- [渲染管线与 GPU HAL](../architecture/render-pipeline.md)
+- [文本渲染](../architecture/text-rendering.md)
+- [特性索引](./features-index.md)
 - [Dong 扩展](./extensions.md)
-- [JavaScript API](./js-api.md)
-- 内部 gap 分析（维护者）：[html_css_dom_gap_analysis.md](../../docs/developer/specific/html_css_dom_gap_analysis.md)
+- [脚本 API 参考](./js-api.md)

@@ -1,6 +1,9 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P2-7 — 可视化编辑器（dong-editor，dogfood）
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 2 P2-7
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 2 P2-7
 > 协同：[`P1-3 DevTools v1`](../phase1/P1-3_devtools_v1.md) [`P2-5 dong-ui`](./P2-5_dong_ui_library.md) [`P2-6 npm`](./P2-6_typescript_npm.md)
 >
 > 状态：方案 v1 / 2026-04-17

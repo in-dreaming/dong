@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P2-10 — `gap_analysis.md` P2 清账
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 2 P2-10
-> 来源清单：[`docs/developer/gap-analysis.md`](../specific/html_css_dom_gap_analysis.md)
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 2 P2-10
+> 来源清单：[`docs/developer/gap-analysis.md`](../gap-analysis.md)
 > 历史清账：[P0-8](../phase0/P0-8_gap_analysis_p0_cleanup.md) [P1-9](../phase1/P1-9_gap_analysis_p1_cleanup.md)
 >
 > 状态：方案 v1 / 2026-04-17
@@ -20,7 +23,7 @@
 - `scroll-snap` 滚动吸附
 - 无障碍（a11y）基础（aria-* 完整解析 + screen reader API hint）
 
-继续遵循 [`positioning.md`](../positioning.md) Ultralight 路线：**只补游戏 editor / runtime 真正需要的**；不在范围的明确不做。
+继续遵循 [`positioning.md`](../../overview/positioning.md) Ultralight 路线：**只补游戏 editor / runtime 真正需要的**；不在范围的明确不做。
 
 ---
 
@@ -46,7 +49,7 @@
 | `direction: rtl` 完整支持 | 已有 CSS direction，但需补 inline element 顺序反转 |
 | `unicode-bidi` 完整 | embed / isolate / bidi-override |
 | `:dir(ltr/rtl)` 伪类 | 选择器 |
-| HTML `dir` 属性映射到 CSS direction | [`gap_analysis.md`](../specific/html_css_dom_gap_analysis.md) § 2.1 |
+| HTML `dir` 属性映射到 CSS direction | [`gap_analysis.md`](../gap-analysis.md) § 2.1 |
 | Logical properties RTL 反转（与 [P1-9 B8](../phase1/P1-9_gap_analysis_p1_cleanup.md) 协同）| margin-inline-start 在 RTL 下 = margin-right |
 | `<bdi>` `<bdo>` 元素 | bidi 隔离 |
 | BiDi reordering（HarfBuzz 驱动）| 字符顺序 vs 视觉顺序 |

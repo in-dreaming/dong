@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-2 — `<host-view>` 嵌入元素 + `DrawHostView` 命令
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-2
-> 设计原案：[`docs/developer/design/引擎适配.md`](../ideal/引擎适配.md) § 3.2 / § 5.3
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-2
+> 设计原案：``docs/developer/design/引擎适配.md`` (removed legacy reference `../ideal/引擎适配.md`) § 3.2 / § 5.3
 > 前置：[P1-1 DongDrawList C ABI](./P1-1_drawlist_c_abi.md)
 >
 > 状态：方案 v1 / 2026-04-17
@@ -22,7 +25,7 @@
 
 收益：
 
-- 引擎 UI 与 HTML UI 真正"互嵌"（[`positioning.md`](../positioning.md) 总目标之一）。
+- 引擎 UI 与 HTML UI 真正"互嵌"（[`positioning.md`](../../overview/positioning.md) 总目标之一）。
 - HTML 控制布局（弹性 / sticky / scroll），宿主控制内容（3D viewport / native widget / 视频）。
 - 与 [P1-1 DrawList](./P1-1_drawlist_c_abi.md) `DONG_DRAW_HOST_VIEW` 命令配套，宿主 adapter 直接消费。
 

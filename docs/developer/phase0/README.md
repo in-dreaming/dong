@@ -1,8 +1,11 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # Phase 0 方案集
 
 > Phase 0 主线：让 dong "在游戏里真的跑得动"。聚焦点：**性能 + 游戏交互**。
 >
-> 上游决策：[`docs/overview/positioning.md`](../positioning.md) · 三阶段路线：[`docs/roadmap.md`](../roadmap.md) · 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md)
+> 上游决策：[`docs/overview/positioning.md`](../../overview/positioning.md) · 三阶段路线：[`docs/roadmap.md`](../../roadmap.md) · 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md)
 >
 > 时间窗口：0–3 个月（2026 Q2–Q3）。
 >
@@ -62,7 +65,7 @@ Week 11-12
 
 ---
 
-## 3. Phase 0 完成判定（与 [`roadmap.md`](../roadmap.md) § 1.2 对齐）
+## 3. Phase 0 完成判定（与 [`roadmap.md`](../../roadmap.md) § 1.2 对齐）
 
 - [ ] `game_ui2` 在 1080p / 60Hz 下稳定 240+ FPS（present-only）+ 全交互路径不掉 60 FPS。
 - [ ] `test_dual_mode`（DOM + overlay 文字流 + 粒子）≥ 200 FPS。
@@ -113,17 +116,17 @@ Week 11-12
 
 | 文档 | 与本目录关系 |
 |---|---|
-| [`docs/overview/positioning.md`](../positioning.md) | 上位决策；本目录所有方案不得违背 |
-| [`docs/roadmap.md`](../roadmap.md) | 三阶段总图；本目录 = Phase 0 详情 |
-| [`docs/developer/perf-budget.md`](../perf_budget.md) | 验证规则的指标依据 |
-| [`docs/architecture/render-pipeline.md`](../arch/render_pipeline.md) | P0-1 的设计原案 |
-| [`docs/developer/arch/text-rendering-spec.md`](../arch/arch_font.md) | P0-3 mask 与 Slug 协调的依据 |
-| [`docs/developer/arch/react-reconciler-spec.md`](../arch/react.md) | P0-8 react 生态对接清单的依据 |
-| [`docs/developer/gap-analysis.md`](../specific/html_css_dom_gap_analysis.md) | P0-8 来源清单 |
-| [`docs/reference/css-subset.md`](../specific/html_css_dom_草案.md) | 完成后状态需同步更新 |
-| [`docs/reference/features-index.md`](../重要特性.md) | 完成后能力清单需同步更新 |
-| [`docs/developer/optimization/profile-loop.md`](../summary/opt.md) | P0-7 工具链上位文档 |
-| [`docs/architecture/overview.md`](../summary/architecture.md) | P0-6 完成后一帧数据流需更新 |
+| [`docs/overview/positioning.md`](../../overview/positioning.md) | 上位决策；本目录所有方案不得违背 |
+| [`docs/roadmap.md`](../../roadmap.md) | 三阶段总图；本目录 = Phase 0 详情 |
+| [`docs/developer/perf-budget.md`](../perf-budget.md) | 验证规则的指标依据 |
+| [`docs/architecture/render-pipeline.md`](../../architecture/render-pipeline.md) | P0-1 的设计原案 |
+| [`docs/developer/arch/text-rendering-spec.md`](../arch/text-rendering-spec.md) | P0-3 mask 与 Slug 协调的依据 |
+| [`docs/developer/arch/react-reconciler-spec.md`](../arch/react-reconciler-spec.md) | P0-8 react 生态对接清单的依据 |
+| [`docs/developer/gap-analysis.md`](../gap-analysis.md) | P0-8 来源清单 |
+| [`docs/reference/css-subset.md`](../../reference/css-subset.md) | 完成后状态需同步更新 |
+| [`docs/reference/features-index.md`](../../reference/features-index.md) | 完成后能力清单需同步更新 |
+| [`docs/developer/optimization/profile-loop.md`](../optimization/profile-loop.md) | P0-7 工具链上位文档 |
+| [`docs/architecture/overview.md`](../../architecture/overview.md) | P0-6 完成后一帧数据流需更新 |
 
 ---
 
@@ -132,7 +135,7 @@ Week 11-12
 | 日期 | 决策 |
 |---|---|
 | 2026-04-17 | Phase 0 方案集 v1 创建 |
-| 2026-04-17 | UE/Unity adapter 不在 Phase 0；详见 [`integration_ue.md`](../integration_ue.md) `integration_unity.md` |
+| 2026-04-17 | UE/Unity adapter 不在 Phase 0；详见 [`integration_ue.md`](../../guide/integrations/unreal-engine.md) `integration_unity.md` |
 | 2026-04-17 | World Space 3D primitives 不在 Phase 0；归 Phase 2 |
 | 2026-04-17 | DevTools / live reload 不在 Phase 0；归 Phase 1 |
 | 2026-05-01 | P0-4/P0-5/P0-7/P0-8 实现完成确认；P0-1 已在 dev_next |

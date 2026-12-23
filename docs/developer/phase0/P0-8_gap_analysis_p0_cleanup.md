@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P0-8 — `gap_analysis.md` 真·P0 清账
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 0 P0-8
-> 来源清单：[`docs/developer/gap-analysis.md`](../specific/html_css_dom_gap_analysis.md)
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 0 P0-8
+> 来源清单：[`docs/developer/gap-analysis.md`](../gap-analysis.md)
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -9,9 +12,9 @@
 
 ## 1. 目标
 
-`gap_analysis.md` 列了大量 P0/P1 web 标准缺口。Ultralight 路线下，按 [`docs/overview/positioning.md`](../positioning.md) § 2 的标准重新筛选，把**"游戏 UI / React 生态强依赖、不补会偶发劝退用户"**的子集一次性补齐。
+`gap_analysis.md` 列了大量 P0/P1 web 标准缺口。Ultralight 路线下，按 [`docs/overview/positioning.md`](../../overview/positioning.md) § 2 的标准重新筛选，把**"游戏 UI / React 生态强依赖、不补会偶发劝退用户"**的子集一次性补齐。
 
-非目标：补齐全部 P0。**Web 标准对齐是副产物，不是目标**（[`positioning.md`](../positioning.md) § 2）。
+非目标：补齐全部 P0。**Web 标准对齐是副产物，不是目标**（[`positioning.md`](../../overview/positioning.md) § 2）。
 
 ---
 

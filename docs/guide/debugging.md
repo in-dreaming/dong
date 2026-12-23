@@ -1,67 +1,73 @@
 # 调试指南
 
-## Debug 构建
+## Debug 与 Release 构建
 
 ```bash
 cd dong
 zig build examples -Doptimize=Debug
-./zig-out/bin/dong_app --html data/tests/test_grid_basic.html
+./zig-out/bin/dong_app --html zig-out/bin/data/tsfg-rpg-hud/index.html
 ```
 
-Release 性能测试：
+性能优化与回归构建：
 
 ```bash
-zig build examples -Doptimize=ReleaseSmall
+zig build examples -Doptimize=ReleaseFast
+zig build test-v2 -Doptimize=ReleaseFast
+zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast
 ```
 
-## 日志
+## 日志与运行环境
+
+PowerShell 5.1 示例：
+
+```powershell
+$env:DONG_LOG_LEVEL = "DEBUG"
+$env:DONG_LOG_TO_STDOUT = "1"
+$env:DONG_PREFER_SOFTWARE = "1"
+$env:VK_ICD_FILENAMES = "E:\env\mesa\x64\lvp_icd.x86_64.json"
+```
+
+Linux / macOS 示例：
 
 ```bash
-set DONG_LOG_LEVEL=DEBUG
-set DONG_LOG_TO_STDOUT=1
-set DONG_GPU_STATS=1
+export DONG_LOG_LEVEL=DEBUG
+export DONG_LOG_TO_STDOUT=1
+export DONG_PREFER_SOFTWARE=1
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
 ```
 
-完整列表见 [环境变量参考](../reference/env-vars.md)。
-
-## 文本渲染切换
-
-```bash
-set DONG_TEXT_RENDERER=slug    # 推荐
-set DONG_TEXT_RENDERER=msdf
-set DONG_TEXT_RENDERER=auto
-```
+完整变量清单见 [环境变量参考](../reference/env-vars.md)。
 
 ## Chrome Trace Profiler
 
-```bash
-set DONG_PROFILER=1
-set DONG_PROFILER_OUTPUT=trace.json
-dong_app.exe --html data/tests/test_dual_mode.html
+```powershell
+$env:DONG_PROFILER = "1"
+$env:DONG_PROFILER_OUTPUT = "trace.json"
+./zig-out/bin/dong_app --html zig-out/bin/data/tsfg-rpg-hud/index.html
 ```
 
-在 Chrome `chrome://tracing` 或 Perfetto 打开 `trace.json`。
+在 Chrome `chrome://tracing` 或 Perfetto 中打开生成的 `trace.json`。同时启用 `tsfg` 脚本耗时追踪时，可通过 `dong_script_v2_export_profile_json` 导出独立 JSON。
 
-## 无头渲染对比
-
-```bash
-zig build run-html-test -- data/tests/test_grid_basic.html out.bmp 800 600
-python scripts/tools/run_baseline_compare.py   # 与浏览器 baseline 对比
-```
-
-## LLDB / GDB
+## 无头渲染与回归验证
 
 ```bash
-lldb ./zig-out/bin/dong_app
-(lldb) b engine_view.cpp:123
-(lldb) run --html data/preact-counter/index.html
+# 单页无头 PNG/BMP 截图
+./zig-out/bin/html_render_test examples/data/gamelikeui/game_ui_offline.html out.png 1280 860
+
+# 3D 多屏展廊无头截帧
+./zig-out/bin/3d_screens_simple --headless --frames 2 --dump preview.png
+
+# 批量渲染与矩阵校验
+zig build render-all-tests
+python scripts/verify_build_matrix.py
 ```
 
-Windows 可用 Visual Studio 附加进程，或 CodeLLDB 扩展（见 `.vscode/launch.json`）。
+Web / 小游戏回归：
 
-## 多帧 / 交互回归
+```bash
+node packages/dong-web/test/run_tests.mjs
+node packages/dong-minigame/test/run_tests.mjs
+node tests/web/dong-wasm-e2e.test.mjs
+```
 
-- `scripts/tools/run_multiframe_regress.py` — 非确定性检测
-- `scripts/tools/html_baseline_render.py` — Playwright 浏览器基线
-
-维护者详细笔记：[developer/debug/](../developer/debug/)
+维护者调试笔记：[developer/debug/](../developer/debug/)。

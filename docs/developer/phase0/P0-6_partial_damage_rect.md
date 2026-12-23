@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P0-6 — Display List 局部失效（Partial Damage Rect）
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 0 P0-6
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 3.2 / § 3.6
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 0 P0-6
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 3.2 / § 3.6
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -16,7 +19,7 @@
 | **干净帧** → present-only fast path（已有，~15× 加速）| 保留 |
 | **任何变化** → 全树 layout + paint + 全命令重建 | 改为：**仅 dirty 子树重建命令**，其他子树复用上一帧 |
 
-收益：editor / 复杂业务面板（场景 S2 / S6）下，单 panel 拖动 / 单 inspector field 输入时**避免整树重建**，达到 [`perf_budget.md`](../perf_budget.md) S2 "拖动 panel 时整树重建次数 = 0" Hard 门槛。
+收益：editor / 复杂业务面板（场景 S2 / S6）下，单 panel 拖动 / 单 inspector field 输入时**避免整树重建**，达到 [`perf_budget.md`](../perf-budget.md) S2 "拖动 panel 时整树重建次数 = 0" Hard 门槛。
 
 ---
 

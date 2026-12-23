@@ -2,7 +2,7 @@
 
 > 目的：把"什么场景下、必须在多少 ms / 多少 draw / 多少 MB 内跑完"写死，作为优化方向、PR 验收、CI 回归的统一标尺。
 >
-> 与 [`docs/overview/positioning.md`](./positioning.md) 的能力边界、[`docs/roadmap.md`](./roadmap.md) 的阶段目标一一对应。
+> 与 [`docs/overview/positioning.md`](../overview/positioning.md) 的能力边界、[`docs/roadmap.md`](../roadmap.md) 的阶段目标一一对应。
 >
 > 状态：v1 草案 2026-04-17。指标基于当前已实测数据 + Ultralight 路线合理推断；每个 Phase 结束后回填实测，必要时调整。
 

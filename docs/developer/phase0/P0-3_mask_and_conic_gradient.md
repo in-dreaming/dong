@@ -1,6 +1,9 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P0-3 — CSS mask + conic-gradient
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 0 P0-3
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 0 P0-3
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -26,7 +29,7 @@
 
 ## 2. 现状
 
-- `conic-gradient`：[`docs/reference/css-subset.md`](../specific/html_css_dom_草案.md) § 3.7 标"⚠️可演进"，**未实现**。
+- `conic-gradient`：[`docs/reference/css-subset.md`](../../reference/css-subset.md) § 3.7 标"⚠️可演进"，**未实现**。
 - `mask` / `mask-image`：未列入支持。
 - `clip-path`（基础形状）已部分支持，但圆形进度需要的"按角度遮罩"靠 clip-path 做不出。
 
