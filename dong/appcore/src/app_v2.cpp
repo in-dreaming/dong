@@ -7,7 +7,9 @@
 #include "dong_render_v2.h"
 #include "dong_script_v2.h"
 #include "dong_view_v2.h"
+#if defined(DONG_ENABLE_VULKAN)
 #include "dong_gpu_vk_ops_v2.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -554,7 +556,12 @@ struct dong_app_t {
     std::string base_title;
 
     DongRenderContextV2* ctx = nullptr;
+    const DongGpuSurfaceOpsV2* surface_ops = nullptr;
+#if defined(DONG_ENABLE_VULKAN)
     VulkanOpsV2* vk_ops = nullptr;
+#else
+    void* vk_ops = nullptr;
+#endif
 
     // Lazily created primary view + script engine + target (used by dong_app_load_html / minimal_gpu / dong_app_gpu).
     DongView* main_view = nullptr;
@@ -737,9 +744,14 @@ namespace {
 
 void closeNativeWindow(dong_app_t* app) {
     if (!app) return;
-    if (app->vk_ops) {
+    if (app->surface_ops && app->surface_ops->detach_surface) {
+        app->surface_ops->detach_surface(app->surface_ops->user_data);
+    }
+#if defined(DONG_ENABLE_VULKAN)
+    else if (app->vk_ops) {
         app->vk_ops->detachSwapchain();
     }
+#endif
 #if DONG_APPCORE_HAS_WIN32
     if (app->hwnd) {
         if (app->in_sizemove) {
@@ -946,9 +958,15 @@ void flushPendingResize(dong_app_t* app) {
     app->physical_width = pw;
     app->physical_height = ph;
 
-    if (phys_changed && app->vk_ops && app->vk_ops->hasSwapchain()) {
+    if (phys_changed && app->surface_ops && app->surface_ops->has_surface &&
+        app->surface_ops->has_surface(app->surface_ops->user_data) && app->surface_ops->resize_surface) {
+        (void)app->surface_ops->resize_surface(app->surface_ops->user_data, pw, ph, app->dpi_scale);
+    }
+#if defined(DONG_ENABLE_VULKAN)
+    else if (phys_changed && app->vk_ops && app->vk_ops->hasSwapchain()) {
         (void)app->vk_ops->resizeSwapchain(pw, ph);
     }
+#endif
 
     const uint32_t lw = dong::appcore_v2::toLogicalDim(pw, app->dpi_scale);
     const uint32_t lh = dong::appcore_v2::toLogicalDim(ph, app->dpi_scale);
@@ -1588,9 +1606,15 @@ void macosOnDpiChangedCb(dong_app_t* app, float dpi_scale, uint32_t phys_w, uint
     if (phys_w > 0u && phys_h > 0u) {
         app->physical_width = phys_w;
         app->physical_height = phys_h;
-        if (phys_changed && app->vk_ops && app->vk_ops->hasSwapchain()) {
+        if (phys_changed && app->surface_ops && app->surface_ops->has_surface &&
+            app->surface_ops->has_surface(app->surface_ops->user_data) && app->surface_ops->resize_surface) {
+            (void)app->surface_ops->resize_surface(app->surface_ops->user_data, phys_w, phys_h, app->dpi_scale);
+        }
+#if defined(DONG_ENABLE_VULKAN)
+        else if (phys_changed && app->vk_ops && app->vk_ops->hasSwapchain()) {
             (void)app->vk_ops->resizeSwapchain(phys_w, phys_h);
         }
+#endif
     }
     if (logical_w > 0u && logical_h > 0u) {
         app->force_redraw = true;
@@ -1766,35 +1790,79 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
 #endif
     }
 
-    DongRenderCtxVulkanConfigV2 vk_cfg{};
-    vk_cfg.prefer_software_device = envFlagTrue("DONG_PREFER_SOFTWARE") ? 1u : 0u;
-    vk_cfg.enable_surface = app->headless ? 0u : 1u;
-    app->ctx = dong_render_ctx_v2_create_vulkan(&vk_cfg);
+    DongRenderCtxConfigV2 ctx_cfg{};
+    ctx_cfg.backend = DONG_GPU_BACKEND_AUTO;
+    ctx_cfg.prefer_software_device = envFlagTrue("DONG_PREFER_SOFTWARE") ? 1u : 0u;
+    ctx_cfg.enable_surface = app->headless ? 0u : 1u;
+    app->ctx = dong_render_ctx_v2_create(&ctx_cfg);
     if (!app->ctx) {
-        std::fprintf(stderr, "[DongApp/v2] dong_render_ctx_v2_create_vulkan failed\n");
+        std::fprintf(stderr, "[DongApp/v2] dong_render_ctx_v2_create failed\n");
         closeNativeWindow(app);
         delete app;
         return nullptr;
     }
 
+    app->surface_ops = dong_render_ctx_v2_get_surface_ops(app->ctx);
+#if defined(DONG_ENABLE_VULKAN)
     app->vk_ops = static_cast<VulkanOpsV2*>(dong_render_ctx_v2_get_vulkan_ops(app->ctx));
-    if (!app->headless && app->vk_ops) {
-        app->vk_ops->setVsync(app->vsync != 0);
+#else
+    app->vk_ops = dong_render_ctx_v2_get_vulkan_ops(app->ctx);
+#endif
+    if (!app->headless && (app->surface_ops || app->vk_ops)) {
+        if (app->surface_ops && app->surface_ops->set_vsync) {
+            app->surface_ops->set_vsync(app->surface_ops->user_data, app->vsync ? DONG_TRUE : DONG_FALSE);
+        }
+#if defined(DONG_ENABLE_VULKAN)
+        else if (app->vk_ops) {
+            app->vk_ops->setVsync(app->vsync != 0);
+        }
+#endif
         bool attached = false;
+        DongGpuSurfaceDescV2 sdesc{};
+        sdesc.struct_size = static_cast<uint32_t>(sizeof(DongGpuSurfaceDescV2));
+        sdesc.width = app->physical_width;
+        sdesc.height = app->physical_height;
+        sdesc.dpi_scale = app->dpi_scale;
+        sdesc.vsync = app->vsync ? DONG_TRUE : DONG_FALSE;
 #if DONG_APPCORE_HAS_WIN32
         if (app->hwnd) {
-            attached = app->vk_ops->attachWin32Window(
-                app->hinstance, app->hwnd, app->physical_width, app->physical_height);
+            sdesc.kind = DONG_GPU_SURFACE_WIN32;
+            sdesc.handle_a = static_cast<void*>(app->hinstance);
+            sdesc.handle_b = static_cast<void*>(app->hwnd);
         }
 #elif DONG_APPCORE_HAS_X11
         if (app->x_display && app->x_window) {
-            attached = app->vk_ops->attachXlibWindow(
-                app->x_display, static_cast<unsigned long>(app->x_window),
-                app->physical_width, app->physical_height);
+            sdesc.kind = DONG_GPU_SURFACE_XLIB;
+            sdesc.handle_a = static_cast<void*>(app->x_display);
+            sdesc.handle_b = reinterpret_cast<void*>(static_cast<uintptr_t>(app->x_window));
+        }
+#elif DONG_APPCORE_HAS_MACOS
+        if (app->macos) {
+            sdesc.kind = DONG_GPU_SURFACE_CAMETALLAYER;
+            sdesc.handle_a = dong::appcore_v2::macosGetMetalLayer(app->macos);
+        }
+#endif
+        if (sdesc.kind != DONG_GPU_SURFACE_NONE && app->surface_ops && app->surface_ops->attach_surface) {
+            attached = app->surface_ops->attach_surface(app->surface_ops->user_data, &sdesc) != DONG_FALSE;
+        }
+#if defined(DONG_ENABLE_VULKAN)
+        else if (app->vk_ops) {
+#if DONG_APPCORE_HAS_WIN32
+            if (app->hwnd) {
+                attached = app->vk_ops->attachWin32Window(
+                    app->hinstance, app->hwnd, app->physical_width, app->physical_height);
+            }
+#elif DONG_APPCORE_HAS_X11
+            if (app->x_display && app->x_window) {
+                attached = app->vk_ops->attachXlibWindow(
+                    app->x_display, static_cast<unsigned long>(app->x_window),
+                    app->physical_width, app->physical_height);
+            }
+#endif
         }
 #endif
         if (!attached) {
-            std::fprintf(stderr, "[DongApp/v2] Vulkan swapchain attach unavailable; continuing headless\n");
+            std::fprintf(stderr, "[DongApp/v2] GPU swapchain attach unavailable; continuing headless\n");
             closeNativeWindow(app);
             app->headless = 1;
             app->dpi_scale = 1.0f;
@@ -1856,6 +1924,7 @@ DONG_APPCORE_API void dong_app_destroy(dong_app_t* app) {
     if (app->ctx) {
         dong_render_ctx_v2_destroy(app->ctx);
         app->ctx = nullptr;
+        app->surface_ops = nullptr;
         app->vk_ops = nullptr;
     }
     delete app;
@@ -2159,11 +2228,20 @@ DONG_APPCORE_API void dong_app_present(dong_app_t* app) {
         const bool was_dirty = !app->main_rendered_once || dong_view_v2_is_dirty(app->main_view);
         const bool force = dong::appcore_v2::consumeForceRedraw(app);
         if ((was_dirty || force) && renderMainViewIfNeeded(app)) {
-            if (!app->headless && app->vk_ops && app->vk_ops->hasSwapchain()) {
+            if (!app->headless && app->surface_ops && app->surface_ops->has_surface &&
+                app->surface_ops->has_surface(app->surface_ops->user_data) && app->surface_ops->present_texture) {
+                if (app->surface_ops->present_texture(app->surface_ops->user_data, app->main_target) != DONG_FALSE) {
+                    app->presented_this_frame = true;
+                }
+            }
+#if defined(DONG_ENABLE_VULKAN)
+            else if (!app->headless && app->vk_ops && app->vk_ops->hasSwapchain()) {
                 if (app->vk_ops->presentTexture(app->main_target)) {
                     app->presented_this_frame = true;
                 }
-            } else {
+            }
+#endif
+            else {
                 app->presented_this_frame = true;
             }
         }

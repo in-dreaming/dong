@@ -324,30 +324,19 @@ inline Mat4V2 buildElementTransformMat4(const dom::ComputedStyleCore& style,
     Mat4V2 mat{};
     if (style.hasDefaultRare()) return mat;
     const auto& r = style.rare();
-    const float tx = r.transform_tx_pct ? (r.transform_tx * 0.01f * bounds.w) : r.transform_tx;
-    const float ty = r.transform_ty_pct ? (r.transform_ty * 0.01f * bounds.h) : r.transform_ty;
     const float ox = r.transform_origin_x_pct ? (r.transform_origin_x * 0.01f * bounds.w) : r.transform_origin_x;
     const float oy = r.transform_origin_y_pct ? (r.transform_origin_y * 0.01f * bounds.h) : r.transform_origin_y;
     const float cx = bounds.x + acc_scroll_dx + ox;
     const float cy = bounds.y + acc_scroll_dy + oy;
 
-    const float rad = r.transform_rotate * (kPi / 180.0f);
-    const float cs = std::cos(rad);
-    const float sn = std::sin(rad);
-    const float tkx = std::tan(r.transform_skew_x * (kPi / 180.0f));
-    const float tky = std::tan(r.transform_skew_y * (kPi / 180.0f));
-    const float sx = r.transform_sx;
-    const float sy = r.transform_sy;
-
-    const float k00 = sx;
-    const float k01 = tkx * sy;
-    const float k10 = tky * sx;
-    const float k11 = sy;
-
-    const float a = cs * k00 - sn * k10;
-    const float b = sn * k00 + cs * k10;
-    const float c = cs * k01 - sn * k11;
-    const float d = sn * k01 + cs * k11;
+    float m[6]{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    r.evalTransformMatrix(bounds.w, bounds.h, m);
+    const float a = m[0];
+    const float b = m[1];
+    const float c = m[2];
+    const float d = m[3];
+    const float tx = m[4];
+    const float ty = m[5];
 
     mat.m[0] = a;
     mat.m[1] = b;

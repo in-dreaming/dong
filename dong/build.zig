@@ -29,9 +29,10 @@ const core_cpp_sources = [_][]const u8{
     "src/dom/css/style_parser_v2.cpp",
     "src/dom/css/style_selectors_v2.cpp",
     "src/dom/css/animation_v2.cpp",
-    // Native <video> controller & platform hardware decoder (Win32 Media Foundation / stub)
+    // Native <video> controller, audio sink & platform hardware decoders (Win32 MF / Apple / Android / Linux)
     "src/media/video_controller_v2.cpp",
     "src/media/video_provider_mf.cpp",
+    "src/media/audio_sink_v2.cpp",
     // Zero-FreeType font/text/atlas/render IR/painter/stacking/host-drawlist
     "src/render/embedded_fallback_font.cpp",
     "src/render/stb_image_impl.cpp",
@@ -51,8 +52,9 @@ const core_cpp_sources = [_][]const u8{
     "src/render/slug/slug_band_builder.cpp",
     "src/render/slug/slug_cache_v2.cpp",
     "src/render/slug/slug_text_system_v2.cpp",
-    // Backend-agnostic GPU executor (embedded Slang bytecode)
+    // Backend-agnostic GPU executor (embedded Slang bytecode) & portable WebGPU adapter
     "backends/gpu/gpu_driver_v2.cpp",
+    "backends/gpu/dong_gpu_wgpu_ops_v2.cpp",
 };
 
 const web_core_cpp_sources = [_][]const u8{
@@ -74,6 +76,7 @@ const web_core_cpp_sources = [_][]const u8{
     "src/dom/css/animation_v2.cpp",
     "src/media/video_controller_v2.cpp",
     "src/media/video_provider_mf.cpp",
+    "src/media/audio_sink_v2.cpp",
     "src/render/embedded_fallback_font.cpp",
     "src/render/stb_image_impl.cpp",
     "src/render/font_face_registry.cpp",
@@ -270,6 +273,18 @@ fn commonCppFlags(
     }) catch @panic("OOM");
     if (enable_vulkan) {
         flags.append(b.allocator, "-DDONG_ENABLE_VULKAN=1") catch @panic("OOM");
+    }
+    if (target.result.cpu.arch != .wasm32 and !std.mem.eql(u8, shaderTargetDefine(target, enable_vulkan), "-DDONG_SHADER_TARGET_WGSL=1")) {
+        flags.append(b.allocator, "-DDONG_SHADER_TARGET_WGSL=1") catch @panic("OOM");
+    }
+    switch (target.result.os.tag) {
+        .macos, .ios, .tvos, .watchos => {
+            flags.append(b.allocator, "-DDONG_ENABLE_METAL=1") catch @panic("OOM");
+            if (enable_vulkan) {
+                flags.append(b.allocator, "-DDONG_SHADER_TARGET_MSL=1") catch @panic("OOM");
+            }
+        },
+        else => {},
     }
     if (optimize != .Debug) {
         flags.appendSlice(b.allocator, &.{
@@ -471,12 +486,51 @@ fn configureCoreModule(
         }
     }
 
+    const os = target.result.os.tag;
+    switch (os) {
+        .macos, .ios, .tvos, .watchos => {
+            mod.addCSourceFiles(.{
+                .files = &.{
+                    "backends/gpu/dong_gpu_mtl_ops_v2.mm",
+                    "src/media/video_provider_apple.mm",
+                },
+                .flags = cpp_flags,
+            });
+            if (include_external_archives) {
+                mod.linkFramework("Metal", .{});
+                mod.linkFramework("QuartzCore", .{});
+                mod.linkFramework("IOSurface", .{});
+                mod.linkFramework("Foundation", .{});
+                mod.linkFramework("AVFoundation", .{});
+                mod.linkFramework("CoreMedia", .{});
+                mod.linkFramework("CoreVideo", .{});
+                mod.linkFramework("AudioToolbox", .{});
+            }
+        },
+        .linux => {
+            if (target.result.abi.isAndroid()) {
+                mod.addCSourceFiles(.{
+                    .files = &.{"src/media/video_provider_android.cpp"},
+                    .flags = cpp_flags,
+                });
+            } else {
+                mod.addCSourceFiles(.{
+                    .files = &.{"src/media/video_provider_linux.cpp"},
+                    .flags = cpp_flags,
+                });
+            }
+            if (include_external_archives) {
+                mod.linkSystemLibrary("dl", .{});
+            }
+        },
+        else => {},
+    }
+
     mod.linkLibrary(hb_lib);
     if (include_external_archives) {
         mod.addObjectFile(b.path(taffy_archive_path));
     }
 
-    const os = target.result.os.tag;
     if (os == .windows) {
         mod.linkSystemLibrary("winhttp", .{});
     } else if (target.result.cpu.arch != .wasm32) {
@@ -817,6 +871,7 @@ pub fn build(b: *std.Build) void {
         .{ .src = "include/dong_script_v2.h", .dst = "include/dong_script_v2.h" },
         .{ .src = "include/dong_view_v2.h", .dst = "include/dong_view_v2.h" },
         .{ .src = "include/dong_render_v2.h", .dst = "include/dong_render_v2.h" },
+        .{ .src = "include/dong_gpu_ops_v2.h", .dst = "include/dong_gpu_ops_v2.h" },
         .{ .src = "include/dong_drawlist_v2.h", .dst = "include/dong_drawlist_v2.h" },
         .{ .src = "include/dong_platform.h", .dst = "include/dong_platform.h" },
         .{ .src = "include/dong_file_system.h", .dst = "include/dong_file_system.h" },
@@ -824,6 +879,7 @@ pub fn build(b: *std.Build) void {
         .{ .src = "include/dong_clipboard.h", .dst = "include/dong_clipboard.h" },
         .{ .src = "include/dong_http_client.h", .dst = "include/dong_http_client.h" },
         .{ .src = "include/dong_video_provider.h", .dst = "include/dong_video_provider.h" },
+        .{ .src = "include/dong_audio_sink_v2.h", .dst = "include/dong_audio_sink_v2.h" },
         .{ .src = "include/dong.tsfgabi", .dst = "include/dong.tsfgabi" },
         .{ .src = "deps/taffy_ffi/include/dong_taffy.h", .dst = "include/dong_taffy.h" },
         .{ .src = "backends/gpu/shaders/dong_shader_types_v2.h", .dst = "include/dong_shader_types_v2.h" },
@@ -845,8 +901,8 @@ pub fn build(b: *std.Build) void {
     const examples_step = b.step("examples", "Build and install AppCore v2 and all flagship examples to zig-out/bin");
     const appcore_step = b.step("appcore", "Build and install libdong_appcore.a");
 
-    if (enable_vulkan) {
-        const static_cpp_flags = commonCppFlags(b, target, optimize, false, true, true);
+    if (enable_vulkan or target.result.os.tag == .macos) {
+        const static_cpp_flags = commonCppFlags(b, target, optimize, false, true, enable_vulkan);
         const static_c_flags = commonCFlags(b, optimize, false, true);
 
         const appcore_mod = b.createModule(.{
@@ -866,6 +922,15 @@ pub fn build(b: *std.Build) void {
             .files = &appcore_cpp_sources,
             .flags = static_cpp_flags,
         });
+        if (target.result.os.tag == .macos) {
+            appcore_mod.addCSourceFiles(.{
+                .files = &.{"appcore/src/app_macos_v2.mm"},
+                .flags = static_cpp_flags,
+            });
+            appcore_mod.linkFramework("Cocoa", .{});
+            appcore_mod.linkFramework("QuartzCore", .{});
+            appcore_mod.linkFramework("Carbon", .{});
+        }
 
         const appcore_lib = b.addLibrary(.{
             .name = "dong_appcore",
@@ -907,7 +972,21 @@ pub fn build(b: *std.Build) void {
             if (enable_tsfg) {
                 linkTsfgRuntime(b, emod, target, true);
             }
-            linkVulkan(b, emod, target);
+            if (enable_vulkan) {
+                linkVulkan(b, emod, target);
+            }
+            if (target.result.os.tag == .macos) {
+                emod.linkFramework("Cocoa", .{});
+                emod.linkFramework("QuartzCore", .{});
+                emod.linkFramework("Carbon", .{});
+                emod.linkFramework("Metal", .{});
+                emod.linkFramework("IOSurface", .{});
+                emod.linkFramework("Foundation", .{});
+                emod.linkFramework("AVFoundation", .{});
+                emod.linkFramework("CoreMedia", .{});
+                emod.linkFramework("CoreVideo", .{});
+                emod.linkFramework("AudioToolbox", .{});
+            }
             if (target.result.os.tag == .windows) {
                 emod.linkSystemLibrary("user32", .{});
                 emod.linkSystemLibrary("gdi32", .{});
@@ -966,7 +1045,19 @@ pub fn build(b: *std.Build) void {
         if (enable_tsfg) {
             linkTsfgRuntime(b, hrt_mod, target, true);
         }
-        linkVulkan(b, hrt_mod, target);
+        if (enable_vulkan) {
+            linkVulkan(b, hrt_mod, target);
+        }
+        if (target.result.os.tag == .macos) {
+            hrt_mod.linkFramework("Metal", .{});
+            hrt_mod.linkFramework("QuartzCore", .{});
+            hrt_mod.linkFramework("IOSurface", .{});
+            hrt_mod.linkFramework("Foundation", .{});
+            hrt_mod.linkFramework("AVFoundation", .{});
+            hrt_mod.linkFramework("CoreMedia", .{});
+            hrt_mod.linkFramework("CoreVideo", .{});
+            hrt_mod.linkFramework("AudioToolbox", .{});
+        }
         if (target.result.os.tag == .windows) {
             hrt_mod.linkSystemLibrary("winhttp", .{});
         } else {

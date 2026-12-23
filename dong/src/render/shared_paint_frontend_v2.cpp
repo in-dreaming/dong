@@ -1646,13 +1646,19 @@ void SharedPaintFrontendV2::emitTopLayerSelectPopup(const SharedPaintBackend& ba
     if (backend.resolve_font && sst) fh = backend.resolve_font(backend.user_data, *sst, arena.atoms());
     else if (backend.default_font) fh = backend.default_font(backend.user_data);
 
-    // Keep highlighted option visible when list overflows.
+    // Honor wheel scroll offset when scrolled, otherwise keep highlighted option visible.
     size_t scroll_row = 0u;
-    if (has_scrollbar && hi_idx >= 0) {
-        for (size_t ri = 0u; ri < rows.size(); ++ri) {
-            if (rows[ri].option_index == hi_idx) {
-                if (ri >= kMaxVisible) scroll_row = ri - kMaxVisible + 1u;
-                break;
+    if (has_scrollbar) {
+        const float scroll_y = view_impl.selectPopupScrollY();
+        if (scroll_y > 0.0f && pr.item_h > 0.0f) {
+            const size_t max_scroll = rows.size() - kMaxVisible;
+            scroll_row = std::min(max_scroll, static_cast<size_t>(std::floor(scroll_y / pr.item_h + 0.5f)));
+        } else if (hi_idx >= 0) {
+            for (size_t ri = 0u; ri < rows.size(); ++ri) {
+                if (rows[ri].option_index == hi_idx) {
+                    if (ri >= kMaxVisible) scroll_row = ri - kMaxVisible + 1u;
+                    break;
+                }
             }
         }
     }
