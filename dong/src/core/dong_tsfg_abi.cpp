@@ -262,8 +262,21 @@ DONG_API DongResult dong_dom_remove(DongView* view, DongNodeHandle node) {
 
 DONG_API DongResult dong_dom_clear_children(DongView* view, DongNodeHandle parent) {
     if (!view) return DONG_RESULT_ERR_INVALID_ARG;
-    const DongResult r = view->impl.arena().clearChildren(parent);
-    if (r == DONG_RESULT_OK) view->impl.markStylesDirty();
+    auto& arena = view->impl.arena();
+    bool had_pseudo = false;
+    for (DongNodeHandle c = arena.firstChild(parent); arena.isAlive(c); c = arena.nextSibling(c)) {
+        if (arena.nodeKind(c) == DONG_NODE_PSEUDO_ELEMENT) {
+            had_pseudo = true;
+            break;
+        }
+    }
+    const DongResult r = arena.clearChildren(parent);
+    if (r == DONG_RESULT_OK) {
+        if (had_pseudo) {
+            (void)arena.markDirty(parent, dong::dom::kNodeFlagDirtyStyle);
+        }
+        view->impl.markStylesDirty();
+    }
     return r;
 }
 
@@ -281,9 +294,44 @@ DONG_API DongResult dong_dom_get_first_child(const DongView* view,
                                              DongNodeHandle node,
                                              DongNodeHandle* out_child) {
     if (!view || !out_child) return DONG_RESULT_ERR_INVALID_ARG;
-    const DongResult vr = view->impl.arena().validateHandle(node);
+    const auto& arena = view->impl.arena();
+    const DongResult vr = arena.validateHandle(node);
     if (vr != DONG_RESULT_OK) return vr;
-    *out_child = view->impl.arena().firstChild(node);
+    DongNodeHandle cur = arena.firstChild(node);
+    while (arena.isAlive(cur) && arena.nodeKind(cur) == DONG_NODE_PSEUDO_ELEMENT) {
+        cur = arena.nextSibling(cur);
+    }
+    *out_child = cur;
+    return DONG_RESULT_OK;
+}
+
+DONG_API DongResult dong_dom_get_last_child(const DongView* view,
+                                            DongNodeHandle node,
+                                            DongNodeHandle* out_child) {
+    if (!view || !out_child) return DONG_RESULT_ERR_INVALID_ARG;
+    const auto& arena = view->impl.arena();
+    const DongResult vr = arena.validateHandle(node);
+    if (vr != DONG_RESULT_OK) return vr;
+    DongNodeHandle cur = arena.lastChild(node);
+    while (arena.isAlive(cur) && arena.nodeKind(cur) == DONG_NODE_PSEUDO_ELEMENT) {
+        cur = arena.prevSibling(cur);
+    }
+    *out_child = cur;
+    return DONG_RESULT_OK;
+}
+
+DONG_API DongResult dong_dom_get_prev_sibling(const DongView* view,
+                                              DongNodeHandle node,
+                                              DongNodeHandle* out_sibling) {
+    if (!view || !out_sibling) return DONG_RESULT_ERR_INVALID_ARG;
+    const auto& arena = view->impl.arena();
+    const DongResult vr = arena.validateHandle(node);
+    if (vr != DONG_RESULT_OK) return vr;
+    DongNodeHandle cur = arena.prevSibling(node);
+    while (arena.isAlive(cur) && arena.nodeKind(cur) == DONG_NODE_PSEUDO_ELEMENT) {
+        cur = arena.prevSibling(cur);
+    }
+    *out_sibling = cur;
     return DONG_RESULT_OK;
 }
 
@@ -291,9 +339,14 @@ DONG_API DongResult dong_dom_get_next_sibling(const DongView* view,
                                               DongNodeHandle node,
                                               DongNodeHandle* out_sibling) {
     if (!view || !out_sibling) return DONG_RESULT_ERR_INVALID_ARG;
-    const DongResult vr = view->impl.arena().validateHandle(node);
+    const auto& arena = view->impl.arena();
+    const DongResult vr = arena.validateHandle(node);
     if (vr != DONG_RESULT_OK) return vr;
-    *out_sibling = view->impl.arena().nextSibling(node);
+    DongNodeHandle cur = arena.nextSibling(node);
+    while (arena.isAlive(cur) && arena.nodeKind(cur) == DONG_NODE_PSEUDO_ELEMENT) {
+        cur = arena.nextSibling(cur);
+    }
+    *out_sibling = cur;
     return DONG_RESULT_OK;
 }
 

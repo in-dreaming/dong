@@ -3,7 +3,49 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <shared_mutex>
+#if defined(__wasm__) && !defined(_REENTRANT)
+#ifndef DONG_WASM_SHARED_MUTEX_COMPAT_DEFINED
+#define DONG_WASM_SHARED_MUTEX_COMPAT_DEFINED
+namespace dong::detail {
+struct SharedMutexCompat {
+    void lock() noexcept {}
+    bool try_lock() noexcept { return true; }
+    void unlock() noexcept {}
+    void lock_shared() noexcept {}
+    bool try_lock_shared() noexcept { return true; }
+    void unlock_shared() noexcept {}
+};
+} // namespace dong::detail
+namespace std {
+using shared_mutex = ::dong::detail::SharedMutexCompat;
+template <typename Mutex>
+class shared_lock {
+public:
+    using mutex_type = Mutex;
+    shared_lock() noexcept = default;
+    explicit shared_lock(Mutex& m) noexcept : m_(&m), owns_(true) { m_->lock_shared(); }
+    ~shared_lock() { if (owns_ && m_) m_->unlock_shared(); }
+    shared_lock(const shared_lock&) = delete;
+    shared_lock& operator=(const shared_lock&) = delete;
+    void lock() noexcept { if (m_ && !owns_) { m_->lock_shared(); owns_ = true; } }
+    void unlock() noexcept { if (m_ && owns_) { m_->unlock_shared(); owns_ = false; } }
+    bool owns_lock() const noexcept { return owns_; }
+    explicit operator bool() const noexcept { return owns_; }
+private:
+    Mutex* m_ = nullptr;
+    bool owns_ = false;
+};
+} // namespace std
+#endif
+#else
+#include "../core/dong_mutex.hpp"
+#ifndef DONG_WASM_SHARED_MUTEX_COMPAT_DEFINED
+#define DONG_WASM_SHARED_MUTEX_COMPAT_DEFINED
+namespace dong::detail {
+using SharedMutexCompat = ::dong::SharedMutex;
+} // namespace dong::detail
+#endif
+#endif
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -185,7 +227,7 @@ private:
 
     ImageAtlasConfig config_;
 
-    mutable std::shared_mutex mutex_;
+    mutable dong::detail::SharedMutexCompat mutex_;
     std::vector<uint8_t> pixels_; // Empty until first atlas-packed insert.
     std::vector<Slot> slots_;     // Index 0 reserved (invalid).
     std::vector<uint32_t> free_slots_;

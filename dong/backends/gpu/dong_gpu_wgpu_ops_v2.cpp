@@ -135,13 +135,29 @@ struct DongWgpuAdapterV2 {
         DongWgpuRenderPipeline pipeline = nullptr;
     };
 
+    struct DeferredWgpuBuffer {
+        uint64_t retire_tag = 0u;
+        DongWgpuBuffer buffer = nullptr;
+    };
+
+    struct DeferredWgpuTexture {
+        uint64_t retire_tag = 0u;
+        DongWgpuTexture texture = nullptr;
+        DongWgpuTextureView view = nullptr;
+        bool external_tex = false;
+        bool owns_view = true;
+        uint64_t external_native_handle = 0u;
+        DongGpuExternalReleaseFnV2 release_cb = nullptr;
+        void* release_user_data = nullptr;
+    };
+
     DongWgpuDevice device = nullptr;
     DongWgpuQueue queue = nullptr;
     DongWgpuProcTableV2 procs{};
 
     uint64_t next_handle = 1u;
     uint64_t next_serial = 1u;
-    uint64_t last_submitted_serial = 0u;
+    uint64_t submitted_serial = 0u;
     uint64_t completed_serial = 0u;
     uint64_t submit_count = 0u;
 
@@ -149,6 +165,8 @@ struct DongWgpuAdapterV2 {
     std::unordered_map<DongGpuHandleV2, TextureObj> textures;
     std::unordered_map<DongGpuHandleV2, DongWgpuSampler> samplers;
     std::unordered_map<DongGpuHandleV2, PipelineObj> pipelines;
+    std::vector<DeferredWgpuBuffer> deferred_buffers;
+    std::vector<DeferredWgpuTexture> deferred_textures;
     std::vector<uint8_t> row_pad_scratch;
 
     DongWgpuCommandEncoder active_encoder = nullptr;
@@ -189,6 +207,57 @@ struct DongWgpuAdapterV2 {
         active_rt_w = 0u;
         active_rt_h = 0u;
     }
+
+    uint64_t retireSerialTag() const noexcept {
+        return active_encoder ? next_serial : submitted_serial;
+    }
+
+    void refreshCompletedSerial() noexcept {
+        if (procs.query_completed_work_serial) {
+            const uint64_t s = procs.query_completed_work_serial(procs.user_data, queue);
+            if (s > completed_serial) completed_serial = s;
+        }
+    }
+
+    void releaseTextureNow(const DeferredWgpuTexture& dt) noexcept {
+        if (dt.owns_view && dt.view) procs.texture_view_release(dt.view);
+        if (!dt.external_tex && dt.texture) procs.texture_release(dt.texture);
+        if (dt.release_cb) {
+            dt.release_cb(dt.release_user_data, dt.external_native_handle);
+        }
+    }
+
+    void pumpDeferred(bool force_all = false) {
+        if (!force_all) {
+            refreshCompletedSerial();
+        }
+        if (!deferred_buffers.empty()) {
+            size_t write_idx = 0u;
+            for (size_t i = 0u; i < deferred_buffers.size(); ++i) {
+                const auto& db = deferred_buffers[i];
+                if (force_all || completed_serial >= db.retire_tag) {
+                    if (db.buffer) procs.buffer_release(db.buffer);
+                } else {
+                    if (write_idx != i) deferred_buffers[write_idx] = db;
+                    ++write_idx;
+                }
+            }
+            deferred_buffers.resize(write_idx);
+        }
+        if (!deferred_textures.empty()) {
+            size_t write_idx = 0u;
+            for (size_t i = 0u; i < deferred_textures.size(); ++i) {
+                const auto& dt = deferred_textures[i];
+                if (force_all || completed_serial >= dt.retire_tag) {
+                    releaseTextureNow(dt);
+                } else {
+                    if (write_idx != i) deferred_textures[write_idx] = dt;
+                    ++write_idx;
+                }
+            }
+            deferred_textures.resize(write_idx);
+        }
+    }
 };
 
 namespace {
@@ -212,8 +281,13 @@ void wgpuDestroyBuffer(void* ctx, DongGpuHandleV2 buf) {
     if (!a) return;
     auto it = a->buffers.find(buf);
     if (it == a->buffers.end()) return;
-    if (it->second.buffer) a->procs.buffer_release(it->second.buffer);
+    const DongWgpuBuffer raw_buf = it->second.buffer;
     a->buffers.erase(it);
+    if (raw_buf) {
+        a->deferred_buffers.push_back(
+            DongWgpuAdapterV2::DeferredWgpuBuffer{a->retireSerialTag(), raw_buf});
+        a->pumpDeferred(false);
+    }
 }
 
 DongGpuHandleV2 wgpuCreateTexture(void* ctx, const DongGpuTextureDescV2* desc) {
@@ -253,12 +327,18 @@ void wgpuDestroyTexture(void* ctx, DongGpuHandleV2 tex) {
     if (!a) return;
     auto it = a->textures.find(tex);
     if (it == a->textures.end()) return;
-    if (it->second.owns_view && it->second.view) a->procs.texture_view_release(it->second.view);
-    if (!it->second.external_tex && it->second.texture) a->procs.texture_release(it->second.texture);
-    if (it->second.release_cb) {
-        it->second.release_cb(it->second.release_user_data, it->second.external_native_handle);
-    }
+    DongWgpuAdapterV2::DeferredWgpuTexture dt{};
+    dt.retire_tag = a->retireSerialTag();
+    dt.texture = it->second.texture;
+    dt.view = it->second.view;
+    dt.external_tex = it->second.external_tex;
+    dt.owns_view = it->second.owns_view;
+    dt.external_native_handle = it->second.external_native_handle;
+    dt.release_cb = it->second.release_cb;
+    dt.release_user_data = it->second.release_user_data;
     a->textures.erase(it);
+    a->deferred_textures.push_back(dt);
+    a->pumpDeferred(false);
 }
 
 DongGpuHandleV2 wgpuImportExternalTexture(void* ctx, const DongGpuExternalTextureDescV2* desc) {
@@ -654,36 +734,41 @@ uint64_t wgpuSubmitAndSignal(void* ctx) {
     if (!a->active_encoder) {
         // queue.writeBuffer / writeTexture uploads execute on the queue timeline even without an encoder.
         const uint64_t serial = a->next_serial++;
-        a->last_submitted_serial = serial;
-        if (!a->procs.query_completed_work_serial) {
-            a->completed_serial = serial;
+        a->submitted_serial = serial;
+        if (a->procs.query_completed_work_serial) {
+            a->refreshCompletedSerial();
+        } else {
+            const uint64_t lagged = (serial > 1u) ? (serial - 1u) : 0u;
+            if (lagged > a->completed_serial) a->completed_serial = lagged;
         }
+        a->pumpDeferred(false);
         return serial;
     }
     DongWgpuCommandBuffer cmd = a->procs.encoder_finish(a->active_encoder);
     a->procs.command_encoder_release(a->active_encoder);
     a->active_encoder = nullptr;
-    if (!cmd) return a->last_submitted_serial;
+    if (!cmd) return a->submitted_serial;
 
     a->procs.queue_submit(a->queue, cmd);
     a->procs.command_buffer_release(cmd);
     ++a->submit_count;
 
     const uint64_t serial = a->next_serial++;
-    a->last_submitted_serial = serial;
-    if (!a->procs.query_completed_work_serial) {
-        a->completed_serial = serial;
+    a->submitted_serial = serial;
+    if (a->procs.query_completed_work_serial) {
+        a->refreshCompletedSerial();
+    } else {
+        const uint64_t lagged = (serial > 1u) ? (serial - 1u) : 0u;
+        if (lagged > a->completed_serial) a->completed_serial = lagged;
     }
+    a->pumpDeferred(false);
     return serial;
 }
 
 uint64_t wgpuQueryCompletedFence(void* ctx) {
     auto* a = static_cast<DongWgpuAdapterV2*>(ctx);
     if (!a) return 0u;
-    if (a->procs.query_completed_work_serial) {
-        const uint64_t s = a->procs.query_completed_work_serial(a->procs.user_data, a->queue);
-        if (s > a->completed_serial) a->completed_serial = s;
-    }
+    a->pumpDeferred(false);
     return a->completed_serial;
 }
 
@@ -693,9 +778,11 @@ void wgpuWaitFence(void* ctx, uint64_t fence_value) {
     if (a->procs.wait_work_serial) {
         a->procs.wait_work_serial(a->procs.user_data, a->queue, fence_value);
     }
-    if (fence_value > a->completed_serial) {
-        a->completed_serial = std::min(fence_value, a->last_submitted_serial);
+    const uint64_t clamped = std::min(fence_value, a->submitted_serial);
+    if (clamped > a->completed_serial) {
+        a->completed_serial = clamped;
     }
+    a->pumpDeferred(false);
 }
 
 DongBool wgpuAttachSurface(void* ctx, const DongGpuSurfaceDescV2* desc) {
@@ -823,9 +910,10 @@ DongBool wgpuPresentSurfaceTexture(void* ctx, DongGpuHandleV2 src_rgba_tex) {
         a->procs.render_pass_release(pass);
     }
     (void)wgpuSubmitAndSignal(a);
+    const DongBool presented = a->procs.surface_present(a->procs.user_data, a->surface);
     a->procs.texture_view_release(surf_view);
     if (surf_tex) a->procs.texture_release(surf_tex);
-    return a->procs.surface_present(a->procs.user_data, a->surface);
+    return presented;
 }
 
 void wgpuDetachSurface(void* ctx) {
@@ -848,9 +936,9 @@ DongBool wgpuHasSurface(const void* ctx) {
 
 extern "C" {
 
-DongWgpuAdapterV2* dong_wgpu_adapter_v2_create(DongWgpuDevice device,
-                                               DongWgpuQueue queue,
-                                               const DongWgpuProcTableV2* procs) {
+DONG_API DongWgpuAdapterV2* dong_wgpu_adapter_v2_create(DongWgpuDevice device,
+                                                        DongWgpuQueue queue,
+                                                        const DongWgpuProcTableV2* procs) {
     if (!device || !queue || !procs || !wgpuProcsValid(*procs)) {
         return nullptr;
     }
@@ -861,7 +949,7 @@ DongWgpuAdapterV2* dong_wgpu_adapter_v2_create(DongWgpuDevice device,
     return a;
 }
 
-void dong_wgpu_adapter_v2_destroy(DongWgpuAdapterV2* a) {
+DONG_API void dong_wgpu_adapter_v2_destroy(DongWgpuAdapterV2* a) {
     if (!a) return;
     wgpuDetachSurface(a);
     a->closeRenderPass();
@@ -869,6 +957,10 @@ void dong_wgpu_adapter_v2_destroy(DongWgpuAdapterV2* a) {
         a->procs.command_encoder_release(a->active_encoder);
         a->active_encoder = nullptr;
     }
+    if (a->procs.wait_work_serial && a->submitted_serial > a->completed_serial) {
+        a->procs.wait_work_serial(a->procs.user_data, a->queue, a->submitted_serial);
+    }
+    a->completed_serial = a->submitted_serial;
     if (a->present_pipe) wgpuDestroyPipeline(a, a->present_pipe);
     if (a->present_sampler) wgpuDestroySampler(a, a->present_sampler);
 
@@ -892,10 +984,11 @@ void dong_wgpu_adapter_v2_destroy(DongWgpuAdapterV2* a) {
         if (b.buffer) a->procs.buffer_release(b.buffer);
     }
     a->buffers.clear();
+    a->pumpDeferred(true);
     delete a;
 }
 
-DongGpuOpsV2 dong_wgpu_adapter_v2_get_ops(DongWgpuAdapterV2* a) {
+DONG_API DongGpuOpsV2 dong_wgpu_adapter_v2_get_ops(DongWgpuAdapterV2* a) {
     DongGpuOpsV2 o{};
     if (!a) return o;
     o.user_data = a;
@@ -925,7 +1018,7 @@ DongGpuOpsV2 dong_wgpu_adapter_v2_get_ops(DongWgpuAdapterV2* a) {
     return o;
 }
 
-DongGpuSurfaceOpsV2 dong_wgpu_adapter_v2_get_surface_ops(DongWgpuAdapterV2* a) {
+DONG_API DongGpuSurfaceOpsV2 dong_wgpu_adapter_v2_get_surface_ops(DongWgpuAdapterV2* a) {
     DongGpuSurfaceOpsV2 s{};
     if (!a) return s;
     s.user_data = a;
@@ -938,7 +1031,7 @@ DongGpuSurfaceOpsV2 dong_wgpu_adapter_v2_get_surface_ops(DongWgpuAdapterV2* a) {
     return s;
 }
 
-uint64_t dong_wgpu_adapter_v2_submit_count(const DongWgpuAdapterV2* a) {
+DONG_API uint64_t dong_wgpu_adapter_v2_submit_count(const DongWgpuAdapterV2* a) {
     return a ? a->submit_count : 0u;
 }
 
@@ -995,6 +1088,8 @@ WebGpuOpsV2LiveCounts WebGpuOpsV2::liveCounts() const noexcept {
     c.textures = adapter_->textures.size();
     c.samplers = adapter_->samplers.size();
     c.pipelines = adapter_->pipelines.size();
+    c.deferred_buffers = adapter_->deferred_buffers.size();
+    c.deferred_textures = adapter_->deferred_textures.size();
     c.queue_submits = adapter_->submit_count;
     return c;
 }

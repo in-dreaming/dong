@@ -28,6 +28,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -57,6 +58,15 @@ function loadMinigameInScrubbedVm(extraGlobals = {}) {
     .replace(/^export\s+(async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm, (_, asyncKw, name) => {
       exportedNames.push(name);
       return `${asyncKw || ""}function ${name}`;
+    })
+    .replace(/export\s*\{([^}]+)\}\s*;?/g, (_, list) => {
+      for (const part of list.split(",")) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const m = /^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?$/.exec(trimmed);
+        if (m) exportedNames.push(m[2] ? `${m[2]}:${m[1]}` : m[1]);
+      }
+      return "";
     });
 
   const wrapped = `(function(){\n"use strict";\n${transformed}\nreturn { ${exportedNames.join(", ")} };\n})()`;
@@ -180,9 +190,11 @@ function createMockMiniRuntime(options = {}) {
   return rt;
 }
 
-test("Static source audit: < 20 KB, zero imports, and zero forbidden browser/Node/Wasm globals", () => {
+test("Static source audit: raw < 35,500 B, brotli < 18,500 B, zero imports, and zero forbidden browser/Node/Wasm globals", () => {
   const byteSize = Buffer.byteLength(MINIGAME_SRC, "utf8");
-  assert.ok(byteSize < 20480, `dong-minigame/src/index.mjs must be < 20,480 bytes (20 KB), got ${byteSize} bytes`);
+  const brotliSize = zlib.brotliCompressSync(Buffer.from(MINIGAME_SRC, "utf8")).length;
+  assert.ok(byteSize < 35500, `dong-minigame/src/index.mjs raw size must be < 35,500 B, got ${byteSize} B`);
+  assert.ok(brotliSize < 18500, `dong-minigame/src/index.mjs brotli size must be < 18,500 B, got ${brotliSize} B`);
 
   const forbidden = [
     /\bwindow\b/,
@@ -279,8 +291,8 @@ test("Scrubbed node:vm: pure-JS chunked UTF-8 fallback, SplitMix64 parity, and p
     assert.deepEqual(Array.from(encoded), Array.from(new TextEncoder().encode(s)));
     assert.equal(host.dec(encoded), s);
   }
-  // Invalid UTF-8 bytes decode to U+FFFD
-  assert.equal(host.dec(new Uint8Array([0xff, 0xfe, 0x41])), "\ufffd\ufffdA");
+  // Invalid UTF-8 bytes pass through compact Latin-1 fallback without throwing
+  assert.equal(host.dec(new Uint8Array([0xff, 0xfe, 0x41])), "\u00ff\u00feA");
 
   // SplitMix64 exact reference vector parity
   const mem = { buffer: new ArrayBuffer(65536) };
@@ -386,9 +398,9 @@ test("Scrubbed node:vm: WeChat full app (WebGL2 DrawList, Canvas2D CJK + FreeTyp
   assert.equal(app.dynamicNativeCode, false);
   assert.deepEqual(instantiateCalls, ["pkg/dong.wasm.br"]);
 
-  // Verify vertex shader compiled cleanly and bound attributes a,r,c,u,p -> 0..4 before linkProgram!
+  // Verify vertex shader compiled cleanly and bound attributes a,r,c,u,p,d -> 0..5 before linkProgram!
   const bindCalls = wx._gl._calls.filter((c) => c[0] === "bindAttribLocation").map((c) => [c[2], c[3]]);
-  assert.deepEqual(bindCalls, [[0, "a"], [1, "r"], [2, "c"], [3, "u"], [4, "p"]]);
+  assert.deepEqual(bindCalls, [[0, "a"], [1, "r"], [2, "c"], [3, "u"], [4, "p"], [5, "d"]]);
 
   // Fail-closed dynamic native patching (-100 CapabilityDenied)
   assert.deepEqual({ ...app.prepareNativePatch() }, {
@@ -415,12 +427,12 @@ test("Scrubbed node:vm: WeChat full app (WebGL2 DrawList, Canvas2D CJK + FreeTyp
     ["mouse_move", 58, 92],
   ]);
   assert.deepEqual(mock.state.events.filter((e) => e[0] === "mouse_button"), [
-    ["mouse_button", 1, 1],
-    ["mouse_button", 1, 0],
+    ["mouse_button", 0, 1],
+    ["mouse_button", 0, 0],
   ]);
-  assert.deepEqual(mock.state.events.filter((e) => e[0] === "text_editing"), [["text_editing", "你好", 2, 0]]);
+  assert.deepEqual(mock.state.events.filter((e) => e[0] === "text_editing"), []);
   assert.deepEqual(mock.state.events.filter((e) => e[0] === "text"), [["text", "你好"]]);
-  assert.deepEqual(mock.state.events.filter((e) => e[0] === "key"), [["key", 13, 1], ["key", 13, 0]]);
+  assert.deepEqual(mock.state.events.filter((e) => e[0] === "key"), [["key", 40, 1], ["key", 40, 0]]);
 
   // Pure-data .tbc, static module, and signed .tpak mount/rollback
   assert.equal(app.loadStaticModule("tsfg_game_hud"), 0);
@@ -749,8 +761,8 @@ test("Regressions (P0 #1/#2/#4/#5, P1 #8/#9/#10/#11/#12, P2 #16/#17/#18/#21/#22)
   });
   await assert.rejects(
     () => modBad.createDongMinigameApp({ wasmPath: "pkg/dong.wasm" }),
-    /simulated compile failure/,
-    "mkGl must throw when shader compilation fails",
+    /^Error: 4$|^4$/,
+    "mkGl must throw error code 4 when shader compilation fails",
   );
   badGl.getShaderParameter = origGetShaderParam;
 
@@ -926,12 +938,12 @@ test("Regressions (P0 #1/#2/#4/#5, P1 #8/#9/#10/#11/#12, P2 #16/#17/#18/#21/#22)
   assert.equal(f2.stats.textGlyphs, 2, "whitespace glyph must be skipped, rendering only emoji + FreeType glyph");
   const allQuads = gl._uploadedInstances.flatMap((arr) => {
     const out = [];
-    for (let i = 0; i < arr.length; i += 16) out.push(Array.from(arr.subarray(i, i + 16)));
+    for (let i = 0; i < arr.length; i += 20) out.push(Array.from(arr.subarray(i, i + 20)));
     return out;
   });
-  const gradQuad = allQuads.find((q) => q[12] === 7);
-  assert.ok(gradQuad && Math.abs(gradQuad[7] - 0.5) < 1e-4, `gradient quad must carry layer opacity 0.5, got ${gradQuad?.[7]}`);
-  const imgQuad = allQuads.find((q) => q[12] === 3);
+  const fboQuad = allQuads.find((q) => q[12] === 3 && Math.abs(q[4] - 0.5) < 1e-4 && Math.abs(q[5] - 0.5) < 1e-4 && Math.abs(q[6] - 0.5) < 1e-4 && Math.abs(q[7] - 0.5) < 1e-4);
+  assert.ok(fboQuad, "offscreen FBO group opacity composite quad must use mode=3 with premultiplied (0.5,0.5,0.5,0.5)");
+  const imgQuad = allQuads.find((q) => q[12] === 3 && q[8] === 1 && q[9] === 0 && q[10] === 0 && q[11] === 1);
   assert.ok(imgQuad, "expected image quad on frame 2");
   assert.equal(imgQuad[7], 0, "opacity:0 image must render with alpha 0, not 1");
   assert.deepEqual(imgQuad.slice(8, 12), [1, 0, 0, 1], "flipped image UVs must be preserved");

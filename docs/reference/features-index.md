@@ -51,8 +51,8 @@
 
 | 套件 / 工具 | 命令 | 说明 |
 |-------------|------|------|
-| `test-v2` | `zig build test-v2 -Doptimize=ReleaseFast` | 当前注册 22 项（1 Taffy + 16 单元 + 5 Vulkan）；Wave 4 新增 `test_appcore_v2`、`test_media_av_v2`、`test_fuzz_resilience_v2` 后共 25 项 |
+| `test-v2` | `zig build test-v2 -Doptimize=ReleaseFast` | 25 项（1 Taffy + 18 单元 + 5 Vulkan + 1 AppCore） |
 | `tsfg` 单元测试 | `zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast` | 48 项（24 VM + 24 `AOT_DYNAMIC`） |
-| Web / 小游戏测试 | `node packages/dong-web/test/run_tests.mjs`、`node packages/dong-minigame/test/run_tests.mjs`、`node tests/web/dong-wasm-e2e.test.mjs` | Host、Renderer、体积门禁与 Wasm E2E |
+| Web / 小游戏测试 | `node packages/dong-web/test/run_tests.mjs`、`node packages/dong-minigame/test/run_tests.mjs`、`node tests/wasm_e2e_test.mjs`、`node --test tests/web/*.test.mjs` | Host、Renderer、体积门禁与 Wasm E2E |
 | 构建矩阵校验 | `python scripts/verify_build_matrix.py` | Native ReleaseFast、`-Dtsfg=false`、Web `-Dtsfg=false`/default 及交叉目标校验 |
-| 黄金像素回归 | `scripts/run_golden_regression.py` | 5 个 640x480 Lavapipe 基线，RMSE 对比与非空白校验 |
+| 黄金像素回归 | `python scripts/run_golden_regression.py` | 5 个 640x480 2D + 1 个 640x360 3D Lavapipe 基线，RMSE 对比与非空白校验 |

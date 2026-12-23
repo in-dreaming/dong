@@ -473,6 +473,7 @@ void DongDrawListRenderer::clear() {
     child_pool_cursor_ = 0u;
     clip_stack_.clear();
     texture_cache_.clear();
+    video_textures_.clear();
     font_cache_.clear();
     raster_glyph_cache_.clear();
     raster_scratch_.clear();
@@ -965,8 +966,107 @@ void DongDrawListRenderer::draw_image(
     const float v0 = cmd.uv[1];
     const float u1 = (cmd.uv[2] > cmd.uv[0]) ? cmd.uv[2] : 1.0f;
     const float v1 = (cmd.uv[3] > cmd.uv[1]) ? cmd.uv[3] : 1.0f;
-    godot::Color tint = (cmd.color.a > 0.0f) ? to_godot_color(cmd.color) : godot::Color(1.0f, 1.0f, 1.0f, 1.0f);
+    godot::Color tint = to_godot_color(cmd.color);
     tint.a *= std::clamp(cmd.opacity, 0.0f, 1.0f);
+
+    const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
+    const bool additive = (cmd.flags & DONG_DRAW_V2_FLAG_ADDITIVE) != 0u;
+    const bool has_mtx = (cmd.flags & DONG_DRAW_V2_FLAG_COLOR_MATRIX) != 0u;
+    const bool has_radii = max_radius(cmd.radii, inv_scale) > 0.25f;
+    const bool has_rclip = active_rounded_clip() != nullptr;
+
+    if (!pixelated && !additive && !has_mtx && !has_radii && !has_rclip) {
+        const float tw = static_cast<float>(tex->get_width());
+        const float th = static_cast<float>(tex->get_height());
+        const godot::Rect2 src(u0 * tw, v0 * th, (u1 - u0) * tw, (v1 - v0) * th);
+        rs->canvas_item_add_texture_rect_region(ensure_leaf(frame), dst, tex->get_rid(), src, tint);
+        return;
+    }
+
+    ensure_shaders();
+    godot::RID child = acquire_ordered_child(frame);
+    if (pixelated) {
+        rs->canvas_item_set_default_texture_filter(
+            child, godot::RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_NEAREST);
+    }
+
+    if (has_mtx || has_radii || has_rclip) {
+        godot::Ref<godot::ShaderMaterial> mat =
+            acquire_material(image_mats_, image_mat_cursor_, image_shader_);
+        apply_clip_uniforms(mat, dst);
+        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+        mat->set_shader_parameter("is_elliptical", (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) ? 1 : 0);
+        mat->set_shader_parameter("uv_rect", godot::Vector4(u0, v0, u1, v1));
+        mat->set_shader_parameter("has_color_matrix", has_mtx ? 1 : 0);
+        if (has_mtx) {
+            mat->set_shader_parameter("mtx_row0", godot::Vector4(
+                cmd.filter_color_mtx[0], cmd.filter_color_mtx[1], cmd.filter_color_mtx[2], cmd.filter_color_mtx[3]));
+            mat->set_shader_parameter("mtx_row1", godot::Vector4(
+                cmd.filter_color_mtx[4], cmd.filter_color_mtx[5], cmd.filter_color_mtx[6], cmd.filter_color_mtx[7]));
+            mat->set_shader_parameter("mtx_row2", godot::Vector4(
+                cmd.filter_color_mtx[8], cmd.filter_color_mtx[9], cmd.filter_color_mtx[10], cmd.filter_color_mtx[11]));
+            mat->set_shader_parameter("mtx_offset", godot::Vector4(
+                cmd.filter_color_mtx[12], cmd.filter_color_mtx[13], cmd.filter_color_mtx[14], cmd.filter_color_mtx[15]));
+        }
+        rs->canvas_item_set_material(child, mat->get_rid());
+        rs->canvas_item_add_texture_rect(child, dst, tex->get_rid(), false, tint);
+    } else {
+        if (additive) {
+            rs->canvas_item_set_material(child, additive_material_->get_rid());
+        }
+        const float tw = static_cast<float>(tex->get_width());
+        const float th = static_cast<float>(tex->get_height());
+        const godot::Rect2 src(u0 * tw, v0 * th, (u1 - u0) * tw, (v1 - v0) * th);
+        rs->canvas_item_add_texture_rect_region(child, dst, tex->get_rid(), src, tint);
+    }
+}
+
+void DongDrawListRenderer::set_video_texture(uint32_t video_id,
+                                             const godot::Ref<godot::Texture2D>& texture) {
+    if (video_id == 0u) return;
+    if (texture.is_valid()) {
+        video_textures_[video_id] = texture;
+    } else {
+        video_textures_.erase(video_id);
+    }
+}
+
+void DongDrawListRenderer::remove_video_texture(uint32_t video_id) {
+    video_textures_.erase(video_id);
+}
+
+void DongDrawListRenderer::clear_video_textures() {
+    video_textures_.clear();
+}
+
+void DongDrawListRenderer::draw_video_frame(
+    LayerFrame& frame,
+    const DongDrawCmdV2& cmd,
+    float inv_scale
+) {
+    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
+    if (!rs) return;
+    const godot::Rect2 dst = to_godot_rect(cmd.rect, inv_scale);
+    if (dst.size.x <= 0.0f || dst.size.y <= 0.0f) return;
+
+    auto it = (cmd.video_id != 0u) ? video_textures_.find(cmd.video_id) : video_textures_.end();
+    if (it == video_textures_.end() || !it->second.is_valid()) {
+        // Dark placeholder when no host video texture is registered for cmd.video_id.
+        DongDrawCmdV2 placeholder = cmd;
+        placeholder.type = DONG_DRAW_V2_ROUNDED_RECT;
+        placeholder.stroke_width = 0.0f;
+        placeholder.color = DongDrawColorV2{15.0f / 255.0f, 17.0f / 255.0f, 21.0f / 255.0f,
+                                            std::clamp(cmd.opacity, 0.0f, 1.0f)};
+        draw_rounded_rect(frame, placeholder, inv_scale);
+        return;
+    }
+
+    godot::Ref<godot::Texture2D> tex = it->second;
+    const float u0 = cmd.uv[0];
+    const float v0 = cmd.uv[1];
+    const float u1 = (cmd.uv[2] > cmd.uv[0]) ? cmd.uv[2] : 1.0f;
+    const float v1 = (cmd.uv[3] > cmd.uv[1]) ? cmd.uv[3] : 1.0f;
+    const godot::Color tint(1.0f, 1.0f, 1.0f, std::clamp(cmd.opacity, 0.0f, 1.0f));
 
     const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
     const bool additive = (cmd.flags & DONG_DRAW_V2_FLAG_ADDITIVE) != 0u;
@@ -1056,7 +1156,7 @@ void DongDrawListRenderer::draw_nine_slice(
     const float db = std::clamp(cmd.nine_slice_border[2] * inv_scale, 0.0f, dst.size.y * 0.5f);
     const float dl = std::clamp(cmd.nine_slice_border[3] * inv_scale, 0.0f, dst.size.x * 0.5f);
 
-    godot::Color tint = (cmd.color.a > 0.0f) ? to_godot_color(cmd.color) : godot::Color(1.0f, 1.0f, 1.0f, 1.0f);
+    godot::Color tint = to_godot_color(cmd.color);
     tint.a *= std::clamp(cmd.opacity, 0.0f, 1.0f);
 
     const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
@@ -1268,8 +1368,10 @@ void DongDrawListRenderer::render(
                 draw_gradient(top, list, cmd, 2, inv_scale);
                 break;
             case DONG_DRAW_V2_IMAGE:
-            case DONG_DRAW_V2_VIDEO_FRAME:
                 draw_image(top, host_ctx, cmd, inv_scale);
+                break;
+            case DONG_DRAW_V2_VIDEO_FRAME:
+                draw_video_frame(top, cmd, inv_scale);
                 break;
             case DONG_DRAW_V2_NINE_SLICE:
                 draw_nine_slice(top, host_ctx, cmd, inv_scale);

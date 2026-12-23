@@ -872,14 +872,12 @@ bool MetalOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPass
         std::vector<DepthEntry> translucent_order;
         for (size_t i = 0; i < desc.quad_count; ++i) {
             if (desc.quads[i].is_floor_grid) continue;
-            const float cz = desc.quads[i].mvp[14];
             const float cw = desc.quads[i].mvp[15];
-            const float ndc_z = (cw > 1e-5f || cw < -1e-5f) ? (cz / cw) : 1.0f;
-            if (desc.quads[i].translucent) translucent_order.push_back({i, ndc_z});
-            else opaque_order.push_back({i, ndc_z});
+            if (desc.quads[i].translucent) translucent_order.push_back({i, cw});
+            else opaque_order.push_back({i, cw});
         }
         std::stable_sort(opaque_order.begin(), opaque_order.end(),
-                         [](const DepthEntry& a, const DepthEntry& b) { return a.depth > b.depth; });
+                         [](const DepthEntry& a, const DepthEntry& b) { return a.depth < b.depth; });
         std::stable_sort(translucent_order.begin(), translucent_order.end(),
                          [](const DepthEntry& a, const DepthEntry& b) { return a.depth > b.depth; });
         for (const auto& e : opaque_order) appendQuad(desc.quads[e.idx]);

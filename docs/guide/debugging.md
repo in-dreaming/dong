@@ -24,7 +24,7 @@ PowerShell 5.1 示例：
 $env:DONG_LOG_LEVEL = "DEBUG"
 $env:DONG_LOG_TO_STDOUT = "1"
 $env:DONG_PREFER_SOFTWARE = "1"
-$env:VK_ICD_FILENAMES = "E:\env\mesa\x64\lvp_icd.x86_64.json"
+$env:VK_ICD_FILENAMES = "<path>\lvp_icd.x86_64.json"
 ```
 
 Linux / macOS 示例：
@@ -67,7 +67,8 @@ Web / 小游戏回归：
 ```bash
 node packages/dong-web/test/run_tests.mjs
 node packages/dong-minigame/test/run_tests.mjs
-node tests/web/dong-wasm-e2e.test.mjs
+node tests/wasm_e2e_test.mjs
+node --test tests/web/*.test.mjs
 ```
 
 维护者调试笔记：[developer/debug/](../developer/debug/)。

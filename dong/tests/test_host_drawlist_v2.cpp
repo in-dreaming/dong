@@ -784,6 +784,162 @@ void testBezierGlyphRasterizer() {
     CHECK(found_glyph);
 }
 
+void testVideoFramePosterAndControls() {
+    MemFs memfs;
+    memfs.files["mem://poster.bmp"] = makeSolidBmp24(16u, 16u, 40u, 180u, 220u);
+    DongPlatform* plat = dong_platform_get();
+    DongFileSystem* prev_fs = dong_platform_get_file_system(plat);
+    dong_platform_set_file_system(plat, &memfs.fs);
+
+    ScopedViewAndCtx sc;
+    DongDrawListV2 dl{};
+    const char* html = R"(
+        <body style="margin:0">
+            <video id="v1" src="clip.mp4" controls style="display:block;width:320px;height:180px"></video>
+            <video id="v2" src="clip.mp4" poster="mem://poster.bmp" style="display:block;width:320px;height:180px"></video>
+        </body>
+    )";
+    CHECK(sc.loadAndBuild(html, dl));
+
+    bool found_video_frame = false;
+    uint32_t first_video_id = 0u;
+    bool found_poster_image = false;
+    bool found_controls_bar = false;
+    for (uint32_t i = 0; i < dl.command_count; ++i) {
+        const auto& c = dl.commands[i];
+        if (c.type == DONG_DRAW_V2_VIDEO_FRAME && c.video_id != 0u) {
+            found_video_frame = true;
+            first_video_id = c.video_id;
+        }
+        if (c.type == DONG_DRAW_V2_IMAGE && c.image_id != 0u && c.rect.y >= 179.0f) {
+            found_poster_image = true;
+        }
+        if ((c.type == DONG_DRAW_V2_RECT || c.type == DONG_DRAW_V2_ROUNDED_RECT) &&
+            c.rect.y >= 140.0f && c.rect.y < 180.0f && c.rect.width >= 300.0f && c.rect.height <= 32.0f) {
+            found_controls_bar = true;
+        }
+    }
+    CHECK(found_video_frame);
+    CHECK(first_video_id != 0u);
+    CHECK(found_poster_image);
+    CHECK(found_controls_bar);
+
+    // Confirm deterministic video_id across rebuild.
+    CHECK(sc.rebuild(dl));
+    uint32_t rebuilt_video_id = 0u;
+    for (uint32_t i = 0; i < dl.command_count; ++i) {
+        if (dl.commands[i].type == DONG_DRAW_V2_VIDEO_FRAME) {
+            rebuilt_video_id = dl.commands[i].video_id;
+            break;
+        }
+    }
+    CHECK(rebuilt_video_id == first_video_id);
+
+    dong_platform_set_file_system(plat, prev_fs);
+}
+
+void testImageAndNineSliceAlphaNotSquared() {
+    MemFs memfs;
+    memfs.files["mem://op.bmp"] = makeSolidBmp24(16u, 16u, 255u, 128u, 64u);
+    DongPlatform* plat = dong_platform_get();
+    DongFileSystem* prev_fs = dong_platform_get_file_system(plat);
+    dong_platform_set_file_system(plat, &memfs.fs);
+
+    ScopedViewAndCtx sc;
+    DongDrawListV2 dl{};
+    const char* html = R"(
+        <body style="margin:0">
+            <img src="mem://op.bmp" style="width:64px;height:64px;opacity:0.5">
+            <div id="ns" style="width:80px;height:60px;border-width:8px;border-style:solid;opacity:0.5"></div>
+        </body>
+    )";
+    CHECK(dong_view_v2_load_html(sc.view, DongStringView{html, std::strlen(html)}) == DONG_RESULT_OK);
+    CHECK(dong_view_v2_layout(sc.view) == DONG_RESULT_OK);
+    DongNodeHandle ns_node = sc.view->impl.querySelector(sc.view->impl.rootHandle(), "#ns");
+    CHECK(ns_node.generation != 0u);
+    if (dong::dom::ComputedStyleCore* st = sc.view->impl.ensureStyleFor(ns_node)) {
+        auto& rare = st->rareMut();
+        rare.border_image_source = sc.view->impl.atoms().intern("mem://op.bmp");
+        for (int i = 0; i < 4; ++i) {
+            rare.border_image_slice[i] = 4.0f;
+            rare.border_image_slice_pct[i] = 0u;
+            rare.border_image_width[i] = 8.0f;
+            rare.border_image_width_unit[i] = 1u;
+        }
+    }
+
+    DongQuadInstance tinted_quad{};
+    tinted_quad.rect[0] = 10.0f; tinted_quad.rect[1] = 160.0f;
+    tinted_quad.rect[2] = 32.0f; tinted_quad.rect[3] = 32.0f;
+    tinted_quad.uv[0] = 0.0f; tinted_quad.uv[1] = 0.0f;
+    tinted_quad.uv[2] = 1.0f; tinted_quad.uv[3] = 1.0f;
+    tinted_quad.color = DONG_RGBA8(255, 255, 255, 128);
+    tinted_quad.texture_id = 1u;
+    tinted_quad.material = DONG_QUAD_MAT_TEXTURED;
+    CHECK(sc.view->impl.directDrawQuads(5, 0u, DongReadSpan_QuadInstance{&tinted_quad, 1u}) == DONG_RESULT_OK);
+    CHECK(sc.rebuild(dl));
+
+    bool found_img = false;
+    bool found_ns = false;
+    bool found_tinted_dd = false;
+    bool found_half_layer = false;
+    for (uint32_t i = 0; i < dl.command_count; ++i) {
+        const auto& c = dl.commands[i];
+        if (c.type == DONG_DRAW_V2_LAYER_PUSH && std::fabs(c.opacity - 0.5f) < 0.02f) {
+            found_half_layer = true;
+        }
+        if (c.type == DONG_DRAW_V2_IMAGE) {
+            CHECK_NEAR(c.opacity, 1.0f, 1e-5f);
+            if (c.rect.y >= 159.0f) {
+                found_tinted_dd = true;
+                CHECK_NEAR(c.color.a, 128.0f / 255.0f, 0.01f);
+            } else {
+                found_img = true;
+            }
+        }
+        if (c.type == DONG_DRAW_V2_NINE_SLICE) {
+            found_ns = true;
+            CHECK_NEAR(c.opacity, 1.0f, 1e-5f);
+        }
+    }
+    CHECK(found_half_layer);
+    CHECK(found_img);
+    CHECK(found_ns);
+    CHECK(found_tinted_dd);
+
+    dong_platform_set_file_system(plat, prev_fs);
+}
+
+void testClearMemoryFontsResetsContext() {
+    ScopedViewAndCtx sc;
+    DongDrawListV2 dl{};
+    CHECK(sc.loadAndBuild("<body style='margin:0'><div>Hello</div></body>", dl));
+    clearHostContextMemoryFonts(sc.ctx);
+    DongHostContextStatsV2 stats{};
+    CHECK(dong_host_ctx_v2_get_stats(sc.ctx, &stats) == DONG_RESULT_OK);
+    CHECK(stats.font_count == 0u);
+    CHECK(sc.view->impl.isLayoutDirty());
+    CHECK(sc.rebuild(dl));
+    uint32_t glyphs_after_clear = 0u;
+    for (uint32_t i = 0; i < dl.command_count; ++i) {
+        if (dl.commands[i].type == DONG_DRAW_V2_TEXT) {
+            glyphs_after_clear += dl.commands[i].glyph_count;
+        }
+    }
+    CHECK(glyphs_after_clear >= 5u);
+
+    // Regression: invalidateView() must force full Taffy leaf re-measurement without loadHtml().
+    dong_host_ctx_v2_invalidate_view(sc.ctx, sc.view);
+    CHECK(sc.rebuild(dl));
+    uint32_t glyphs_after_invalidate = 0u;
+    for (uint32_t i = 0; i < dl.command_count; ++i) {
+        if (dl.commands[i].type == DONG_DRAW_V2_TEXT) {
+            glyphs_after_invalidate += dl.commands[i].glyph_count;
+        }
+    }
+    CHECK(glyphs_after_invalidate >= 5u);
+}
+
 } // namespace
 
 int main() {
@@ -801,6 +957,9 @@ int main() {
     testZwjEmojiClusterShaping();
     testLruTextureEviction();
     testBezierGlyphRasterizer();
+    testVideoFramePosterAndControls();
+    testImageAndNineSliceAlphaNotSquared();
+    testClearMemoryFontsResetsContext();
 
     std::printf("host_drawlist_v2 tests: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

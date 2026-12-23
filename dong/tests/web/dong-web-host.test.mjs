@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   DONG_WEB_ABI_VERSION,
+  DONG_DRAWLIST_ABI_VERSION,
   DONG_DRAW_CMD,
   createDongWebApp,
   createTsfgHost,
@@ -39,7 +40,7 @@ const encodeUtf8 = (s) => new TextEncoder().encode(s);
 const decodeUtf8 = (b) => new TextDecoder().decode(b);
 
 import {
-  MOCK_DRAWLIST_LAYOUT_32,
+  MOCK_DRAWLIST_LAYOUT_42,
   createMockWebGL2Context,
   createMockCanvas2D,
   createMockDongWasm,
@@ -118,27 +119,28 @@ async function createMockWebApp(opts = {}) {
   return { mock, gl, canvas2d, mainCanvas, env };
 }
 
-test("ABI & layout validation: passes on exact 32-u32 layout and fails fast on drift", () => {
+test("ABI & layout validation: passes on exact 42-u32 ABI v3 layout and fails fast on drift", () => {
   const mock = createMockDongWasm();
   const { memoryView } = createTsfgHost();
   memoryView.attachMemory(mock.memory);
 
   const layout = validateDrawListLayout(mock.exports, memoryView);
-  assert.equal(layout.abiVersion, 1);
-  assert.equal(layout.cmdSize, 160);
-  assert.equal(layout.cmdTextFontSize, 144);
-  assert.equal(layout.glyphSize, 20);
-  assert.equal(layout.texInfoSize, 28);
+  assert.equal(layout.abiVersion, DONG_DRAWLIST_ABI_VERSION);
+  assert.equal(layout.cmdSize, 288);
+  assert.equal(layout.cmdTextFontSize, 132);
+  assert.equal(layout.glyphSize, 24);
+  assert.equal(layout.texInfoSize, 24);
   assert.equal(layout.glyphBitmapInfoSize, 32);
-  assert.equal(layout.glyphBitmapRequiredBytesOffset, 24);
+  assert.equal(layout.cmdNineSliceUv, 168);
+  assert.equal(layout.cmdVideoId, 272);
 
-  // Corrupt one single field offset (cmdGlyphData: 76 -> 80) and verify fail-fast error
-  const drifted = MOCK_DRAWLIST_LAYOUT_32.slice();
-  drifted[12] = 80;
+  // Corrupt one single field offset (cmdGlyphOffset: 92 -> 96) and verify fail-fast error
+  const drifted = MOCK_DRAWLIST_LAYOUT_42.slice();
+  drifted[14] = 96;
   mock.state.layoutOverride = drifted;
   assert.throws(
     () => validateDrawListLayout(mock.exports, memoryView),
-    /Dong DrawList binary ABI layout mismatch.*cmdGlyphData: expected 76, got 80/s,
+    /Dong DrawList binary ABI layout mismatch.*cmdGlyphOffset: expected 92, got 96/s,
   );
 });
 
@@ -394,7 +396,7 @@ test("Input & IME bridge: mouse button ABI, wheel notch scale, touch double-clic
   assert.deepEqual(events[0], ["mouse_move", 50, 65]);
   assert.equal(canvas.style.cursor, "pointer");
 
-  // Mouse buttons mapped to Dong ABI: DOM 0->1 (left), DOM 2->2 (right), DOM 1->3 (middle)
+  // Mouse buttons mapped to Dong v2 W3C 0-based ABI: DOM 0->0 (left), DOM 2->2 (right), DOM 1->1 (middle)
   canvas.dispatch("mousedown", { clientX: 110, clientY: 150, button: 0 });
   canvas.dispatch("mouseup", { clientX: 110, clientY: 150, button: 0 });
   canvas.dispatch("mousedown", { clientX: 110, clientY: 150, button: 2 });
@@ -402,15 +404,15 @@ test("Input & IME bridge: mouse button ABI, wheel notch scale, touch double-clic
   canvas.dispatch("mousedown", { clientX: 110, clientY: 150, button: 1 });
   canvas.dispatch("mouseup", { clientX: 110, clientY: 150, button: 1 });
   assert.deepEqual(events.filter((e) => e[0] === "mouse_button"), [
-    ["mouse_button", 1, 1],
-    ["mouse_button", 1, 0],
+    ["mouse_button", 0, 1],
+    ["mouse_button", 0, 0],
     ["mouse_button", 2, 1],
     ["mouse_button", 2, 0],
-    ["mouse_button", 3, 1],
-    ["mouse_button", 3, 0],
+    ["mouse_button", 1, 1],
+    ["mouse_button", 1, 0],
   ]);
 
-  // Touch start/end maps to button 1, focuses imeTarget, AND suppresses browser-synthesized mouse events for 500ms!
+  // Touch start/end maps to button 0, focuses imeTarget, AND suppresses browser-synthesized mouse events for 500ms!
   const focusBeforeTouch = imeFocused;
   canvas.dispatch("touchstart", { changedTouches: [{ identifier: 1, clientX: 30, clientY: 40 }] });
   canvas.dispatch("touchend", { changedTouches: [{ identifier: 1, clientX: 50, clientY: 60 }] });
@@ -425,17 +427,17 @@ test("Input & IME bridge: mouse button ABI, wheel notch scale, touch double-clic
   canvas.dispatch("mousedown", { clientX: 50, clientY: 60, button: 0 });
   assert.equal(events.filter((e) => e[0] === "mouse_button").length, 9);
 
-  // Wheel normalized to Dong notch units (kScrollSpeed=20px/notch):
-  // mode 1 (line): 3 * 0.8 = 2.4; mode 0 (pixel): 100 * 0.05 = 5; mode 2 (page): 1 * 20 = 20
+  // Wheel normalized to logical CSS pixels:
+  // mode 1 (line): 3 * 16 = 48; mode 0 (pixel): [20, 100]; mode 2 (page): 1 * 400 = 400
   canvas.dispatch("wheel", { deltaX: 0, deltaY: 3, deltaMode: 1 });
   canvas.dispatch("wheel", { deltaX: 20, deltaY: 100, deltaMode: 0 });
   canvas.dispatch("wheel", { deltaX: 0, deltaY: 1, deltaMode: 2 });
   const wheelEvs = events.filter((e) => e[0] === "mouse_wheel");
-  assert.ok(Math.abs(wheelEvs[0][2] - 2.4) < 1e-6);
-  assert.deepEqual(wheelEvs[1], ["mouse_wheel", 1, 5]);
-  assert.deepEqual(wheelEvs[2], ["mouse_wheel", 0, 20]);
+  assert.deepEqual(wheelEvs[0], ["mouse_wheel", 0, 48]);
+  assert.deepEqual(wheelEvs[1], ["mouse_wheel", 20, 100]);
+  assert.deepEqual(wheelEvs[2], ["mouse_wheel", 0, 400]);
 
-  // Keyboard mapping: Enter + Tab preventDefault() + Safari IME keyCode===229 / key==="Process" guard
+  // Keyboard mapping: HID Enter (40) + Tab (43) preventDefault() + Safari IME keyCode===229 / key==="Process" guard
   imeInput.dispatch("keydown", { key: "Enter", code: "Enter", ctrlKey: false, metaKey: false, altKey: false });
   imeInput.dispatch("keyup", { key: "Enter", code: "Enter" });
   const tabPrevented = imeInput.dispatch("keydown", { key: "Tab", code: "Tab" });
@@ -443,9 +445,9 @@ test("Input & IME bridge: mouse button ABI, wheel notch scale, touch double-clic
   imeInput.dispatch("keydown", { key: "Enter", code: "Enter", keyCode: 229 });
   imeInput.dispatch("keydown", { key: "Process", code: "Enter" });
   assert.deepEqual(events.filter((e) => e[0] === "key"), [
-    ["key", 13, 1],
-    ["key", 13, 0],
-    ["key", 9, 1],
+    ["key", 40, 1],
+    ["key", 40, 0],
+    ["key", 43, 1],
   ]);
 
   // Desktop keydown + input into imeTarget must NOT double-insert, and clears imeTarget.value
@@ -459,7 +461,7 @@ test("Input & IME bridge: mouse button ABI, wheel notch scale, touch double-clic
   imeInput.dispatch("input", { data: "hi", inputType: "insertText" });
   assert.equal(imeInput.value, "");
 
-  // IME CJK composition: compositionstart -> compositionupdate -> compositionend clears imeTarget.value
+  // IME CJK composition: empty compositionstart does not emit redundant pre-edit; compositionupdate & compositionend clear imeTarget.value
   imeInput.value = "你好";
   imeInput.dispatch("compositionstart", { data: "" });
   imeInput.dispatch("compositionupdate", { data: "ni" });
@@ -469,7 +471,6 @@ test("Input & IME bridge: mouse button ABI, wheel notch scale, touch double-clic
   assert.equal(imeInput.value, "", "compositionend must clear imeTarget.value");
 
   assert.deepEqual(events.filter((e) => e[0] === "text_editing"), [
-    ["text_editing", "", 0, 0],
     ["text_editing", "ni", 2, 0],
     ["text_editing", "", 0, 0],
   ]);
@@ -789,8 +790,9 @@ test("Real dong.wasm end-to-end smoke test (auto-runs when zig-out/web/dong.wasm
     },
   });
 
-  assert.equal(app.drawListLayout.abiVersion, DONG_WEB_ABI_VERSION);
-  assert.equal(app.drawListLayout.cmdSize, 160);
+  assert.equal(app.abiVersion, DONG_WEB_ABI_VERSION);
+  assert.equal(app.drawListLayout.abiVersion, DONG_DRAWLIST_ABI_VERSION);
+  assert.equal(app.drawListLayout.cmdSize, 288);
   assert.equal(app.loadHtml("<html><body style='background:#223344'><div style='width:120px;height:40px;background:#ff5500;border-radius:8px'>Hello 你好</div></body></html>"), 0);
   const frame = app.tickAndRender();
   assert.equal(frame.status, 0);
@@ -1051,14 +1053,31 @@ test("Regression (Blocker 9 & P2 #20/#23): dev-server.mjs .wasm.br Brotli negoti
       assert.equal(rBr.raw.length, fs.statSync(distBr).size);
     }
 
-    // 4. Symlink escape outside root is rejected via fs.realpathSync containment check
+    // 4. Symlink escape outside root and dangling symlink are rejected via prefix lstatSync + realpathSync containment check
     const tmpSym = path.join(DONG_ROOT, "examples/web/browser-demo/__tmp_escape_symlink_test__");
+    const tmpDangling = path.join(DONG_ROOT, "examples/web/browser-demo/__tmp_dangling_symlink_test__");
+    let createdSym = false;
     try {
-      fs.symlinkSync("/etc/hosts", tmpSym);
-      const rSym = await rawGet(portA, "/__tmp_escape_symlink_test__");
-      assert.equal(rSym.status, 400, "symlink escaping served root must be rejected with 400");
+      try {
+        fs.symlinkSync(path.join(DONG_ROOT, "build.zig"), tmpSym);
+        createdSym = true;
+      } catch (err) {
+        if (err && err.code === "EPERM") {
+          // Unprivileged Windows environments disallow creating symlinks without Developer Mode.
+        } else {
+          throw err;
+        }
+      }
+      if (createdSym) {
+        const rSym = await rawGet(portA, "/__tmp_escape_symlink_test__");
+        assert.equal(rSym.status, 400, "symlink escaping served root must be rejected with 400");
+        fs.symlinkSync(path.join(DONG_ROOT, "__nonexistent_dangling_target__"), tmpDangling);
+        const rDangling = await rawGet(portA, "/__tmp_dangling_symlink_test__");
+        assert.equal(rDangling.status, 400, "dangling symlink must be rejected with 400 instead of leaking 404");
+      }
     } finally {
       try { fs.unlinkSync(tmpSym); } catch {}
+      try { fs.unlinkSync(tmpDangling); } catch {}
     }
 
     // 5. Invalid WS upgrade headers (wrong version 8 -> 400; missing Connection: upgrade -> never 101 & upgrade handler emits 400)
@@ -1238,7 +1257,7 @@ test("Regressions (P0 #3, P1 #6, P1 #14, P2 #21, P2 #22): premultiplied _popLaye
   // Verify _popLayer quad color is premultiplied (0.6, 0.6, 0.6, 0.6) and IMAGE quad preserved flipped UV [1, 0, 0, 1]
   const allQuads = gl._uploadedInstances.flatMap((arr) => {
     const out = [];
-    for (let i = 0; i < arr.length; i += 16) out.push(Array.from(arr.subarray(i, i + 16)));
+    for (let i = 0; i < arr.length; i += 20) out.push(Array.from(arr.subarray(i, i + 20)));
     return out;
   });
   const popLayerQuad = allQuads.find((q) => q[12] === 3 && Math.abs(q[4] - 0.6) < 1e-4 && Math.abs(q[7] - 0.6) < 1e-4);

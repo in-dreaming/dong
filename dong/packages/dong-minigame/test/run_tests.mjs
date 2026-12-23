@@ -814,6 +814,140 @@ await test("ABI v3 NINE_SLICE, VIDEO_FRAME, BACKDROP_FILTER, and dashed/dotted b
   c2App.destroy();
 });
 
+await test("WebGL2 & Canvas2D preserve IMAGE/NINE_SLICE non-squared alpha, color.a === 0, TEXTURE_PREMUL blend switch, premul rounded BACKDROP_FILTER, and transformed Canvas2D backdrop crop", async () => {
+  const cmds = [
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 3, rect: [0, 0, 20, 20], color: [1, 1, 1, 1], opacity: 0.5 },
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 3, rect: [30, 0, 20, 20], color: [1, 1, 1, 0], opacity: 1.0 },
+    { type: DONG_DRAW_CMD.IMAGE, flags: DONG_DRAW_FLAG.TEXTURE_PREMUL, imageId: 3, rect: [60, 0, 20, 20], color: [1, 0.5, 0.25, 1], opacity: 0.5 },
+    {
+      type: DONG_DRAW_CMD.NINE_SLICE,
+      flags: DONG_DRAW_FLAG.TEXTURE_PREMUL,
+      imageId: 3,
+      rect: [0, 40, 60, 60],
+      uv: [0, 0, 1, 1],
+      nineSliceUv: [0.25, 0.25, 0.25, 0.25],
+      nineSliceBorder: [10, 10, 10, 10],
+      color: [1, 1, 1, 0],
+      opacity: 1.0,
+    },
+  ];
+  const wgl = makeFakeWasm(cmds);
+  const pxPtr = 8192;
+  new Uint8Array(wgl.mem.buffer).set([255, 255, 255, 255], pxPtr);
+  wgl.exports.dong_web_get_texture_info = (_eng, id, outPtr) => {
+    if (id !== 3) return 0;
+    const d = new DataView(wgl.mem.buffer);
+    d.setUint32(outPtr + 0, id, true);
+    d.setUint32(outPtr + 4, 1, true);
+    d.setUint32(outPtr + 8, 1, true);
+    d.setUint32(outPtr + 12, 0, true);
+    d.setUint32(outPtr + 16, pxPtr, true);
+    d.setUint32(outPtr + 20, 4, true);
+    return 1;
+  };
+  const { gl } = makeMockGl();
+  const shaderSources = [];
+  const blendCalls = [];
+  const batches = [];
+  gl.shaderSource = (_s, src) => shaderSources.push(src);
+  gl.blendFuncSeparate = (...a) => blendCalls.push(a);
+  gl.bufferSubData = (_t, _o, data) => batches.push(new Float32Array(data));
+
+  const wglApp = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports: wgl.exports }) }, wx: makeFakeWx(makeMockCtx2d()) },
+    canvas: { width: 200, height: 200, getContext: (k) => (k === "webgl2" ? gl : null) },
+    width: 200,
+    height: 200,
+  });
+  const fsSrc = shaderSources.find((s) => s.includes("m>10.5"));
+  assert.ok(fsSrc, "minigame fragment shader must contain backdrop branch");
+  assert.ok(fsSrc.includes("o*=(mr>.25?aa(sd(p,h,rd)):1.)*G.z"), "minigame BACKDROP_FILTER must multiply full RGBA under premultiplied blend");
+  assert.ok(fsSrc.includes("0.,o.a)") && !fsSrc.includes("max(o.a,1.)"), "minigame BACKDROP_FILTER must clamp RGB to o.a");
+  assert.ok(fsSrc.includes("w.y>.5?o.rgb*e:o.rgb"), "minigame MODE_IMAGE must premultiply RGB by rounded AA mask when TEXTURE_PREMUL is active");
+
+  blendCalls.length = 0;
+  batches.length = 0;
+  wglApp.tickAndRender(16);
+  const quads = batches.flatMap((b) => {
+    const out = [];
+    for (let i = 0; i < b.length; i += 20) out.push(Array.from(b.subarray(i, i + 20)));
+    return out;
+  });
+  const straightHalf = quads.find((q) => q[0] === 0 && q[1] === 0);
+  const straightZero = quads.find((q) => q[0] === 30 && q[1] === 0);
+  const premulHalf = quads.find((q) => q[0] === 60 && q[1] === 0);
+  const nsZero = quads.find((q) => q[0] === 0 && q[1] === 40);
+  assert.ok(straightHalf && Math.abs(straightHalf[7] - 0.5) < 1e-5 && straightHalf[13] === 0);
+  assert.ok(straightZero && straightZero[7] === 0, "minigame WebGL2 IMAGE color.a===0 must render at alpha 0");
+  assert.ok(premulHalf && Math.abs(premulHalf[4] - 0.5) < 1e-5 && Math.abs(premulHalf[5] - 0.25) < 1e-5 && Math.abs(premulHalf[7] - 0.5) < 1e-5 && premulHalf[13] === 1);
+  assert.ok(nsZero && nsZero[7] === 0 && nsZero[16] === 0 && nsZero[17] === 0 && nsZero[18] === 0 && nsZero[19] === 0);
+  assert.ok(blendCalls.some((c) => c[0] === 1 && c[1] === 771), "minigame WebGL2 TEXTURE_PREMUL must switch blend to ONE, ONE_MINUS_SRC_ALPHA");
+  assert.ok(blendCalls.some((c) => c[0] === 770 && c[1] === 771), "minigame WebGL2 TEXTURE_PREMUL must restore blend to SRC_ALPHA, ONE_MINUS_SRC_ALPHA");
+  wglApp.destroy();
+
+  // Canvas2D checks: IMAGE/NINE_SLICE alpha + transformed BACKDROP_FILTER crop
+  const c2Cmds = [
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 3, rect: [0, 0, 20, 20], color: [1, 1, 1, 1], opacity: 0.5 },
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 3, rect: [30, 0, 20, 20], color: [1, 1, 1, 0], opacity: 1.0 },
+    {
+      type: DONG_DRAW_CMD.NINE_SLICE,
+      imageId: 3,
+      rect: [0, 30, 40, 40],
+      uv: [0, 0, 1, 1],
+      nineSliceUv: [0.25, 0.25, 0.25, 0.25],
+      nineSliceBorder: [10, 10, 10, 10],
+      color: [1, 1, 1, 0],
+      opacity: 1.0,
+    },
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 1.0, transform: [1, 0, 0, 1, 30, 40] },
+    { type: DONG_DRAW_CMD.BACKDROP_FILTER, rect: [10, 20, 80, 50], radii: [0, 0, 0, 0], filterBlur: 8, filterOpacity: 1 },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+  ];
+  const c2Wasm = makeFakeWasm(c2Cmds);
+  c2Wasm.exports.dong_web_get_texture_info = (_eng, id, outPtr) => {
+    if (id !== 3) return 0;
+    const d = new DataView(c2Wasm.mem.buffer);
+    d.setUint32(outPtr + 0, id, true);
+    d.setUint32(outPtr + 4, 40, true);
+    d.setUint32(outPtr + 8, 40, true);
+    const sp = 12288;
+    new Uint8Array(c2Wasm.mem.buffer).set(new TextEncoder().encode("t.png\0"), sp);
+    d.setUint32(outPtr + 12, sp, true);
+    d.setUint32(outPtr + 16, 0, true);
+    d.setUint32(outPtr + 20, 0, true);
+    return 1;
+  };
+  const c2Ctx = makeMockCtx2d();
+  c2Ctx.filter = "none";
+  c2Ctx.canvas = { width: 640, height: 480 };
+  const alphaStack = [];
+  const c2Draws = [];
+  c2Ctx.save = () => alphaStack.push(c2Ctx.globalAlpha);
+  c2Ctx.restore = () => { if (alphaStack.length) c2Ctx.globalAlpha = alphaStack.pop(); };
+  c2Ctx.drawImage = (...a) => c2Draws.push({ args: a, alpha: c2Ctx.globalAlpha });
+  const c2Wx = makeFakeWx(c2Ctx);
+  c2Wx.createImage = () => ({ width: 40, height: 40, set src(_v) { this.width = 40; this.height = 40; this.onload?.(); } });
+  const c2App = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports: c2Wasm.exports }) }, wx: c2Wx },
+    canvas: { width: 320, height: 240, getContext: (k) => (k === "2d" ? c2Ctx : null) },
+    width: 320,
+    height: 240,
+    dpr: 2,
+  });
+  c2App.tickAndRender(16);
+  c2Draws.length = 0;
+  c2App.tickAndRender(16);
+  assert.equal(c2Draws[0].alpha, 0.5, "minigame Canvas2D IMAGE opacity=0.5 must render at 0.5");
+  assert.equal(c2Draws[1].alpha, 0, "minigame Canvas2D IMAGE color.a===0 must render at 0");
+  assert.equal(c2Draws[2].alpha, 0, "minigame Canvas2D NINE_SLICE color.a===0 must render at 0");
+  const bdDraw = c2Draws.find((d) => d.args[0] === c2Ctx.canvas);
+  assert.ok(bdDraw, "minigame Canvas2D BACKDROP_FILTER must draw from x.canvas");
+  assert.deepEqual(bdDraw.args.slice(1), [80, 120, 160, 100, 10, 20, 80, 50], "minigame Canvas2D BACKDROP_FILTER must crop transformed AABB * dpr");
+  c2App.destroy();
+});
+
 await test("bundle size gate (brotli < 18,500 bytes, raw < 35,500 bytes)", () => {
   const buf = fs.readFileSync(BUNDLE_PATH);
   const brotli = zlib.brotliCompressSync(buf).length;

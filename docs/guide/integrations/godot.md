@@ -66,7 +66,7 @@ cd dong
 zig build dong-core -Dvulkan=false -Doptimize=ReleaseFast
 ```
 
-产物位于 `dong/zig-out/lib/`：`libdong.a`、`libharfbuzz_lean.a`、`libdong_taffy.a`（Windows MSVC 构建时为对应 `.lib`）。
+产物位于 `dong/zig-out/lib/`：`libdong.a`、`libharfbuzz_lean.a`、`libdong_taffy.a`（Windows GNU 静态库为 `dong_static.lib`、`harfbuzz_lean.lib`、`libdong_taffy.a`，MSVC 为 `dong_taffy.lib`；共享库导入库为 `dong.lib`，配合 `dong/zig-out/bin/dong.dll`）。
 
 ### 步骤 2：构建 GDExtension（`libdong_godot`）
 

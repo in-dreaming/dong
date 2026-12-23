@@ -37,7 +37,7 @@ cbuffer SlugUniformsV2 {
 StructuredBuffer<SlugGlyphInstanceV2> uGlyphs;
 StructuredBuffer<ClipRectV2>          uClipRects;
 Texture2D<float4>                     uCurveTexture; // RGBA16_FLOAT
-Texture2D<uint2>                      uBandTexture;  // RG16_UINT
+[[vk::image_format("unknown")]] Texture2D<uint2> uBandTexture;  // RG16_UINT
 
 struct VSOutput {
     float4 position                 : SV_Position;

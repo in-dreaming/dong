@@ -54,15 +54,30 @@ jobs:
       - name: Build Dong v2 core with tsfg
         run: zig build -Doptimize=ReleaseSmall -Dvulkan=false dong-core
 
+      - name: Run Dong v2 non-Vulkan test suite (-Dvulkan=false test-v2)
+        run: zig build -Dvulkan=false -Doptimize=ReleaseFast test-v2
+
       - name: Build WebAssembly single-.wasm reactor
         run: zig build -Doptimize=ReleaseSmall web
 
-      - name: Run @dong/web & @dong/minigame Node test suites
+      - name: Verify @dong/minigame bundle is up to date
+        shell: pwsh
+        run: |
+          node packages/dong-minigame/tools/build.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code packages/dong-minigame/src/index.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run @dong/web, @dong/minigame & Wasm E2E Node test suites
         shell: pwsh
         run: |
           node packages/dong-web/test/run_tests.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node packages/dong-minigame/test/run_tests.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/wasm_e2e_test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test tests/web/*.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-and-test-linux:
@@ -116,10 +131,18 @@ jobs:
       - name: Bootstrap tsfg SDK
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python scripts/download_tsfg_sdk.py --with-runtime-targets
+        run: python scripts/download_tsfg_sdk.py --with-aot-toolchain --with-runtime-targets
+
+      - name: Verify generated tsfg host bindings are up to date
+        run: |
+          zig build tsfg-bindgen
+          git diff --exit-code src/script/tsfg_host_bindings_gen.hpp
 
       - name: Build Dong v2 (libdong, libdong_appcore, 4 flagship apps)
         run: zig build -Doptimize=ReleaseSmall
+
+      - name: Compile @dong/ui & tsfg apps with AOT
+        run: zig build tsfg-ui -Dtsfg-aot=true
 
       - name: Build Dong v2 without tsfg (-Dtsfg=false dong-core & web)
         run: |
@@ -129,15 +152,25 @@ jobs:
       - name: Build WebAssembly single-.wasm reactor
         run: zig build -Doptimize=ReleaseSmall web
 
-      - name: Run Dong v2 test suite (21/21, including Taffy C-ABI & Vulkan E2E)
+      - name: Run Dong v2 test suite (25/25, including Taffy C-ABI & Vulkan E2E)
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: zig build -Doptimize=ReleaseSmall test-v2
 
-      - name: Run @dong/web & @dong/minigame Node test suites
+      - name: Run tsfg VM + AOT unit tests (48/48)
+        run: zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast
+
+      - name: Run @dong/web, @dong/minigame & Wasm E2E Node test suites
         run: |
           node packages/dong-web/test/run_tests.mjs
           node packages/dong-minigame/test/run_tests.mjs
+          node tests/wasm_e2e_test.mjs
+          node --test tests/web/*.test.mjs
+
+      - name: Run Lavapipe golden visual regression suite (2D + 3D)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: python scripts/run_golden_regression.py
 
       - name: Run headless 2D HTML & 3D multi-screen smoke tests (Lavapipe)
         env:
@@ -147,5 +180,5 @@ jobs:
           mkdir -p zig-out/tmp
           ./zig-out/bin/html_render_test examples/data/tests/background_clip_test.html zig-out/tmp/ci_smoke.png 800 600
           test -s zig-out/tmp/ci_smoke.png
-          xvfb-run -a ./zig-out/bin/3d_screens_simple --frames 2 --dump zig-out/tmp/ci_3d.png
+          ./zig-out/bin/3d_screens_simple --headless --frames 2 --dump zig-out/tmp/ci_3d.png
           test -s zig-out/tmp/ci_3d.png

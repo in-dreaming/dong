@@ -380,7 +380,7 @@ test("Regressions (P0 #5, P1 #12, P1 #15, P2 #16): blank codepoint block safety,
   // Quad 0 (Huge clamped 256px for 200px @ dpr=2): logical w = 256 / (256/200) = 200 (NOT 256/2 = 128!)
   assert.ok(Math.abs(inst[2] - 200) < 0.01, `expected clamped glyph logical width ~200, got ${inst[2]}`);
   // Quad 1 (Fixed-strike 109px emoji for 20px @ dpr=2): logical w = 109 / (109/20) = 20 (NOT 109/2 = 54.5!)
-  assert.ok(Math.abs(inst[16 + 2] - 20) < 0.01, `expected fixed-strike emoji logical width ~20, got ${inst[16 + 2]}`);
+  assert.ok(Math.abs(inst[20 + 2] - 20) < 0.01, `expected fixed-strike emoji logical width ~20, got ${inst[20 + 2]}`);
 
   assert.ok(renderer._fontPathCache.size > 0);
   const genBefore = renderer.atlas.generation;

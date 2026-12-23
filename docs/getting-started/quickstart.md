@@ -66,7 +66,7 @@ zig build tsfg-ui -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable
 ```bash
 cd dong
 
-# 22 项已注册 Dong v2 测试（Wave 4 新增 AppCore / Media / Fuzz 后共 25 项）
+# 25 项 Dong v2 测试（1 Taffy + 18 单元测试 + 5 Vulkan + 1 AppCore）
 zig build test-v2 -Doptimize=ReleaseFast
 
 # 48 项 tsfg VM + AOT_DYNAMIC 单元测试
@@ -84,7 +84,8 @@ cd dong
 zig build web
 node packages/dong-web/test/run_tests.mjs
 node packages/dong-minigame/test/run_tests.mjs
-node tests/web/dong-wasm-e2e.test.mjs
+node tests/wasm_e2e_test.mjs
+node --test tests/web/*.test.mjs
 node examples/web/browser-demo/dev-server.mjs --port 8080
 ```
 

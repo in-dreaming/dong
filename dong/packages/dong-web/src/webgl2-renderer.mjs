@@ -277,14 +277,15 @@ void main() {
     fragColor = vec4(v_color.rgb, v_color.a * innerEdge);
   } else if (mode == 3) {
     vec4 s = texture(u_tex, v_uv);
-    float a = s.a * v_color.a;
+    float mask = 1.0;
     if (max(max(v_radii.x, v_radii.y), max(v_radii.z, v_radii.w)) > 0.25) {
       vec2 p = (v_local - 0.5) * v_rect.zw;
       float dist = roundedBoxSdf4(p, v_rect.zw, v_radii);
       float aa = max(fwidth(dist), 1e-4);
-      a *= 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
+      mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
     }
-    fragColor = vec4(s.rgb * v_color.rgb, a);
+    vec4 col = vec4(s.rgb * v_color.rgb, s.a * v_color.a);
+    fragColor = (v_params.y > 0.5) ? (col * mask) : vec4(col.rgb, col.a * mask);
   } else if (mode == 4) {
     float a = texture(u_tex, v_uv).a;
     fragColor = vec4(v_color.rgb, v_color.a * a);
@@ -451,7 +452,7 @@ void main() {
       dot(acc.rgb, u_colorRow1.rgb) + u_colorOffset.g * acc.a,
       dot(acc.rgb, u_colorRow2.rgb) + u_colorOffset.b * acc.a
     );
-    acc.rgb = clamp(rgb, 0.0, max(acc.a, 1.0));
+    acc.rgb = clamp(rgb, 0.0, acc.a);
   }
   float mask = 1.0;
   if (max(max(u_radii.x, u_radii.y), max(u_radii.z, u_radii.w)) > 0.25) {
@@ -586,6 +587,7 @@ export class WebGL2DrawListRenderer {
     this._instanceData = new Float32Array(MAX_BATCH_INSTANCES * INSTANCE_FLOATS);
     this._instanceCount = 0;
     this._batchTexture = null;
+    this._batchPremul = false;
     this._stopPosBuf = new Float32Array(MAX_GRADIENT_STOPS);
     this._stopColorBuf = new Float32Array(MAX_GRADIENT_STOPS * 4);
 
@@ -820,13 +822,15 @@ export class WebGL2DrawListRenderer {
     gl.useProgram(s.program);
   }
 
-  _queueQuad(texture, x, y, w, h, r, g, b, a, u0, v0, u1, v1, mode, p1, p2, p3, radii = null) {
+  _queueQuad(texture, x, y, w, h, r, g, b, a, u0, v0, u1, v1, mode, p1, p2, p3, radii = null, premul = false) {
     if (w <= 0 || h <= 0) return;
     const tex = texture || this._whiteTex;
-    if (this._instanceCount > 0 && (this._batchTexture !== tex || this._instanceCount >= MAX_BATCH_INSTANCES)) {
+    const isPremul = premul === true;
+    if (this._instanceCount > 0 && (this._batchTexture !== tex || this._batchPremul !== isPremul || this._instanceCount >= MAX_BATCH_INSTANCES)) {
       this._flushBatch();
     }
     this._batchTexture = tex;
+    this._batchPremul = isPremul;
     const o = this._instanceCount * INSTANCE_FLOATS;
     const d = this._instanceData;
     d[o + 0] = x; d[o + 1] = y; d[o + 2] = w; d[o + 3] = h;
@@ -846,6 +850,10 @@ export class WebGL2DrawListRenderer {
     if (this._instanceCount === 0) return;
     const gl = this.gl;
     const m = this._currentTransform;
+    const isPremul = this._batchPremul;
+    if (isPremul) {
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
     gl.useProgram(this._uberProg);
     gl.uniform2f(this._uberViewportLoc, this._viewportW, this._viewportH);
     gl.uniform4f(this._uberXform0Loc, m[0], m[1], m[2], m[3]);
@@ -857,6 +865,9 @@ export class WebGL2DrawListRenderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this._instanceVbo);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, this._instanceData.subarray(0, this._instanceCount * INSTANCE_FLOATS));
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this._instanceCount);
+    if (isPremul) {
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
     this.lastFrameStats.drawCalls += 1;
     this._instanceCount = 0;
   }
@@ -1103,10 +1114,8 @@ export class WebGL2DrawListRenderer {
       // Composite in viewport space with identity transform and premultiplied opacity.
       const op = layer.opacity;
       this._currentTransform = IDENTITY_TRANSFORM;
-      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      this._queueQuad(layer.fboEntry.tex, 0, 0, this._viewportW, this._viewportH, op, op, op, op, 0, 1, 1, 0, MODE_IMAGE, 0, 0, 0);
+      this._queueQuad(layer.fboEntry.tex, 0, 0, this._viewportW, this._viewportH, op, op, op, op, 0, 1, 1, 0, MODE_IMAGE, 1, 0, 0, [0, 0, 0, 0], true);
       this._flushBatch();
-      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       layer.fboEntry.inUse = false;
     }
 
@@ -1699,6 +1708,7 @@ export class WebGL2DrawListRenderer {
       this._stencilDepth = 0;
       this._instanceCount = 0;
       this._batchTexture = null;
+      this._batchPremul = false;
 
       if (!this.overlayMode) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1806,29 +1816,39 @@ export class WebGL2DrawListRenderer {
             const v0 = emptyUv ? 0.0 : cmd.uv[1];
             const u1 = emptyUv ? 1.0 : cmd.uv[2];
             const v1 = emptyUv ? 1.0 : cmd.uv[3];
-            const hasTint = cmd.color.a > 0;
-            const r = hasTint ? cmd.color.r : 1;
-            const g = hasTint ? cmd.color.g : 1;
-            const b = hasTint ? cmd.color.b : 1;
+            const isPremul = (cmd.flags & DONG_DRAW_FLAG.TEXTURE_PREMUL) !== 0;
+            const hasColor = cmd.color != null;
+            const cr = hasColor ? cmd.color.r : 1;
+            const cg = hasColor ? cmd.color.g : 1;
+            const cb = hasColor ? cmd.color.b : 1;
+            const ca = hasColor ? cmd.color.a : 1;
             const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
-            const a = (hasTint ? cmd.color.a : 1) * imgOp;
-            this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, r, g, b, a, u0, v0, u1, v1, MODE_IMAGE, 0, 0, 0, cmd.radii);
+            const a = ca * imgOp;
+            const r = isPremul ? cr * a : cr;
+            const g = isPremul ? cg * a : cg;
+            const b = isPremul ? cb * a : cb;
+            this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, r, g, b, a, u0, v0, u1, v1, MODE_IMAGE, isPremul ? 1 : 0, 0, 0, cmd.radii, isPremul);
             break;
           }
 
           case DONG_DRAW_CMD.NINE_SLICE: {
             const tex = this._resolveImageTexture(exports, memoryView, enginePtr, cmd.imageId);
             if (!tex) break;
-            const hasTint = cmd.color.a > 0;
-            const r = hasTint ? cmd.color.r : 1;
-            const g = hasTint ? cmd.color.g : 1;
-            const b = hasTint ? cmd.color.b : 1;
+            const isPremul = (cmd.flags & DONG_DRAW_FLAG.TEXTURE_PREMUL) !== 0;
+            const hasColor = cmd.color != null;
+            const cr = hasColor ? cmd.color.r : 1;
+            const cg = hasColor ? cmd.color.g : 1;
+            const cb = hasColor ? cmd.color.b : 1;
+            const ca = hasColor ? cmd.color.a : 1;
             const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
-            const a = (hasTint ? cmd.color.a : 1) * imgOp;
+            const a = ca * imgOp;
+            const r = isPremul ? cr * a : cr;
+            const g = isPremul ? cg * a : cg;
+            const b = isPremul ? cb * a : cb;
             const quads = computeNineSliceQuads(cmd.rect, cmd.uv, cmd.nineSliceUv, cmd.nineSliceBorder);
             for (let q = 0; q < quads.length; q += 1) {
               const cell = quads[q];
-              this._queueQuad(tex, cell.x, cell.y, cell.width, cell.height, r, g, b, a, cell.u0, cell.v0, cell.u1, cell.v1, MODE_IMAGE, 0, 0, 0, null);
+              this._queueQuad(tex, cell.x, cell.y, cell.width, cell.height, r, g, b, a, cell.u0, cell.v0, cell.u1, cell.v1, MODE_IMAGE, isPremul ? 1 : 0, 0, 0, [0, 0, 0, 0], isPremul);
             }
             stats.nineSlices += 1;
             break;
@@ -1848,7 +1868,9 @@ export class WebGL2DrawListRenderer {
             const v0 = emptyUv ? 0.0 : cmd.uv[1];
             const u1 = emptyUv ? 1.0 : cmd.uv[2];
             const v1 = emptyUv ? 1.0 : cmd.uv[3];
-            this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, 1, 1, 1, imgOp, u0, v0, u1, v1, MODE_IMAGE, 0, 0, 0, cmd.radii);
+            const isPremul = (cmd.flags & DONG_DRAW_FLAG.TEXTURE_PREMUL) !== 0;
+            const vc = isPremul ? imgOp : 1;
+            this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, vc, vc, vc, imgOp, u0, v0, u1, v1, MODE_IMAGE, isPremul ? 1 : 0, 0, 0, cmd.radii, isPremul);
             stats.videoFrames += 1;
             break;
           }

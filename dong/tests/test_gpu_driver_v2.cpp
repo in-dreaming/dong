@@ -1,3 +1,5 @@
+#include "../include/dong_gpu_wgpu_ops_v2.h"
+#include "../backends/gpu/dong_gpu_wgpu_ops_v2.hpp"
 #include "../backends/gpu/gpu_driver_v2.hpp"
 #include "../src/render/render_ir_v2.hpp"
 #include "../src/render/slug/slug_cache_v2.hpp"
@@ -637,6 +639,263 @@ int main() {
     CHECK(gpu.textures.empty());
     CHECK(gpu.samplers.empty());
     CHECK(gpu.pipelines.empty());
+
+    // 11. WebGpuOpsV2 (dong_gpu_wgpu_ops_v2.h) deferred resource retirement + lagged completed_serial.
+    {
+        struct FakeWgpuState {
+            uintptr_t next_id = 0x1000u;
+            size_t live_buffers = 0;
+            size_t live_textures = 0;
+            size_t live_views = 0;
+            size_t live_encoders = 0;
+            size_t live_passes = 0;
+            size_t live_cmds = 0;
+            size_t released_buffers = 0;
+            size_t released_textures = 0;
+            size_t released_views = 0;
+            size_t ext_release_callbacks = 0;
+            uint64_t last_ext_handle = 0;
+            uint64_t explicit_completed_serial = 0;
+            uint64_t last_waited_serial = 0;
+        } st;
+
+        auto makeProcTable = [](FakeWgpuState& s, bool with_query_serial) {
+            DongWgpuProcTableV2 p{};
+            p.user_data = &s;
+            p.device_create_buffer = +[](DongWgpuDevice, uint64_t, DongWgpuBufferUsageFlags, const char*) -> DongWgpuBuffer {
+                static uintptr_t seq = 0x2000u;
+                return reinterpret_cast<DongWgpuBuffer>(seq++);
+            };
+            // Use user_data-aware static bridge via thread_local pointer for exact accounting.
+            return p;
+        };
+        (void)makeProcTable;
+
+        static FakeWgpuState* tls_st = nullptr;
+        tls_st = &st;
+
+        DongWgpuProcTableV2 procs{};
+        procs.user_data = &st;
+        procs.device_create_buffer = +[](DongWgpuDevice, uint64_t, DongWgpuBufferUsageFlags, const char*) -> DongWgpuBuffer {
+            ++tls_st->live_buffers;
+            return reinterpret_cast<DongWgpuBuffer>(tls_st->next_id++);
+        };
+        procs.buffer_release = +[](DongWgpuBuffer) {
+            CHECK(tls_st->live_buffers > 0);
+            --tls_st->live_buffers;
+            ++tls_st->released_buffers;
+        };
+        procs.device_create_texture = +[](DongWgpuDevice, const DongWgpuTextureDescV2*) -> DongWgpuTexture {
+            ++tls_st->live_textures;
+            return reinterpret_cast<DongWgpuTexture>(tls_st->next_id++);
+        };
+        procs.texture_create_view = +[](DongWgpuTexture, DongWgpuTextureFormat, uint32_t, uint32_t) -> DongWgpuTextureView {
+            ++tls_st->live_views;
+            return reinterpret_cast<DongWgpuTextureView>(tls_st->next_id++);
+        };
+        procs.texture_view_release = +[](DongWgpuTextureView) {
+            CHECK(tls_st->live_views > 0);
+            --tls_st->live_views;
+            ++tls_st->released_views;
+        };
+        procs.texture_release = +[](DongWgpuTexture) {
+            CHECK(tls_st->live_textures > 0);
+            --tls_st->live_textures;
+            ++tls_st->released_textures;
+        };
+        procs.device_create_sampler = +[](DongWgpuDevice, DongBool) -> DongWgpuSampler {
+            return reinterpret_cast<DongWgpuSampler>(tls_st->next_id++);
+        };
+        procs.sampler_release = +[](DongWgpuSampler) {};
+        procs.device_create_wgsl_module = +[](DongWgpuDevice, const char*, const char*) -> DongWgpuShaderModule {
+            return reinterpret_cast<DongWgpuShaderModule>(tls_st->next_id++);
+        };
+        procs.shader_module_release = +[](DongWgpuShaderModule) {};
+        procs.device_create_bind_group_layout = +[](DongWgpuDevice, const DongWgpuBindGroupLayoutEntryV2*, size_t) -> DongWgpuBindGroupLayout {
+            return reinterpret_cast<DongWgpuBindGroupLayout>(tls_st->next_id++);
+        };
+        procs.bind_group_layout_release = +[](DongWgpuBindGroupLayout) {};
+        procs.device_create_pipeline_layout = +[](DongWgpuDevice, DongWgpuBindGroupLayout) -> DongWgpuPipelineLayout {
+            return reinterpret_cast<DongWgpuPipelineLayout>(tls_st->next_id++);
+        };
+        procs.pipeline_layout_release = +[](DongWgpuPipelineLayout) {};
+        procs.device_create_render_pipeline = +[](DongWgpuDevice, const DongWgpuRenderPipelineDescV2*) -> DongWgpuRenderPipeline {
+            return reinterpret_cast<DongWgpuRenderPipeline>(tls_st->next_id++);
+        };
+        procs.render_pipeline_release = +[](DongWgpuRenderPipeline) {};
+        procs.device_create_bind_group = +[](DongWgpuDevice, DongWgpuBindGroupLayout, const DongWgpuBindGroupEntryV2*, size_t) -> DongWgpuBindGroup {
+            return reinterpret_cast<DongWgpuBindGroup>(tls_st->next_id++);
+        };
+        procs.bind_group_release = +[](DongWgpuBindGroup) {};
+        procs.queue_write_buffer = +[](DongWgpuQueue, DongWgpuBuffer, uint64_t, const void*, size_t) {};
+        procs.queue_write_texture = +[](DongWgpuQueue, DongWgpuTexture, uint32_t, uint32_t, uint32_t, uint32_t, const void*, size_t, size_t) {};
+        procs.device_create_command_encoder = +[](DongWgpuDevice) -> DongWgpuCommandEncoder {
+            ++tls_st->live_encoders;
+            return reinterpret_cast<DongWgpuCommandEncoder>(tls_st->next_id++);
+        };
+        procs.encoder_begin_render_pass = +[](DongWgpuCommandEncoder, DongWgpuTextureView, const float[4], DongBool) -> DongWgpuRenderPassEncoder {
+            ++tls_st->live_passes;
+            return reinterpret_cast<DongWgpuRenderPassEncoder>(tls_st->next_id++);
+        };
+        procs.render_pass_set_pipeline = +[](DongWgpuRenderPassEncoder, DongWgpuRenderPipeline) {};
+        procs.render_pass_set_bind_group = +[](DongWgpuRenderPassEncoder, uint32_t, DongWgpuBindGroup) {};
+        procs.render_pass_set_viewport = +[](DongWgpuRenderPassEncoder, float, float, float, float) {};
+        procs.render_pass_set_scissor = +[](DongWgpuRenderPassEncoder, uint32_t, uint32_t, uint32_t, uint32_t) {};
+        procs.render_pass_draw = +[](DongWgpuRenderPassEncoder, uint32_t, uint32_t, uint32_t, uint32_t) {};
+        procs.render_pass_end = +[](DongWgpuRenderPassEncoder) {};
+        procs.render_pass_release = +[](DongWgpuRenderPassEncoder) {
+            CHECK(tls_st->live_passes > 0);
+            --tls_st->live_passes;
+        };
+        procs.encoder_finish = +[](DongWgpuCommandEncoder) -> DongWgpuCommandBuffer {
+            ++tls_st->live_cmds;
+            return reinterpret_cast<DongWgpuCommandBuffer>(tls_st->next_id++);
+        };
+        procs.command_encoder_release = +[](DongWgpuCommandEncoder) {
+            CHECK(tls_st->live_encoders > 0);
+            --tls_st->live_encoders;
+        };
+        procs.queue_submit = +[](DongWgpuQueue, DongWgpuCommandBuffer) {};
+        procs.command_buffer_release = +[](DongWgpuCommandBuffer) {
+            CHECK(tls_st->live_cmds > 0);
+            --tls_st->live_cmds;
+        };
+        procs.wait_work_serial = +[](void* ud, DongWgpuQueue, uint64_t serial) {
+            static_cast<FakeWgpuState*>(ud)->last_waited_serial = serial;
+        };
+
+        auto extReleaseCb = +[](void* ud, uint64_t native_handle) {
+            auto* s = static_cast<FakeWgpuState*>(ud);
+            ++s->ext_release_callbacks;
+            s->last_ext_handle = native_handle;
+        };
+
+        const auto fake_dev = reinterpret_cast<DongWgpuDevice>(static_cast<uintptr_t>(1u));
+        const auto fake_queue = reinterpret_cast<DongWgpuQueue>(static_cast<uintptr_t>(2u));
+
+        // 11a. query_completed_work_serial == NULL: lag completed_serial by 1 submission until wait_fence / next submit.
+        {
+            WebGpuOpsV2 wgpu;
+            CHECK(wgpu.init(fake_dev, fake_queue, procs));
+            const DongGpuOpsV2 wops = wgpu.ops();
+            const DongGpuHandleV2 rt = wgpu.createOffscreenTarget(64, 64);
+            CHECK(rt != DONG_INVALID_GPU_HANDLE_V2);
+
+            DongGpuBufferDescV2 bdesc{64u, DONG_GPU_BUFFER_USAGE_STORAGE, "b1"};
+            const DongGpuHandleV2 b1 = wops.create_buffer(wops.user_data, &bdesc);
+            DongGpuTextureDescV2 tdesc{16u, 16u, DongGpuTextureFormatV2::RGBA8_UNORM, DONG_FALSE, DONG_FALSE, "t1"};
+            const DongGpuHandleV2 t1 = wops.create_texture(wops.user_data, &tdesc);
+
+            DongGpuExternalTextureDescV2 edesc{};
+            edesc.struct_size = sizeof(DongGpuExternalTextureDescV2);
+            edesc.kind = DONG_GPU_EXT_TEX_WGPU_TEX;
+            edesc.format = DongGpuTextureFormatV2::RGBA8_UNORM;
+            edesc.width = 32u;
+            edesc.height = 32u;
+            edesc.native_handle = 0xCAFE01u;
+            edesc.release_callback = extReleaseCb;
+            edesc.release_user_data = &st;
+            const DongGpuHandleV2 ext1 = wops.import_external_texture(wops.user_data, &edesc);
+            CHECK(b1 != 0u && t1 != 0u && ext1 != 0u);
+
+            // Open active_encoder for serial #1 and destroy resources mid-recording (retire_tag == next_serial == 1).
+            static constexpr float kClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            wops.begin_render_pass(wops.user_data, rt, kClear, DONG_TRUE, 64, 64);
+            wops.destroy_buffer(wops.user_data, b1);
+            wops.destroy_texture(wops.user_data, t1);
+            wops.release_external_texture(wops.user_data, ext1);
+
+            CHECK(st.released_buffers == 0u);
+            CHECK(st.released_textures == 0u);
+            CHECK(st.ext_release_callbacks == 0u);
+            CHECK(wgpu.liveCounts().deferred_buffers == 1u);
+            CHECK(wgpu.liveCounts().deferred_textures == 2u);
+
+            wops.end_render_pass(wops.user_data);
+            const uint64_t s1 = wops.submit_and_signal(wops.user_data);
+            CHECK(s1 == 1u);
+            // Lagged by 1 submission (1 > 1 ? 0 : 0) -> completed_serial MUST be 0, NOT 1!
+            CHECK(wops.query_completed_fence(wops.user_data) == 0u);
+            CHECK(st.released_buffers == 0u);
+            CHECK(st.released_textures == 0u);
+            CHECK(st.ext_release_callbacks == 0u);
+
+            // Destroying b2 right after submit #1 (no active_encoder -> retire_tag == submitted_serial == 1) also defers!
+            const DongGpuHandleV2 b2 = wops.create_buffer(wops.user_data, &bdesc);
+            wops.destroy_buffer(wops.user_data, b2);
+            CHECK(st.released_buffers == 0u);
+            CHECK(wgpu.liveCounts().deferred_buffers == 2u);
+
+            // Submission #2 advances lagged completed_serial to (2 - 1) == 1 -> pumps all retire_tag == 1 items!
+            wops.begin_render_pass(wops.user_data, rt, kClear, DONG_TRUE, 64, 64);
+            wops.end_render_pass(wops.user_data);
+            const uint64_t s2 = wops.submit_and_signal(wops.user_data);
+            CHECK(s2 == 2u);
+            CHECK(wops.query_completed_fence(wops.user_data) == 1u);
+            CHECK(st.released_buffers == 2u);
+            CHECK(st.released_textures == 1u);
+            CHECK(st.ext_release_callbacks == 1u && st.last_ext_handle == 0xCAFE01u);
+            CHECK(wgpu.liveCounts().deferred_buffers == 0u);
+            CHECK(wgpu.liveCounts().deferred_textures == 0u);
+
+            // Resource retired at serial #2 stays alive until explicit wait_fence(2).
+            const DongGpuHandleV2 b3 = wops.create_buffer(wops.user_data, &bdesc);
+            wops.destroy_buffer(wops.user_data, b3);
+            CHECK(wgpu.liveCounts().deferred_buffers == 1u);
+            wops.wait_fence(wops.user_data, s2);
+            CHECK(st.last_waited_serial == 2u);
+            CHECK(wops.query_completed_fence(wops.user_data) == 2u);
+            CHECK(wgpu.liveCounts().deferred_buffers == 0u);
+            CHECK(st.released_buffers == 3u);
+
+            wgpu.destroyOffscreenTarget(rt);
+            wgpu.shutdown();
+            CHECK(st.live_buffers == 0u && st.live_textures == 0u && st.live_views == 0u);
+        }
+
+        // 11b. Explicit query_completed_work_serial + unconditional pump in dong_wgpu_adapter_v2_destroy.
+        {
+            procs.query_completed_work_serial = +[](void* ud, DongWgpuQueue) -> uint64_t {
+                return static_cast<FakeWgpuState*>(ud)->explicit_completed_serial;
+            };
+            st.explicit_completed_serial = 0u;
+            st.ext_release_callbacks = 0u;
+
+            DongWgpuAdapterV2* raw_adapter = dong_wgpu_adapter_v2_create(fake_dev, fake_queue, &procs);
+            CHECK(raw_adapter != nullptr);
+            const DongGpuOpsV2 wops = dong_wgpu_adapter_v2_get_ops(raw_adapter);
+
+            DongGpuTextureDescV2 rtdesc{32u, 32u, DongGpuTextureFormatV2::RGBA8_UNORM, DONG_TRUE, DONG_FALSE, "rt2"};
+            const DongGpuHandleV2 rt2 = wops.create_texture(wops.user_data, &rtdesc);
+            DongGpuExternalTextureDescV2 edesc{};
+            edesc.struct_size = sizeof(DongGpuExternalTextureDescV2);
+            edesc.kind = DONG_GPU_EXT_TEX_WGPU_TEX;
+            edesc.format = DongGpuTextureFormatV2::RGBA8_UNORM;
+            edesc.width = 16u;
+            edesc.height = 16u;
+            edesc.native_handle = 0xCAFE02u;
+            edesc.release_callback = extReleaseCb;
+            edesc.release_user_data = &st;
+            const DongGpuHandleV2 ext2 = wops.import_external_texture(wops.user_data, &edesc);
+
+            static constexpr float kClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            wops.begin_render_pass(wops.user_data, rt2, kClear, DONG_TRUE, 32, 32);
+            wops.end_render_pass(wops.user_data);
+            const uint64_t s1 = wops.submit_and_signal(wops.user_data);
+            CHECK(s1 == 1u);
+            CHECK(dong_wgpu_adapter_v2_submit_count(raw_adapter) == 1u);
+
+            wops.release_external_texture(wops.user_data, ext2);
+            wops.destroy_texture(wops.user_data, rt2);
+            CHECK(st.ext_release_callbacks == 0u);
+
+            // Destroy adapter while explicit_completed_serial is still 0 -> must wait & unconditionally retire all!
+            dong_wgpu_adapter_v2_destroy(raw_adapter);
+            CHECK(st.ext_release_callbacks == 1u && st.last_ext_handle == 0xCAFE02u);
+            CHECK(st.live_buffers == 0u && st.live_textures == 0u && st.live_views == 0u);
+        }
+        tls_st = nullptr;
+    }
 
     std::puts("PASS: all gpu_driver_v2 tests succeeded");
     return 0;

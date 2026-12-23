@@ -139,7 +139,6 @@ private:
     int32_t last_mouse_y_ = 0;
     float current_dpi_scale_ = 1.0f;
     bool ime_active_ = false;
-    int32_t active_ime_codepoints_ = 0;
     godot::Vector2 last_ime_pos_ = godot::Vector2(-1.0f, -1.0f);
 
     godot::String html_path_;

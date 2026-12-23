@@ -779,7 +779,7 @@ pub fn build(b: *std.Build) void {
     shaders_step.dependOn(&shader_cmd.step);
 
     // =========================================================================
-    // Single Core Library: libdong.so + libdong.a (+ companion static archives)
+    // Single Core Library: libdong.so + libdong.a / dong_static.lib (+ companion static archives)
     // =========================================================================
     // iOS targets embed libdong.a statically; cross-compiling Darwin .dylib without a
     // macOS SDK sysroot cannot link host libSystem stubs.
@@ -830,7 +830,8 @@ pub fn build(b: *std.Build) void {
     configureCoreModule(b, static_mod, target, optimize, hb_lib, enable_vulkan, enable_tsfg, true, false, false, taffy_archive);
 
     const dong_static = b.addLibrary(.{
-        .name = "dong",
+        // Avoid colliding with dong.dll's import library (zig-out/lib/dong.lib) on Windows.
+        .name = if (target.result.os.tag == .windows) "dong_static" else "dong",
         .linkage = .static,
         .root_module = static_mod,
     });
@@ -856,7 +857,7 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&install_hb.step);
     b.getInstallStep().dependOn(&install_taffy.step);
 
-    const core_step = b.step("dong-core", "Build and install libdong.so, libdong.a, companion archives, and headers");
+    const core_step = b.step("dong-core", "Build and install shared/static Dong core library (dong_static.lib on Windows), companion archives, and headers");
     if (install_shared_step) |step| {
         core_step.dependOn(step);
     }
@@ -1502,8 +1503,128 @@ pub fn build(b: *std.Build) void {
         });
         brotli_cmd.step.dependOn(&install_wasm.step);
 
-        const web_step = b.step("web", "Build WebAssembly single-.wasm reactor (zig-out/web/dong.wasm + .wasm.br)");
+        const web_step = b.step("web", "Build WebAssembly single-.wasm reactor (zig-out/web/dong.wasm + .wasm.br; + dong.aot.wasm with -Dtsfg-aot=true -Dtsfg-static-modules=<list>)");
         web_step.dependOn(&install_wasm.step);
         web_step.dependOn(&brotli_cmd.step);
+
+        // Optional static-AOT WebAssembly reactor (`dong.aot.wasm` + `.wasm.br`).
+        // Left off the default `zig build web` graph so default builds stay fast; requires a
+        // tsfgc build with the `wasm32-unknown-unknown` LLVM target enabled.
+        if (enable_tsfg and enable_tsfg_aot) {
+            if (tsfg_static_modules) |mods_csv| {
+                var slug_list = std.ArrayList([]const u8).empty;
+                var mod_it = std.mem.splitScalar(u8, mods_csv, ',');
+                while (mod_it.next()) |raw_name| {
+                    const trimmed = std.mem.trim(u8, raw_name, " \t\r\n");
+                    if (trimmed.len == 0) continue;
+                    var slug_buf = std.ArrayList(u8).empty;
+                    for (trimmed, 0..) |ch, idx| {
+                        const is_alnum = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9');
+                        if (idx == 0 and ch >= '0' and ch <= '9') {
+                            slug_buf.appendSlice(b.allocator, "m_") catch @panic("OOM");
+                        }
+                        slug_buf.append(b.allocator, if (is_alnum or ch == '_') ch else '_') catch @panic("OOM");
+                    }
+                    slug_list.append(b.allocator, slug_buf.toOwnedSlice(b.allocator) catch @panic("OOM")) catch @panic("OOM");
+                }
+                if (slug_list.items.len > 0) {
+                    const wasm_aot_cmd = b.addSystemCommand(&.{
+                        py,
+                        "packages/dong-ui/tools/compile_tsfg_apps.py",
+                        "--tsfgc",
+                        tsfgc_bin,
+                        "--dong-root",
+                        ".",
+                        "--out-prefix",
+                        b.install_prefix,
+                        "--target",
+                        "wasm32-web",
+                        "--web-threading",
+                        "single",
+                        "--static-aot",
+                        "--aot-profile",
+                        tsfg_aot_profile,
+                        "--only",
+                        mods_csv,
+                    });
+                    wasm_aot_cmd.setCwd(b.path("."));
+                    wasm_aot_cmd.addArg("--static-gen-cpp");
+                    const gen_cpp_lp = wasm_aot_cmd.addOutputFileArg("tsfg_static_modules_gen.cpp");
+
+                    const web_aot_mod = b.createModule(.{
+                        .target = web_target,
+                        .optimize = web_opt,
+                        .link_libc = true,
+                        .link_libcpp = true,
+                        .strip = true,
+                    });
+                    web_aot_mod.addIncludePath(b.path("include"));
+                    web_aot_mod.addIncludePath(b.path("src"));
+                    web_aot_mod.addIncludePath(b.path("src/script"));
+                    web_aot_mod.addIncludePath(b.path("deps/taffy_ffi/include"));
+                    web_aot_mod.addIncludePath(b.path("third_party/harfbuzz/src"));
+                    web_aot_mod.addIncludePath(b.path("backends/gpu"));
+                    web_aot_mod.addCSourceFiles(.{
+                        .files = &web_core_cpp_sources,
+                        .flags = web_cpp_flags,
+                    });
+                    linkTsfgRuntime(b, web_aot_mod, web_target, true);
+                    web_aot_mod.addCSourceFiles(.{
+                        .files = &tsfg_core_cpp_sources,
+                        .flags = web_cpp_flags,
+                    });
+                    web_aot_mod.addCSourceFiles(.{
+                        .files = &tsfg_static_registry_default_source,
+                        .flags = web_cpp_flags,
+                    });
+                    web_aot_mod.addCSourceFile(.{
+                        .file = gen_cpp_lp,
+                        .flags = web_cpp_flags,
+                    });
+                    web_aot_mod.addCSourceFiles(.{
+                        .files = &core_c_sources,
+                        .flags = web_c_flags,
+                    });
+                    for (slug_list.items) |slug| {
+                        const obj_lp = wasm_aot_cmd.addPrefixedOutputFileArg(
+                            b.fmt("--static-obj-out={s}=", .{slug}),
+                            b.fmt("{s}.o", .{slug}),
+                        );
+                        web_aot_mod.addObjectFile(obj_lp);
+                    }
+                    web_aot_mod.linkLibrary(web_hb);
+                    web_aot_mod.addObjectFile(b.path(web_taffy.stripped));
+
+                    const web_aot_exe = b.addExecutable(.{
+                        .name = "dong.aot",
+                        .root_module = web_aot_mod,
+                    });
+                    web_aot_exe.entry = .disabled;
+                    web_aot_exe.rdynamic = true;
+                    web_aot_exe.link_gc_sections = true;
+                    if (build_taffy) {
+                        web_aot_exe.step.dependOn(web_taffy.step);
+                    } else {
+                        ensureTaffyAvailablePath(b, web_taffy.stripped, web_taffy.step, &web_aot_exe.step);
+                    }
+
+                    const install_aot_wasm = b.addInstallArtifact(web_aot_exe, .{
+                        .dest_dir = .{ .override = .{ .custom = "web" } },
+                    });
+                    const brotli_aot_cmd = b.addSystemCommand(&.{
+                        py,
+                        "-c",
+                        "import sys, pathlib; src = pathlib.Path(sys.argv[1]); dst = pathlib.Path(sys.argv[2]); " ++
+                            "data = src.read_bytes(); " ++
+                            "exec('try:\\n import brotli\\n dst.write_bytes(brotli.compress(data, quality=11))\\nexcept ImportError:\\n import subprocess\\n subprocess.run([\"node\", \"-e\", \"const fs=require(\\\\\"fs\\\\\"),z=require(\\\\\"zlib\\\\\");fs.writeFileSync(process.argv[2],z.brotliCompressSync(fs.readFileSync(process.argv[1]),{params:{[z.constants.BROTLI_PARAM_QUALITY]:11}}))\", str(src), str(dst)], check=True)')",
+                        b.pathJoin(&.{ b.install_prefix, "web/dong.aot.wasm" }),
+                        b.pathJoin(&.{ b.install_prefix, "web/dong.aot.wasm.br" }),
+                    });
+                    brotli_aot_cmd.step.dependOn(&install_aot_wasm.step);
+                    web_step.dependOn(&install_aot_wasm.step);
+                    web_step.dependOn(&brotli_aot_cmd.step);
+                }
+            }
+        }
     }
 }

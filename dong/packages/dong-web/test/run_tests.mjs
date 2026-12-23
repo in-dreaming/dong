@@ -776,4 +776,109 @@ await test("Canvas2DDrawListRenderer handles ABI v3 NINE_SLICE, VIDEO_FRAME (reg
   assert.ok(mainCtx.ops.some((op) => op[0] === "setLineDash" && op[1].length === 2));
 });
 
+await test("WebGL2 & Canvas2D preserve IMAGE/NINE_SLICE non-squared alpha, color.a === 0, TEXTURE_PREMUL blend switch, BACKDROP_FS clamp, and transformed Canvas2D backdrop crop", () => {
+  // 1) WebGL2: shaders clamp to acc.a (never max(acc.a, 1.0)), IMAGE/NINE_SLICE alpha math, and TEXTURE_PREMUL blend switch.
+  const { gl, calls } = createMockGl();
+  const shaderSources = [];
+  const blendCalls = [];
+  const uploadedBatches = [];
+  gl.shaderSource = (_s, src) => shaderSources.push(src);
+  gl.blendFuncSeparate = (...a) => blendCalls.push(a);
+  gl.bufferSubData = (_t, _o, data) => uploadedBatches.push(new Float32Array(data));
+  const glRenderer = new WebGL2DrawListRenderer(gl, { clearColor: [0, 0, 0, 0] });
+  const imgTex = { id: 77 };
+  glRenderer.registerImageTexture(1, imgTex, 64, 64);
+
+  const backdropFs = shaderSources.find((s) => s.includes("u_useColorMtx"));
+  assert.ok(backdropFs && backdropFs.includes("clamp(rgb, 0.0, acc.a)"), "BACKDROP_FS must clamp RGB to acc.a");
+  assert.ok(!backdropFs.includes("max(acc.a, 1.0)"), "BACKDROP_FS must not clamp RGB to max(acc.a, 1.0)");
+
+  const glCmds = [
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 1, rect: [0, 0, 20, 20], color: [1, 1, 1, 1], opacity: 0.5 },
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 1, rect: [30, 0, 20, 20], color: [1, 1, 1, 0], opacity: 1.0 },
+    { type: DONG_DRAW_CMD.IMAGE, flags: DONG_DRAW_FLAG.TEXTURE_PREMUL, imageId: 1, rect: [60, 0, 20, 20], color: [1, 0.5, 0.25, 1], opacity: 0.5 },
+    {
+      type: DONG_DRAW_CMD.NINE_SLICE,
+      flags: DONG_DRAW_FLAG.TEXTURE_PREMUL,
+      imageId: 1,
+      rect: [0, 40, 60, 60],
+      uv: [0, 0, 1, 1],
+      nineSliceUv: [0.25, 0.25, 0.25, 0.25],
+      nineSliceBorder: [10, 10, 10, 10],
+      color: [1, 1, 1, 0],
+      opacity: 1.0,
+    },
+  ];
+  const wglMem = buildDrawListMemory(glCmds);
+  blendCalls.length = 0;
+  uploadedBatches.length = 0;
+  glRenderer.render(wglMem.exports, wglMem.mv, 1, 200, 200, 1);
+
+  const quads = uploadedBatches.flatMap((b) => {
+    const out = [];
+    for (let i = 0; i < b.length; i += 20) out.push(Array.from(b.subarray(i, i + 20)));
+    return out;
+  });
+  const straightHalf = quads.find((q) => q[0] === 0 && q[1] === 0);
+  const straightZero = quads.find((q) => q[0] === 30 && q[1] === 0);
+  const premulHalf = quads.find((q) => q[0] === 60 && q[1] === 0);
+  const nsZero = quads.find((q) => q[0] === 0 && q[1] === 40);
+  assert.ok(straightHalf && Math.abs(straightHalf[7] - 0.5) < 1e-5 && straightHalf[13] === 0);
+  assert.ok(straightZero && straightZero[7] === 0, "IMAGE with color.a === 0 must render at alpha 0");
+  assert.ok(premulHalf && Math.abs(premulHalf[4] - 0.5) < 1e-5 && Math.abs(premulHalf[5] - 0.25) < 1e-5 && Math.abs(premulHalf[7] - 0.5) < 1e-5 && premulHalf[13] === 1);
+  assert.ok(nsZero && nsZero[7] === 0 && nsZero[16] === 0 && nsZero[17] === 0 && nsZero[18] === 0 && nsZero[19] === 0, "premul NINE_SLICE must keep zero radii and honor color.a === 0");
+  assert.ok(blendCalls.some((c) => c[0] === gl.ONE && c[1] === gl.ONE_MINUS_SRC_ALPHA), "TEXTURE_PREMUL must switch blend to ONE, ONE_MINUS_SRC_ALPHA");
+  assert.ok(blendCalls.some((c) => c[0] === gl.SRC_ALPHA && c[1] === gl.ONE_MINUS_SRC_ALPHA), "TEXTURE_PREMUL must restore blend to SRC_ALPHA, ONE_MINUS_SRC_ALPHA");
+  glRenderer.destroy();
+
+  // 2) Canvas2D: IMAGE/NINE_SLICE alpha math (color.a === 0 -> 0) and transformed BACKDROP_FILTER source crop.
+  const c2Ctx = createMockCtx2d();
+  c2Ctx.filter = "none";
+  c2Ctx.canvas = { width: 640, height: 480 };
+  const c2Draws = [];
+  c2Ctx.drawImage = (...a) => c2Draws.push({ args: a, alpha: c2Ctx.globalAlpha });
+  const c2Renderer = new Canvas2DDrawListRenderer(c2Ctx, { clearColor: [0, 0, 0, 0] });
+  const fakeImg = { width: 40, height: 40 };
+  c2Renderer.registerImageTexture(2, fakeImg, 40, 40);
+  const c2Cmds = [
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 2, rect: [0, 0, 20, 20], color: [1, 1, 1, 1], opacity: 0.5 },
+    { type: DONG_DRAW_CMD.IMAGE, imageId: 2, rect: [30, 0, 20, 20], color: [1, 1, 1, 0], opacity: 1.0 },
+    {
+      type: DONG_DRAW_CMD.NINE_SLICE,
+      imageId: 2,
+      rect: [0, 30, 40, 40],
+      uv: [0, 0, 1, 1],
+      nineSliceUv: [0.25, 0.25, 0.25, 0.25],
+      nineSliceBorder: [10, 10, 10, 10],
+      color: [1, 1, 1, 0],
+      opacity: 1.0,
+    },
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 1.0, transform: [1, 0, 0, 1, 30, 40] },
+    { type: DONG_DRAW_CMD.BACKDROP_FILTER, rect: [10, 20, 80, 50], radii: [0, 0, 0, 0], filterBlur: 8, filterOpacity: 1 },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+  ];
+  const c2Mem = buildDrawListMemory(c2Cmds);
+  c2Renderer.render(c2Mem.exports, c2Mem.mv, 1, 320, 240, 2);
+
+  // Mock save/restore does not revert globalAlpha, so verify each draw captures the right value when reset per command:
+  const c2CheckCtx = createMockCtx2d();
+  c2CheckCtx.filter = "none";
+  c2CheckCtx.canvas = { width: 640, height: 480 };
+  const alphaStack = [];
+  const c2CheckDraws = [];
+  c2CheckCtx.save = () => alphaStack.push(c2CheckCtx.globalAlpha);
+  c2CheckCtx.restore = () => { if (alphaStack.length) c2CheckCtx.globalAlpha = alphaStack.pop(); };
+  c2CheckCtx.drawImage = (...a) => c2CheckDraws.push({ args: a, alpha: c2CheckCtx.globalAlpha });
+  const c2CheckRenderer = new Canvas2DDrawListRenderer(c2CheckCtx, { clearColor: [0, 0, 0, 0] });
+  c2CheckRenderer.registerImageTexture(2, fakeImg, 40, 40);
+  c2CheckRenderer.render(c2Mem.exports, c2Mem.mv, 1, 320, 240, 2);
+  assert.equal(c2CheckDraws[0].alpha, 0.5, "Canvas2D IMAGE opacity=0.5 must render at 0.5");
+  assert.equal(c2CheckDraws[1].alpha, 0, "Canvas2D IMAGE color.a===0 must render at 0");
+  assert.equal(c2CheckDraws[2].alpha, 0, "Canvas2D NINE_SLICE color.a===0 must render at 0");
+  const bdDraw = c2CheckDraws.find((d) => d.args[0] === c2CheckCtx.canvas);
+  assert.ok(bdDraw, "Canvas2D BACKDROP_FILTER must draw from activeCtx.canvas");
+  assert.deepEqual(bdDraw.args.slice(1), [80, 120, 160, 100, 10, 20, 80, 50], "Canvas2D BACKDROP_FILTER must crop transformed AABB * dpr");
+  assert.ok(calls.length > 0);
+});
+
 console.log(`All ${passed} @dong/web tests passed.`);

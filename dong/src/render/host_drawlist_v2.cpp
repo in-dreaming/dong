@@ -182,8 +182,8 @@ struct HostBackendCtx {
 // HostDrawListContextV2
 // ============================================================================
 
-HostDrawListContextV2::HostDrawListContextV2()
-    : font_resolver_(font_registry_) {
+HostDrawListContextV2::HostDrawListContextV2() {
+    font_resolver_.emplace(font_registry_);
     font_slots_.push_back(FontSlot{});       // Reserve 0 = invalid
     texture_slots_.push_back(TextureSlot{}); // Reserve 0 = invalid
 }
@@ -214,7 +214,9 @@ DongResult HostDrawListContextV2::setTextProvider(const DongHostTextProviderV2* 
     }
     for (auto& kv : view_states_) {
         kv.second->text_state.clearAll();
-        const_cast<DongView*>(kv.first)->impl.markLayoutDirty();
+        DongView* v = const_cast<DongView*>(kv.first);
+        v->impl.setMeasureCallback(&HostDrawListContextV2::measureCallback, this);
+        v->impl.markLayoutDirty();
     }
     return DONG_RESULT_OK;
 }
@@ -227,14 +229,43 @@ DongResult HostDrawListContextV2::registerMemoryFont(const char* family,
     if (!data || len == 0u) return DONG_RESULT_ERR_INVALID_ARG;
     const std::string_view fam = (family && family[0]) ? std::string_view(family) : std::string_view("sans-serif");
     const uint16_t w = (weight >= 100 && weight <= 900) ? static_cast<uint16_t>(weight) : 0u;
-    const size_t added = font_resolver_.addCustomFontMemory(fam, data, len, w, italic != 0);
+    const size_t added = font_resolver_->addCustomFontMemory(fam, data, len, w, italic != 0);
     if (added == 0u) return DONG_RESULT_ERR_INVALID_ARG;
     default_font_id_ = 0u;
     for (auto& kv : view_states_) {
         kv.second->text_state.clearAll();
-        const_cast<DongView*>(kv.first)->impl.markLayoutDirty();
+        DongView* v = const_cast<DongView*>(kv.first);
+        v->impl.setMeasureCallback(&HostDrawListContextV2::measureCallback, this);
+        v->impl.markLayoutDirty();
     }
     return DONG_RESULT_OK;
+}
+
+void HostDrawListContextV2::clearMemoryFonts() {
+    font_slots_.resize(1u); // Preserve reserved slot 0
+    font_key_to_id_.clear();
+    default_font_id_ = 0u;
+    loaded_font_faces_.clear();
+    font_registry_.clear();
+    font_resolver_.emplace(font_registry_);
+    for (auto& kv : view_states_) {
+        if (kv.second) {
+            kv.second->text_state.clearAll();
+            kv.second->synced_font_faces_epoch = UINT64_MAX;
+            kv.second->commands.clear();
+            kv.second->glyphs.clear();
+            kv.second->stops.clear();
+        }
+        if (kv.first) {
+            DongView* v = const_cast<DongView*>(kv.first);
+            v->impl.setMeasureCallback(&HostDrawListContextV2::measureCallback, this);
+            v->impl.markLayoutDirty();
+        }
+    }
+}
+
+void clearHostContextMemoryFonts(DongHostContextV2* ctx) {
+    if (ctx) ctx->impl.clearMemoryFonts();
 }
 
 uint32_t HostDrawListContextV2::internFontFace(const std::string& path, uint32_t face_index) {
@@ -280,7 +311,7 @@ uint32_t HostDrawListContextV2::internHostFont(std::string_view family,
 
 uint32_t HostDrawListContextV2::ensureDefaultFontId() {
     if (default_font_id_ != 0u) return default_font_id_;
-    const ResolvedFont rf = font_resolver_.resolve("sans-serif", 400u, false, true);
+    const ResolvedFont rf = font_resolver_->resolve("sans-serif", 400u, false, true);
     if (rf.valid()) {
         default_font_id_ = internFontFace(rf.path, rf.face_index);
         if (default_font_id_ != 0u) return default_font_id_;
@@ -296,7 +327,7 @@ uint32_t HostDrawListContextV2::resolveFontIdByFamily(std::string_view family,
                                                       uint16_t weight,
                                                       bool italic) {
     const std::string_view fam = family.empty() ? std::string_view("sans-serif") : family;
-    const ResolvedFont rf = font_resolver_.resolve(fam, weight, italic, true);
+    const ResolvedFont rf = font_resolver_->resolve(fam, weight, italic, true);
     if (rf.valid()) {
         const uint32_t fid = internFontFace(rf.path, rf.face_index);
         if (fid != 0u) return fid;
@@ -551,7 +582,7 @@ bool HostDrawListContextV2::textShaperCallback(void* user_data,
                         pref_family, static_cast<int32_t>(params.font_weight), params.italic ? 1 : 0);
                     chosen_is_host = true;
                 } else {
-                    const ResolvedFont fb = self->font_resolver_.findFallbackForCodepoint(
+                    const ResolvedFont fb = self->font_resolver_->findFallbackForCodepoint(
                         base_cp, pref_family, params.font_weight, params.italic, true);
                     if (fb.valid()) {
                         const uint32_t fb_fid = self->internFontFace(fb.path, fb.face_index);
@@ -824,6 +855,7 @@ void HostDrawListContextV2::invalidateView(DongView* view) {
     if (auto it = view_states_.find(view); it != view_states_.end() && it->second) {
         it->second->text_state.clearAll();
     }
+    view->impl.setMeasureCallback(&HostDrawListContextV2::measureCallback, this);
     view->impl.markLayoutDirty();
 }
 
@@ -1078,7 +1110,8 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                     cmd.uv[2] = uv.u1; cmd.uv[3] = uv.v1;
                 }
                 resolveRadii(item.data.image.radii_index, cmd.radii);
-                cmd.opacity = cmd.color.a;
+                // Alpha is carried solely in cmd.color.a (matching textured UberQuad/DirectDraw).
+                cmd.opacity = 1.0f;
                 out_cmds.push_back(cmd);
                 break;
 
@@ -1099,7 +1132,7 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                         cmd.nine_slice_border[k] = ns.border_px[k];
                     }
                 }
-                cmd.opacity = cmd.color.a;
+                cmd.opacity = 1.0f;
                 out_cmds.push_back(cmd);
                 break;
 
@@ -1258,6 +1291,7 @@ void HostDrawListContextV2::syncViewFontFaces(DongView* view, ViewDrawState& vst
     }
     if (added_any) {
         vstate.text_state.clearAll();
+        view->impl.setMeasureCallback(&HostDrawListContextV2::measureCallback, this);
         view->impl.markLayoutDirty();
     }
 }
@@ -1398,6 +1432,104 @@ DongResult HostDrawListContextV2::buildDrawList(DongView* view, DongDrawListV2* 
                           ImageMetaV2& out_img) -> bool {
         auto* pc = static_cast<PaintCtx*>(ctx);
         return SharedPaintFrontendV2::resolveImageMeta(*pc->backend, pc->view->impl, node, st, out_img);
+    };
+
+    pi.video_ctx = &pctx;
+    pi.resolve_video = [](void* ctx, DongNodeHandle node, const dom::ComputedStyleCore& st,
+                          const LayoutBoxV2& box, VideoMetaV2& out_video) -> bool {
+        auto* pc = static_cast<PaintCtx*>(ctx);
+        if (!pc || !pc->view) return false;
+
+        out_video = {};
+        const auto& arena = pc->view->impl.arena();
+        media::VideoPlaybackInfo info{};
+        const bool has_info = pc->view->impl.videoController().getPlaybackInfo(node.index, info);
+        if (has_info) {
+            out_video.has_controls = info.has_controls;
+            out_video.paused = info.paused;
+            out_video.progress_01 = (info.duration > 1e-4)
+                                        ? static_cast<float>(std::clamp(info.current_time / info.duration, 0.0, 1.0))
+                                        : 0.0f;
+        } else {
+            std::string_view cv;
+            out_video.has_controls =
+                (arena.getAttr(node, static_cast<DongAtomId>(dom::BuiltinAtom::Controls), &cv) == DONG_RESULT_OK);
+        }
+
+        const media::VideoFrameSnapshot* snap = pc->view->impl.videoController().latestFrame(node.index);
+        const bool has_decoded = (snap && snap->width > 0u && snap->height > 0u);
+        std::string_view poster_attr;
+        const DongAtomId poster_atom = arena.atoms().find("poster");
+        const bool has_poster =
+            (poster_atom != DONG_ATOM_INVALID &&
+             arena.getAttr(node, poster_atom, &poster_attr) == DONG_RESULT_OK &&
+             !poster_attr.empty());
+        std::string_view src_attr;
+        const bool has_src =
+            (arena.getAttr(node, static_cast<DongAtomId>(dom::BuiltinAtom::Src), &src_attr) == DONG_RESULT_OK &&
+             !src_attr.empty());
+
+        if (!has_decoded && (has_poster || !has_src)) {
+            return true;
+        }
+
+        // Deterministic non-zero video_id derived from the DOM node slot (safe across rebuilds).
+        out_video.has_frame = true;
+        out_video.frame.video_id = node.index + 1u;
+        out_video.frame.uv = {0.0f, 0.0f, 1.0f, 1.0f};
+        out_video.tint_premul_rgba8 = 0xFFFFFFFFu;
+        if (has_decoded) {
+            out_video.frame.format = (snap->format == DONG_VIDEO_FORMAT_EXTERNAL_TEXTURE)
+                                         ? static_cast<uint32_t>(DONG_VIDEO_FORMAT_RGBA8)
+                                         : static_cast<uint32_t>(snap->format);
+            out_video.frame.color_space = static_cast<uint32_t>(snap->color_space);
+            out_video.frame.color_range = static_cast<uint32_t>(snap->color_range);
+            out_video.frame.flags =
+                ((snap->flags & DONG_VIDEO_FRAME_FLAG_FLIP_Y) ? DONG_VIDEO_YUV_FLAG_FLIP_Y : 0u) |
+                ((snap->flags & DONG_VIDEO_FRAME_FLAG_PREMULTIPLIED) ? DONG_VIDEO_YUV_FLAG_PREMULTIPLIED : 0u);
+
+            const float bw = box.border_box.w;
+            const float bh = box.border_box.h;
+            if (bw > 0.0f && bh > 0.0f) {
+                const uint8_t fit = st.hasDefaultRare() ? DONG_OBJECT_FIT_CONTAIN : st.rare().object_fit;
+                const float pos_x = st.hasDefaultRare() ? 50.0f : st.rare().object_pos_x;
+                const float pos_y = st.hasDefaultRare() ? 50.0f : st.rare().object_pos_y;
+                const bool pos_x_pct = st.hasDefaultRare() ? true : (st.rare().object_pos_x_pct != 0u);
+                const bool pos_y_pct = st.hasDefaultRare() ? true : (st.rare().object_pos_y_pct != 0u);
+                const float nw = static_cast<float>(snap->width);
+                const float nh = static_cast<float>(snap->height);
+                const float fx = pos_x_pct ? (pos_x * 0.01f) : 0.0f;
+                const float fy = pos_y_pct ? (pos_y * 0.01f) : 0.0f;
+
+                if (fit == DONG_OBJECT_FIT_COVER) {
+                    const float scale = std::max(bw / nw, bh / nh);
+                    const float vis_u = std::clamp(bw / (nw * scale), 0.0f, 1.0f);
+                    const float vis_v = std::clamp(bh / (nh * scale), 0.0f, 1.0f);
+                    const float ox = pos_x_pct ? ((1.0f - vis_u) * fx) : std::clamp(-pos_x / (nw * scale), 0.0f, 1.0f - vis_u);
+                    const float oy = pos_y_pct ? ((1.0f - vis_v) * fy) : std::clamp(-pos_y / (nh * scale), 0.0f, 1.0f - vis_v);
+                    out_video.frame.uv = {ox, oy, ox + vis_u, oy + vis_v};
+                } else if (fit == DONG_OBJECT_FIT_CONTAIN || fit == DONG_OBJECT_FIT_SCALE_DOWN) {
+                    float scale = std::min(bw / nw, bh / nh);
+                    if (fit == DONG_OBJECT_FIT_SCALE_DOWN) scale = std::min(scale, 1.0f);
+                    const float dw = nw * scale;
+                    const float dh = nh * scale;
+                    const float rx = box.border_box.x + (pos_x_pct ? (bw - dw) * fx : pos_x);
+                    const float ry = box.border_box.y + (pos_y_pct ? (bh - dh) * fy : pos_y);
+                    out_video.has_custom_rect = true;
+                    out_video.custom_rect = RectF{rx, ry, dw, dh};
+                } else if (fit == DONG_OBJECT_FIT_NONE) {
+                    const float rx = box.border_box.x + (pos_x_pct ? (bw - nw) * fx : pos_x);
+                    const float ry = box.border_box.y + (pos_y_pct ? (bh - nh) * fy : pos_y);
+                    out_video.has_custom_rect = true;
+                    out_video.custom_rect = RectF{rx, ry, nw, nh};
+                }
+            }
+        } else {
+            out_video.frame.format = static_cast<uint32_t>(DONG_VIDEO_FORMAT_RGBA8);
+            out_video.frame.color_space = static_cast<uint32_t>(DONG_VIDEO_COLOR_SPACE_SRGB);
+            out_video.frame.color_range = static_cast<uint32_t>(DONG_VIDEO_COLOR_RANGE_FULL);
+        }
+        return true;
     };
 
     pi.text_hash_ctx = &vstate.text_state;

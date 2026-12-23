@@ -1275,11 +1275,34 @@ DongResult TsfgScriptEngineV2::detachView(DongView* view) {
         if (views_[i].view == view) {
             const uint32_t vid = views_[i].id;
             (void)dong_event_set_callback(view, nullptr, nullptr);
+            for (const auto& l : listeners_) {
+                if (l.view_id == vid && l.core_listener_id != 0u) {
+                    const DongNodeHandle h = (l.node_id != 0u)
+                                                 ? unpackNodeHandle(l.node_id)
+                                                 : view->impl.documentHandle();
+                    (void)view->impl.removeEventListener(h, l.core_listener_id);
+                }
+            }
             views_.erase(views_.begin() + static_cast<std::ptrdiff_t>(i));
             listeners_.erase(
                 std::remove_if(listeners_.begin(), listeners_.end(),
                                [vid](const ListenerEntry& e) { return e.view_id == vid; }),
                 listeners_.end());
+            timers_.erase(
+                std::remove_if(timers_.begin(), timers_.end(),
+                               [vid](const TimerEntry& t) { return t.view_id == vid; }),
+                timers_.end());
+            rafs_.erase(
+                std::remove_if(rafs_.begin(), rafs_.end(),
+                               [vid](const RafEntry& r) { return r.view_id == vid; }),
+                rafs_.end());
+            for (auto fit = active_fetches_.begin(); fit != active_fetches_.end(); ) {
+                if (fit->second.view_id == vid) {
+                    fit = active_fetches_.erase(fit);
+                } else {
+                    ++fit;
+                }
+            }
             return DONG_RESULT_OK;
         }
     }
@@ -1299,7 +1322,7 @@ TsfgScriptEngineV2::ViewEntry* TsfgScriptEngineV2::resolveView(uint32_t view_id)
     for (auto& ve : views_) {
         if (ve.id == view_id) return &ve;
     }
-    return &views_[0];
+    return nullptr;
 }
 
 const TsfgScriptEngineV2::ViewEntry* TsfgScriptEngineV2::resolveView(uint32_t view_id) const noexcept {
@@ -1308,7 +1331,7 @@ const TsfgScriptEngineV2::ViewEntry* TsfgScriptEngineV2::resolveView(uint32_t vi
     for (const auto& ve : views_) {
         if (ve.id == view_id) return &ve;
     }
-    return &views_[0];
+    return nullptr;
 }
 
 DongView* TsfgScriptEngineV2::resolveDongView(uint32_t view_id) noexcept {
@@ -1634,7 +1657,57 @@ DongResult TsfgScriptEngineV2::commitPendingHotReload(DongTsfgHotReloadStatsV2* 
 
     auto pending = std::move(pending_hot_reloads_);
     pending_hot_reloads_.clear();
-    const uint32_t def_vid = views_.empty() ? 1u : views_[0].id;
+
+    struct RemovedCoreListener {
+        uint32_t view_id = 0u;
+        uint64_t node_id = 0u;
+        uint64_t core_listener_id = 0u;
+    };
+    auto purgeModuleResources = [&](uint64_t purge_mod_id) {
+        if (purge_mod_id == 0u) return;
+        std::vector<RemovedCoreListener> candidate_core;
+        for (const auto& e : listeners_) {
+            if (e.module_id == purge_mod_id && e.core_listener_id != 0u) {
+                candidate_core.push_back(RemovedCoreListener{e.view_id, e.node_id, e.core_listener_id});
+            }
+        }
+        listeners_.erase(
+            std::remove_if(listeners_.begin(), listeners_.end(),
+                           [purge_mod_id](const ListenerEntry& e) { return e.module_id == purge_mod_id; }),
+            listeners_.end());
+        for (const auto& cand : candidate_core) {
+            bool still_used = false;
+            for (const auto& rem : listeners_) {
+                if (rem.view_id == cand.view_id && rem.core_listener_id == cand.core_listener_id) {
+                    still_used = true;
+                    break;
+                }
+            }
+            if (!still_used) {
+                if (ViewEntry* ve = resolveView(cand.view_id); ve && ve->view) {
+                    const DongNodeHandle h = (cand.node_id != 0u)
+                                                 ? unpackNodeHandle(cand.node_id)
+                                                 : ve->view->impl.documentHandle();
+                    (void)ve->view->impl.removeEventListener(h, cand.core_listener_id);
+                }
+            }
+        }
+        timers_.erase(
+            std::remove_if(timers_.begin(), timers_.end(),
+                           [purge_mod_id](const TimerEntry& t) { return t.module_id == purge_mod_id; }),
+            timers_.end());
+        rafs_.erase(
+            std::remove_if(rafs_.begin(), rafs_.end(),
+                           [purge_mod_id](const RafEntry& r) { return r.module_id == purge_mod_id; }),
+            rafs_.end());
+        for (auto fit = active_fetches_.begin(); fit != active_fetches_.end(); ) {
+            if (fit->second.module_id == purge_mod_id) {
+                fit = active_fetches_.erase(fit);
+            } else {
+                ++fit;
+            }
+        }
+    };
 
     for (auto& req : pending) {
         size_t replace_idx = modules_.size();
@@ -1644,21 +1717,24 @@ DongResult TsfgScriptEngineV2::commitPendingHotReload(DongTsfgHotReloadStatsV2* 
                 break;
             }
         }
+        const uint64_t old_mod_id = (replace_idx < modules_.size())
+                                        ? modules_[replace_idx]->moduleId()
+                                        : 0u;
         auto next_slot = std::make_unique<TsfgModuleSlot>();
-        const uint64_t mod_id = (replace_idx < modules_.size())
-                                    ? modules_[replace_idx]->moduleId()
-                                    : next_module_id_++;
-        next_slot->setModuleId(mod_id);
+        const uint64_t new_mod_id = next_module_id_++;
+        next_slot->setModuleId(new_mod_id);
         {
-            ScopedActiveModule scope(call_module_stack_, mod_id);
+            ScopedActiveModule scope(call_module_stack_, new_mod_id);
             if (!next_slot->loadBytecode(engine_, req.module_name, req.bytes.data(), req.bytes.size(),
                                          /*auto_init=*/true, /*bind_redirect_table=*/false)) {
                 recordModuleDiagnostics(*next_slot, /*allow_clear=*/false);
+                purgeModuleResources(new_mod_id);
                 stats.failed_modules++;
                 continue;
             }
         }
         if (replace_idx < modules_.size()) {
+            purgeModuleResources(old_mod_id);
             TsfgModuleSlot* old_slot = modules_[replace_idx].get();
             const bool was_owner = (active_redirect_owner_ == old_slot);
             if (was_owner) {
@@ -1666,7 +1742,7 @@ DongResult TsfgScriptEngineV2::commitPendingHotReload(DongTsfgHotReloadStatsV2* 
                 active_redirect_owner_ = nullptr;
             }
             modules_[replace_idx] = std::move(next_slot);
-            if (was_owner) {
+            if (was_owner || active_redirect_owner_ == nullptr) {
                 ensureModuleRedirectBound(*modules_[replace_idx]);
             }
         } else {
@@ -1674,13 +1750,7 @@ DongResult TsfgScriptEngineV2::commitPendingHotReload(DongTsfgHotReloadStatsV2* 
             ensureModuleRedirectBound(*modules_.back());
         }
         auto& active = (replace_idx < modules_.size()) ? *modules_[replace_idx] : *modules_.back();
-        if (active.hasExport("__dong_init")) {
-            alignas(8) TsfgVal init_args[1] = {tsfg_val_u32(def_vid)};
-            (void)callLifecycleExport(active, "__dong_init", init_args, 1u, nullptr, true);
-        }
-        if (active.hasExport("__dong_flush_cmds") && last_trap_code_ == TSFG_TRAP_NONE) {
-            (void)callLifecycleExport(active, "__dong_flush_cmds", nullptr, 0u, nullptr, false);
-        }
+        initializeLoadedModule(active);
         stats.committed_modules++;
         hot_reload_epoch_++;
     }

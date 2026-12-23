@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#if !defined(__wasm__)
 #include <fstream>
+#endif
 #include <functional>
 #include <new>
 
@@ -221,11 +223,11 @@ bool writeBmp32TopDown(const char* path, uint32_t w, uint32_t h, const uint8_t* 
     put16(28, 32u);
     put32(34, pixel_bytes);
 
+    std::vector<uint8_t> row_bgra(row_bytes);
+#if !defined(__wasm__)
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-
-    std::vector<uint8_t> row_bgra(row_bytes);
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* src = straight_rgba + static_cast<size_t>(y) * row_bytes;
         for (uint32_t x = 0; x < w; ++x) {
@@ -237,6 +239,23 @@ bool writeBmp32TopDown(const char* path, uint32_t w, uint32_t h, const uint8_t* 
         ofs.write(reinterpret_cast<const char*>(row_bgra.data()), static_cast<std::streamsize>(row_bytes));
     }
     return ofs.good();
+#else
+    std::FILE* fp = std::fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = (std::fwrite(hdr, 1u, sizeof(hdr), fp) == sizeof(hdr));
+    for (uint32_t y = 0; y < h && ok; ++y) {
+        const uint8_t* src = straight_rgba + static_cast<size_t>(y) * row_bytes;
+        for (uint32_t x = 0; x < w; ++x) {
+            row_bgra[x * 4 + 0] = src[x * 4 + 2];
+            row_bgra[x * 4 + 1] = src[x * 4 + 1];
+            row_bgra[x * 4 + 2] = src[x * 4 + 0];
+            row_bgra[x * 4 + 3] = src[x * 4 + 3];
+        }
+        ok = (std::fwrite(row_bgra.data(), 1u, row_bytes, fp) == row_bytes);
+    }
+    if (std::fclose(fp) != 0) ok = false;
+    return ok;
+#endif
 }
 
 uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
@@ -308,11 +327,10 @@ bool writePngRgba8(const char* path, uint32_t w, uint32_t h, const uint8_t* stra
     zlib.push_back(static_cast<uint8_t>((adler32 >> 8u) & 0xFFu));
     zlib.push_back(static_cast<uint8_t>(adler32 & 0xFFu));
 
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-
+    std::vector<uint8_t> file_bytes;
+    file_bytes.reserve(64u + zlib.size());
     static constexpr uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    ofs.write(reinterpret_cast<const char*>(kSig), 8);
+    file_bytes.insert(file_bytes.end(), kSig, kSig + 8);
 
     auto writeBe32 = [&](uint32_t v) {
         const uint8_t b[4] = {
@@ -321,14 +339,14 @@ bool writePngRgba8(const char* path, uint32_t w, uint32_t h, const uint8_t* stra
             static_cast<uint8_t>((v >> 8u) & 0xFFu),
             static_cast<uint8_t>(v & 0xFFu),
         };
-        ofs.write(reinterpret_cast<const char*>(b), 4);
+        file_bytes.insert(file_bytes.end(), b, b + 4);
     };
 
     auto writeChunk = [&](const char tag[4], const uint8_t* payload, size_t len) {
         writeBe32(static_cast<uint32_t>(len));
-        ofs.write(tag, 4);
+        file_bytes.insert(file_bytes.end(), reinterpret_cast<const uint8_t*>(tag), reinterpret_cast<const uint8_t*>(tag) + 4);
         if (len > 0 && payload) {
-            ofs.write(reinterpret_cast<const char*>(payload), static_cast<std::streamsize>(len));
+            file_bytes.insert(file_bytes.end(), payload, payload + len);
         }
         uint32_t crc = 0xFFFFFFFFu;
         crc = crc32Update(crc, reinterpret_cast<const uint8_t*>(tag), 4);
@@ -352,7 +370,19 @@ bool writePngRgba8(const char* path, uint32_t w, uint32_t h, const uint8_t* stra
     writeChunk("IHDR", ihdr, sizeof(ihdr));
     writeChunk("IDAT", zlib.data(), zlib.size());
     writeChunk("IEND", nullptr, 0);
+
+#if !defined(__wasm__)
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(file_bytes.data()), static_cast<std::streamsize>(file_bytes.size()));
     return ofs.good();
+#else
+    std::FILE* fp = std::fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = (std::fwrite(file_bytes.data(), 1u, file_bytes.size(), fp) == file_bytes.size());
+    if (std::fclose(fp) != 0) ok = false;
+    return ok;
+#endif
 }
 
 } // namespace
@@ -577,6 +607,7 @@ bool DongRenderContextV2Impl::initAuto(const DongRenderCtxConfigV2* config) {
         }
     }
 #else
+    (void)pref;
     (void)enable_surface;
     (void)prefer_sw;
 #endif

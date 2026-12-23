@@ -22,6 +22,7 @@ Options:
     --with-aot-toolchain       Also install companion tsfg-aot-toolchain-<platform>
     --local-aot-toolchain PATH Use a local AOT toolchain archive (alias: --local-aot-zip)
     --with-runtime-targets     Also install tsfg-runtime-targets-1.0.0.tar.gz into <output>/runtime-targets/
+    --runtime-targets-only     Install or verify runtime-targets only (skip host base SDK)
     --local-runtime-targets P  Use a local tsfg-runtime-targets archive (.tar.gz)
     --verify-only              Verify an existing SDK installation without downloading
     --force                    Re-download and reinstall even if .installed.stamp matches
@@ -96,11 +97,11 @@ KNOWN_RELEASES: Dict[Tuple[str, str], Dict[str, Any]] = {
         "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
         "archive_ext": ".zip",
         "archive_sha256": "853a0ad925199cedc31517e26035e69e427cdafd2f4db1687ea8ab4cd5781877",
-        "manifest_sha256": None,
+        "manifest_sha256": "eca0bcc6a25c64230455c8e8e82fc33a90ddc53378a1b2bd865c01c35dcdd1e4",
         "aot_sha256": "04654fa9a6572dcc07c751e9f7c4f9a2d8fd61049bf657a3fcacc2fa54df76b7",
-        "aot_manifest_sha256": None,
-        "runtime_targets_sha256": "99618ac0d91c164fa794f39bd036db061e8c900801a7601924eeb4a6ffa78d09",
-        "runtime_targets_manifest_sha256": None,
+        "aot_manifest_sha256": "e0b0d0679b50237551a00e5104d54218cce74bfecf97d91f28596418a6e413c3",
+        "runtime_targets_sha256": "10d8c6b613b99d97a826d025734396e6bc90e3022d4db1f43e3afbf50a335ebb",
+        "runtime_targets_manifest_sha256": "3ad18d95cdb73f6a8cbe694b3d39495058408939288ffe77c0c777711fed3505",
         "published": True,
     },
     ("v1.0.0-rc.8", "macos-arm64"): {
@@ -999,6 +1000,11 @@ def main() -> int:
         help="Also download/install tsfg-runtime-targets-1.0.0.tar.gz into <output>/runtime-targets/",
     )
     parser.add_argument(
+        "--runtime-targets-only",
+        action="store_true",
+        help="Only install or verify runtime-targets (skip host base SDK check/download; useful on unpublished hosts)",
+    )
+    parser.add_argument(
         "--local-runtime-targets",
         dest="local_runtime_targets",
         default=None,
@@ -1092,7 +1098,8 @@ def main() -> int:
         elif aot_asset_name in sums_map:
             expected_aot_sha = sums_map[aot_asset_name]
 
-    want_rt = bool(args.with_runtime_targets or local_rt)
+    rt_only = bool(args.runtime_targets_only)
+    want_rt = bool(rt_only or args.with_runtime_targets or local_rt)
     rt_out_dir = output_dir / "runtime-targets"
     expected_rt_sha: Optional[str] = (
         strip_sha256_prefix(args.runtime_targets_sha256)
@@ -1368,26 +1375,27 @@ def main() -> int:
         if not output_dir.is_dir():
             print(f"[tsfg-sdk] ERROR: SDK directory not found: {output_dir}", file=sys.stderr)
             return 1
-        if not check_fast_stamp(
-            output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha
-        ) or (
-            local_zip_sha is not None
-            and not check_fast_stamp(output_dir, args.version, plat, local_zip_sha, None)
-        ):
-            print(
-                f"[tsfg-sdk] ERROR: {output_dir / STAMP_FILENAME} missing or mismatched "
-                f"for {args.version} ({plat})",
-                file=sys.stderr,
+        if not rt_only:
+            if not check_fast_stamp(
+                output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha
+            ) or (
+                local_zip_sha is not None
+                and not check_fast_stamp(output_dir, args.version, plat, local_zip_sha, None)
+            ):
+                print(
+                    f"[tsfg-sdk] ERROR: {output_dir / STAMP_FILENAME} missing or mismatched "
+                    f"for {args.version} ({plat})",
+                    file=sys.stderr,
+                )
+                return 1
+            sdk_manifest_check = expected_manifest_sha or read_stamp_manifest_sha(output_dir)
+            ok, err, _ = verify_sdk_tree(
+                output_dir, plat, sdk_manifest_check, verify_manifest_files=True
             )
-            return 1
-        sdk_manifest_check = expected_manifest_sha or read_stamp_manifest_sha(output_dir)
-        ok, err, _ = verify_sdk_tree(
-            output_dir, plat, sdk_manifest_check, verify_manifest_files=True
-        )
-        if not ok:
-            print(f"[tsfg-sdk] ERROR: {err}", file=sys.stderr)
-            return 1
-        if want_aot:
+            if not ok:
+                print(f"[tsfg-sdk] ERROR: {err}", file=sys.stderr)
+                return 1
+        if want_aot and not rt_only:
             if not aot_out_dir.is_dir() or not check_aot_stamp(aot_out_dir, local_aot_sha):
                 print(
                     f"[tsfg-sdk] ERROR: AOT toolchain stamp missing or mismatched at {aot_out_dir}",
@@ -1431,10 +1439,13 @@ def main() -> int:
             if not rt_ok:
                 print(f"[tsfg-sdk] ERROR: {rt_err}", file=sys.stderr)
                 return 1
-        print(f"[tsfg-sdk] OK: verified {args.version} ({plat}) at {output_dir}")
+        if rt_only:
+            print(f"[tsfg-sdk] OK: verified runtime-targets ({args.version}) at {rt_out_dir}")
+        else:
+            print(f"[tsfg-sdk] OK: verified {args.version} ({plat}) at {output_dir}")
         return 0
 
-    sdk_up_to_date = (
+    sdk_up_to_date = rt_only or (
         not args.force
         and check_fast_stamp(output_dir, args.version, plat, expected_archive_sha, expected_manifest_sha)
         and (
@@ -1442,7 +1453,7 @@ def main() -> int:
             or check_fast_stamp(output_dir, args.version, plat, local_zip_sha, None)
         )
     )
-    aot_up_to_date = (not want_aot) or (not args.force and check_aot_stamp(aot_out_dir, local_aot_sha))
+    aot_up_to_date = rt_only or (not want_aot) or (not args.force and check_aot_stamp(aot_out_dir, local_aot_sha))
     rt_up_to_date = (not want_rt) or (sdk_up_to_date and not args.force and check_rt_stamp(rt_out_dir, local_rt_sha))
 
     # Mode 2: Fast idempotent check (<10 ms) unless --force.
@@ -1526,7 +1537,11 @@ def main() -> int:
             )
             print(f"[tsfg-sdk] Installed {args.version} ({plat}) to {output_dir}")
         else:
-            print(f"[tsfg-sdk] Base SDK up to date at {output_dir}; installing companion packages...")
+            if rt_only:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                print(f"[tsfg-sdk] --runtime-targets-only: installing runtime-targets into {rt_out_dir}...")
+            else:
+                print(f"[tsfg-sdk] Base SDK up to date at {output_dir}; installing companion packages...")
 
         # Optional companion AOT toolchain (`tsfg-aot-toolchain-<platform>`, auto-discovered by `tsfgc`).
         if want_aot and not aot_up_to_date:
