@@ -2,6 +2,8 @@
 #include "../backends/gpu/gpu_driver_v2.hpp"
 #include "../deps/taffy_ffi/include/dong_taffy.h"
 #include "../include/dong_dom_abi.h"
+#include "../include/dong_platform.h"
+#include "../include/dong_render_v2.h"
 #include "../include/dong_tsfg_abi.h"
 #include "../src/core/dong_runtime_v2.hpp"
 #include "../src/render/color_emoji_atlas_v2.hpp"
@@ -17,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -62,6 +65,85 @@ static bool nearU8(uint8_t a, uint8_t b, int tol = 18) noexcept {
 
 static uint64_t packHandle(DongNodeHandle h) noexcept {
     return (static_cast<uint64_t>(h.generation) << 32u) | static_cast<uint64_t>(h.index);
+}
+
+// Builds a 30x30 9-slice test BMP:
+//   - 10x10 corners: pure RED   (255, 0, 0)
+//   - 10px edges:    pure BLUE  (0, 80, 255)
+//   - 10x10 center:  pure GREEN (0, 220, 40)
+static std::vector<uint8_t> makeNineSliceBmp30() {
+    constexpr uint32_t w = 30u;
+    constexpr uint32_t h = 30u;
+    const uint32_t row_stride = ((w * 3u + 3u) / 4u) * 4u;
+    const uint32_t pixel_bytes = row_stride * h;
+    const uint32_t file_size = 54u + pixel_bytes;
+    std::vector<uint8_t> buf(file_size, 0u);
+    auto put16 = [&](size_t off, uint16_t v) {
+        buf[off] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto put32 = [&](size_t off, uint32_t v) {
+        buf[off] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+    buf[0] = 'B';
+    buf[1] = 'M';
+    put32(2, file_size);
+    put32(10, 54u);
+    put32(14, 40u);
+    put32(18, w);
+    put32(22, static_cast<uint32_t>(-static_cast<int32_t>(h))); // top-down DIB
+    put16(26, 1u);
+    put16(28, 24u);
+    put32(34, pixel_bytes);
+    for (uint32_t y = 0; y < h; ++y) {
+        const bool y_edge = (y < 10u || y >= 20u);
+        for (uint32_t x = 0; x < w; ++x) {
+            const bool x_edge = (x < 10u || x >= 20u);
+            uint8_t r = 0, g = 220, b = 40; // center = green
+            if (x_edge && y_edge) {
+                r = 255; g = 0; b = 0;      // corner = red
+            } else if (x_edge || y_edge) {
+                r = 0; g = 80; b = 255;     // edge = blue
+            }
+            const size_t off = 54u + static_cast<size_t>(y) * row_stride + static_cast<size_t>(x) * 3u;
+            buf[off + 0] = b;
+            buf[off + 1] = g;
+            buf[off + 2] = r;
+        }
+    }
+    return buf;
+}
+
+struct E2EVfsData {
+    std::vector<uint8_t> nine_slice_bmp;
+};
+
+static int e2eVfsExists(DongFileSystem* fs, const char* path) {
+    if (!fs || !fs->user_data || !path) return 0;
+    return std::strcmp(path, "vfs://ui/nine_slice_30.bmp") == 0 ? 1 : 0;
+}
+
+static DongFileSystemResult e2eVfsReadAll(DongFileSystem* fs, const char* path, DongFileData* out_data) {
+    if (!fs || !fs->user_data || !path || !out_data) return DONG_FS_ERR_INVALID_ARG;
+    if (std::strcmp(path, "vfs://ui/nine_slice_30.bmp") != 0) return DONG_FS_ERR_NOT_FOUND;
+    const auto* d = static_cast<const E2EVfsData*>(fs->user_data);
+    void* copy = std::malloc(d->nine_slice_bmp.size());
+    if (!copy) return DONG_FS_ERR_IO;
+    std::memcpy(copy, d->nine_slice_bmp.data(), d->nine_slice_bmp.size());
+    out_data->data = copy;
+    out_data->size = d->nine_slice_bmp.size();
+    return DONG_FS_OK;
+}
+
+static void e2eVfsFree(DongFileSystem* /*fs*/, DongFileData* data) {
+    if (data && data->data) {
+        std::free(data->data);
+        data->data = nullptr;
+        data->size = 0;
+    }
 }
 
 // ============================================================================
@@ -294,7 +376,7 @@ int main() {
     atlas_desc.width = 1024;
     atlas_desc.height = 1024;
     atlas_desc.format = DongGpuTextureFormatV2::RGBA8_UNORM;
-    atlas_desc.render_target = false;
+    atlas_desc.render_target = DONG_FALSE;
     atlas_desc.debug_name = "ImageAtlasV2";
     const DongGpuHandleV2 atlas_tex = vk_ops.ops().create_texture(vk_ops.ops().user_data, &atlas_desc);
     CHECK(atlas_tex != kInvalidGpuHandleV2, "Failed to create ImageAtlasV2 texture");
@@ -443,19 +525,15 @@ int main() {
     CHECK(dong_dom_query_id_str(ctx.view, sv("op_b"), &op_b) == DONG_RESULT_OK, "op_b");
     CHECK(dong_dom_query_id_str(ctx.view, sv("sticky_hdr"), &sticky_hdr) == DONG_RESULT_OK, "sticky_hdr");
 
-    // Verify real single-pass shaping across measure -> layout!
     CHECK(ctx.layout_cache.stats().shaping_passes == 1,
           "Expected shaping_passes == 1, got %zu", ctx.layout_cache.stats().shaping_passes);
 
-    // Build absolute viewport-space LayoutBoxV2 map from Taffy output.
     DongNodeHandle doc{};
     CHECK(dong_dom_get_document(ctx.view, &doc) == DONG_RESULT_OK, "get_document failed");
     buildAbsoluteBoxes(ctx.view, root, 0.0f, 0.0f, ctx.abs_boxes);
-    // Also map cell_wrap's text box to cell_wrap's padded interior for clean reading.
     ctx.abs_boxes[text_node.index] = ctx.abs_boxes[cell_wrap.index];
     ctx.abs_boxes[text_node.index].border_box.x += 8.0f;
     ctx.abs_boxes[text_node.index].border_box.y += 14.0f;
-    // Simulate scroll on sticky_wrap so sticky_hdr exercises sticky offset clamping.
     ctx.abs_boxes[sticky_wrap.index].scroll_y = 20.0f;
 
     // 8. Verify CSS StackingContextBuilderV2: group opacity promotion + nested transform math!
@@ -478,7 +556,7 @@ int main() {
         sn[2].next_sibling = 3;
         sn[2].x = 0.0f; sn[2].y = 0.0f; sn[2].w = 104.0f; sn[2].h = 96.0f;
         sn[2].has_transform = true;
-        sn[2].local_affine[0] = 0.0f; sn[2].local_affine[1] = 1.0f; // 90 deg rotation
+        sn[2].local_affine[0] = 0.0f; sn[2].local_affine[1] = 1.0f;
         sn[2].local_affine[2] = -1.0f; sn[2].local_affine[3] = 0.0f;
 
         sn[3].handle = packHandle(op_b);
@@ -522,7 +600,6 @@ int main() {
             ctx.view->impl.arena().setStyleIndex(h, slot);
         }
     }
-    // Add inset box shadow on #cell_span (offset 0,0, blur=10, spread=4, inset=1).
     dong::dom::ShadowRecord inset_sh{};
     inset_sh.blur = 10.0f;
     inset_sh.spread = 4.0f;
@@ -530,14 +607,13 @@ int main() {
     inset_sh.inset = 1;
     painter_styles[cell_span.index].rareMut().box_shadows.push_back(inset_sh);
 
-    // Register linear + radial gradient metadata.
     ctx.linear_stops = {
         DongGradientStopV2{{1.0f, 0.0f, 0.0f, 1.0f}, 0.0f, {0, 0, 0}},
         DongGradientStopV2{{0.0f, 1.0f, 0.0f, 1.0f}, 1.0f, {0, 0, 0}},
     };
     GradientMetaV2 lg{};
     lg.kind = GradientMetaV2::Kind::Linear;
-    lg.angle_rad = 1.5707963f; // 90 deg: left red -> right green
+    lg.angle_rad = 1.5707963f;
     lg.stops = ctx.linear_stops.data();
     lg.stop_count = 2;
     ctx.gradients[cell_grad_lin.index] = lg;
@@ -589,7 +665,6 @@ int main() {
     CHECK(has_cbdt_emoji || has_colr_emoji,
           "Expected U+1F600 routed to pending_emoji_draws or COLRv0 layers");
 
-    // Decode color emoji PNG via ColorEmojiAtlasV2 -> pack into ImageAtlasV2 -> emit Image quad.
     std::vector<uint8_t> atlas_upload_staging;
     for (const ColorEmojiDrawV2& ed : ctx.pending_emoji_draws) {
         const auto face = ctx.text_sys.resolveFace(ed.font_handle);
@@ -638,13 +713,11 @@ int main() {
         return std::pair<int, int>{static_cast<int>(r.x + r.w * 0.5f), static_cast<int>(r.y + r.h * 0.5f)};
     };
 
-    // (a) Grid cell_a solid blue #1E88E5
     const auto [ax, ay] = centerOf(cell_a);
     const RgbaPx pa = samplePx(rgba, rw, rh, ax, ay);
     CHECK(nearU8(pa.r, 0x1E) && nearU8(pa.g, 0x88) && nearU8(pa.b, 0xE5),
           "cell_a mismatch: (%u,%u,%u,%u)", pa.r, pa.g, pa.b, pa.a);
 
-    // (b) Asymmetric 4-corner rounded cell_span {20, 0, 20, 0} + inset shadow
     const RectF sp = ctx.abs_boxes[cell_span.index].border_box;
     const RgbaPx sp_tl = samplePx(rgba, rw, rh, static_cast<int>(sp.x + 1), static_cast<int>(sp.y + 1));
     const RgbaPx sp_tr = samplePx(rgba, rw, rh, static_cast<int>(sp.x + sp.w - 2), static_cast<int>(sp.y + 1));
@@ -659,7 +732,6 @@ int main() {
     CHECK(sp_edge.g + 20 < sp_ctr.g,
           "cell_span top edge should be darkened by inset shadow: edge=%u ctr=%u", sp_edge.g, sp_ctr.g);
 
-    // (c) Real English + CJK Slug vector text inside cell_wrap (bright white pixels over #1C2331)
     const RectF cw = ctx.abs_boxes[cell_wrap.index].border_box;
     size_t text_lit_px = 0;
     for (int y = static_cast<int>(cw.y); y < static_cast<int>(cw.y + cw.h); ++y) {
@@ -670,40 +742,36 @@ int main() {
     }
     CHECK(text_lit_px >= 120, "Expected >=120 lit English+CJK Slug text px, got %zu", text_lit_px);
 
-    // (d) Color Emoji (CBDT premul quad OR COLRv0 vector Slug layers) inside cell_wrap
     size_t emoji_lit_px = 0;
     if (!ctx.pending_emoji_draws.empty()) {
         const ColorEmojiDrawV2& ed0 = ctx.pending_emoji_draws[0];
         for (int y = static_cast<int>(ed0.y); y < static_cast<int>(ed0.y + ed0.height); ++y) {
             for (int x = static_cast<int>(ed0.x); x < static_cast<int>(ed0.x + ed0.width); ++x) {
                 const RgbaPx p = samplePx(rgba, rw, rh, x, y);
-                if (p.r > 180 && p.g > 140 && p.b < 140) ++emoji_lit_px; // warm yellow smiley pixels
+                if (p.r > 180 && p.g > 140 && p.b < 140) ++emoji_lit_px;
             }
         }
     } else {
         for (int y = static_cast<int>(cw.y); y < static_cast<int>(cw.y + cw.h); ++y) {
             for (int x = static_cast<int>(cw.x); x < static_cast<int>(cw.x + cw.w); ++x) {
                 const RgbaPx p = samplePx(rgba, rw, rh, x, y);
-                if (p.r > 180 && p.g > 140 && p.b < 140) ++emoji_lit_px; // warm yellow COLRv0 smiley pixels
+                if (p.r > 180 && p.g > 140 && p.b < 140) ++emoji_lit_px;
             }
         }
     }
     CHECK(emoji_lit_px >= 40, "Expected >=40 warm yellow emoji pixels in cell_wrap, got %zu", emoji_lit_px);
 
-    // (e) Linear gradient (left red -> right green)
     const RectF lg_r = ctx.abs_boxes[cell_grad_lin.index].border_box;
     const RgbaPx lg_l = samplePx(rgba, rw, rh, static_cast<int>(lg_r.x + 4), static_cast<int>(lg_r.y + lg_r.h * 0.5f));
     const RgbaPx lg_rt = samplePx(rgba, rw, rh, static_cast<int>(lg_r.x + lg_r.w - 5), static_cast<int>(lg_r.y + lg_r.h * 0.5f));
     CHECK(lg_l.r > 200 && lg_l.g < 60 && lg_rt.g > 200 && lg_rt.r < 60,
           "linear gradient mismatch: L=(%u,%u,%u) R=(%u,%u,%u)", lg_l.r, lg_l.g, lg_l.b, lg_rt.r, lg_rt.g, lg_rt.b);
 
-    // (f) Radial gradient center bright white over dark body
     const auto [rx, ry] = centerOf(rad_card);
     const RgbaPx pr = samplePx(rgba, rw, rh, rx, ry);
     CHECK(pr.r > 200 && pr.g > 200 && pr.b > 200,
           "radial gradient center mismatch: (%u,%u,%u)", pr.r, pr.g, pr.b);
 
-    // (g) AA rounded clip corner: yellow child clipped inside r=24 rounded box -> intermediate blend pixels!
     const RectF cb = ctx.abs_boxes[clip_box.index].border_box;
     const RgbaPx cb_ctr = samplePx(rgba, rw, rh, static_cast<int>(cb.x + cb.w * 0.5f), static_cast<int>(cb.y + cb.h * 0.5f));
     const RgbaPx cb_corner = samplePx(rgba, rw, rh, static_cast<int>(cb.x + 1), static_cast<int>(cb.y + 1));
@@ -720,7 +788,6 @@ int main() {
     }
     CHECK(aa_edge_px >= 8, "Expected >=8 AA rounded-clip edge pixels, got %zu", aa_edge_px);
 
-    // (h) Mutated badge created via dong_dom_apply_mutations (#E91E63) inside scrolled sticky_wrap (scroll_y=20)
     const auto [mx, my] = centerOf(mut_out[0]);
     const int scrolled_my = my - static_cast<int>(ctx.abs_boxes[sticky_wrap.index].scroll_y);
     const RgbaPx pm = samplePx(rgba, rw, rh, mx, scrolled_my);
@@ -763,7 +830,7 @@ int main() {
                 text_lit_px, emoji_lit_px, lg_l.r, lg_l.g, lg_rt.r, lg_rt.g,
                 pr.r, pr.g, pr.b, aa_edge_px, pm.r, pm.g, pm.b);
 
-    // 14. Clean teardown & zero leaked Vulkan handles.
+    // 14. Clean teardown & zero leaked Vulkan handles for low-level test.
     driver.shutdown();
     vk_ops.ops().destroy_texture(vk_ops.ops().user_data, atlas_tex);
     vk_ops.destroyOffscreenTarget(offscreen_rt);
@@ -775,6 +842,109 @@ int main() {
     vk_ops.shutdown();
     dong_view_v2_destroy(ctx.view);
 
-    std::printf("PASS: test_dong_v2_e2e_vk (all DoD invariants + live Vulkan readback verified)\n");
+    // 15. Wave 3 SharedPaintFrontendV2 E2E on Vulkan via DongRenderContextV2:
+    //     - <input type="password" value="secret"> bullet masking
+    //     - Open <select> top-layer dropdown popup rendering over sibling box
+    //     - CSS border-image 9-slice (MAT_NINE_SLICE) unstretched red corners, blue edges, green center!
+    {
+        E2EVfsData vfs_data{makeNineSliceBmp30()};
+        static const DongFileSystemVTable kE2EVfsVTable = {
+            &e2eVfsExists,
+            &e2eVfsReadAll,
+            &e2eVfsFree,
+        };
+        DongFileSystem e2e_vfs{&kE2EVfsVTable, &vfs_data};
+        dong_platform_set_file_system(dong_platform_get(), &e2e_vfs);
+
+        DongRenderCtxConfigV2 rcfg{};
+        rcfg.backend = DONG_GPU_BACKEND_VULKAN;
+        rcfg.prefer_software_device = 1;
+        rcfg.enable_surface = 0;
+        DongRenderContextV2* rctx = dong_render_ctx_v2_create(&rcfg);
+        CHECK(rctx != nullptr, "dong_render_ctx_v2_create failed in Section 15");
+
+        DongView* sv_view = dong_view_v2_create(420, 260);
+        CHECK(dong_render_ctx_v2_attach_view(rctx, sv_view) == DONG_RESULT_OK, "attach_view failed");
+        DongRenderTargetV2 srt = dong_render_ctx_v2_create_target(rctx, 420, 260);
+        CHECK(srt != DONG_INVALID_RENDER_TARGET_V2, "create_target failed");
+
+        const char* frontend_html =
+            "<!DOCTYPE html><html><head><style>"
+            "* { margin: 0; padding: 0; box-sizing: border-box; }"
+            "body { width: 420px; height: 260px; background: #10141c; font-family: sans-serif; }"
+            "#pwd { position: absolute; left: 16px; top: 16px; width: 160px; height: 34px; "
+            "       background: #1b2230; color: #ffffff; font-size: 20px; padding: 4px 8px; border: 1px solid #334; }"
+            "#sel { position: absolute; left: 16px; top: 64px; width: 160px; height: 32px; "
+            "       background: #222a3a; color: #ffffff; font-size: 15px; }"
+            "#under_sel { position: absolute; left: 16px; top: 98px; width: 160px; height: 90px; background: #ff00ff; }"
+            "#nine { position: absolute; left: 220px; top: 20px; width: 160px; height: 120px; "
+            "        border-style: solid; border-width: 18px; border-color: transparent; "
+            "        border-image: url('vfs://ui/nine_slice_30.bmp') 10 fill stretch; }"
+            "</style></head><body>"
+            "<input id='pwd' type='password' value='secret'/>"
+            "<select id='sel'>"
+            "  <option value='a'>Alpha Option</option>"
+            "  <option value='b'>Beta Option</option>"
+            "  <option value='c'>Gamma Option</option>"
+            "</select>"
+            "<div id='under_sel'></div>"
+            "<div id='nine'></div>"
+            "</body></html>";
+
+        CHECK(dong_view_v2_load_html(sv_view, sv(frontend_html)) == DONG_RESULT_OK, "load frontend_html failed");
+        CHECK(dong_view_v2_layout(sv_view) == DONG_RESULT_OK, "layout frontend_html failed");
+
+        // Click <select> at (60, 78) to open top-layer dropdown popup over #under_sel (#ff00ff)!
+        CHECK(dong_view_v2_send_mouse_button(sv_view, 0, 1, 60, 78) == DONG_RESULT_OK, "select mouse down");
+        CHECK(dong_view_v2_send_mouse_button(sv_view, 0, 0, 60, 78) == DONG_RESULT_OK, "select mouse up");
+
+        DongRenderFrameStatsV2 fst{};
+        CHECK(dong_render_ctx_v2_render_view(rctx, sv_view, srt, nullptr, DONG_TRUE, &fst) == DONG_RESULT_OK,
+              "render frontend_html failed");
+
+        std::vector<uint8_t> fpx(420u * 260u * 4u);
+        uint32_t fw = 0, fh = 0;
+        CHECK(dong_render_ctx_v2_readback_rgba(rctx, srt, fpx.data(), fpx.size(), &fw, &fh) == DONG_RESULT_OK,
+              "readback frontend_html failed");
+
+        // (15a) Password bullet masking: white bullets rendered inside #pwd [20..150, 20..46]
+        size_t pwd_lit = 0;
+        for (int y = 20; y < 46; ++y) {
+            for (int x = 20; x < 150; ++x) {
+                const RgbaPx p = samplePx(fpx, fw, fh, x, y);
+                if (p.r > 180 && p.g > 180 && p.b > 180) ++pwd_lit;
+            }
+        }
+        CHECK(pwd_lit >= 24, "Expected password bullets rendered in #pwd, got %zu lit px", pwd_lit);
+
+        // (15b) Open <select> top-layer dropdown popup overwrites magenta #under_sel at (60, 118)!
+        const RgbaPx p_popup = samplePx(fpx, fw, fh, 60, 118);
+        CHECK(!(p_popup.r > 220 && p_popup.g < 30 && p_popup.b > 220),
+              "Open <select> popup must occlude #under_sel (#ff00ff), got (%u,%u,%u)",
+              p_popup.r, p_popup.g, p_popup.b);
+
+        // (15c) CSS border-image 9-slice on #nine [220, 20, 160, 120] with border-width: 18px:
+        //       TL corner (228, 28) = RED, Top edge (300, 28) = BLUE, Center (300, 80) = GREEN!
+        const RgbaPx ns_tl = samplePx(fpx, fw, fh, 228, 28);
+        const RgbaPx ns_top = samplePx(fpx, fw, fh, 300, 28);
+        const RgbaPx ns_ctr = samplePx(fpx, fw, fh, 300, 80);
+        CHECK(ns_tl.r > 220 && ns_tl.g < 40 && ns_tl.b < 40,
+              "9-slice TL corner expected red, got (%u,%u,%u)", ns_tl.r, ns_tl.g, ns_tl.b);
+        CHECK(ns_top.b > 220 && ns_top.r < 40,
+              "9-slice top edge expected blue, got (%u,%u,%u)", ns_top.r, ns_top.g, ns_top.b);
+        CHECK(ns_ctr.g > 190 && ns_ctr.r < 40 && ns_ctr.b < 80,
+              "9-slice center expected green, got (%u,%u,%u)", ns_ctr.r, ns_ctr.g, ns_ctr.b);
+        std::printf("[SharedFrontend VK] pwd_bullets_px=%zu popup_px=(%u,%u,%u) 9slice_tl=(%u,%u,%u) top=(%u,%u,%u) ctr=(%u,%u,%u)\n",
+                    pwd_lit, p_popup.r, p_popup.g, p_popup.b,
+                    ns_tl.r, ns_tl.g, ns_tl.b, ns_top.r, ns_top.g, ns_top.b, ns_ctr.r, ns_ctr.g, ns_ctr.b);
+
+        dong_render_ctx_v2_destroy_target(rctx, srt);
+        dong_render_ctx_v2_detach_view(rctx, sv_view);
+        dong_view_v2_destroy(sv_view);
+        dong_render_ctx_v2_destroy(rctx);
+        dong_platform_reset();
+    }
+
+    std::printf("PASS: test_dong_v2_e2e_vk (all DoD invariants + live Vulkan readback + SharedPaintFrontendV2 verified)\n");
     return 0;
 }

@@ -20,6 +20,8 @@ static const uint RANGE_FULL = 2u;
 
 static const uint VFLAG_FLIP_Y           = 1u << 0;
 static const uint VFLAG_ELLIPTICAL_RADII = 1u << 1;
+static const uint VFLAG_PREMULTIPLIED    = 1u << 2;
+static const uint VFLAG_ELLIPTICAL_CLIP  = 1u << 3;
 
 struct VideoYuvInstanceV2 {
     float4 rect;
@@ -61,11 +63,14 @@ float sdRoundedBox4(float2 p, float2 halfSize, float4 radii) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-float clipCoverage4(float2 px, float4 clipRect, float4 clipRadii) {
+float clipCoverage4(float2 px, float4 clipRect, float4 clipRadii, bool isEllipClip) {
     bool hasClip = (clipRect.z > clipRect.x) && (clipRect.w > clipRect.y);
-    float2 halfSize = max((clipRect.zw - clipRect.xy) * 0.5, float2(0.0, 0.0));
+    float2 clipSize = max(clipRect.zw - clipRect.xy, float2(1e-5, 1e-5));
+    float2 halfSize = clipSize * 0.5;
     float2 center = clipRect.xy + halfSize;
-    float d = hasClip ? sdRoundedBox4(px - center, halfSize, clipRadii) : -1.0;
+    float minDim = min(clipSize.x, clipSize.y);
+    float2 eScale = isEllipClip ? float2(minDim / clipSize.x, minDim / clipSize.y) : float2(1.0, 1.0);
+    float d = hasClip ? sdRoundedBox4((px - center) * eScale, halfSize * eScale, clipRadii) : -1.0;
     float clipAA = max(fwidth(d), 1e-4);
     return hasClip ? clamp(0.5 - d / clipAA, 0.0, 1.0) : 1.0;
 }
@@ -119,7 +124,8 @@ VSOutput vsMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
 float4 fsMain(VSOutput input) : SV_Target0 {
     VideoYuvInstanceV2 inst = uInstances[input.instance_id];
 
-    float clipCov = clipCoverage4(input.pixel, inst.clip_rect, inst.clip_radii);
+    bool isEllipClip = (inst.flags & VFLAG_ELLIPTICAL_CLIP) != 0u;
+    float clipCov = clipCoverage4(input.pixel, inst.clip_rect, inst.clip_radii, isEllipClip);
     float2 rectSize = max(inst.rect.zw, float2(1e-5, 1e-5));
     float2 halfSize = rectSize * 0.5;
     float2 p = input.pos_in_rect - halfSize;
@@ -155,10 +161,12 @@ float4 fsMain(VSOutput input) : SV_Target0 {
         texColor = float4(yuvToRgb(y, u, v, inst.color_space, inst.color_range), 1.0);
     } else if (inst.format == FMT_BGRA8) {
         float4 s = uTexY.SampleLevel(uVideoSampler, uv, 0.0);
-        texColor = float4(s.b * s.a, s.g * s.a, s.r * s.a, s.a);
+        bool isPremul = (inst.flags & VFLAG_PREMULTIPLIED) != 0u;
+        texColor = isPremul ? float4(s.b, s.g, s.r, s.a) : float4(s.b * s.a, s.g * s.a, s.r * s.a, s.a);
     } else {
         float4 s = uTexY.SampleLevel(uVideoSampler, uv, 0.0);
-        texColor = float4(s.rgb * s.a, s.a);
+        bool isPremul = (inst.flags & VFLAG_PREMULTIPLIED) != 0u;
+        texColor = isPremul ? s : float4(s.rgb * s.a, s.a);
     }
 
     float mask = clamp(0.5 - outerDist / outerAA, 0.0, 1.0);

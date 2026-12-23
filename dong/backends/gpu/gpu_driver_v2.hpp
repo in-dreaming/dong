@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../include/dong_gpu_ops_v2.h"
 #include "generated_shaders/dong_shaders_embedded.hpp"
 #include "shaders/dong_shader_types_v2.h"
 #include "../../src/render/render_ir_v2.hpp"
@@ -11,148 +12,98 @@
 
 namespace dong::gpu_backend::v2 {
 
-using DongGpuHandleV2 = uint64_t;
-inline constexpr DongGpuHandleV2 kInvalidGpuHandleV2 = 0;
+using ::DongGpuHandleV2;
+inline constexpr DongGpuHandleV2 kInvalidGpuHandleV2 = DONG_INVALID_GPU_HANDLE_V2;
 
-enum class DongGpuBufferUsageV2 : uint8_t {
-    Uniform = 0,
-    Storage = 1,
-};
+using ::DongShaderTargetV2;
+using ::DongGpuBindingKindV2;
+using ::DongGpuBufferUsageV2;
+using ::DongGpuTextureFormatV2;
+using ::DongGpuBlendModeV2;
+using ::DongGpuSamplerFilterV2;
+using ::DongGpuByteSliceV2;
+using ::DongGpuShaderBindingDescV2;
+using ::DongGpuBufferDescV2;
+using ::DongGpuTextureDescV2;
+using ::DongGpuPipelineDescV2;
+using ::DongGpuBindingV2;
+using ::DongGpuDrawDescV2;
+using ::DongGpuScissorV2;
+using ::DongGpuUniformsV2;
+using ::DongGpuExternalTextureKindV2;
+using ::DongGpuExternalTextureDescV2;
+using ::DongGpuSurfaceKindV2;
+using ::DongGpuSurfaceDescV2;
+using ::DongGpuSurfaceOpsV2;
+using ::DongGpuOpsV2;
 
-enum class DongGpuTextureFormatV2 : uint8_t {
-    RGBA8_UNORM  = 0,
-    RGBA16_FLOAT = 1,
-    RG16_UINT    = 2,
-    R8_UNORM     = 3,
-    RG8_UNORM    = 4,
-};
-
-enum class DongGpuBlendModeV2 : uint8_t {
-    // Premultiplied alpha: src = One, dst = InvSrcAlpha, op = Add (color & alpha).
-    PremulAlpha = 0,
-};
-
-enum class DongGpuSamplerFilterV2 : uint8_t {
-    Linear  = 0,
-    Nearest = 1,
-};
-
-struct DongGpuBufferDescV2 {
-    size_t size_bytes = 0;
-    DongGpuBufferUsageV2 usage = DongGpuBufferUsageV2::Storage;
-    const char* debug_name = nullptr;
-};
-
-struct DongGpuTextureDescV2 {
-    uint32_t width = 0;
-    uint32_t height = 0;
-    DongGpuTextureFormatV2 format = DongGpuTextureFormatV2::RGBA8_UNORM;
-    bool render_target = false;
-    const char* debug_name = nullptr;
-};
-
-struct DongGpuPipelineDescV2 {
-    const char* name = nullptr;
-    embedded_shaders::ByteSlice vs_code{};
-    embedded_shaders::ByteSlice fs_code{};
-    const char* vs_entry = "vsMain";
-    const char* fs_entry = "fsMain";
-    const embedded_shaders::BindingDesc* bindings = nullptr;
-    size_t binding_count = 0;
-    DongGpuBlendModeV2 blend_mode = DongGpuBlendModeV2::PremulAlpha;
-    DongGpuTextureFormatV2 color_format = DongGpuTextureFormatV2::RGBA8_UNORM;
-    // Always true for v2 instanced quad pipelines (SV_VertexID 0..3, 0 index buffers).
-    bool triangle_strip = true;
-};
-
-struct DongGpuBindingV2 {
-    uint32_t slot = 0;
-    uint32_t space = 0;
-    embedded_shaders::BindingKind kind = embedded_shaders::BindingKind::Buffer;
-    DongGpuHandleV2 handle = kInvalidGpuHandleV2;
-    size_t buffer_offset = 0;
-    size_t buffer_size = 0;
-};
-
-struct DongGpuDrawDescV2 {
-    DongGpuHandleV2 pipeline = kInvalidGpuHandleV2;
-    const DongGpuBindingV2* bindings = nullptr;
-    size_t binding_count = 0;
-    uint32_t vertex_count = 4;
-    uint32_t instance_count = 1;
-    uint32_t first_instance = 0;
-};
-
-struct DongGpuScissorV2 {
-    int32_t x = 0;
-    int32_t y = 0;
-    uint32_t w = 0;
-    uint32_t h = 0;
-};
-
-// Matches UberQuadUniforms and SlugUniformsV2 (80 bytes, column_major mat4).
-struct alignas(16) DongGpuUniformsV2 {
-    float viewport[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float transform[16] = {
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
-};
-static_assert(sizeof(DongGpuUniformsV2) == 80, "DongGpuUniformsV2 must be 80 bytes");
-
-// Backend-agnostic GPU operations vtable (zero SDL3, zero slang-compiler, zero DXC).
-struct DongGpuOpsV2 {
-    void* user_data = nullptr;
-
-    DongGpuHandleV2 (*create_buffer)(void* ctx, const DongGpuBufferDescV2* desc) = nullptr;
-    void (*destroy_buffer)(void* ctx, DongGpuHandleV2 buf) = nullptr;
-
-    DongGpuHandleV2 (*create_texture)(void* ctx, const DongGpuTextureDescV2* desc) = nullptr;
-    void (*destroy_texture)(void* ctx, DongGpuHandleV2 tex) = nullptr;
-
-    DongGpuHandleV2 (*create_sampler)(void* ctx, DongGpuSamplerFilterV2 filter) = nullptr;
-    void (*destroy_sampler)(void* ctx, DongGpuHandleV2 sampler) = nullptr;
-
-    DongGpuHandleV2 (*create_pipeline)(void* ctx, const DongGpuPipelineDescV2* desc) = nullptr;
-    void (*destroy_pipeline)(void* ctx, DongGpuHandleV2 pipe) = nullptr;
-
-    void (*begin_copy_pass)(void* ctx) = nullptr;
-    void (*upload_buffer_region)(void* ctx, DongGpuHandleV2 buf, size_t dst_offset,
-                                 const void* data, size_t size_bytes) = nullptr;
-    void (*upload_texture_subrect)(void* ctx, DongGpuHandleV2 tex,
-                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                                   const void* data, size_t row_pitch_bytes) = nullptr;
-    // Optional GPU-to-GPU subrect copy (used for CSS backdrop-filter snapshots).
-    void (*copy_texture_subrect)(void* ctx,
-                                 DongGpuHandleV2 src_tex, uint32_t src_x, uint32_t src_y,
-                                 DongGpuHandleV2 dst_tex, uint32_t dst_x, uint32_t dst_y,
-                                 uint32_t w, uint32_t h) = nullptr;
-    void (*end_copy_pass)(void* ctx) = nullptr;
-
-    void (*begin_render_pass)(void* ctx, DongGpuHandleV2 target_rt,
-                              const float clear_color[4], bool clear,
-                              uint32_t width, uint32_t height) = nullptr;
-    void (*set_scissor)(void* ctx, const DongGpuScissorV2* scissor) = nullptr;
-    void (*draw_instanced)(void* ctx, const DongGpuDrawDescV2* desc) = nullptr;
-    void (*end_render_pass)(void* ctx) = nullptr;
-
-    uint64_t (*submit_and_signal)(void* ctx) = nullptr;
-    uint64_t (*query_completed_fence)(void* ctx) = nullptr;
-    void (*wait_fence)(void* ctx, uint64_t fence_value) = nullptr;
-};
+static_assert(sizeof(DongGpuByteSliceV2) == sizeof(embedded_shaders::ByteSlice),
+              "DongGpuByteSliceV2 must match embedded_shaders::ByteSlice");
+static_assert(sizeof(DongGpuShaderBindingDescV2) == sizeof(embedded_shaders::BindingDesc),
+              "DongGpuShaderBindingDescV2 must match embedded_shaders::BindingDesc");
+static_assert(offsetof(DongGpuShaderBindingDescV2, name) == offsetof(embedded_shaders::BindingDesc, name),
+              "BindingDesc::name offset mismatch");
+static_assert(offsetof(DongGpuShaderBindingDescV2, kind) == offsetof(embedded_shaders::BindingDesc, kind),
+              "BindingDesc::kind offset mismatch");
+static_assert(offsetof(DongGpuShaderBindingDescV2, slot) == offsetof(embedded_shaders::BindingDesc, slot),
+              "BindingDesc::slot offset mismatch");
+static_assert(offsetof(DongGpuShaderBindingDescV2, space) == offsetof(embedded_shaders::BindingDesc, space),
+              "BindingDesc::space offset mismatch");
+static_assert(offsetof(DongGpuShaderBindingDescV2, stage_mask) == offsetof(embedded_shaders::BindingDesc, stage_mask),
+              "BindingDesc::stage_mask offset mismatch");
+static_assert(offsetof(DongGpuShaderBindingDescV2, byte_size) == offsetof(embedded_shaders::BindingDesc, byte_size),
+              "BindingDesc::byte_size offset mismatch");
 
 constexpr embedded_shaders::ShaderTarget defaultShaderTargetV2() noexcept {
-#if defined(DONG_SHADER_TARGET_MSL)
+#if defined(DONG_SHADER_TARGET_MSL) && !defined(DONG_SHADER_TARGET_SPIRV)
     return embedded_shaders::ShaderTarget::Msl;
-#elif defined(DONG_SHADER_TARGET_DXIL)
+#elif defined(DONG_SHADER_TARGET_DXIL) && !defined(DONG_SHADER_TARGET_SPIRV)
     return embedded_shaders::ShaderTarget::Dxil;
-#elif defined(DONG_SHADER_TARGET_WGSL)
+#elif defined(DONG_SHADER_TARGET_WGSL) && !defined(DONG_SHADER_TARGET_SPIRV)
+    return embedded_shaders::ShaderTarget::Wgsl;
+#elif defined(__APPLE__) && !defined(DONG_SHADER_TARGET_SPIRV)
+    return embedded_shaders::ShaderTarget::Msl;
+#elif defined(__wasm__) && !defined(DONG_SHADER_TARGET_SPIRV)
     return embedded_shaders::ShaderTarget::Wgsl;
 #else
     return embedded_shaders::ShaderTarget::Spirv;
 #endif
+}
+
+constexpr embedded_shaders::ShaderTarget toEmbeddedShaderTarget(DongShaderTargetV2 target) noexcept {
+    switch (target) {
+        case DONG_SHADER_TARGET_V2_SPIRV: return embedded_shaders::ShaderTarget::Spirv;
+        case DONG_SHADER_TARGET_V2_DXIL:  return embedded_shaders::ShaderTarget::Dxil;
+        case DONG_SHADER_TARGET_V2_MSL:   return embedded_shaders::ShaderTarget::Msl;
+        case DONG_SHADER_TARGET_V2_WGSL:  return embedded_shaders::ShaderTarget::Wgsl;
+        default:                          return defaultShaderTargetV2();
+    }
+}
+
+constexpr DongShaderTargetV2 toPublicShaderTarget(embedded_shaders::ShaderTarget target) noexcept {
+    switch (target) {
+        case embedded_shaders::ShaderTarget::Spirv: return DONG_SHADER_TARGET_V2_SPIRV;
+        case embedded_shaders::ShaderTarget::Dxil:  return DONG_SHADER_TARGET_V2_DXIL;
+        case embedded_shaders::ShaderTarget::Msl:   return DONG_SHADER_TARGET_V2_MSL;
+        case embedded_shaders::ShaderTarget::Wgsl:  return DONG_SHADER_TARGET_V2_WGSL;
+    }
+    return DONG_SHADER_TARGET_V2_SPIRV;
+}
+
+constexpr DongGpuBindingV2 makeGpuBinding(uint32_t slot,
+                                          uint32_t space,
+                                          embedded_shaders::BindingKind kind,
+                                          DongGpuHandleV2 handle,
+                                          size_t buffer_offset = 0u,
+                                          size_t buffer_size = 0u) noexcept {
+    DongGpuBindingV2 b{};
+    b.slot = slot;
+    b.space = space;
+    b.kind = static_cast<DongGpuBindingKindV2>(kind);
+    b.handle = handle;
+    b.buffer_offset = buffer_offset;
+    b.buffer_size = buffer_size;
+    return b;
 }
 
 struct GpuDriverV2Config {
@@ -165,8 +116,13 @@ struct GpuDriverV2Config {
     size_t nine_slice_ring_bytes = 16u * 1024u;
     size_t clip_ring_bytes = 16u * 1024u;
     size_t video_instance_ring_bytes = 16u * 1024u;
-    size_t filter_uniform_ring_bytes = 32u * 1024u;
+    size_t filter_uniform_ring_bytes = 64u * 1024u;
     size_t buffer_offset_alignment = 256u;
+
+    // Bounded LRU eviction policy for pooled offscreen layer / blur pyramid RTs.
+    size_t max_pooled_layer_rts = 24u;
+    size_t max_pooled_layer_rt_bytes = 64u * 1024u * 1024u;
+    uint64_t layer_rt_idle_frames_before_evict = 16u;
 };
 
 struct GpuDriverV2FrameStats {
@@ -183,6 +139,7 @@ struct GpuDriverV2FrameStats {
     uint32_t host_views = 0;
     uint32_t retired_buffers_reaped = 0;
     uint32_t retired_textures_reaped = 0;
+    uint32_t layer_rts_evicted = 0;
     uint32_t ring_grows = 0;
 };
 
@@ -194,8 +151,8 @@ public:
     GpuDriverV2(const GpuDriverV2&) = delete;
     GpuDriverV2& operator=(const GpuDriverV2&) = delete;
 
-    // Initializes precompiled UberQuadV2 & SlugTextV2 pipelines, sampler,
-    // default 1x1 white atlas fallback texture, and persistent ring buffers.
+    // Initializes precompiled UberQuadV2, SlugTextV2, VideoYuvV2 & FilterBlurV2 pipelines,
+    // sampler, default 1x1 white atlas fallback texture, and persistent ring buffers.
     bool init(const DongGpuOpsV2& ops, const GpuDriverV2Config& config = {});
     void shutdown();
 
@@ -226,9 +183,6 @@ public:
     }
 
     // Executes one frame into target_rt (0 = swapchain).
-    // Performs dirty Slug curve/band row-subrect uploads + ring-buffer uploads
-    // in a single CopyPass before UIMain, then emits 1 uninterrupted render pass
-    // whenever no BeginLayer/EndLayer commands interrupt the stream.
     bool renderFrame(const render::v2::GPUCommandStreamV2& stream,
                      render::slug::SlugCacheV2* slug_cache,
                      uint32_t viewport_w, uint32_t viewport_h,
@@ -252,6 +206,7 @@ public:
     size_t pendingRetiredBufferCount() const noexcept { return retired_buffers_.size(); }
     size_t pendingRetiredTextureCount() const noexcept { return retired_textures_.size(); }
     size_t pooledLayerRtCount() const noexcept { return layer_rt_pool_.size(); }
+    size_t pooledLayerRtBytes() const noexcept;
 
 private:
     struct RetiredResource {
@@ -284,8 +239,26 @@ private:
         DongGpuHandleV2 handle = kInvalidGpuHandleV2;
         uint32_t width = 0;
         uint32_t height = 0;
+        size_t byte_size = 0;
         uint64_t last_fence = 0;
+        uint64_t last_used_frame = 0;
         bool in_use = false;
+    };
+
+    static constexpr uint32_t kMaxKawaseLevels = 6u;
+
+    struct BlurChainPlan {
+        uint8_t mode = 0;          // 0 = color-matrix only (1 pass), 1 = 13-tap Gaussian (2 passes), 2 = Dual-Kawase (2*levels passes)
+        uint8_t kawase_levels = 0; // 2..kMaxKawaseLevels when mode == 2
+        uint8_t pass_count = 0;    // total filter uniform blocks uploaded
+        float kawase_scale = 1.0f;
+        uint32_t level_w[kMaxKawaseLevels] = {};
+        uint32_t level_h[kMaxKawaseLevels] = {};
+        size_t uniform_base_offset = 0;
+        uint32_t copy_x = 0;
+        uint32_t copy_y = 0;
+        uint32_t copy_w = 0;
+        uint32_t copy_h = 0;
     };
 
     struct ActiveLayer {
@@ -297,13 +270,18 @@ private:
         uint32_t transform_index = 0;
         float origin_x = 0.0f;
         float origin_y = 0.0f;
+        float local_to_rt[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        bool empty_cull = false;
         bool is_pool_rt = false;
         size_t pool_index = 0;
-        size_t composite_uber_offset = 0; // pre-allocated in frame uber upload slice
+        size_t composite_uber_offset = 0;
         bool has_filter = false;
-        bool filter_has_blur = false;
-        size_t filter_pass1_offset = 0;
-        size_t filter_pass2_offset = 0;
+        BlurChainPlan filter_plan{};
     };
 
     bool createPipelines();
@@ -320,6 +298,7 @@ private:
 
     size_t acquireLayerRt(uint32_t width, uint32_t height);
     void releaseLayerRt(size_t pool_idx, uint64_t fence);
+    void evictLayerRtPoolLru();
 
     DongGpuOpsV2 ops_{};
     GpuDriverV2Config cfg_{};
@@ -366,7 +345,10 @@ private:
     // Reusable CPU staging scratch vectors (0 allocations in steady state).
     std::vector<render::slug::CurveTexelFP16> curve_upload_scratch_;
     std::vector<render::slug::BandTexelU16> band_upload_scratch_;
+    std::vector<DongClipRectV2> clip_upload_scratch_;
+    std::vector<DongUberQuadInstanceV2> uber_upload_scratch_;
 
+    uint64_t frame_counter_ = 0;
     uint64_t last_submitted_fence_ = 0;
     uint64_t next_temp_fence_tag_ = 0xFFFFFFFF00000001ULL;
 
