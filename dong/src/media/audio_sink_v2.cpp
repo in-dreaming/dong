@@ -843,6 +843,7 @@ struct DongAudioSinkV2 {
     }
 
     bool tryStartCoreAudio() {
+        stop_thread.store(false, std::memory_order_relaxed);
         AudioStreamBasicDescription fmt{};
         fmt.mSampleRate = static_cast<Float64>(sample_rate);
         fmt.mFormatID = kAudioFormatLinearPCM;

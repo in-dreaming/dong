@@ -170,36 +170,54 @@ bool isValidProvider(const DongVideoProvider& p) noexcept {
     return has_opener && p.vtable->close && p.vtable->acquire_frame && p.vtable->release_frame;
 }
 
-bool tryOpenViaVfs(const DongVideoProvider& prov,
-                   const std::string& resolved_url,
-                   bool require_if_exists,
-                   DongVideoDecoder** out_dec) {
+enum class VfsOpenStatus {
+    Opened,
+    NotFound,
+    Failed,
+    OpenMemoryUnsupported,
+};
+
+VfsOpenStatus tryOpenViaVfs(const DongVideoProvider& prov,
+                            const std::string& resolved_url,
+                            bool require_if_exists,
+                            DongVideoDecoder** out_dec) {
     *out_dec = nullptr;
-    if (!prov.vtable || !prov.vtable->open_memory || isNetworkUrl(resolved_url)) {
-        return false;
+    if (!prov.vtable || isNetworkUrl(resolved_url)) {
+        return VfsOpenStatus::Failed;
     }
     DongPlatform* plat = dong_platform_get();
     DongFileSystem* fs = plat ? dong_platform_get_file_system(plat) : nullptr;
-    if (!fs) return false;
+    if (!fs) return VfsOpenStatus::Failed;
 
     const std::string fs_path = stripFileSchemeAndQuery(resolved_url);
-    if (require_if_exists && !dong_fs_exists(fs, fs_path.c_str())) {
-        // Retry with the raw URL for VFS schemes that include the prefix in their keys.
-        if (fs_path == resolved_url || !dong_fs_exists(fs, resolved_url.c_str())) {
-            return false;
-        }
+    const char* key_path = nullptr;
+    if (dong_fs_exists(fs, fs_path.c_str())) {
+        key_path = fs_path.c_str();
+    } else if (fs_path != resolved_url && dong_fs_exists(fs, resolved_url.c_str())) {
+        key_path = resolved_url.c_str();
+    } else if (require_if_exists) {
+        return VfsOpenStatus::NotFound;
     }
 
-    const char* key_path = fs_path.c_str();
+    if (!prov.vtable->open_memory) {
+        return key_path ? VfsOpenStatus::OpenMemoryUnsupported : VfsOpenStatus::NotFound;
+    }
+
     DongFileData fd{};
-    DongFileSystemResult fr = dong_fs_read_all(fs, key_path, &fd);
-    if (fr != DONG_FS_OK && fs_path != resolved_url) {
-        fr = dong_fs_read_all(fs, resolved_url.c_str(), &fd);
-        key_path = resolved_url.c_str();
+    DongFileSystemResult fr = DONG_FS_ERR_NOT_FOUND;
+    if (key_path) {
+        fr = dong_fs_read_all(fs, key_path, &fd);
+    } else {
+        key_path = fs_path.c_str();
+        fr = dong_fs_read_all(fs, key_path, &fd);
+        if (fr != DONG_FS_OK && fs_path != resolved_url) {
+            key_path = resolved_url.c_str();
+            fr = dong_fs_read_all(fs, key_path, &fd);
+        }
     }
     if (fr != DONG_FS_OK || !fd.data || fd.size == 0u) {
         if (fd.data) dong_fs_free_data(fs, &fd);
-        return false;
+        return (fr == DONG_FS_ERR_NOT_FOUND) ? VfsOpenStatus::NotFound : VfsOpenStatus::Failed;
     }
 
     const char* mime = guessMimeHint(key_path);
@@ -208,9 +226,12 @@ bool tryOpenViaVfs(const DongVideoProvider& prov,
     dong_fs_free_data(fs, &fd);
     if (r == DONG_VIDEO_OK && dec) {
         *out_dec = dec;
-        return true;
+        return VfsOpenStatus::Opened;
     }
-    return false;
+    if (r == DONG_VIDEO_ERR_UNSUPPORTED) {
+        return VfsOpenStatus::OpenMemoryUnsupported;
+    }
+    return VfsOpenStatus::Failed;
 }
 
 } // namespace
@@ -559,22 +580,40 @@ bool VideoControllerV2::openStream(StreamState& st,
     DongVideoDecoder* dec = nullptr;
     DongPlatform* plat = dong_platform_get();
     DongFileSystem* fs = plat ? dong_platform_get_file_system(plat) : nullptr;
-    const bool custom_vfs_active = (fs && fs->user_data != nullptr);
-    const bool prefer_memory =
-        prov.vtable->open_memory != nullptr &&
-        !isNetworkUrl(st.resolved_url) &&
-        (custom_vfs_active || isCustomVfsScheme(st.resolved_url) || prov.vtable->open == nullptr);
+    const bool is_local = !isNetworkUrl(st.resolved_url);
+    const bool enforce_vfs_sandbox = (!has_custom_provider_ && is_local && fs != nullptr);
+    bool vfs_denied = false;
 
-    if (prefer_memory) {
-        (void)tryOpenViaVfs(prov, st.resolved_url, false, &dec);
+    if (enforce_vfs_sandbox) {
+        const std::string fs_path = stripFileSchemeAndQuery(st.resolved_url);
+        const bool exists_in_vfs =
+            (dong_fs_exists(fs, fs_path.c_str()) != 0) ||
+            (fs_path != st.resolved_url && dong_fs_exists(fs, st.resolved_url.c_str()) != 0);
+        if (!exists_in_vfs) {
+            vfs_denied = true;
+        }
     }
-    if (!dec && prov.vtable->open) {
-        const DongVideoResult r = prov.vtable->open(prov.ctx, st.resolved_url.c_str(), &dec);
-        if (r != DONG_VIDEO_OK) dec = nullptr;
-    }
-    if (!dec && !prefer_memory && prov.vtable->open_memory && !isNetworkUrl(st.resolved_url)) {
-        // Fallback for custom VFS implementations that leave user_data == nullptr.
-        (void)tryOpenViaVfs(prov, st.resolved_url, true, &dec);
+
+    if (!vfs_denied) {
+        const bool custom_vfs_active = (fs && fs->user_data != nullptr);
+        const bool prefer_memory =
+            prov.vtable->open_memory != nullptr && is_local &&
+            (custom_vfs_active || isCustomVfsScheme(st.resolved_url) || prov.vtable->open == nullptr);
+
+        bool allow_uri_open = (prov.vtable->open != nullptr);
+        if (prefer_memory) {
+            const VfsOpenStatus vst = tryOpenViaVfs(prov, st.resolved_url, false, &dec);
+            // Only fall back to URI open when VFS read succeeded and open_memory itself is unsupported.
+            allow_uri_open = (vst == VfsOpenStatus::OpenMemoryUnsupported && prov.vtable->open != nullptr);
+        }
+        if (!dec && allow_uri_open) {
+            const DongVideoResult r = prov.vtable->open(prov.ctx, st.resolved_url.c_str(), &dec);
+            if (r != DONG_VIDEO_OK) dec = nullptr;
+        }
+        if (!dec && !prefer_memory && prov.vtable->open_memory && is_local) {
+            // Fallback for custom VFS implementations that leave user_data == nullptr.
+            (void)tryOpenViaVfs(prov, st.resolved_url, true, &dec);
+        }
     }
 
     if (!dec) {

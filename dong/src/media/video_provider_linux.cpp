@@ -285,7 +285,7 @@ struct LinuxDecoder {
         const std::string pipe_desc =
             src_desc +
             "dec. ! queue ! videoconvert ! video/x-raw,format=NV12 ! appsink name=vsink max-buffers=4 drop=false sync=false "
-            "dec. ! queue ! audioconvert ! audioresample ! audio/x-raw,format=F32LE,layout=interleaved,channels=2,rate=48000 ! appsink name=asink max-buffers=8 sync=false";
+            "dec. ! queue ! audioconvert ! audioresample ! audio/x-raw,format=F32LE,layout=interleaved,channels=2,rate=48000 ! appsink name=asink max-buffers=8 sync=false async=false";
 
         GstElement* pipeline = rt.fn_parse(pipe_desc.c_str(), nullptr);
         if (!pipeline) {
