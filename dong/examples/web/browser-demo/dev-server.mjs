@@ -75,18 +75,41 @@ function resolveContainedPath(rootDir, relSegments) {
   }
   try {
     const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : root;
-    if (fs.existsSync(candidate)) {
-      const realCand = fs.realpathSync(candidate);
-      const realRel = path.relative(realRoot, realCand);
-      if (realRel !== "" && (realRel.startsWith("..") || path.isAbsolute(realRel))) {
+    const isWithinRoot = (targetPath) => {
+      const r = path.relative(realRoot, targetPath);
+      return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
+    };
+    if (rel === "") {
+      return isWithinRoot(realRoot) ? realRoot : null;
+    }
+    const parts = rel.split(path.sep).filter(Boolean);
+    let current = root;
+    for (let i = 0; i < parts.length; i += 1) {
+      current = path.join(current, parts[i]);
+      let st;
+      try {
+        st = fs.lstatSync(current);
+      } catch (err) {
+        if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+          return path.join(current, ...parts.slice(i + 1));
+        }
         return null;
       }
-      return realCand;
+      let realCur;
+      try {
+        realCur = fs.realpathSync(current);
+      } catch {
+        return null;
+      }
+      if (!isWithinRoot(realCur)) {
+        return null;
+      }
+      current = realCur;
     }
+    return current;
   } catch {
     return null;
   }
-  return candidate;
 }
 
 function parseArgs(argv) {

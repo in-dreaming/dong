@@ -3,42 +3,52 @@
  * Shared deterministic test fixtures for `@dong/web` and `@dong/minigame` test suites:
  * - Mock WebGL2RenderingContext with full call & GL-state tracking (for overlayMode verification)
  * - Mock Canvas2D context with realistic glyph/tofu pixel patterns (for Tier 2 CJK & tofu probing)
- * - Mock Dong Wasm reactor module matching `dong/src/web/dong_web_exports.cpp` & `include/dong_drawlist.h`
+ * - Mock Dong Wasm reactor module matching `dong/src/web/dong_web_exports_v2.cpp` & `include/dong_drawlist_v2.h`
  */
 
-export const MOCK_DRAWLIST_LAYOUT_32 = [
-  1,   // [0] abiVersion
-  160, // [1] sizeof(dong_draw_cmd_t)
-  0,   // [2] offsetof(type)
-  4,   // [3] offsetof(rect)
-  20,  // [4] offsetof(color)
-  36,  // [5] offsetof(radius)
-  40,  // [6] offsetof(stroke_width)
-  44,  // [7] offsetof(blur)
-  48,  // [8] offsetof(opacity)
-  52,  // [9] offsetof(image_id)
-  56,  // [10] offsetof(uv)
-  72,  // [11] offsetof(glyph_count)
-  76,  // [12] offsetof(glyph_data)
-  80,  // [13] offsetof(gradient_angle)
-  84,  // [14] offsetof(stop_count)
-  88,  // [15] offsetof(stop_data)
-  92,  // [16] offsetof(host_view_id)
-  144, // [17] offsetof(text_font_size)
-  148, // [18] offsetof(text_baseline_x)
-  152, // [19] offsetof(text_baseline_y)
-  20,  // [20] sizeof(dong_draw_glyph_t)
-  20,  // [21] sizeof(dong_draw_gradient_stop_t)
-  28,  // [22] sizeof(dong_drawlist_texture_info_t)
-  32,  // [23] sizeof(dong_glyph_bitmap_info_t)
-  0,   // [24] offsetof(dong_draw_glyph_t, glyph_id)
-  4,   // [25] offsetof(dong_draw_glyph_t, pen_x_units)
-  8,   // [26] offsetof(dong_draw_glyph_t, pen_y_units)
-  12,  // [27] offsetof(dong_draw_glyph_t, font_path_index)
-  16,  // [28] offsetof(dong_draw_glyph_t, units_per_em)
-  4,   // [29] offsetof(dong_draw_gradient_stop_t, color)
-  12,  // [30] offsetof(dong_drawlist_texture_info_t, source_path)
-  24,  // [31] offsetof(dong_glyph_bitmap_info_t, required_bytes)
+export const MOCK_DRAWLIST_LAYOUT_42 = [
+  3,   // [0] abiVersion (DONG_DRAWLIST_V2_ABI_VERSION)
+  32,  // [1] sizeof(DongDrawListV2)
+  288, // [2] sizeof(DongDrawCmdV2)
+  0,   // [3] offsetof(type)
+  4,   // [4] offsetof(flags)
+  8,   // [5] offsetof(rect)
+  24,  // [6] offsetof(color)
+  40,  // [7] offsetof(radii)
+  56,  // [8] offsetof(stroke_width)
+  60,  // [9] offsetof(blur)
+  64,  // [10] offsetof(spread)
+  68,  // [11] offsetof(opacity)
+  72,  // [12] offsetof(image_id)
+  76,  // [13] offsetof(uv)
+  92,  // [14] offsetof(glyph_offset)
+  96,  // [15] offsetof(glyph_count)
+  100, // [16] offsetof(gradient_angle)
+  104, // [17] offsetof(grad_cx)
+  108, // [18] offsetof(grad_cy)
+  112, // [19] offsetof(grad_rx)
+  116, // [20] offsetof(grad_ry)
+  120, // [21] offsetof(stop_offset)
+  124, // [22] offsetof(stop_count)
+  128, // [23] offsetof(host_view_id)
+  132, // [24] offsetof(text_font_size)
+  136, // [25] offsetof(text_baseline_x)
+  140, // [26] offsetof(text_baseline_y)
+  144, // [27] offsetof(transform)
+  24,  // [28] sizeof(DongDrawGlyphV2)
+  20,  // [29] sizeof(DongDrawGradientStopV2)
+  24,  // [30] sizeof(DongDrawTextureInfoV2)
+  32,  // [31] sizeof(DongGlyphBitmapInfoV2)
+  0,   // [32] offsetof(DongDrawGlyphV2, glyph_id)
+  4,   // [33] offsetof(DongDrawGlyphV2, pen_x)
+  12,  // [34] offsetof(DongDrawGlyphV2, font_id)
+  20,  // [35] offsetof(DongDrawGlyphV2, flags)
+  168, // [36] offsetof(DongDrawCmdV2, nine_slice_uv)
+  184, // [37] offsetof(DongDrawCmdV2, nine_slice_border)
+  200, // [38] offsetof(DongDrawCmdV2, filter_blur)
+  204, // [39] offsetof(DongDrawCmdV2, filter_opacity)
+  208, // [40] offsetof(DongDrawCmdV2, filter_color_mtx)
+  272, // [41] offsetof(DongDrawCmdV2, video_id)
 ];
 
 /**
@@ -551,93 +561,132 @@ export function createMockDongWasm(options = {}) {
     // DrawList configuration
     commandsPtr: 0,
     commandsCount: 0,
+    glyphsPtr: 0,
+    glyphsCount: 0,
+    stopsPtr: 0,
+    stopsCount: 0,
     fontPaths: new Map(), // fontId -> ptr
     textures: new Map(),  // imageId -> { width, height, sourcePathPtr }
     freetypeGlyphs: new Map(), // `${fontId}:${glyphId}` -> { w, h, bx, by, isRgba, pixels }
     layoutOverride: options.layoutOverride || null,
-    abiVersion: options.abiVersion ?? 1,
+    abiVersion: options.abiVersion ?? 2,
     callHandlers: options.callHandlers || {},
   };
 
   let hostImports = null;
 
-  /** Writes a list of high-level DrawList commands into Wasm linear memory using exact C ABI offsets. */
+  /** Writes a list of high-level DrawList commands into Wasm linear memory using exact ABI v3 (`288 B`) offsets. */
   function setDrawCommands(cmds) {
     const count = cmds.length;
-    const base = count > 0 ? alloc(count * 160) : 0;
-    const dv = new DataView(buffer);
-    new Uint8Array(buffer, base, count * 160).fill(0);
-
+    const allGlyphs = [];
+    const allStops = [];
+    const glyphSpans = [];
+    const stopSpans = [];
     for (let i = 0; i < count; i += 1) {
       const c = cmds[i];
-      const o = base + i * 160;
-      dv.setInt32(o + 0, c.type | 0, true);
-      if (c.rect) {
-        dv.setFloat32(o + 4, c.rect.x || 0, true);
-        dv.setFloat32(o + 8, c.rect.y || 0, true);
-        dv.setFloat32(o + 12, c.rect.width || 0, true);
-        dv.setFloat32(o + 16, c.rect.height || 0, true);
-      }
-      if (c.color) {
-        dv.setFloat32(o + 20, c.color.r ?? 0, true);
-        dv.setFloat32(o + 24, c.color.g ?? 0, true);
-        dv.setFloat32(o + 28, c.color.b ?? 0, true);
-        dv.setFloat32(o + 32, c.color.a ?? 1, true);
-      }
-      dv.setFloat32(o + 36, c.radius || 0, true);
-      dv.setFloat32(o + 40, c.strokeWidth || 0, true);
-      dv.setFloat32(o + 44, c.blur || 0, true);
-      dv.setFloat32(o + 48, c.opacity ?? 1, true);
-      dv.setUint32(o + 52, c.imageId || 0, true);
-      const uv = c.uv || [0, 0, 1, 1];
-      dv.setFloat32(o + 56, uv[0], true);
-      dv.setFloat32(o + 60, uv[1], true);
-      dv.setFloat32(o + 64, uv[2], true);
-      dv.setFloat32(o + 68, uv[3], true);
-
       if (c.glyphs && c.glyphs.length > 0) {
-        const gp = alloc(c.glyphs.length * 20);
-        const dv2 = new DataView(buffer);
-        for (let j = 0; j < c.glyphs.length; j += 1) {
-          const g = c.glyphs[j];
-          const go = gp + j * 20;
-          dv2.setUint32(go + 0, g.glyphId >>> 0, true);
-          dv2.setFloat32(go + 4, g.penXUnits || 0, true);
-          dv2.setFloat32(go + 8, g.penYUnits || 0, true);
-          dv2.setUint16(go + 12, g.fontId || 0, true);
-          dv2.setUint16(go + 14, 0, true);
-          dv2.setUint32(go + 16, g.unitsPerEm || 1000, true);
-        }
-        const dv3 = new DataView(buffer);
-        dv3.setUint32(o + 72, c.glyphs.length, true);
-        dv3.setUint32(o + 76, gp, true);
+        glyphSpans.push([allGlyphs.length, c.glyphs.length]);
+        for (const g of c.glyphs) allGlyphs.push(g);
+      } else {
+        glyphSpans.push([0, 0]);
       }
-
-      dv.setFloat32(o + 80, c.gradientAngle || 0, true);
       if (c.stops && c.stops.length > 0) {
-        const sp = alloc(c.stops.length * 20);
-        const dv2 = new DataView(buffer);
-        for (let j = 0; j < c.stops.length; j += 1) {
-          const s = c.stops[j];
-          const so = sp + j * 20;
-          dv2.setFloat32(so + 0, s.position, true);
-          dv2.setFloat32(so + 4, s.color.r, true);
-          dv2.setFloat32(so + 8, s.color.g, true);
-          dv2.setFloat32(so + 12, s.color.b, true);
-          dv2.setFloat32(so + 16, s.color.a, true);
-        }
-        const dv3 = new DataView(buffer);
-        dv3.setUint32(o + 84, c.stops.length, true);
-        dv3.setUint32(o + 88, sp, true);
+        stopSpans.push([allStops.length, c.stops.length]);
+        for (const s of c.stops) allStops.push(s);
+      } else {
+        stopSpans.push([0, 0]);
       }
+    }
 
-      dv.setUint32(o + 92, c.hostViewId || 0, true);
-      dv.setFloat32(o + 144, c.textFontSize || 0, true);
-      dv.setFloat32(o + 148, c.textBaselineX || 0, true);
-      dv.setFloat32(o + 152, c.textBaselineY || 0, true);
+    const base = count > 0 ? alloc(count * 288) : 0;
+    const gp = allGlyphs.length > 0 ? alloc(allGlyphs.length * 24) : 0;
+    const sp = allStops.length > 0 ? alloc(allStops.length * 20) : 0;
+    if (count > 0) new Uint8Array(buffer, base, count * 288).fill(0);
+    const dv = new DataView(buffer);
+
+    for (let j = 0; j < allGlyphs.length; j += 1) {
+      const g = allGlyphs[j];
+      const go = gp + j * 24;
+      dv.setUint32(go + 0, g.glyphId >>> 0, true);
+      dv.setFloat32(go + 4, g.penXUnits ?? g.penX ?? 0, true);
+      dv.setFloat32(go + 8, g.penYUnits ?? g.penY ?? 0, true);
+      dv.setUint32(go + 12, g.fontId >>> 0, true);
+      dv.setUint32(go + 16, (g.unitsPerEm ?? 1000) >>> 0, true);
+      dv.setUint32(go + 20, (g.flags ?? 0) >>> 0, true);
+    }
+
+    for (let j = 0; j < allStops.length; j += 1) {
+      const s = allStops[j];
+      const so = sp + j * 20;
+      dv.setFloat32(so + 0, s.position, true);
+      dv.setFloat32(so + 4, s.color.r, true);
+      dv.setFloat32(so + 8, s.color.g, true);
+      dv.setFloat32(so + 12, s.color.b, true);
+      dv.setFloat32(so + 16, s.color.a, true);
+    }
+
+    const identityMtx = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    for (let i = 0; i < count; i += 1) {
+      const c = cmds[i];
+      const o = base + i * 288;
+      dv.setUint32(o + 0, c.type >>> 0, true);
+      dv.setUint32(o + 4, (c.flags ?? 0) >>> 0, true);
+      if (c.rect) {
+        dv.setFloat32(o + 8, c.rect.x || 0, true);
+        dv.setFloat32(o + 12, c.rect.y || 0, true);
+        dv.setFloat32(o + 16, c.rect.width || 0, true);
+        dv.setFloat32(o + 20, c.rect.height || 0, true);
+      }
+      const col = c.color ?? ((c.type === 2 || c.type === 8) ? { r: 1, g: 1, b: 1, a: 1 } : null);
+      if (col) {
+        dv.setFloat32(o + 24, col.r ?? 0, true);
+        dv.setFloat32(o + 28, col.g ?? 0, true);
+        dv.setFloat32(o + 32, col.b ?? 0, true);
+        dv.setFloat32(o + 36, col.a ?? 1, true);
+      }
+      const radii = c.radii ?? [c.radius || 0, c.radius || 0, c.radius || 0, c.radius || 0];
+      for (let k = 0; k < 4; k += 1) dv.setFloat32(o + 40 + k * 4, radii[k] || 0, true);
+      dv.setFloat32(o + 56, c.strokeWidth || 0, true);
+      dv.setFloat32(o + 60, c.blur || 0, true);
+      dv.setFloat32(o + 64, c.spread || 0, true);
+      dv.setFloat32(o + 68, c.opacity ?? 1, true);
+      dv.setUint32(o + 72, c.imageId || 0, true);
+      const uv = c.uv || [0, 0, 1, 1];
+      for (let k = 0; k < 4; k += 1) dv.setFloat32(o + 76 + k * 4, uv[k], true);
+      dv.setUint32(o + 92, glyphSpans[i][0], true);
+      dv.setUint32(o + 96, glyphSpans[i][1], true);
+      dv.setFloat32(o + 100, c.gradientAngle || 0, true);
+      dv.setFloat32(o + 104, c.gradCx ?? 0.5, true);
+      dv.setFloat32(o + 108, c.gradCy ?? 0.5, true);
+      dv.setFloat32(o + 112, c.gradRx ?? 0.5, true);
+      dv.setFloat32(o + 116, c.gradRy ?? 0.5, true);
+      dv.setUint32(o + 120, stopSpans[i][0], true);
+      dv.setUint32(o + 124, stopSpans[i][1], true);
+      dv.setUint32(o + 128, c.hostViewId || 0, true);
+      dv.setFloat32(o + 132, c.textFontSize || 0, true);
+      dv.setFloat32(o + 136, c.textBaselineX || 0, true);
+      dv.setFloat32(o + 140, c.textBaselineY || 0, true);
+      const xf = c.transform || [1, 0, 0, 1, 0, 0];
+      for (let k = 0; k < 6; k += 1) dv.setFloat32(o + 144 + k * 4, xf[k], true);
+      const nsUv = c.nineSliceUv || [0, 0, 0, 0];
+      for (let k = 0; k < 4; k += 1) dv.setFloat32(o + 168 + k * 4, nsUv[k], true);
+      const nsBd = c.nineSliceBorder || [0, 0, 0, 0];
+      for (let k = 0; k < 4; k += 1) dv.setFloat32(o + 184 + k * 4, nsBd[k], true);
+      dv.setFloat32(o + 200, c.filterBlur || 0, true);
+      dv.setFloat32(o + 204, c.filterOpacity ?? 1, true);
+      const mtx = c.filterColorMtx || identityMtx;
+      for (let k = 0; k < 16; k += 1) dv.setFloat32(o + 208 + k * 4, mtx[k], true);
+      dv.setUint32(o + 272, c.videoId || 0, true);
+      dv.setUint32(o + 276, c.videoFormat || 0, true);
+      dv.setUint32(o + 280, c.videoColorSpace || 0, true);
+      dv.setUint32(o + 284, c.videoColorRange || 0, true);
     }
     state.commandsPtr = base;
     state.commandsCount = count;
+    state.glyphsPtr = gp;
+    state.glyphsCount = allGlyphs.length;
+    state.stopsPtr = sp;
+    state.stopsCount = allStops.length;
   }
 
   function registerFontPath(fontId, path) {
@@ -664,7 +713,7 @@ export function createMockDongWasm(options = {}) {
     dong_web_alloc: alloc,
     dong_web_free: free,
     dong_web_drawlist_layout_info(outPtr, cap) {
-      const table = state.layoutOverride || MOCK_DRAWLIST_LAYOUT_32;
+      const table = state.layoutOverride || MOCK_DRAWLIST_LAYOUT_42;
       const n = Math.min(cap >>> 0, table.length);
       const dv = new DataView(buffer);
       for (let i = 0; i < n; i += 1) dv.setUint32((outPtr >>> 0) + i * 4, table[i], true);
@@ -676,6 +725,7 @@ export function createMockDongWasm(options = {}) {
     dong_web_resize(eng, w, h) { state.width = w >>> 0; state.height = h >>> 0; state.events.push(["resize", w >>> 0, h >>> 0]); return 0; },
     dong_web_load_html(_eng, p, n) { state.html = readStr(p, n); return 0; },
     dong_web_tick() { state.ticks += 1; return 0; },
+    dong_web_tick_dt(_eng, _dt) { state.ticks += 1; return 0; },
     dong_web_mouse_move(_eng, x, y) { state.events.push(["mouse_move", x | 0, y | 0]); },
     dong_web_mouse_button(_eng, b, pr) { state.events.push(["mouse_button", b | 0, pr | 0]); },
     dong_web_mouse_wheel(_eng, dx, dy) { state.events.push(["mouse_wheel", dx, dy]); },
@@ -780,17 +830,29 @@ export function createMockDongWasm(options = {}) {
       state.registeredFonts.push({ family, weight: w | 0, italic: it | 0, bytes });
       return 0;
     },
-    dong_engine_invalidate_commands() {
+    dong_web_clear_memory_fonts() {
+      state.registeredFonts.length = 0;
+    },
+    dong_web_invalidate_commands() {
       state.invalidations = (state.invalidations || 0) + 1;
     },
-    dong_drawlist_get_commands(_eng, outCountPtr) {
-      new DataView(buffer).setUint32(outCountPtr >>> 0, state.commandsCount, true);
-      return state.commandsPtr;
+    dong_web_get_drawlist(_eng, outListPtr) {
+      const dv = new DataView(buffer);
+      const o = outListPtr >>> 0;
+      dv.setUint32(o + 0, state.commandsPtr >>> 0, true);
+      dv.setUint32(o + 4, state.commandsCount >>> 0, true);
+      dv.setUint32(o + 8, state.glyphsPtr >>> 0, true);
+      dv.setUint32(o + 12, state.glyphsCount >>> 0, true);
+      dv.setUint32(o + 16, state.stopsPtr >>> 0, true);
+      dv.setUint32(o + 20, state.stopsCount >>> 0, true);
+      dv.setUint32(o + 24, state.width >>> 0, true);
+      dv.setUint32(o + 28, state.height >>> 0, true);
+      return 0;
     },
-    dong_engine_get_drawlist_font_path(_eng, fontId) {
+    dong_web_get_font_path(_eng, fontId) {
       return state.fontPaths.get(fontId >>> 0) || 0;
     },
-    dong_engine_get_drawlist_texture_info(_eng, imageId, outInfoPtr) {
+    dong_web_get_texture_info(_eng, imageId, outInfoPtr) {
       const info = state.textures.get(imageId >>> 0);
       if (!info) return 0;
       const dv = new DataView(buffer);
@@ -801,10 +863,9 @@ export function createMockDongWasm(options = {}) {
       dv.setUint32(o + 12, info.sourcePathPtr >>> 0, true);
       dv.setUint32(o + 16, 0, true);
       dv.setUint32(o + 20, 0, true);
-      dv.setUint32(o + 24, 0, true);
       return 1;
     },
-    dong_engine_rasterize_glyph_bitmap(_eng, fontId, glyphId, _px, outBuf, outCap, outInfoPtr) {
+    dong_web_rasterize_glyph(_eng, fontId, glyphId, _px, outBuf, outCap, outInfoPtr) {
       options.onRasterize?.({ fontId: fontId >>> 0, glyphId: glyphId >>> 0, outBuf: outBuf >>> 0, outCap: outCap >>> 0, memory });
       const g = state.freetypeGlyphs.get(`${fontId >>> 0}:${glyphId >>> 0}`);
       if (!g) return 0;

@@ -18,6 +18,7 @@ import {
   IDENTITY_TRANSFORM,
   computeNineSliceQuads,
   multiplyTransform2d,
+  transformRectAabb,
 } from "./webgl2-renderer.mjs";
 
 const MAX_GRADIENT_STOPS = 16;
@@ -665,7 +666,7 @@ export class Canvas2DDrawListRenderer {
             const srcW = img.width || cmd.rect.width;
             const srcH = img.height || cmd.rect.height;
             const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
-            const alpha = (cmd.color.a > 0 ? cmd.color.a : 1) * imgOp;
+            const alpha = (cmd.color != null ? cmd.color.a : 1) * imgOp;
             const quads = computeNineSliceQuads(cmd.rect, cmd.uv, cmd.nineSliceUv, cmd.nineSliceBorder);
             activeCtx.save?.();
             activeCtx.globalAlpha *= alpha;
@@ -742,14 +743,15 @@ export class Canvas2DDrawListRenderer {
             traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
             activeCtx.clip?.();
             if (blur > 0.25 && activeCtx.filter !== undefined && activeCtx.canvas && typeof activeCtx.drawImage === "function") {
+              const src = transformRectAabb(cmd.rect, currentTransform);
               activeCtx.filter = `blur(${blur}px)`;
               activeCtx.globalAlpha *= op;
               activeCtx.drawImage(
                 activeCtx.canvas,
-                cmd.rect.x * this.dpr,
-                cmd.rect.y * this.dpr,
-                cmd.rect.width * this.dpr,
-                cmd.rect.height * this.dpr,
+                src.x * this.dpr,
+                src.y * this.dpr,
+                src.width * this.dpr,
+                src.height * this.dpr,
                 cmd.rect.x,
                 cmd.rect.y,
                 cmd.rect.width,
@@ -789,7 +791,7 @@ export class Canvas2DDrawListRenderer {
             const u1 = emptyUv ? 1 : cmd.uv[2];
             const v1 = emptyUv ? 1 : cmd.uv[3];
             const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
-            const alpha = (cmd.color.a > 0 ? cmd.color.a : 1) * imgOp;
+            const alpha = (cmd.color != null ? cmd.color.a : 1) * imgOp;
 
             activeCtx.save?.();
             activeCtx.globalAlpha *= alpha;
@@ -810,113 +812,6 @@ export class Canvas2DDrawListRenderer {
             );
             activeCtx.restore?.();
             stats.drawCalls += 1;
-            break;
-          }
-
-          case DONG_DRAW_CMD.NINE_SLICE: {
-            const img = this._resolveImage(exports, memoryView, enginePtr, cmd.imageId);
-            if (!img || typeof activeCtx.drawImage !== "function") break;
-            const srcW = img.width || cmd.rect.width;
-            const srcH = img.height || cmd.rect.height;
-            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
-            const alpha = (cmd.color.a > 0 ? cmd.color.a : 1) * imgOp;
-            const quads = computeNineSliceQuads(cmd.rect, cmd.uv, cmd.nineSliceUv, cmd.nineSliceBorder);
-            activeCtx.save?.();
-            activeCtx.globalAlpha *= alpha;
-            if (Math.max(cmd.radii[0], cmd.radii[1], cmd.radii[2], cmd.radii[3]) > 0.25) {
-              traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
-              activeCtx.clip?.();
-            }
-            for (let q = 0; q < quads.length; q += 1) {
-              const cell = quads[q];
-              activeCtx.drawImage(
-                img,
-                cell.u0 * srcW,
-                cell.v0 * srcH,
-                Math.max(1e-3, (cell.u1 - cell.u0) * srcW),
-                Math.max(1e-3, (cell.v1 - cell.v0) * srcH),
-                cell.x,
-                cell.y,
-                cell.width,
-                cell.height,
-              );
-            }
-            activeCtx.restore?.();
-            stats.drawCalls += quads.length;
-            stats.nineSlices += 1;
-            break;
-          }
-
-          case DONG_DRAW_CMD.VIDEO_FRAME: {
-            const src = this._videoCache.get(cmd.videoId >>> 0);
-            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
-            const srcW = src ? (src.videoWidth || src.width || 0) : 0;
-            const srcH = src ? (src.videoHeight || src.height || 0) : 0;
-            const ready = src && srcW > 0 && srcH > 0 && (typeof src.readyState !== "number" || src.readyState >= 2) && typeof activeCtx.drawImage === "function";
-            activeCtx.save?.();
-            traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
-            if (ready) {
-              activeCtx.globalAlpha *= imgOp;
-              if (Math.max(cmd.radii[0], cmd.radii[1], cmd.radii[2], cmd.radii[3]) > 0.25) {
-                activeCtx.clip?.();
-              }
-              const emptyUv = cmd.uv[0] === 0 && cmd.uv[1] === 0 && cmd.uv[2] === 0 && cmd.uv[3] === 0;
-              const u0 = emptyUv ? 0 : cmd.uv[0];
-              const v0 = emptyUv ? 0 : cmd.uv[1];
-              const u1 = emptyUv ? 1 : cmd.uv[2];
-              const v1 = emptyUv ? 1 : cmd.uv[3];
-              activeCtx.drawImage(
-                src,
-                u0 * srcW,
-                v0 * srcH,
-                Math.max(1e-3, (u1 - u0) * srcW),
-                Math.max(1e-3, (v1 - v0) * srcH),
-                cmd.rect.x,
-                cmd.rect.y,
-                cmd.rect.width,
-                cmd.rect.height,
-              );
-            } else {
-              activeCtx.fillStyle = colorToCss({ r: 0.094, g: 0.11, b: 0.141, a: 0.85 }, imgOp);
-              activeCtx.fill?.();
-              activeCtx.strokeStyle = colorToCss({ r: 0.35, g: 0.4, b: 0.5, a: 0.6 }, imgOp);
-              activeCtx.lineWidth = 1;
-              activeCtx.stroke?.();
-            }
-            activeCtx.restore?.();
-            stats.drawCalls += 1;
-            stats.videoFrames += 1;
-            break;
-          }
-
-          case DONG_DRAW_CMD.BACKDROP_FILTER: {
-            const blur = Math.max(0, Number(cmd.filterBlur) || 0);
-            const op = Number.isFinite(cmd.filterOpacity) ? Math.max(0, Math.min(1, cmd.filterOpacity)) : 1;
-            activeCtx.save?.();
-            traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
-            activeCtx.clip?.();
-            if (blur > 0.25 && activeCtx.filter !== undefined && activeCtx.canvas && typeof activeCtx.drawImage === "function") {
-              activeCtx.filter = `blur(${blur}px)`;
-              activeCtx.globalAlpha *= op;
-              activeCtx.drawImage(
-                activeCtx.canvas,
-                cmd.rect.x * this.dpr,
-                cmd.rect.y * this.dpr,
-                cmd.rect.width * this.dpr,
-                cmd.rect.height * this.dpr,
-                cmd.rect.x,
-                cmd.rect.y,
-                cmd.rect.width,
-                cmd.rect.height,
-              );
-              activeCtx.filter = "none";
-            } else {
-              activeCtx.fillStyle = colorToCss({ r: 1, g: 1, b: 1, a: 0.14 }, op);
-              activeCtx.fill?.();
-            }
-            activeCtx.restore?.();
-            stats.drawCalls += 1;
-            stats.backdropFilters += 1;
             break;
           }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { IDENTITY_MATRIX, clampOp, hasR, mkOff, multiplyMatrix2d, nineSliceQuads, normUv } from "./transforms.mjs";
+import { IDENTITY_MATRIX, clampOp, hasR, mkOff, multiplyMatrix2d, nineSliceQuads, normUv, transformRectAabb } from "./transforms.mjs";
 
 let c255 = (v) => Math.round(v * 255);
 let rgba = (r, g, b, a) => `rgba(${c255(r)},${c255(g)},${c255(b)},${clampOp(a)})`;
@@ -57,7 +57,7 @@ export function createCanvas2DRenderer(c0, rt, H, o) {
           let id = wu[c + 18], im = ims.get(id);
           id && im === undefined && (ims.set(id, 0), loadImg(g0, id, 0, (m) => ims.set(id, m)));
           if (im && x.drawImage) {
-            x.save?.(); x.globalAlpha *= (ca || 1) * op0;
+            x.save?.(); x.globalAlpha *= ca * op0;
             if (tp == 2) hasR([r0, r1, r2, r3]) && (tr(), x.clip?.()), x.drawImage(im, rx, ry, rw, rh), st.drawCalls++;
             else { let w0 = im.width || rw, h0 = im.height || rh, qs = nineSliceQuads(rx, ry, rw, rh, normUv([...fv.subarray(c + 19, c + 23)]), fv.subarray(c + 42, c + 46), fv.subarray(c + 46, c + 50)); qs.map((q) => x.drawImage(im, q[4] * w0, q[5] * h0, Math.max(1e-3, (q[6] - q[4]) * w0), Math.max(1e-3, (q[7] - q[5]) * h0), q[0], q[1], q[2], q[3])); st.drawCalls += qs.length; st.nineSlices++; }
             x.restore?.();
@@ -69,9 +69,9 @@ export function createCanvas2DRenderer(c0, rt, H, o) {
             : (x.fillStyle = rgba(.094, .11, .141, .85 * op0), x.fill?.());
           x.restore?.(); st.drawCalls++; st.videoFrames++;
         } else if (tp == 22) {
-          let br = Math.max(0, fv[c + 50] || 0), fo = clampOp(fv[c + 51]);
+          let br = Math.max(0, fv[c + 50] || 0), fo = clampOp(fv[c + 51]), ab = transformRectAabb([rx, ry, rw, rh], cm);
           x.save?.(); tr(); x.clip?.();
-          br > .25 && x.filter != null && x.canvas && x.drawImage ? (x.filter = `blur(${br}px)`, x.globalAlpha *= fo, x.drawImage(x.canvas, rx * ds, ry * ds, rw * ds, rh * ds, rx, ry, rw, rh), x.filter = "none") : (x.fillStyle = rgba(1, 1, 1, .14 * fo), x.fill?.());
+          br > .25 && x.filter != null && x.canvas && x.drawImage ? (x.filter = `blur(${br}px)`, x.globalAlpha *= fo, x.drawImage(x.canvas, ab[0] * ds, ab[1] * ds, ab[2] * ds, ab[3] * ds, rx, ry, rw, rh), x.filter = "none") : (x.fillStyle = rgba(1, 1, 1, .14 * fo), x.fill?.());
           x.restore?.(); st.drawCalls++; st.backdropFilters++;
         } else if (tp == 3) {
           let sz = fv[c + 33] || Math.max(8, rh * .85), bx = fv[c + 33] ? fv[c + 34] : rx, by = fv[c + 33] ? fv[c + 35] : ry + rh * .8;
