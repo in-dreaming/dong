@@ -2,6 +2,7 @@
 import {
   NS_MS, SANS, SM_G, fail, isBlank, normPath, primaryFam, splitMix, toNs, toU8, trapName, u64,
 } from "./constants.mjs";
+import { mkOff } from "./transforms.mjs";
 
 export function createMinigameHostImports(opts = {}) {
   let env = opts.env || globalThis, rt = opts.runtimeApi || env.wx || env.tt;
@@ -48,8 +49,8 @@ export function createMinigameHostImports(opts = {}) {
     let t = nw(); fb = splitMix(fb == null ? u64(t ^ 0x243f6a8885a308d3n) : u64(fb ^ (t * SM_G)), d);
   };
   let g2d = (w = 64, h = 64) => {
-    if (!c2) { c2 = rt?.createOffscreenCanvas?.({ type: "2d", width: w, height: h }) || rt?.createCanvas?.() || 0; x2 = c2?.getContext?.("2d") || 0; }
-    if (c2 && x2) { c2.width < w && (c2.width = w); c2.height < h && (c2.height = h); }
+    c2 || (x2 = (c2 = mkOff(rt, w, h))?.getContext?.("2d") || 0);
+    c2 && x2 && (c2.width < w && (c2.width = w), c2.height < h && (c2.height = h));
     return x2;
   };
   let cf = (f, w, i, s) => `${i ? "italic " : ""}${w || 400} ${s}px ${f?.trim() || SANS}`;

@@ -68,6 +68,15 @@ function writeCmd(dv, base, spec) {
   dv.setFloat32(base + 140, spec.textBaselineY || 0, true);
   const xf = spec.transform || [1, 0, 0, 1, 0, 0];
   for (let i = 0; i < 6; i += 1) dv.setFloat32(base + 144 + i * 4, xf[i], true);
+  const nsUv = spec.nineSliceUv || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 168 + i * 4, nsUv[i], true);
+  const nsBd = spec.nineSliceBorder || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 184 + i * 4, nsBd[i], true);
+  dv.setFloat32(base + 200, spec.filterBlur || 0, true);
+  dv.setFloat32(base + 204, spec.filterOpacity ?? 1, true);
+  const mtx = spec.filterColorMtx || [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  for (let i = 0; i < 16; i += 1) dv.setFloat32(base + 208 + i * 4, mtx[i], true);
+  dv.setUint32(base + 272, spec.videoId || 0, true);
 }
 
 function makeFakeWasm(cmds = [], stops = []) {
@@ -173,11 +182,16 @@ function makeMockGl() {
     vertexAttribPointer: () => {},
     vertexAttribDivisor: () => {},
     pixelStorei: () => {},
-    createTexture: () => ({ id: id++ }),
-    bindTexture: () => {},
+    createTexture: () => {
+      const tex = { id: id++ };
+      calls.push(["createTexture", tex]);
+      return tex;
+    },
+    bindTexture: (_t, tex) => calls.push(["bindTexture", tex]),
     texParameteri: () => {},
     texImage2D: () => {},
     texSubImage2D: () => {},
+    copyTexSubImage2D: (...a) => calls.push(["copyTexSubImage2D", ...a]),
     deleteTexture: () => {},
     createFramebuffer: () => {
       const fb = { id: id++ };
@@ -657,12 +671,155 @@ await test("rastG resize, Canvas2D glyph loop, and WebGL2 image UV survive Wasm 
   wglApp.destroy();
 });
 
-await test("bundle size gate (brotli < 18,500 bytes, raw < 31,000 bytes)", () => {
+await test("ABI v3 NINE_SLICE, VIDEO_FRAME, BACKDROP_FILTER, and dashed/dotted borders work in WebGL2 and Canvas2D", async () => {
+  const cmds = [
+    {
+      type: DONG_DRAW_CMD.NINE_SLICE,
+      imageId: 9,
+      rect: [10, 20, 100, 80],
+      uv: [0, 0, 1, 1],
+      nineSliceUv: [0.25, 0.25, 0.25, 0.25],
+      nineSliceBorder: [10, 10, 10, 10],
+      color: [1, 1, 1, 1],
+      opacity: 1,
+    },
+    { type: DONG_DRAW_CMD.VIDEO_FRAME, videoId: 4, rect: [0, 100, 120, 60], opacity: 1 },
+    { type: DONG_DRAW_CMD.VIDEO_FRAME, videoId: 77, rect: [130, 100, 120, 60], opacity: 0.8 },
+    {
+      type: DONG_DRAW_CMD.BACKDROP_FILTER,
+      flags: DONG_DRAW_FLAG.COLOR_MATRIX,
+      rect: [10, 10, 80, 40],
+      radii: [6, 6, 6, 6],
+      filterBlur: 10,
+      filterOpacity: 0.9,
+      filterColorMtx: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.9],
+    },
+    { type: DONG_DRAW_CMD.ROUNDED_RECT, flags: DONG_DRAW_FLAG.BORDER_DASHED, rect: [0, 0, 60, 30], radii: [4, 4, 4, 4], strokeWidth: 2, color: [1, 0, 0, 1] },
+    { type: DONG_DRAW_CMD.ROUNDED_RECT, flags: DONG_DRAW_FLAG.BORDER_DOTTED, rect: [70, 0, 60, 30], radii: [4, 4, 4, 4], strokeWidth: 2, color: [0, 1, 0, 1] },
+  ];
+  const wgl = makeFakeWasm(cmds);
+  const pxPtr = 8192;
+  new Uint8Array(wgl.mem.buffer).set([255, 255, 255, 255], pxPtr);
+  wgl.exports.dong_web_get_texture_info = (_eng, id, outPtr) => {
+    if (id !== 9) return 0;
+    const d = new DataView(wgl.mem.buffer);
+    d.setUint32(outPtr + 0, id, true);
+    d.setUint32(outPtr + 4, 1, true);
+    d.setUint32(outPtr + 8, 1, true);
+    d.setUint32(outPtr + 12, 0, true);
+    d.setUint32(outPtr + 16, pxPtr, true);
+    d.setUint32(outPtr + 20, 4, true);
+    return 1;
+  };
+  const { gl, calls } = makeMockGl();
+  const batches = [];
+  const uploads = [];
+  gl.bufferSubData = (_t, _o, data) => {
+    const copy = new Float32Array(data);
+    batches.push(copy);
+    calls.push(["bufferSubData", copy]);
+  };
+  gl.texImage2D = (...a) => uploads.push(a);
+  const wx = makeFakeWx(makeMockCtx2d());
+  const wglApp = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports: wgl.exports }) }, wx },
+    canvas: { width: 320, height: 240, getContext: (k) => (k === "webgl2" ? gl : null) },
+    width: 320,
+    height: 240,
+  });
+  const fakeVideo = { readyState: 4, videoWidth: 160, videoHeight: 90, currentTime: 2.0 };
+  wglApp.registerVideoSource(4, fakeVideo);
+  const wStats = wglApp.tickAndRender(16).stats;
+  assert.equal(wStats.nineSlices, 1);
+  assert.equal(wStats.videoFrames, 2);
+  assert.equal(wStats.backdropFilters, 1);
+  assert.ok(batches.some((b) => b.length === 9 * 20), "WebGL2 NINE_SLICE must emit 9 quads");
+  assert.equal(uploads.filter((a) => a[a.length - 1] === fakeVideo).length, 1);
+  const createdTex = calls.filter((c) => c[0] === "createTexture").map((c) => c[1]);
+  const whiteTex = createdTex[0];
+  const copyIdx = calls.findIndex((c) => c[0] === "copyTexSubImage2D");
+  assert.ok(copyIdx > 0, "BACKDROP_FILTER must call copyTexSubImage2D");
+  const copyCall = calls[copyIdx];
+  assert.deepEqual(copyCall.slice(3), [0, 180, 0, 180, 100, 60], "BACKDROP_FILTER capture box must be padded by blur margin");
+  let copyBindTex = null;
+  for (let i = copyIdx - 1; i >= 0; i--) {
+    if (calls[i][0] === "bindTexture") { copyBindTex = calls[i][1]; break; }
+  }
+  assert.ok(copyBindTex, "bindTexture before copyTexSubImage2D must bind a non-null FBO texture");
+  assert.notEqual(copyBindTex, whiteTex, "bindTexture before copyTexSubImage2D must not bind the 1x1 white fallback texture");
+  const mode11BufIdx = calls.findIndex((c) => c[0] === "bufferSubData" && c[1].length >= 20 && c[1][12] === 11);
+  assert.ok(mode11BufIdx > 0, "BACKDROP_FILTER must upload mode-11 quad");
+  let mode11DrawIdx = -1;
+  for (let i = mode11BufIdx + 1; i < calls.length; i++) {
+    if (calls[i][0] === "drawArraysInstanced") { mode11DrawIdx = i; break; }
+  }
+  assert.ok(mode11DrawIdx > mode11BufIdx, "BACKDROP_FILTER must issue mode-11 drawArraysInstanced");
+  let mode11BindTex = null;
+  for (let i = mode11DrawIdx - 1; i >= 0; i--) {
+    if (calls[i][0] === "bindTexture") { mode11BindTex = calls[i][1]; break; }
+  }
+  assert.ok(mode11BindTex, "bindTexture before mode-11 drawArraysInstanced must be non-null");
+  assert.notEqual(mode11BindTex, whiteTex, "bindTexture before mode-11 drawArraysInstanced must not bind the 1x1 white fallback texture");
+  assert.equal(mode11BindTex, copyBindTex, "mode-11 draw must sample the captured FBO texture");
+  const mode11Batch = calls[mode11BufIdx][1];
+  assert.equal(mode11Batch[8], Math.fround(10 / 320));
+  assert.equal(mode11Batch[9], Math.fround(230 / 240));
+  assert.equal(mode11Batch[10], Math.fround(90 / 320));
+  assert.equal(mode11Batch[11], Math.fround(190 / 240));
+  const p1Vals = batches.flatMap((b) => {
+    const out = [];
+    for (let i = 0; i < b.length; i += 20) if (b[i + 12] === 1 && b[i + 14] > 0) out.push(b[i + 13]);
+    return out;
+  });
+  assert.ok(p1Vals.includes(1), "dashed borderStyle must equal 1");
+  assert.ok(p1Vals.includes(2), "dotted borderStyle must equal 2");
+  wglApp.destroy();
+
+  // Canvas2D fallback verification
+  const c2Wasm = makeFakeWasm(cmds);
+  c2Wasm.exports.dong_web_get_texture_info = (_eng, id, outPtr) => {
+    if (id !== 9) return 0;
+    const d = new DataView(c2Wasm.mem.buffer);
+    d.setUint32(outPtr + 0, id, true);
+    d.setUint32(outPtr + 4, 100, true);
+    d.setUint32(outPtr + 8, 100, true);
+    const sp = 12288;
+    new Uint8Array(c2Wasm.mem.buffer).set(new TextEncoder().encode("frame.png\0"), sp);
+    d.setUint32(outPtr + 12, sp, true);
+    d.setUint32(outPtr + 16, 0, true);
+    d.setUint32(outPtr + 20, 0, true);
+    return 1;
+  };
+  const c2DrawArgs = [];
+  const mainCtx = makeMockCtx2d();
+  mainCtx.drawImage = (...a) => c2DrawArgs.push(a);
+  const c2Wx = makeFakeWx(mainCtx);
+  c2Wx.createImage = () => ({ width: 100, height: 100, set src(_v) { this.width = 100; this.height = 100; this.onload?.(); } });
+  const c2App = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports: c2Wasm.exports }) }, wx: c2Wx },
+    canvas: { width: 320, height: 240, getContext: (k) => (k === "2d" ? mainCtx : null) },
+    width: 320,
+    height: 240,
+  });
+  c2App.registerVideoSource(4, fakeVideo);
+  c2App.tickAndRender(16);
+  const c2Stats = c2App.tickAndRender(16).stats;
+  assert.equal(c2Stats.nineSlices, 1);
+  assert.equal(c2Stats.videoFrames, 2);
+  assert.equal(c2Stats.backdropFilters, 1);
+  assert.equal(c2DrawArgs.filter((a) => a[0] === fakeVideo).length, 2);
+  assert.ok(c2DrawArgs.length >= 11, "9-slice (9 draws) + video (2 draws across 2 frames) must execute");
+  c2App.destroy();
+});
+
+await test("bundle size gate (brotli < 18,500 bytes, raw < 35,500 bytes)", () => {
   const buf = fs.readFileSync(BUNDLE_PATH);
   const brotli = zlib.brotliCompressSync(buf).length;
   console.log(`    bundle size: raw=${buf.byteLength} B, brotli=${brotli} B`);
   assert.ok(brotli < 18500, `Bundle brotli size ${brotli} B exceeds 18,500 B`);
-  assert.ok(buf.byteLength < 31000, `Bundle raw size ${buf.byteLength} B exceeds 31,000 B (brotli=${brotli} B)`);
+  assert.ok(buf.byteLength < 35500, `Bundle raw size ${buf.byteLength} B exceeds 35,500 B (brotli=${brotli} B)`);
 });
 
 console.log(`All ${passed} @dong/minigame tests passed.`);

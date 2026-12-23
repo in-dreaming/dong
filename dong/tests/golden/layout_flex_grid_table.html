@@ -1,0 +1,68 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 12px; background: #141820; color: #eef2f7; font-family: sans-serif; font-size: 13px; box-sizing: border-box; }
+  .flex-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px; background: #1f2633; border-radius: 8px; margin-bottom: 12px; }
+  .chip { padding: 8px 14px; border-radius: 6px; font-weight: 700; }
+  .c1 { background: #3b82f6; }
+  .c2 { background: #10b981; }
+  .c3 { background: #f59e0b; color: #111827; }
+  .grid-areas {
+    display: grid;
+    grid-template-columns: 140px 1fr 120px;
+    grid-template-rows: 42px 86px 36px;
+    grid-template-areas:
+      "hdr hdr hdr"
+      "nav main side"
+      "ftr ftr ftr";
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .area { padding: 8px; border-radius: 4px; font-weight: 600; }
+  .hdr { grid-area: hdr; background: #2563eb; }
+  .nav { grid-area: nav; background: #334155; }
+  .main { grid-area: main; background: #0f766e; }
+  .side { grid-area: side; background: #7c3aed; }
+  .ftr { grid-area: ftr; background: #475569; }
+  table { width: 100%; border-collapse: collapse; background: #1e293b; }
+  th, td { border: 1px solid #64748b; padding: 7px 10px; text-align: left; }
+  th { background: #0f172a; color: #93c5fd; }
+  .span-cell { background: #1d4ed8; text-align: center; font-weight: 700; }
+  .rowspan-cell { background: #047857; text-align: center; font-weight: 700; }
+</style>
+</head>
+<body>
+  <div class="flex-row">
+    <div class="chip c1">Flex A</div>
+    <div class="chip c2">Flex B</div>
+    <div class="chip c3">Flex C</div>
+  </div>
+  <div class="grid-areas">
+    <div class="area hdr">Named Grid Header</div>
+    <div class="area nav">Nav</div>
+    <div class="area main">Main Area</div>
+    <div class="area side">Aside</div>
+    <div class="area ftr">Named Grid Footer</div>
+  </div>
+  <table>
+    <thead>
+      <tr><th>Col 1</th><th>Col 2</th><th>Col 3</th><th>Col 4</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td rowspan="2" class="rowspan-cell">Rowspan 2</td>
+        <td colspan="2" class="span-cell">Colspan 2</td>
+        <td>R1C4</td>
+      </tr>
+      <tr>
+        <td>R2C2</td>
+        <td>R2C3</td>
+        <td>R2C4</td>
+      </tr>
+    </tbody>
+  </table>
+</body>
+</html>
