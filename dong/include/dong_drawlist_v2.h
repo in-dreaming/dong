@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DONG_DRAWLIST_V2_ABI_VERSION 2u
+#define DONG_DRAWLIST_V2_ABI_VERSION 3u
 
 typedef struct DongHostContextV2 DongHostContextV2;
 
@@ -30,20 +30,29 @@ typedef enum DongDrawCmdTypeV2 {
     DONG_DRAW_V2_LINEAR_GRADIENT = 5,
     DONG_DRAW_V2_RADIAL_GRADIENT = 6,
     DONG_DRAW_V2_CONIC_GRADIENT  = 7,
+    DONG_DRAW_V2_NINE_SLICE      = 8,
     DONG_DRAW_V2_CLIP_PUSH       = 10,
     DONG_DRAW_V2_CLIP_POP        = 11,
     DONG_DRAW_V2_LAYER_PUSH      = 12,
     DONG_DRAW_V2_LAYER_POP       = 13,
     DONG_DRAW_V2_HOST_VIEW       = 20,
+    DONG_DRAW_V2_VIDEO_FRAME     = 21,
+    DONG_DRAW_V2_BACKDROP_FILTER = 22,
 } DongDrawCmdTypeV2;
 
 typedef enum DongDrawCmdFlagsV2 {
-    DONG_DRAW_V2_FLAG_NONE          = 0u,
-    DONG_DRAW_V2_FLAG_INSET_SHADOW  = 1u << 0,
-    DONG_DRAW_V2_FLAG_BORDER_DASHED = 1u << 1,
-    DONG_DRAW_V2_FLAG_BORDER_DOTTED = 1u << 2,
-    DONG_DRAW_V2_FLAG_HAS_TRANSFORM = 1u << 3,
-    DONG_DRAW_V2_FLAG_REPEATING     = 1u << 4,
+    DONG_DRAW_V2_FLAG_NONE             = 0u,
+    DONG_DRAW_V2_FLAG_INSET_SHADOW     = 1u << 0,
+    DONG_DRAW_V2_FLAG_BORDER_DASHED    = 1u << 1,
+    DONG_DRAW_V2_FLAG_BORDER_DOTTED    = 1u << 2,
+    DONG_DRAW_V2_FLAG_HAS_TRANSFORM    = 1u << 3,
+    DONG_DRAW_V2_FLAG_REPEATING        = 1u << 4,
+    DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII = 1u << 5,
+    DONG_DRAW_V2_FLAG_HAS_FILTER       = 1u << 6,
+    DONG_DRAW_V2_FLAG_COLOR_MATRIX     = 1u << 7,
+    DONG_DRAW_V2_FLAG_TEXTURE_PREMUL   = 1u << 8,
+    DONG_DRAW_V2_FLAG_ADDITIVE         = 1u << 9,
+    DONG_DRAW_V2_FLAG_PIXELATED        = 1u << 10,
 } DongDrawCmdFlagsV2;
 
 typedef enum DongDrawGlyphFlagsV2 {
@@ -106,7 +115,26 @@ typedef struct DongDrawCmdV2 {
     float text_baseline_x;      /* Baseline origin X in logical px */
     float text_baseline_y;      /* Baseline origin Y in logical px */
     float transform[6];         /* 2D affine matrix [a, b, c, d, tx, ty] for LAYER_PUSH */
+    /* ABI v3 appended fields (offsets 0..167 preserved identically). */
+    float nine_slice_uv[4];     /* top, right, bottom, left fractions of source sub-rect [0..1] */
+    float nine_slice_border[4]; /* top, right, bottom, left destination border widths (px) */
+    float filter_blur;          /* Blur radius in logical px (LAYER_PUSH / BACKDROP_FILTER) */
+    float filter_opacity;       /* Filter alpha multiplier [0, 1] (default 1.0) */
+    float filter_color_mtx[16]; /* row0[4], row1[4], row2[4], offset[4] (identity when unset) */
+    uint32_t video_id;          /* Interned video stream handle for VIDEO_FRAME */
+    uint32_t video_format;      /* DongVideoPlaneFormat for VIDEO_FRAME */
+    uint32_t video_color_space; /* DongVideoColorSpace for VIDEO_FRAME */
+    uint32_t video_color_range; /* DongVideoColorRange for VIDEO_FRAME */
 } DongDrawCmdV2;
+
+DONG_STATIC_ASSERT(sizeof(DongDrawCmdV2) == 288, "DongDrawCmdV2 must be 288 bytes");
+DONG_STATIC_ASSERT(offsetof(DongDrawCmdV2, transform) == 144, "DongDrawCmdV2.transform offset");
+DONG_STATIC_ASSERT(offsetof(DongDrawCmdV2, nine_slice_uv) == 168, "DongDrawCmdV2.nine_slice_uv offset");
+DONG_STATIC_ASSERT(offsetof(DongDrawCmdV2, nine_slice_border) == 184, "DongDrawCmdV2.nine_slice_border offset");
+DONG_STATIC_ASSERT(offsetof(DongDrawCmdV2, filter_blur) == 200, "DongDrawCmdV2.filter_blur offset");
+DONG_STATIC_ASSERT(offsetof(DongDrawCmdV2, filter_opacity) == 204, "DongDrawCmdV2.filter_opacity offset");
+DONG_STATIC_ASSERT(offsetof(DongDrawCmdV2, filter_color_mtx) == 208, "DongDrawCmdV2.filter_color_mtx offset");
+DONG_STATIC_ASSERT(offsetof(DongDrawCmdV2, video_id) == 272, "DongDrawCmdV2.video_id offset");
 
 typedef struct DongDrawListV2 {
     const DongDrawCmdV2* commands;

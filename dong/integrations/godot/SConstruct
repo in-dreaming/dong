@@ -21,7 +21,9 @@ env.Append(CPPPATH=[
     os.path.join(dong_root, "include"),
     os.path.join(dong_root, "deps", "taffy_ffi", "include"),
 ])
-env.Append(CPPDEFINES=["DONG_STATIC"])
+dong_link_shared = ARGUMENTS.get("dong_link_shared", "0") in ("1", "true", "True", "yes")
+if not dong_link_shared:
+    env.Append(CPPDEFINES=["DONG_STATIC"])
 
 dong_core_lib = _resolve_archive("dong")
 dong_hb_lib = _resolve_archive("harfbuzz_lean")
@@ -30,20 +32,25 @@ dong_taffy_lib = _resolve_archive("dong_taffy")
 dong_linux_archives = []
 if env["platform"] == "windows":
     env.Append(CXXFLAGS=["/std:c++20"])
-    env.Append(LIBS=[
-        dong_core_lib,
-        dong_hb_lib,
-        dong_taffy_lib,
-        os.path.join(tsfg_sdk_dir, "lib", "tsfg_runtime.lib"),
-        "bcrypt",
-        "ntdll",
-        "winhttp",
-        "user32",
-        "gdi32",
-        "ole32",
-        "shell32",
-        "advapi32",
-    ])
+    if dong_link_shared:
+        # Recommended when mixing MSVC-built godot-cpp with GNU-built dong.dll across the C ABI.
+        env.Append(LIBS=[os.path.join(dong_lib_dir, "dong.lib"), "ws2_32"])
+    else:
+        env.Append(LIBS=[
+            dong_core_lib,
+            dong_hb_lib,
+            dong_taffy_lib,
+            os.path.join(tsfg_sdk_dir, "lib", "tsfg_runtime.lib"),
+            "bcrypt",
+            "ntdll",
+            "winhttp",
+            "ws2_32",
+            "user32",
+            "gdi32",
+            "ole32",
+            "shell32",
+            "advapi32",
+        ])
 elif env["platform"] == "macos":
     env.Append(CXXFLAGS=["-std=c++20"])
     env.Append(LIBS=[

@@ -682,7 +682,7 @@ void PainterV2::paintElementBox(const PainterV2Input& input,
                  vid_rect.x + vid_rect.w > bounds.x + bounds.w + 0.5f ||
                  vid_rect.y + vid_rect.h > bounds.y + bounds.h + 0.5f);
             if (needs_clip) {
-                if (has_radii) emitter.pushClipRoundedRect(bounds, radii);
+                if (has_radii) emitter.pushClipRoundedRect(bounds, radii, ellip_flag);
                 else emitter.pushClipRect(bounds);
             }
             const CornerRadiiV2 use_r = needs_clip ? CornerRadiiV2{} : radii;
@@ -703,7 +703,7 @@ void PainterV2::paintElementBox(const PainterV2Input& input,
                      img_rect.x + img_rect.w > bounds.x + bounds.w + 0.5f ||
                      img_rect.y + img_rect.h > bounds.y + bounds.h + 0.5f);
                 if (needs_clip) {
-                    if (has_radii) emitter.pushClipRoundedRect(bounds, radii);
+                    if (has_radii) emitter.pushClipRoundedRect(bounds, radii, ellip_flag);
                     else emitter.pushClipRect(bounds);
                 }
                 emitter.emitImage(img_rect, poster.image_id, poster.uv, poster.tint_premul_rgba8,
@@ -784,7 +784,7 @@ void PainterV2::paintElementBox(const PainterV2Input& input,
                     y0 = start_y - std::ceil(std::max(0.0f, start_y - bounds.y) / img.tile_h) * img.tile_h;
                     while (y0 + img.tile_h <= bounds.y) y0 += img.tile_h;
                 }
-                if (has_radii) emitter.pushClipRoundedRect(bounds, radii);
+                if (has_radii) emitter.pushClipRoundedRect(bounds, radii, ellip_flag);
                 else emitter.pushClipRect(bounds);
                 int emitted_tiles = 0;
                 for (float ty = y0; ty < bounds.y + bounds.h && emitted_tiles < 512;
@@ -809,7 +809,7 @@ void PainterV2::paintElementBox(const PainterV2Input& input,
                      img_rect.x + img_rect.w > bounds.x + bounds.w + 0.5f ||
                      img_rect.y + img_rect.h > bounds.y + bounds.h + 0.5f);
                 if (needs_clip) {
-                    if (has_radii) emitter.pushClipRoundedRect(bounds, radii);
+                    if (has_radii) emitter.pushClipRoundedRect(bounds, radii, ellip_flag);
                     else emitter.pushClipRect(bounds);
                 }
                 const CornerRadiiV2 use_r = needs_clip ? CornerRadiiV2{} : radii;
@@ -1016,6 +1016,17 @@ void PainterV2::paintRecursive(const PainterV2Input& input,
     if (!elem || !style || style->display == DONG_DISPLAY_NONE) return;
     if (style->opacity == 0) return;
 
+    // Defer position: fixed subtrees to viewport root (exempt from root/ancestor scroll & clips).
+    if (style->position == DONG_POSITION_FIXED &&
+        !(current_fixed_root_.generation != 0u &&
+          node.index == current_fixed_root_.index &&
+          node.generation == current_fixed_root_.generation)) {
+        const int32_t z = (style->z_index != dom::ComputedStyleCore::kZIndexAuto) ? style->z_index : 0;
+        deferred_fixed_scratch_.push_back(DeferredFixedEntry{
+            node, z, fixed_order_counter_++, createsRealStackingContext(*style, false)});
+        return;
+    }
+
     // display: contents generates no box of its own, but still paints its descendants.
     if (style->display == DONG_DISPLAY_CONTENTS) {
         for (DongNodeHandle child = input.arena->firstChild(node);
@@ -1081,7 +1092,8 @@ void PainterV2::paintRecursive(const PainterV2Input& input,
         const CornerRadiiV2 clip_radii =
             insetRadii(computeClampedRadii(*style, box.border_box), box.border);
         if (hasNonZeroRadii(clip_radii)) {
-            emitter.pushClipRoundedRect(shifted_pad, clip_radii);
+            const uint8_t clip_ellip = hasEllipticalPercentRadii(*style, box.border_box) ? kItemFlagEllipticalRadii : 0u;
+            emitter.pushClipRoundedRect(shifted_pad, clip_radii, clip_ellip);
         } else {
             emitter.pushClipRect(shifted_pad);
         }
@@ -1191,7 +1203,8 @@ void PainterV2::paintInFlowChildren(const PainterV2Input& input,
             const CornerRadiiV2 clip_radii =
                 insetRadii(computeClampedRadii(*style, box.border_box), box.border);
             if (hasNonZeroRadii(clip_radii)) {
-                emitter.pushClipRoundedRect(shifted_pad, clip_radii);
+                const uint8_t clip_ellip = hasEllipticalPercentRadii(*style, box.border_box) ? kItemFlagEllipticalRadii : 0u;
+                emitter.pushClipRoundedRect(shifted_pad, clip_radii, clip_ellip);
             } else {
                 emitter.pushClipRect(shifted_pad);
             }
@@ -1276,6 +1289,18 @@ void PainterV2::paintStackingContext(const PainterV2Input& input,
     const dom::ComputedStyleCore* style = getStyle(input, elem);
     if (!elem || !style || style->display == DONG_DISPLAY_NONE || style->opacity == 0) return;
 
+    // Exempt position: fixed subtrees from root/ancestor scroll slots and overflow clips.
+    if (style->position == DONG_POSITION_FIXED &&
+        !(current_fixed_root_.generation != 0u &&
+          node.index == current_fixed_root_.index &&
+          node.generation == current_fixed_root_.generation)) {
+        const bool has_explicit_z = (style->z_index != dom::ComputedStyleCore::kZIndexAuto);
+        deferred_fixed_scratch_.push_back(DeferredFixedEntry{
+            node, has_explicit_z ? style->z_index : 0, fixed_order_counter_++,
+            createsRealStackingContext(*style, false)});
+        return;
+    }
+
     LayoutBoxV2 box{};
     if (!lookupBox(input, node, box)) return;
     ++out_info.stats.elements_visited;
@@ -1330,7 +1355,8 @@ void PainterV2::paintStackingContext(const PainterV2Input& input,
         const CornerRadiiV2 clip_radii =
             insetRadii(computeClampedRadii(*style, box.border_box), box.border);
         if (hasNonZeroRadii(clip_radii)) {
-            emitter.pushClipRoundedRect(shifted_pad, clip_radii);
+            const uint8_t clip_ellip = hasEllipticalPercentRadii(*style, box.border_box) ? kItemFlagEllipticalRadii : 0u;
+            emitter.pushClipRoundedRect(shifted_pad, clip_radii, clip_ellip);
         } else {
             emitter.pushClipRect(shifted_pad);
         }
@@ -1396,6 +1422,18 @@ void PainterV2::paintStackingContext(const PainterV2Input& input,
             const bool has_explicit_z =
                 (cs->position != DONG_POSITION_STATIC &&
                  cs->z_index != dom::ComputedStyleCore::kZIndexAuto);
+
+            // Exempt position: fixed subtrees from root/ancestor scroll slots and overflow clips.
+            if (cs->position == DONG_POSITION_FIXED &&
+                !(current_fixed_root_.generation != 0u &&
+                  c.index == current_fixed_root_.index &&
+                  c.generation == current_fixed_root_.generation)) {
+                if (!inside_pseudo_sc) {
+                    deferred_fixed_scratch_.push_back(DeferredFixedEntry{
+                        c, has_explicit_z ? cs->z_index : 0, fixed_order_counter_++, real_sc});
+                }
+                continue;
+            }
 
             if (real_sc) {
                 if (has_explicit_z) {
@@ -1477,8 +1515,12 @@ void PainterV2::paintStackingContext(const PainterV2Input& input,
 
             if (clipsOverflow(*as)) {
                 const CornerRadiiV2 cr = insetRadii(computeClampedRadii(*as, abox.border_box), abox.border);
-                if (hasNonZeroRadii(cr)) emitter.pushClipRoundedRect(anc_pad, cr);
-                else emitter.pushClipRect(anc_pad);
+                if (hasNonZeroRadii(cr)) {
+                    const uint8_t clip_ellip = hasEllipticalPercentRadii(*as, abox.border_box) ? kItemFlagEllipticalRadii : 0u;
+                    emitter.pushClipRoundedRect(anc_pad, cr, clip_ellip);
+                } else {
+                    emitter.pushClipRect(anc_pad);
+                }
                 ++inter_clips;
                 ++out_info.stats.clips_pushed;
             }
@@ -1555,16 +1597,29 @@ void PainterV2::paintOrdered(const PainterV2Input& input,
         const dom::NodeHeader* hdr = input.arena->getHeader(node);
         if (!hdr) continue;
 
+        // Determine whether this node (or any ancestor) is position: fixed so it bypasses
+        // root & ancestor scroll slots and ancestor overflow clips.
+        bool is_fixed_node = false;
+        if (hdr->kind == DONG_NODE_ELEMENT || hdr->kind == DONG_NODE_PSEUDO_ELEMENT) {
+            const dom::ComputedStyleCore* ns = getStyle(input, input.arena->getElement(node));
+            is_fixed_node = (ns && ns->position == DONG_POSITION_FIXED);
+        }
+
         // Gather ancestor chain (root -> direct parent) to resolve visibility, opacity, scroll & CB.
         ancestor_chain_scratch_.clear();
         for (DongNodeHandle cur = input.arena->parent(node);
              input.arena->isAlive(cur);
              cur = input.arena->parent(cur)) {
             ancestor_chain_scratch_.push_back(cur);
+            if (!is_fixed_node) {
+                const dom::ComputedStyleCore* cs = getStyle(input, input.arena->getElement(cur));
+                if (cs && cs->position == DONG_POSITION_FIXED) is_fixed_node = true;
+            }
         }
 
         ScrollFrame sf{DongNodeHandle{}, kIdentityScrollSlot, input.viewport,
-                       input.root_scroll_x, input.root_scroll_y};
+                       is_fixed_node ? 0.0f : input.root_scroll_x,
+                       is_fixed_node ? 0.0f : input.root_scroll_y};
         ContainingBlock cb{input.viewport};
         float inherited_sticky_dx = 0.0f;
         float inherited_sticky_dy = 0.0f;
@@ -1572,6 +1627,12 @@ void PainterV2::paintOrdered(const PainterV2Input& input,
         bool hidden = false;
         size_t pushed_clips = 0;
         size_t pushed_scrolls = 0;
+        if (is_fixed_node) {
+            // Override any outer root scroll slot on the emitter stack.
+            emitter.pushScrollSlot(kIdentityScrollSlot);
+            ++pushed_scrolls;
+        }
+        bool passed_fixed_ancestor = false;
 
         for (size_t a = ancestor_chain_scratch_.size(); a > 0; --a) {
             const DongNodeHandle anc = ancestor_chain_scratch_[a - 1];
@@ -1586,6 +1647,8 @@ void PainterV2::paintOrdered(const PainterV2Input& input,
                 combined_opacity *= as->opacityFloat();
             }
             if (as->display == DONG_DISPLAY_CONTENTS) continue;
+            if (as->position == DONG_POSITION_FIXED) passed_fixed_ancestor = true;
+            const bool exempt_anc = is_fixed_node && !passed_fixed_ancestor;
             LayoutBoxV2 abox{};
             if (!lookupBox(input, anc, abox)) continue;
             float sdx = 0.0f, sdy = 0.0f;
@@ -1604,18 +1667,19 @@ void PainterV2::paintOrdered(const PainterV2Input& input,
                 hasAnyExplicitPaddingOrBorder(abox) ? paddingBoxOf(abox) : abox.border_box,
                 inherited_sticky_dx, inherited_sticky_dy);
             cb.padding_box = anc_pad;
-            if (clipsOverflow(*as)) {
+            if (!exempt_anc && clipsOverflow(*as)) {
                 const CornerRadiiV2 clip_radii =
                     insetRadii(computeClampedRadii(*as, abox.border_box), abox.border);
                 if (hasNonZeroRadii(clip_radii)) {
-                    emitter.pushClipRoundedRect(anc_pad, clip_radii);
+                    const uint8_t clip_ellip = hasEllipticalPercentRadii(*as, abox.border_box) ? kItemFlagEllipticalRadii : 0u;
+                    emitter.pushClipRoundedRect(anc_pad, clip_radii, clip_ellip);
                 } else {
                     emitter.pushClipRect(anc_pad);
                 }
                 ++pushed_clips;
                 ++out_info.stats.clips_pushed;
             }
-            if (isScrollContainer(*as)) {
+            if (!exempt_anc && isScrollContainer(*as)) {
                 const uint64_t key = packHandle(anc);
                 auto it = slot_map_scratch_.find(key);
                 uint16_t slot = kIdentityScrollSlot;
@@ -1693,6 +1757,39 @@ void PainterV2::paintOrdered(const PainterV2Input& input,
     }
 }
 
+void PainterV2::flushDeferredFixed(const PainterV2Input& input,
+                                   DrawListEmitterV2& emitter,
+                                   DisplayListV2& out_list,
+                                   PainterV2Output& out_info) {
+    const ScrollFrame fixed_sf{
+        DongNodeHandle{}, kIdentityScrollSlot, input.viewport,
+        0.0f, 0.0f, 0.0f, 0.0f
+    };
+    const ContainingBlock fixed_cb{input.viewport};
+    const DongNodeHandle prev_fixed_root = current_fixed_root_;
+
+    while (!deferred_fixed_scratch_.empty()) {
+        std::vector<DeferredFixedEntry> batch;
+        batch.swap(deferred_fixed_scratch_);
+        std::stable_sort(batch.begin(), batch.end(),
+                         [](const DeferredFixedEntry& a, const DeferredFixedEntry& b) noexcept {
+                             if (a.z_index != b.z_index) return a.z_index < b.z_index;
+                             return a.dom_order < b.dom_order;
+                         });
+        for (const DeferredFixedEntry& entry : batch) {
+            current_fixed_root_ = entry.handle;
+            if (input.use_stacking_order) {
+                paintStackingContext(input, entry.handle, fixed_cb, fixed_sf, 0.0f, 0.0f,
+                                     false, entry.is_real_sc, emitter, out_list, out_info);
+            } else {
+                paintRecursive(input, entry.handle, fixed_cb, fixed_sf, 0.0f, 0.0f,
+                               emitter, out_list, out_info);
+            }
+        }
+    }
+    current_fixed_root_ = prev_fixed_root;
+}
+
 void PainterV2::paint(const PainterV2Input& input,
                       DisplayListV2& out_list,
                       PainterV2Output* out_info) {
@@ -1700,6 +1797,10 @@ void PainterV2::paint(const PainterV2Input& input,
     PainterV2Output& info = out_info ? *out_info : local_info;
     info.clear();
     if (!input.arena) return;
+
+    deferred_fixed_scratch_.clear();
+    fixed_order_counter_ = 0u;
+    current_fixed_root_ = DONG_NODE_HANDLE_INVALID;
 
     DrawListEmitterV2 emitter(out_list);
     const size_t before_items = out_list.items.size();
@@ -1739,6 +1840,10 @@ void PainterV2::paint(const PainterV2Input& input,
         if (has_root_scroll) {
             emitter.popScrollSlot();
         }
+
+        // Paint position: fixed subtrees after popping root scroll & all ancestor clips.
+        flushDeferredFixed(input, emitter, out_list, info);
+
         // Subtle viewport scrollbar when root page overflows viewport and is scrollable.
         if (input.draw_overlay_scrollbars) {
             LayoutBoxV2 rbox{};
@@ -1777,6 +1882,7 @@ void PainterV2::paint(const PainterV2Input& input,
                 paintRecursive(modal_in, input.top_layer_dialog, modal_cb, modal_sf, 0.0f, 0.0f,
                                emitter, out_list, info);
             }
+            flushDeferredFixed(modal_in, emitter, out_list, info);
         }
     }
 

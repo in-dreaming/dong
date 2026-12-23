@@ -6,9 +6,10 @@
 #include "font_resolver_v2.hpp"
 #include "painter_v2.hpp"
 #include "render_ir_v2.hpp"
-#include "stacking_context_v2.hpp"
+#include "shared_paint_frontend_v2.hpp"
 #include "text_layout_core_v2.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,6 +28,9 @@ namespace dong::render::v2 {
 
 class HostDrawListContextV2 {
 public:
+    static constexpr size_t kDefaultMaxTextureBytes = 64u * 1024u * 1024u;
+    static constexpr size_t kDefaultMaxTextureSlots = 256u;
+
     HostDrawListContextV2();
     ~HostDrawListContextV2();
 
@@ -49,6 +53,11 @@ public:
     bool getTextureInfo(uint32_t image_id, DongDrawTextureInfoV2* out_info) const;
     void setExternalImageDimensions(uint32_t image_id, uint32_t width, uint32_t height);
     const char* getFontPath(uint32_t font_id) const;
+
+    // Configure bounded LRU texture cache limits (CPU RGBA8 bytes & slot count).
+    void setTextureCacheLimits(size_t max_bytes, size_t max_slots) noexcept;
+    size_t textureBytesUsed() const noexcept { return texture_bytes_used_; }
+    size_t liveTextureCount() const noexcept { return live_texture_count_; }
 
     bool rasterizeGlyph(uint32_t font_id,
                         uint32_t glyph_id,
@@ -75,10 +84,13 @@ private:
 
     struct TextureSlot {
         uint32_t image_id = 0u;
+        bool alive = false;
         std::string source_path;
         uint32_t width = 0u;
         uint32_t height = 0u;
         std::vector<uint8_t> rgba_pixels; // Straight RGBA8 for host upload when decoded locally
+        uint64_t last_used_tick = 0u;
+        uint64_t last_frame_id = 0u;
     };
 
     struct PendingTextRun {
@@ -88,15 +100,18 @@ private:
         uint32_t color_rgba8 = 0x000000FFu;
         uint32_t glyph_offset = 0u;
         uint32_t glyph_count = 0u;
+        uint32_t shadow_offset = 0u;
+        uint32_t shadow_count = 0u;
     };
 
     struct ViewDrawState {
-        ParagraphLayoutCache text_cache{512u, 256u};
-        std::unordered_map<uint32_t, std::pair<uint64_t, float>> text_node_keys;
-        std::unordered_map<uint32_t, float> text_baseline_by_slot;
+        SharedViewTextState text_state;
         DisplayListV2 display_list;
         std::vector<PendingTextRun> pending_text_runs;
+        std::vector<uint32_t> shadow_run_refs;
+        std::vector<uint32_t> staged_shadow_queue;
         std::vector<DongDrawGlyphV2> staged_glyphs;
+        std::unordered_map<size_t, DirectDrawItemMeta> direct_draw_meta;
         std::vector<DongDrawCmdV2> commands;
         std::vector<DongDrawGlyphV2> glyphs;
         std::vector<DongDrawGradientStopV2> stops;
@@ -105,15 +120,19 @@ private:
         uint64_t synced_font_faces_epoch = UINT64_MAX;
     };
 
+    SharedPaintBackend makeBackend(DongView* view, ViewDrawState* vstate);
+
     void syncViewFontFaces(DongView* view, ViewDrawState& vstate);
 
     uint32_t internFontFace(const std::string& path, uint32_t face_index);
     uint32_t internHostFont(std::string_view family, int32_t weight, int32_t italic);
     uint32_t resolveFontId(const dom::ComputedStyleCore& st, const dom::AtomTable& atoms);
+    uint32_t resolveFontIdByFamily(std::string_view family, uint16_t weight, bool italic);
     uint32_t ensureDefaultFontId();
 
     uint32_t loadOrInternImage(DongView* view, std::string_view raw_url,
                                uint32_t& out_w, uint32_t& out_h);
+    void evictTexturesIfNeeded(size_t incoming_bytes);
 
     static bool textShaperCallback(void* user_data,
                                    std::string_view utf8_slice,
@@ -143,19 +162,6 @@ private:
                           std::vector<DongDrawGlyphV2>& out_glyphs,
                           std::vector<DongDrawGradientStopV2>& out_stops) const;
 
-    void emitCanvasBackground(const dong::core::DongViewV2& view_impl,
-                              uint32_t vp_w,
-                              uint32_t vp_h,
-                              DrawListEmitterV2& emitter) const;
-    void emitSceneGraph(const dong::core::DongViewV2& view_impl,
-                        ViewDrawState& vstate,
-                        DrawListEmitterV2& emitter);
-    void emitDirectDrawQuads(const dong::core::DongViewV2& view_impl,
-                             DrawListEmitterV2& emitter) const;
-    void emitDirectDrawTexts(const dong::core::DongViewV2& view_impl,
-                             ViewDrawState& vstate,
-                             DrawListEmitterV2& emitter);
-
     void stageParagraphTextRun(ViewDrawState& vstate,
                                const ParagraphLayout& layout,
                                const PositionedGlyphRun& run,
@@ -174,12 +180,19 @@ private:
     uint32_t default_font_id_ = 0u;
 
     std::vector<TextureSlot> texture_slots_; // 1-based (index 0 unused)
+    std::vector<uint32_t> free_texture_slots_;
     std::unordered_map<std::string, uint32_t> image_key_to_id_;
+    size_t max_texture_bytes_ = kDefaultMaxTextureBytes;
+    size_t max_texture_slots_ = kDefaultMaxTextureSlots;
+    size_t texture_bytes_used_ = 0u;
+    size_t live_texture_count_ = 0u;
+    uint64_t texture_use_tick_ = 0u;
+    uint64_t current_frame_id_ = 0u;
+
     std::unordered_set<std::string> loaded_font_faces_;
 
     std::unordered_map<const DongView*, std::unique_ptr<ViewDrawState>> view_states_;
     PainterV2 painter_;
-    StackingContextBuilderV2 stacking_builder_;
     uint32_t last_cmd_count_ = 0u;
     uint32_t last_glyph_count_ = 0u;
 };

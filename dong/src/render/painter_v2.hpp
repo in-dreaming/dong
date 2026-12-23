@@ -305,10 +305,25 @@ private:
                       DisplayListV2& out_list,
                       PainterV2Output& out_info);
 
+    struct DeferredFixedEntry {
+        DongNodeHandle handle{};
+        int32_t z_index = 0;
+        uint32_t dom_order = 0;
+        bool is_real_sc = true;
+    };
+
+    void flushDeferredFixed(const PainterV2Input& input,
+                            DrawListEmitterV2& emitter,
+                            DisplayListV2& out_list,
+                            PainterV2Output& out_info);
+
     std::vector<DongGradientStopV2> grad_stop_scratch_;
     std::vector<DongSlugGlyphInstanceV2> glyph_scratch_;
     std::vector<DongNodeHandle> ancestor_chain_scratch_;
     std::unordered_map<uint64_t, uint16_t> slot_map_scratch_;
+    std::vector<DeferredFixedEntry> deferred_fixed_scratch_;
+    uint32_t fixed_order_counter_ = 0u;
+    DongNodeHandle current_fixed_root_{};
 };
 
 } // namespace dong::render::v2

@@ -35,6 +35,7 @@ public:
     ~DongScreen3D() override = default;
 
     void _ready() override;
+    void _unhandled_input(const godot::Ref<godot::InputEvent>& event) override;
 
     // Exported properties
     void set_screen_size(const godot::Vector2& size);
@@ -95,6 +96,7 @@ private:
     godot::String tsfg_module_path_;
     bool unshaded_ = true;
     bool double_sided_ = false;
+    bool screen_focused_ = false;
 };
 
 } // namespace dong::godot_ext

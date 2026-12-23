@@ -47,7 +47,9 @@ void initialize_dong_module(godot::ModuleInitializationLevel p_level) {
     }
 
     DongFileSystemBridge::install();
+    DongViewControl::install_platform_bridges();
     if (!DongContextSingleton::initialize()) {
+        DongViewControl::uninstall_platform_bridges();
         DongFileSystemBridge::uninstall();
         return;
     }
@@ -65,6 +67,7 @@ void uninitialize_dong_module(godot::ModuleInitializationLevel p_level) {
         return;
     }
     DongContextSingleton::shutdown();
+    DongViewControl::uninstall_platform_bridges();
     DongFileSystemBridge::uninstall();
     g_dong_module_active = false;
 }

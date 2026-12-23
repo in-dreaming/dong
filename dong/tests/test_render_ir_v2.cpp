@@ -390,6 +390,59 @@ void testAllMaterialsAndImageIdPreservation() {
     CHECK_NEAR(stream.uber_instances[3].uv_or_grad[2], 0.5f);
 }
 
+void testPushLayerTightBoundsAndEllipticalClipFlag() {
+    DisplayListV2 list;
+    DrawListEmitterV2 emit(list);
+
+    const uint16_t slot = list.addScrollSlot(5.0f, -10.0f);
+    emit.pushClipRoundedRect(RectF{0.0f, 0.0f, 200.0f, 100.0f},
+                             CornerRadiiV2{20.0f, 20.0f, 20.0f, 20.0f},
+                             kItemFlagEllipticalRadii);
+    emit.pushScrollSlot(slot);
+    emit.pushLayer(99ull, 0.75f, nullptr, RectF{20.0f, 30.0f, 120.0f, 50.0f});
+    emit.emitRect(RectF{25.0f, 35.0f, 40.0f, 20.0f}, packRgba8Premul(255, 0, 0, 255));
+    DongSlugGlyphInstanceV2 g = makeGlyph(25.0f, 35.0f, 10.0f, 16.0f, 0xFFFFFFFFu);
+    emit.emitGlyphRun(RectF{25.0f, 35.0f, 10.0f, 16.0f}, 1u, &g, 1u);
+    emit.popLayer();
+    emit.popScrollSlot();
+    emit.popClip();
+
+    RenderBatchCompilerV2 compiler;
+    GPUCommandStreamV2 stream;
+    BatchCompilerOptionsV2 opts{};
+    opts.emit_scissor_commands = true;
+    compiler.compile(list, stream, opts);
+
+    CHECK(stream.clips.size() == 1u);
+    CHECK(stream.clip_flags.size() == 1u);
+    if (!stream.clip_flags.empty()) {
+        CHECK((stream.clip_flags[0] & kItemFlagEllipticalRadii) != 0u);
+    }
+
+    bool found_layer_bounds = false;
+    bool found_scissor_ellip = false;
+    for (const auto& cmd : stream.commands) {
+        if (cmd.kind == GPUCommandKindV2::PushScissor &&
+            (cmd.flags & kItemFlagEllipticalRadii) != 0u) {
+            found_scissor_ellip = true;
+        }
+        if (cmd.kind == GPUCommandKindV2::BeginLayer && cmd.data.layer.layer_id == 99ull) {
+            const uint32_t lb_idx = cmd.data.layer.pad;
+            CHECK(lb_idx >= 1u && lb_idx <= stream.layer_bounds.size());
+            if (lb_idx >= 1u && lb_idx <= stream.layer_bounds.size()) {
+                const RectF& b = stream.layer_bounds[lb_idx - 1u];
+                CHECK_NEAR(b.x, 25.0f);
+                CHECK_NEAR(b.y, 20.0f);
+                CHECK_NEAR(b.w, 120.0f);
+                CHECK_NEAR(b.h, 50.0f);
+                found_layer_bounds = true;
+            }
+        }
+    }
+    CHECK(found_scissor_ellip);
+    CHECK(found_layer_bounds);
+}
+
 } // namespace
 
 int main() {
@@ -402,6 +455,7 @@ int main() {
     testExternalScrollSlotInjectionAndClipCulling();
     testLayerIsolationAndHostViewAndSteadyStateZeroAllocs();
     testAllMaterialsAndImageIdPreservation();
+    testPushLayerTightBoundsAndEllipticalClipFlag();
 
     if (g_failures == 0) {
         std::printf("PASS: all render_ir_v2 tests succeeded\n");

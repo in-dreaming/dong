@@ -5,6 +5,7 @@
 
 #include <godot_cpp/classes/base_material3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/input_event_mouse_motion.hpp>
 #include <godot_cpp/classes/viewport.hpp>
@@ -149,6 +150,15 @@ void DongScreen3D::_ready() {
     if (!tsfg_module_path_.is_empty()) {
         load_tsfg_module(tsfg_module_path_);
     }
+    set_process_unhandled_input(true);
+}
+
+void DongScreen3D::_unhandled_input(const godot::Ref<godot::InputEvent>& event) {
+    if (!screen_focused_ || !view_control_ || !event.is_valid()) return;
+    if (const auto* ke = godot::Object::cast_to<godot::InputEventKey>(event.ptr())) {
+        view_control_->inject_key_event(
+            godot::Ref<godot::InputEventKey>(const_cast<godot::InputEventKey*>(ke)));
+    }
 }
 
 void DongScreen3D::set_screen_size(const godot::Vector2& size) {
@@ -241,6 +251,12 @@ void DongScreen3D::on_area_input_event(
         return;
     }
 
+    if (const auto* ke = godot::Object::cast_to<godot::InputEventKey>(event.ptr())) {
+        view_control_->inject_key_event(
+            godot::Ref<godot::InputEventKey>(const_cast<godot::InputEventKey*>(ke)));
+        return;
+    }
+
     if (const auto* mb = godot::Object::cast_to<godot::InputEventMouseButton>(event.ptr())) {
         const godot::MouseButton btn = mb->get_button_index();
         if (btn == godot::MOUSE_BUTTON_WHEEL_DOWN || btn == godot::MOUSE_BUTTON_WHEEL_UP) {
@@ -258,6 +274,9 @@ void DongScreen3D::on_area_input_event(
         else if (btn == godot::MOUSE_BUTTON_MIDDLE) dong_btn = 1;
         else if (btn == godot::MOUSE_BUTTON_RIGHT) dong_btn = 2;
         if (dong_btn >= 0) {
+            if (mb->is_pressed()) {
+                screen_focused_ = true;
+            }
             view_control_->inject_mouse_button(dong_btn, mb->is_pressed(), px);
         }
     }
