@@ -966,7 +966,7 @@ void DongDrawListRenderer::draw_image(
     const float v0 = cmd.uv[1];
     const float u1 = (cmd.uv[2] > cmd.uv[0]) ? cmd.uv[2] : 1.0f;
     const float v1 = (cmd.uv[3] > cmd.uv[1]) ? cmd.uv[3] : 1.0f;
-    godot::Color tint = (cmd.color.a > 0.0f) ? to_godot_color(cmd.color) : godot::Color(1.0f, 1.0f, 1.0f, 1.0f);
+    godot::Color tint = to_godot_color(cmd.color);
     tint.a *= std::clamp(cmd.opacity, 0.0f, 1.0f);
 
     const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
@@ -1066,8 +1066,7 @@ void DongDrawListRenderer::draw_video_frame(
     const float v0 = cmd.uv[1];
     const float u1 = (cmd.uv[2] > cmd.uv[0]) ? cmd.uv[2] : 1.0f;
     const float v1 = (cmd.uv[3] > cmd.uv[1]) ? cmd.uv[3] : 1.0f;
-    godot::Color tint = (cmd.color.a > 0.0f) ? to_godot_color(cmd.color) : godot::Color(1.0f, 1.0f, 1.0f, 1.0f);
-    tint.a *= std::clamp(cmd.opacity, 0.0f, 1.0f);
+    const godot::Color tint(1.0f, 1.0f, 1.0f, std::clamp(cmd.opacity, 0.0f, 1.0f));
 
     const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
     const bool additive = (cmd.flags & DONG_DRAW_V2_FLAG_ADDITIVE) != 0u;
@@ -1157,7 +1156,7 @@ void DongDrawListRenderer::draw_nine_slice(
     const float db = std::clamp(cmd.nine_slice_border[2] * inv_scale, 0.0f, dst.size.y * 0.5f);
     const float dl = std::clamp(cmd.nine_slice_border[3] * inv_scale, 0.0f, dst.size.x * 0.5f);
 
-    godot::Color tint = (cmd.color.a > 0.0f) ? to_godot_color(cmd.color) : godot::Color(1.0f, 1.0f, 1.0f, 1.0f);
+    godot::Color tint = to_godot_color(cmd.color);
     tint.a *= std::clamp(cmd.opacity, 0.0f, 1.0f);
 
     const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
