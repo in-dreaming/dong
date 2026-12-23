@@ -1,202 +1,50 @@
-# 渲染管线优化：Uber Quad Pipeline
+# 渲染管线（Dong v2）
 
-## 1. 动机
+Dong v2 采用完全数据驱动的 **DisplayItemV2 → RenderBatchCompilerV2 → GpuDriverV2 / HostDrawListV2** 管线，所有矩形、圆角、阴影、渐变、描边与图片图元统一合批至 **`uber_quad_v2`** 管线，矢量文本统一经 **`slug_text_v2`** 渲染。
 
-当前渲染管线采用"每类图元一个 pipeline"的设计：
+## 管线全景
 
-```
-DisplayList
-  │
-  ▼
-GPUCompiler  ──▶  GPUCommandList (逐命令线性序列)
-                       │
-                       ▼
-              SDLGPUDriver::execute()
-              ┌──────────────────────────┐
-              │ for cmd in commands:     │
-              │   bindPipeline(cmd.type) │  ← 每条命令切换 pipeline
-              │   pushUniforms(cmd)      │
-              │   drawPrimitives(1)      │  ← 每条命令 1 次 draw call
-              └──────────────────────────┘
-```
-
-**基准数据** (800×600, 2026-03-31):
-
-| 页面 | 总 draws | rect | round | shadow | img | text | layers |
-|------|----------|------|-------|--------|-----|------|--------|
-| game_ui2 | 68 | 22 | 18 | 0 | 0 | 28 | 0 |
-| test_select_keyboard | 91 | 34 | 16 | 0 | 0 | 41 | 1 |
-| transform_test | 22 | 2 | 10 | 0 | 0 | 10 | 7 |
-| text_shadow_test | 20 | 2 | 9 | 4 | 0 | 5 | 0 |
-
-**问题**：
-- 每帧 68–91 次 pipeline bind + draw call
-- rect、round、shadow、gradient 本质上都是"一个四边形 + 不同参数"
-- 当前排序/批次仅供 debug 日志使用，不影响实际渲染
-
-## 2. 目标架构
-
-### 2.1 核心思路
-
-将 rect、round-rect、shadow、gradient 统一到一个 **uber quad pipeline**，通过 material type 字段在 shader 内分派。Text 和特例路径保持独立。
-
-```
-DisplayList
-  │
-  ▼
-GPUCompiler  ──▶  GPUCommandList (分类)
-                  ┌──────────────────────────────────────┐
-                  │  UberQuadBatch[]     (rect/round/    │
-                  │                       shadow/gradient)│
-                  │  TextCommand[]       (Slug / MSDF)   │
-                  │  ImageCommand[]      (texture quads)  │
-                  │  SpecialCommand[]    (layer/clip/YUV) │
-                  └──────────────────────────────────────┘
-                       │
-                       ▼
-              SDLGPUDriver::execute()
-              ┌──────────────────────────────────────────┐
-              │ 1. bindPipeline(uber_quad)               │
-              │    uploadInstances(uber_batch)            │
-              │    drawInstanced(N)                       │  ← 1 draw call
-              │                                          │
-              │ 2. for text in text_commands:            │  ← 保持独立
-              │      draw(text)                          │
-              │                                          │
-              │ 3. 特例命令穿插执行（按 z-order）          │
-              │    (clip push/pop → flush uber batch)    │
-              │    (layer begin/end → render pass break) │
-              └──────────────────────────────────────────┘
+```text
+DOMArena + ComputedStyleCore (144 B CoW) + Taffy 0.17 Layout
+        │
+        ▼  src/render/painter_v2.cpp（只读遍历，CSS 2.2 Appendix E 层叠 + 2D Transform）
+DisplayListV2（48 B DisplayItemV2 POD 序列，零文本整形）
+        │
+        ▼  src/render/render_ir_v2.cpp（RenderBatchCompilerV2 空间不相交分桶）
+GPUCommandStreamV2（32 B GPUCommandV2 指令流）
+        │
+        ├──► backends/gpu/gpu_driver_v2.cpp + dong_gpu_vk_ops_v2.cpp
+        │      ├── uber_quad_v2.slang       (实色/圆角/渐变/边框/阴影/图片/Emoji)
+        │      ├── slug_text_v2.slang       (解析式贝塞尔矢量文本)
+        │      ├── video_yuv_v2.slang       (平面 NV12 / BGRA8 视频)
+        │      ├── filter_blur_v2.slang     (GPU filter / backdrop-filter)
+        │      └── scene3d_textured_v2.slang (3D HTML 屏幕合成 + Mipmap/各向异性)
+        │
+        └──► src/render/host_drawlist_v2.cpp
+               └── DongDrawListV2 C ABI -> WebGL2 (@dong/web, @dong/minigame) / Godot 4.3+
 ```
 
-### 2.2 Uber Quad Instance 数据布局
+## 离线预编译 Slang 着色器
 
-```hlsl
-struct UberQuadInstance {
-    float4 rect;            // x, y, w, h (像素坐标)
-    float4 color;           // RGBA
-    float4 params;          // [0]=material_type, [1]=radius, [2]=stroke_width, [3]=blur
-    float4 extra;           // 渐变角度/stops 或预留
-    float4x4 transform;    // 可选：仅 layer transform 场景需要
-};
-```
+- 源码目录：`dong/backends/gpu/shaders/*_v2.slang`（共享类型头 `dong_shader_types_v2.h`）
+- 预编译脚本：`dong/scripts/precompile_slang_shaders.py`（自动探测 `--slangc`、`$SLANGC`、`PATH` 与 `$VULKAN_SDK/Bin/slangc(.exe)`）
+- 输出产物：`dong/backends/gpu/generated_shaders/dong_shaders_embedded.hpp`
+- 目标字节码：同步产出 **SPIR-V**、**MSL** 与 **WGSL**（运行期零着色器编译器依赖）
+- 矩阵约定：编译统一加 `-matrix-layout-column-major`
+- 混合约定：全部管线使用预乘 RGBA（`One, InvSrcAlpha, Add`）
+- WGSL 合规：使用 `abs(ddx(v)) + abs(ddy(v))` 替代 `fwidth(float2)`，将 `fwidth(float)` 保留在一致控制流内
 
-**Material Types** (params.x):
-- `0` = solid rect (fill color)
-- `1` = rounded rect (SDF with radius)
-- `2` = shadow (SDF + blur)
-- `3` = gradient (linear, angle + stops)
+## 合批与层叠正确性
 
-### 2.3 Shader 分派
+- **空间不相交分桶（`RenderBatchCompilerV2`）**：在不破坏 CSS 2.2 Appendix E 绘制顺序与 `ClipRect` / 离屏合成边界的前提下合并连续同管线命令，显著降低每帧管线切换与 Draw Call 数量。
+- **离屏合成与滤镜**：`opacity`、`filter`、`backdrop-filter` 与复杂裁剪边界自动切分 Pass，调用 `filter_blur_v2` 完成后回写主目标。
+- **图片与彩色 Emoji 图集**：`ImageAtlasV2`（经隔离单 TU 的 `src/render/stb_image_impl.cpp` 解码）与 `ColorEmojiAtlasV2` 统一通过脏区增量上传至 GPU。
+- **原生视频**：`VideoControllerV2` 搭配 Win32 Media Foundation 异步解码器输出 NV12/BGRA8，由 `video_yuv_v2.slang` 完成颜色空间转换与显示窗口裁剪。
 
-```hlsl
-float4 uber_quad_fs(VS_Output input) : SV_Target {
-    int material = (int)input.params.x;
+## 宿主无关 DrawList v2
 
-    if (material == 0) return solidRect(input);
-    if (material == 1) return roundedRect(input);
-    if (material == 2) return shadow(input);
-    if (material == 3) return gradient(input);
+在 Web、微信/抖音小游戏和 Godot 4.3+ 中，无需 Vulkan 或 Slang：
 
-    return float4(1, 0, 1, 1); // debug: magenta
-}
-```
-
-### 2.4 CSS 绘制顺序保证
-
-CSS 要求严格的绘制顺序（背景 → 边框 → 内容 → 前景）。批次合并**不能跨越**以下边界：
-
-1. **Clip 变更**：`PushClipRect` / `PopClip` 必须 flush 当前 uber batch，设置 scissor
-2. **Layer 边界**：`BeginIsolatedLayer` / `EndIsolatedLayer` 必须 flush 并切换 render target
-3. **Text 命令**：text 与 uber quad 交替出现时，需要按原始顺序 flush
-
-**批次分割策略**：
-
-```
-遍历 GPUCommandList:
-  if (cmd is uber-quad-eligible):
-      append to current_uber_batch
-  else:
-      flush(current_uber_batch)  // 提交已积累的 uber quads
-      execute(cmd)               // 执行 text / clip / layer 等
-```
-
-这保证了 CSS 绘制顺序，同时最大化了连续 uber quad 的合批。
-
-## 3. 不纳入 Uber Quad 的特例路径
-
-### 3.1 Slug Text（默认文字方案）
-
-- 独立的 vertex/index buffer（动态生成几何）
-- 独特的 vertex format（5 × float4）
-- 依赖 curve/band 纹理对
-- 保持 `slug_text_pipeline_` 不变
-
-### 3.2 MSDF Text
-
-- instanced quads + atlas 纹理采样
-- 保持 `text_pipeline_` 不变
-
-### 3.3 Image Quad
-
-- 需要绑定各自的纹理 + sampler
-- 不同的 blend state（premultiplied alpha）
-- 保持 `image_pipeline_` 不变
-- **后续优化**：如果 atlas 化成功，可以合并到 uber
-
-### 3.3 YUV Video
-
-- 三平面纹理 + 特殊 shader
-- 保持 `video_yuv_pipeline_` 不变
-
-### 3.5 Isolated Layers
-
-- 涉及 render target 切换 / offscreen rendering
-- 不可能批次合并
-- 保持现有逻辑不变
-
-## 4. 实施路径
-
-### Phase 1：Uber Quad Shader + Pipeline 创建
-
-1. 新增 `shaders/uber_quad_vs.hlsl` + `uber_quad_fs.hlsl`
-2. 在 `sdl_gpu_driver_init.cpp` 创建 `uber_quad_pipeline_`
-3. Instance buffer 管理（ring buffer or per-frame upload）
-4. 验证：能用 uber pipeline 绘制 solid rect
-
-### Phase 2：GPUCompiler 产出 UberQuadBatch
-
-1. 在 `GPUCommandList` 中新增 `UberQuadBatch` 结构
-2. `GPUCompiler::compile()` 将 rect/round/shadow/gradient 编译为 `UberQuadInstance`
-3. 遇到 text/clip/layer 时产出 flush 标记
-4. 保持旧路径可通过环境变量切换
-
-### Phase 3：Execute 端批次提交
-
-1. `SDLGPUDriver::execute()` 识别 uber batch 命令
-2. 上传 instance buffer → instanced draw
-3. flush 时提交已积累的 instances
-4. 保留 text/clip/layer 的现有执行路径
-
-### Phase 4：移除旧路径
-
-1. 移除独立的 rect/round/shadow/gradient pipeline
-2. 清理旧 shader 与 GPUCommand 字段
-3. 更新基准数据，验证性能提升
-
-## 5. 性能预期
-
-以 `game_ui2` 为例：
-- **现状**：68 draw calls
-- **Phase 3 后**：~31–33 draw calls（降幅 ~52–54%）
-
-以 `test_select_keyboard` 为例：
-- **现状**：91 draw calls
-- **Phase 3 后**：~46–49 draw calls（降幅 ~46–49%）
-
-## 6. 验证标准
-
-- [ ] 所有 `examples/data/tests/` 渲染输出与 baseline 像素一致
-- [ ] `game_ui2` draw call 数 < 40
-- [ ] `test_select_keyboard` draw call 数 < 55
-- [ ] Slug/MSDF text 渲染不受影响
+- `HostDrawListContextV2` 将 `DisplayListV2` 降低为稳定 C ABI 的 `DongDrawListV2`
+- `@dong/web` / `@dong/minigame` 在浏览器或小游戏侧用轻量 WebGL2 渲染器执行
+- Godot GDExtension (`dong/integrations/godot/`) 直接桥接至 `RenderingServer` / `SubViewport`

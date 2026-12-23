@@ -1,47 +1,37 @@
-# 文本渲染
+# 文本渲染（Dong v2）
 
-Dong 采用 **MSDF + Slug 双渲染器** 架构，经 HarfBuzz 整形后由 GPU 绘制。
+Dong v2 彻底移除 FreeType 与 MSDF 字体图集，采用 **HarfBuzz-lean + Slug 解析式 GPU 矢量文本**（原生桌面端）与 **纯 C++ 二次贝塞尔栅格化器**（Web / 小游戏 / Godot 端）统一架构。
 
 ## 数据流
 
+```text
+HTML/CSS 文本 + @font-face
+        │
+        ▼  src/render/font_face_registry.cpp + font_resolver_v2.cpp
+进程级字体索引缓存 + 多语种回退链（Latin / CJK / Symbol / Emoji / 内嵌 DejaVu Sans）
+        │
+        ▼  src/render/text_layout_core_v2.cpp（HarfBuzz-lean 整形，仅在布局/文本阶段运行）
+ShapedRun + 行断行 + 字母基线（baseline）+ 装饰线（underline / line-through / overline）
+        │
+        ├──► 原生 Vulkan 端：src/render/slug/
+        │      ├── slug_curve_encoder.cpp   (二次贝塞尔轮廓编码)
+        │      ├── slug_band_builder.cpp    (水平/垂直加速带构建)
+        │      ├── slug_cache_v2.cpp        (增量曲线/带纹理行上传)
+        │      └── slug_text_v2.slang       (像素级解析覆盖率着色)
+        │
+        └──► Web / 小游戏 / Godot 端：
+               └── src/render/bezier_glyph_rasterizer.cpp（纯 C++ 轮廓光栅化，或宿主字体提供者）
 ```
-HTML/CSS 文本 → HarfBuzz + FreeType shaping → Glyph Run
-                    ↓
-            TextRendererSelector
-           /                    \
-    MSDF (GlyphAtlas)      Slug (Curve/Band 纹理)
-           \                    /
-              GPU Shader 绘制
-```
 
-## 渲染器对比
+## 关键组件
 
-| | MSDF | Slug |
-|---|------|------|
-| 原理 | 多通道距离场纹理 | 解析式贝塞尔覆盖率 |
-| 质量 | 依赖 atlas 分辨率 | 无限分辨率，小字号更清晰 |
-| 默认 | `auto` 时 Slug 优先 | 推荐游戏 UI |
+- **HarfBuzz-lean（`third_party/harfbuzz`）**：仓库唯一 Git 子模块，经纯 Zig 0.16（`hb_config_override.h`）直接静态编译，无 FreeType 依赖。
+- **内嵌兜底字体（`src/render/embedded_fallback_font.cpp`）**：内置 14.3 KiB DejaVu Sans 2.37 ASCII/Latin 精简子集，保证在无系统字体或精简容器环境下仍可正常渲染基础字符。
+- **字体解析与多语种回退（`font_resolver_v2.cpp`）**：进程级缓存系统字体扫描结果，按脚本自动回退 Latin、CJK、符号及彩色 Emoji。
+- **彩色 Emoji（`color_emoji_atlas_v2.cpp`）**：独立图集支持 COLR 与位图（PNG）彩色 Emoji，与矢量文本无缝混排。
+- **Painter 零整形原则**：文本测量与整形在 Taffy 布局回调与 `TextLayoutCoreV2` 中完成，`PainterV2` 仅消费缓存结果发射 `DisplayItemV2`。
+- **排版特性支持**：`letter-spacing`、`word-spacing`、`text-transform`、`overflow-wrap`、`text-indent`、`text-decoration`、多阴影 `text-shadow` 与真实字母基线 `baseline` 对齐。
 
-环境变量：`DONG_TEXT_RENDERER=slug|msdf|auto`
+## 任意缩放清晰度
 
-## Color Emoji
-
-支持 COLR/CBDT/sbix 等彩色 emoji，与文字混排。Case：`tests/test_colr_emoji.html`。
-
-## 即时模式文字
-
-Overlay API `dong.renderText()` 用于伤害浮字、动态文字流，不走 DOM。见 [渲染模式](../guide/render-modes.md)。
-
-## 多 View 共享
-
-同进程多 View 共享 GlyphAtlas（`dong_global_shared.h`），显著节省 GPU 内存。
-
-## 常见问题
-
-| 现象 | 方向 |
-|------|------|
-| 小字号锯齿 | 尝试 `DONG_TEXT_RENDERER=slug` |
-| 中文大字号模糊 | 检查 Slug 是否启用 |
-| 首帧文字慢 | Text shape pre-warming；async shaping（实验） |
-
-详细实现规格：[text-rendering-spec.md](../developer/arch/text-rendering-spec.md) · 调试笔记：[font-troubleshooting.md](../developer/debug/font-troubleshooting.md)
+Slug 在片元着色器中基于二次贝塞尔曲线与加速带纹理直接计算像素覆盖率，不存在固定分辨率位图或 MSDF 距离场失真，适合 3D 透视 HTML 面板、高 DPI 缩放与超大字号标题。

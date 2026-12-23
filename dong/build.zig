@@ -17,7 +17,6 @@ const core_cpp_sources = [_][]const u8{
     "src/core/dong_tsfg_abi.cpp",
     "src/core/live_reloader_v2.cpp",
     "src/core/profiler.cpp",
-    "src/core/resource_loader.cpp",
     // DOM, HTML5 subset parser & CSS v2 + animations
     "src/dom/atom_table.cpp",
     "src/dom/dom_arena.cpp",
@@ -29,6 +28,8 @@ const core_cpp_sources = [_][]const u8{
     "src/media/video_controller_v2.cpp",
     "src/media/video_provider_mf.cpp",
     // Zero-FreeType font/text/atlas/render IR/painter/stacking/host-drawlist
+    "src/render/embedded_fallback_font.cpp",
+    "src/render/stb_image_impl.cpp",
     "src/render/font_face_registry.cpp",
     "src/render/font_resolver_v2.cpp",
     "src/render/color_emoji_atlas_v2.cpp",
@@ -54,7 +55,6 @@ const web_core_cpp_sources = [_][]const u8{
     "src/core/dong_tsfg_abi.cpp",
     "src/core/live_reloader_v2.cpp",
     "src/core/profiler.cpp",
-    "src/core/resource_loader.cpp",
     "src/dom/atom_table.cpp",
     "src/dom/dom_arena.cpp",
     "src/dom/html/mini_html_parser.cpp",
@@ -62,7 +62,8 @@ const web_core_cpp_sources = [_][]const u8{
     "src/dom/css/style_v2.cpp",
     "src/dom/css/animation_v2.cpp",
     "src/media/video_controller_v2.cpp",
-    "src/media/video_provider_mf.cpp",
+    "src/render/embedded_fallback_font.cpp",
+    "src/render/stb_image_impl.cpp",
     "src/render/font_face_registry.cpp",
     "src/render/font_resolver_v2.cpp",
     "src/render/text_layout_core_v2.cpp",
@@ -81,6 +82,10 @@ const tsfg_core_cpp_sources = [_][]const u8{
 
 const tsfg_static_registry_default_source = [_][]const u8{
     "src/script/tsfg_static_registry_default.cpp",
+};
+
+const tsfg_stub_cpp_sources = [_][]const u8{
+    "src/script/tsfg_script_stub_v2.cpp",
 };
 
 const core_c_sources = [_][]const u8{
@@ -199,13 +204,21 @@ fn rustTargetTriple(target: std.Target) ?[]const u8 {
             else => null,
         },
         .linux => switch (target.cpu.arch) {
-            .x86_64 => if (target.abi.isMusl()) "x86_64-unknown-linux-musl" else "x86_64-unknown-linux-gnu",
+            .x86_64 => if (target.abi.isAndroid())
+                "x86_64-linux-android"
+            else if (target.abi.isMusl())
+                "x86_64-unknown-linux-musl"
+            else
+                "x86_64-unknown-linux-gnu",
             .aarch64 => if (target.abi.isAndroid())
                 "aarch64-linux-android"
+            else if (target.abi.isOpenHarmony())
+                "aarch64-linux-ohos"
             else if (target.abi.isMusl())
                 "aarch64-unknown-linux-musl"
             else
                 "aarch64-unknown-linux-gnu",
+            .arm, .thumb => if (target.abi.isAndroid()) "armv7-linux-androideabi" else null,
             else => null,
         },
         .macos => switch (target.cpu.arch) {
@@ -213,7 +226,11 @@ fn rustTargetTriple(target: std.Target) ?[]const u8 {
             .x86_64 => "x86_64-apple-darwin",
             else => null,
         },
-        .ios => if (target.abi == .simulator) "aarch64-apple-ios-sim" else "aarch64-apple-ios",
+        .ios => switch (target.cpu.arch) {
+            .aarch64 => if (target.abi == .simulator) "aarch64-apple-ios-sim" else "aarch64-apple-ios",
+            .x86_64 => "x86_64-apple-ios",
+            else => null,
+        },
         else => null,
     };
 }
@@ -351,7 +368,7 @@ fn buildHarfBuzzLean(
         .files = &.{"harfbuzz.cc"},
         .flags = flags.toOwnedSlice(b.allocator) catch @panic("OOM"),
     });
-    if (!is_wasm and os != .windows) {
+    if (!is_wasm and os != .windows and !target.result.abi.isAndroid()) {
         mod.linkSystemLibrary("pthread", .{});
     }
 
@@ -361,9 +378,6 @@ fn buildHarfBuzzLean(
         .root_module = mod,
     });
 }
-
-const taffy_raw_archive = "deps/taffy_ffi/target/release/libdong_taffy.a";
-const taffy_stripped_archive = "deps/taffy_ffi/target/release/libdong_taffy.stripped.a";
 
 fn addVulkanInclude(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (target.result.os.tag == .windows) {
@@ -421,6 +435,11 @@ fn configureCoreModule(
                 .flags = cpp_flags,
             });
         }
+    } else {
+        mod.addCSourceFiles(.{
+            .files = &tsfg_stub_cpp_sources,
+            .flags = cpp_flags,
+        });
     }
     mod.addCSourceFiles(.{
         .files = &core_c_sources,
@@ -448,7 +467,9 @@ fn configureCoreModule(
         mod.linkSystemLibrary("winhttp", .{});
     } else if (target.result.cpu.arch != .wasm32) {
         mod.linkSystemLibrary("m", .{});
-        mod.linkSystemLibrary("pthread", .{});
+        if (!target.result.abi.isAndroid()) {
+            mod.linkSystemLibrary("pthread", .{});
+        }
     }
 }
 
@@ -458,7 +479,13 @@ fn taffyArchivePaths(b: *std.Build, target: std.Build.ResolvedTarget) struct { r
     const is_msvc = (t.os.tag == .windows and t.abi == .msvc);
     const lib_name = if (is_msvc) "dong_taffy.lib" else "libdong_taffy.a";
     const stripped_name = if (is_msvc) "dong_taffy.stripped.lib" else "libdong_taffy.stripped.a";
-    const is_native_default = (t.os.tag == host.os.tag and t.cpu.arch == host.cpu.arch and t.cpu.arch != .wasm32);
+    // On Windows always pass an explicit Rust --target triple so GNU Zig builds never
+    // collide with a host MSVC default producing dong_taffy.lib.
+    const is_native_default = (t.os.tag == host.os.tag and
+        t.cpu.arch == host.cpu.arch and
+        t.abi == host.abi and
+        t.cpu.arch != .wasm32 and
+        t.os.tag != .windows);
     if (is_native_default) {
         return .{
             .raw = b.fmt("deps/taffy_ffi/target/release/{s}", .{lib_name}),
@@ -532,7 +559,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const default_vulkan = (target.result.os.tag == .linux or target.result.os.tag == .windows);
+    const default_vulkan = (target.result.os.tag == .linux or target.result.os.tag == .windows) and
+        !target.result.abi.isAndroid() and !target.result.abi.isOpenHarmony();
     const enable_vulkan = b.option(
         bool,
         "vulkan",
@@ -580,7 +608,8 @@ pub fn build(b: *std.Build) void {
     // =========================================================================
     const tsfg_sdk_cmd = b.addSystemCommand(&.{ py, "scripts/download_tsfg_sdk.py" });
     tsfg_sdk_cmd.setCwd(b.path("."));
-    if (enable_tsfg_aot) tsfg_sdk_cmd.addArg("--with-aot");
+    if (enable_tsfg_aot) tsfg_sdk_cmd.addArg("--with-aot-toolchain");
+    tsfg_sdk_cmd.addArg("--with-runtime-targets");
     const tsfg_sdk_step = b.step("tsfg-sdk", "Ensure/verify tsfg Binary SDK under third_party/tsfg_sdk");
     tsfg_sdk_step.dependOn(&tsfg_sdk_cmd.step);
 
@@ -638,34 +667,43 @@ pub fn build(b: *std.Build) void {
     // =========================================================================
     // Single Core Library: libdong.so + libdong.a (+ companion static archives)
     // =========================================================================
-    const shared_mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .link_libcpp = true,
-        .pic = true,
-        .strip = !is_debug,
-    });
-    configureCoreModule(b, shared_mod, target, optimize, hb_lib, enable_vulkan, enable_tsfg, true, true, true);
+    // iOS targets embed libdong.a statically; cross-compiling Darwin .dylib without a
+    // macOS SDK sysroot cannot link host libSystem stubs.
+    const build_shared = target.result.os.tag != .ios and
+        !(target.result.os.tag.isDarwin() and b.graph.host.result.os.tag != .macos);
 
-    const dong_shared = b.addLibrary(.{
-        .name = "dong",
-        .linkage = .dynamic,
-        .root_module = shared_mod,
-    });
-    dong_shared.link_gc_sections = true;
-    if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
-        dong_shared.link_z_defs = true;
-        dong_shared.linker_allow_shlib_undefined = false;
-        dong_shared.setVersionScript(b.path("exports.map"));
+    var install_shared_step: ?*std.Build.Step = null;
+    if (build_shared) {
+        const shared_mod = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+            .pic = true,
+            .strip = !is_debug,
+        });
+        configureCoreModule(b, shared_mod, target, optimize, hb_lib, enable_vulkan, enable_tsfg, true, true, true);
+
+        const dong_shared = b.addLibrary(.{
+            .name = "dong",
+            .linkage = .dynamic,
+            .root_module = shared_mod,
+        });
+        dong_shared.link_gc_sections = true;
+        if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
+            dong_shared.link_z_defs = true;
+            dong_shared.linker_allow_shlib_undefined = false;
+            dong_shared.setVersionScript(b.path("exports.map"));
+        }
+        if (build_taffy) {
+            dong_shared.step.dependOn(taffy_step);
+        } else {
+            ensureTaffyAvailablePath(b, taffy_archive, taffy_step, &dong_shared.step);
+        }
+        const install_shared = b.addInstallArtifact(dong_shared, .{});
+        install_shared_step = &install_shared.step;
+        b.getInstallStep().dependOn(&install_shared.step);
     }
-    if (build_taffy) {
-        dong_shared.step.dependOn(taffy_step);
-    } else {
-        ensureTaffyAvailablePath(b, taffy_archive, taffy_step, &dong_shared.step);
-    }
-    const install_shared = b.addInstallArtifact(dong_shared, .{});
-    b.getInstallStep().dependOn(&install_shared.step);
 
     const static_mod = b.createModule(.{
         .target = target,
@@ -689,7 +727,11 @@ pub fn build(b: *std.Build) void {
     }
     const install_static = b.addInstallArtifact(dong_static, .{});
     const install_hb = b.addInstallArtifact(hb_lib, .{});
-    const install_taffy = b.addInstallFile(b.path(taffy_archive), "lib/libdong_taffy.a");
+    const taffy_install_name = if (target.result.os.tag == .windows and target.result.abi == .msvc)
+        "lib/dong_taffy.lib"
+    else
+        "lib/libdong_taffy.a";
+    const install_taffy = b.addInstallFile(b.path(taffy_archive), taffy_install_name);
     if (build_taffy) {
         install_taffy.step.dependOn(taffy_step);
     } else {
@@ -701,7 +743,9 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&install_taffy.step);
 
     const core_step = b.step("dong-core", "Build and install libdong.so, libdong.a, companion archives, and headers");
-    core_step.dependOn(&install_shared.step);
+    if (install_shared_step) |step| {
+        core_step.dependOn(step);
+    }
     core_step.dependOn(&install_static.step);
     core_step.dependOn(&install_hb.step);
     core_step.dependOn(&install_taffy.step);
@@ -719,7 +763,6 @@ pub fn build(b: *std.Build) void {
         .{ .src = "include/dong_platform.h", .dst = "include/dong_platform.h" },
         .{ .src = "include/dong_file_system.h", .dst = "include/dong_file_system.h" },
         .{ .src = "include/dong_logger.h", .dst = "include/dong_logger.h" },
-        .{ .src = "include/dong_image_decoder.h", .dst = "include/dong_image_decoder.h" },
         .{ .src = "include/dong_clipboard.h", .dst = "include/dong_clipboard.h" },
         .{ .src = "include/dong_http_client.h", .dst = "include/dong_http_client.h" },
         .{ .src = "include/dong_video_provider.h", .dst = "include/dong_video_provider.h" },
@@ -812,12 +855,18 @@ pub fn build(b: *std.Build) void {
                 emod.linkSystemLibrary("gdi32", .{});
                 emod.linkSystemLibrary("winhttp", .{});
             } else if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
-                emod.linkSystemLibrary("X11", .{});
+                if (!target.result.abi.isAndroid()) {
+                    emod.linkSystemLibrary("X11", .{});
+                }
                 emod.linkSystemLibrary("m", .{});
-                emod.linkSystemLibrary("pthread", .{});
+                if (!target.result.abi.isAndroid()) {
+                    emod.linkSystemLibrary("pthread", .{});
+                }
             } else {
                 emod.linkSystemLibrary("m", .{});
-                emod.linkSystemLibrary("pthread", .{});
+                if (!target.result.abi.isAndroid()) {
+                    emod.linkSystemLibrary("pthread", .{});
+                }
             }
 
             const exe = b.addExecutable(.{
@@ -864,7 +913,9 @@ pub fn build(b: *std.Build) void {
             hrt_mod.linkSystemLibrary("winhttp", .{});
         } else {
             hrt_mod.linkSystemLibrary("m", .{});
-            hrt_mod.linkSystemLibrary("pthread", .{});
+            if (!target.result.abi.isAndroid()) {
+                hrt_mod.linkSystemLibrary("pthread", .{});
+            }
         }
 
         const hrt_exe = b.addExecutable(.{
@@ -927,6 +978,45 @@ pub fn build(b: *std.Build) void {
     test_flags_list.append(b.allocator, "-UNDEBUG") catch @panic("OOM");
     const test_flags = test_flags_list.toOwnedSlice(b.allocator) catch @panic("OOM");
 
+    // Rust Taffy FFI C-ABI test (`deps/taffy_ffi/tests/test_dong_taffy.c`)
+    {
+        var taffy_test_c_flags_list = std.ArrayList([]const u8).empty;
+        taffy_test_c_flags_list.appendSlice(b.allocator, commonCFlags(b, optimize, false, true)) catch @panic("OOM");
+        taffy_test_c_flags_list.append(b.allocator, "-UNDEBUG") catch @panic("OOM");
+        const taffy_test_c_flags = taffy_test_c_flags_list.toOwnedSlice(b.allocator) catch @panic("OOM");
+
+        const taffy_tmod = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .strip = !is_debug,
+        });
+        taffy_tmod.addIncludePath(b.path("deps/taffy_ffi/include"));
+        taffy_tmod.addCSourceFiles(.{
+            .files = &.{"deps/taffy_ffi/tests/test_dong_taffy.c"},
+            .flags = taffy_test_c_flags,
+        });
+        taffy_tmod.addObjectFile(b.path(taffy_archive));
+        if (target.result.os.tag != .windows and target.result.cpu.arch != .wasm32) {
+            taffy_tmod.linkSystemLibrary("m", .{});
+        }
+
+        const taffy_texe = b.addExecutable(.{
+            .name = "test_dong_taffy",
+            .root_module = taffy_tmod,
+        });
+        taffy_texe.link_gc_sections = true;
+        if (build_taffy) {
+            taffy_texe.step.dependOn(taffy_step);
+        } else {
+            ensureTaffyAvailablePath(b, taffy_archive, taffy_step, &taffy_texe.step);
+        }
+
+        const taffy_trun = b.addRunArtifact(taffy_texe);
+        taffy_trun.setCwd(b.path("."));
+        test_step.dependOn(&taffy_trun.step);
+    }
+
     for (v2_unit_tests) |name| {
         const tmod = b.createModule(.{
             .target = target,
@@ -955,7 +1045,9 @@ pub fn build(b: *std.Build) void {
             tmod.linkSystemLibrary("winhttp", .{});
         } else {
             tmod.linkSystemLibrary("m", .{});
-            tmod.linkSystemLibrary("pthread", .{});
+            if (!target.result.abi.isAndroid()) {
+                tmod.linkSystemLibrary("pthread", .{});
+            }
         }
 
         const texe = b.addExecutable(.{
@@ -1005,7 +1097,9 @@ pub fn build(b: *std.Build) void {
                 tmod.linkSystemLibrary("winhttp", .{});
             } else {
                 tmod.linkSystemLibrary("m", .{});
-                tmod.linkSystemLibrary("pthread", .{});
+                if (!target.result.abi.isAndroid()) {
+                    tmod.linkSystemLibrary("pthread", .{});
+                }
             }
 
             const texe = b.addExecutable(.{
@@ -1052,7 +1146,9 @@ pub fn build(b: *std.Build) void {
             tsfg_test_mod.linkSystemLibrary("winhttp", .{});
         } else {
             tsfg_test_mod.linkSystemLibrary("m", .{});
-            tsfg_test_mod.linkSystemLibrary("pthread", .{});
+            if (!target.result.abi.isAndroid()) {
+                tsfg_test_mod.linkSystemLibrary("pthread", .{});
+            }
         }
 
         const tsfg_test_exe = b.addExecutable(.{
@@ -1069,10 +1165,7 @@ pub fn build(b: *std.Build) void {
 
         const run_tsfg_tests = b.addRunArtifact(tsfg_test_exe);
         run_tsfg_tests.setCwd(b.path("."));
-        const tsfg_probe = b.pathJoin(&.{ b.install_prefix, "bin/data/tests/tsfg/test_mixed_tier_tpak.tbc" });
-        std.Io.Dir.cwd().access(b.graph.io, tsfg_probe, .{}) catch {
-            run_tsfg_tests.step.dependOn(tsfg_ui_step);
-        };
+        run_tsfg_tests.step.dependOn(tsfg_ui_step);
         if (b.args) |args| run_tsfg_tests.addArgs(args);
 
         const tsfg_test_step = b.step("run-tsfg-unit-tests", "Build & run Dong v2 tsfg VM + AOT unit tests");
@@ -1120,6 +1213,11 @@ pub fn build(b: *std.Build) void {
             });
             web_mod.addCSourceFiles(.{
                 .files = &tsfg_static_registry_default_source,
+                .flags = web_cpp_flags,
+            });
+        } else {
+            web_mod.addCSourceFiles(.{
+                .files = &tsfg_stub_cpp_sources,
                 .flags = web_cpp_flags,
             });
         }

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Offline Slang shader precompiler for Dong's in-dreaming/gpu backend (M1-2).
+"""Offline Slang shader precompiler for Dong v2's Vulkan/GPU backend.
 
-Compiles every *.slang file under dong/backends/gpu/shaders/ into target bytecode
+Compiles every *_v2.slang file under dong/backends/gpu/shaders/ into target bytecode
 (SPIR-V, MSL, WGSL, and optionally DXIL when DXC is available) using slangc,
 extracts deterministic binding reflection metadata via -reflection-json, and
 emits a single self-contained C++20 header with zero runtime file or compiler
 dependencies.
 
 All compiles pass -matrix-layout-column-major so host column-major matrices
-(dong_mat4_t, see scene3d_textured.slang) match DXC/GLM/Vulkan conventions even
+(dong_mat4_t, see scene3d_textured_v2.slang) match DXC/GLM/Vulkan conventions even
 when a shader omits an explicit column_major qualifier.
 """
 
@@ -27,9 +27,34 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-DEFAULT_SLANGC_CANDIDATES = (
-    Path("/home/antigravity/.local/slang/bin/slangc"),
-)
+def find_slangc(explicit: Optional[str]) -> Path:
+    candidates: List[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env_slangc = os.environ.get("SLANGC")
+    if env_slangc:
+        candidates.append(Path(env_slangc))
+    on_path = shutil.which("slangc")
+    if on_path:
+        candidates.append(Path(on_path))
+    for sdk_env in ("VULKAN_SDK", "VK_SDK_PATH"):
+        sdk_root = os.environ.get(sdk_env, "").strip()
+        if sdk_root:
+            base = Path(sdk_root)
+            for rel in (
+                ("Bin", "slangc.exe"),
+                ("Bin", "slangc"),
+                ("bin", "slangc"),
+                ("bin", "slangc.exe"),
+            ):
+                candidates.append(base.joinpath(*rel))
+
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    raise FileNotFoundError(
+        "slangc not found. Pass --slangc, set SLANGC, set VULKAN_SDK/VK_SDK_PATH, or add slangc to PATH."
+    )
 
 STAGE_TO_FLAG = {
     "vertex": "vertex",
@@ -94,24 +119,7 @@ VALID_BINDING_KINDS = frozenset({
 })
 
 
-def find_slangc(explicit: Optional[str]) -> Path:
-    candidates: List[Path] = []
-    if explicit:
-        candidates.append(Path(explicit))
-    env_slangc = os.environ.get("SLANGC")
-    if env_slangc:
-        candidates.append(Path(env_slangc))
-    on_path = shutil.which("slangc")
-    if on_path:
-        candidates.append(Path(on_path))
-    candidates.extend(DEFAULT_SLANGC_CANDIDATES)
 
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand.resolve()
-    raise FileNotFoundError(
-        "slangc not found. Pass --slangc, set SLANGC, or add slangc to PATH."
-    )
 
 
 def get_slangc_version(slangc: Path) -> str:
