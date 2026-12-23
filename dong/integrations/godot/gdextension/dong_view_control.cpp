@@ -540,19 +540,25 @@ void DongViewControl::sync_ime_state() {
         ime_active_ = want_ime;
         ds->window_set_ime_active(want_ime);
         if (!want_ime) {
-            active_ime_codepoints_ = 0;
+            if (view_) (void)dong_view_v2_clear_text_composition(view_);
             last_ime_pos_ = godot::Vector2(-1.0f, -1.0f);
         }
     }
     if (want_ime) {
+        const float inv_scale = (current_dpi_scale_ > 0.01f) ? (1.0f / current_dpi_scale_) : 1.0f;
         godot::Vector2 local_pos(0.0f, 24.0f);
-        DongNodeHandle focused = DONG_NODE_HANDLE_INVALID;
-        if (dong_view_v2_get_focus(view_, &focused) == DONG_RESULT_OK && focused.generation != 0u) {
-            DongTaffyLayout lay{};
-            if (dong_view_v2_get_layout(view_, focused, &lay) == DONG_RESULT_OK) {
-                const float inv_scale = (current_dpi_scale_ > 0.01f) ? (1.0f / current_dpi_scale_) : 1.0f;
-                local_pos.x = lay.location.x * inv_scale;
-                local_pos.y = (lay.location.y + lay.size.height) * inv_scale;
+        float cx = 0.0f, cy = 0.0f, cw = 0.0f, ch = 0.0f;
+        if (dong_view_v2_get_ime_caret_rect(view_, &cx, &cy, &cw, &ch) == DONG_RESULT_OK) {
+            local_pos.x = cx * inv_scale;
+            local_pos.y = (cy + ch) * inv_scale;
+        } else {
+            DongNodeHandle focused = DONG_NODE_HANDLE_INVALID;
+            if (dong_view_v2_get_focus(view_, &focused) == DONG_RESULT_OK && focused.generation != 0u) {
+                DongTaffyLayout lay{};
+                if (dong_view_v2_get_layout(view_, focused, &lay) == DONG_RESULT_OK) {
+                    local_pos.x = lay.location.x * inv_scale;
+                    local_pos.y = (lay.location.y + lay.size.height) * inv_scale;
+                }
             }
         }
         const godot::Vector2 screen_pos = get_global_transform_with_canvas().xform(local_pos);
@@ -576,6 +582,8 @@ void DongViewControl::update_cursor_shape(const godot::Vector2& local_pos) {
         return;
     }
 
+    // Note: dong_tsfg_abi.h / dong_view_v2.h currently expose attributes and inline styles,
+    // not computed DONG_PROP_CURSOR or element tag-name getters; map available public signals.
     DongAtomId style_atom = 0u;
     DongAtomId href_atom = 0u;
     DongAtomId ce_atom = 0u;
@@ -716,8 +724,8 @@ void DongViewControl::_notification(int p_what) {
                 if (godot::DisplayServer* ds = godot::DisplayServer::get_singleton()) {
                     ds->window_set_ime_active(false);
                 }
+                if (view_) (void)dong_view_v2_clear_text_composition(view_);
                 ime_active_ = false;
-                active_ime_codepoints_ = 0;
             }
             destroy_engine();
             break;
@@ -726,9 +734,9 @@ void DongViewControl::_notification(int p_what) {
                 if (godot::DisplayServer* ds = godot::DisplayServer::get_singleton()) {
                     ds->window_set_ime_active(false);
                 }
+                if (view_) (void)dong_view_v2_clear_text_composition(view_);
                 ime_active_ = false;
             }
-            active_ime_codepoints_ = 0;
             last_ime_pos_ = godot::Vector2(-1.0f, -1.0f);
             break;
         case NOTIFICATION_FOCUS_ENTER:
@@ -739,16 +747,19 @@ void DongViewControl::_notification(int p_what) {
                 godot::DisplayServer* ds = godot::DisplayServer::get_singleton();
                 if (ds) {
                     const godot::String comp = ds->ime_get_text();
-                    for (int32_t i = 0; i < active_ime_codepoints_; ++i) {
-                        (void)dong_view_v2_send_key(view_, DONG_KEY_BACKSPACE, 1);
-                        (void)dong_view_v2_send_key(view_, DONG_KEY_BACKSPACE, 0);
-                    }
                     if (!comp.is_empty()) {
                         const godot::CharString u8 = comp.utf8();
-                        (void)dong_view_v2_send_text(
-                            view_, DongStringView{u8.get_data(), static_cast<size_t>(u8.length())});
+                        const godot::Vector2i sel = ds->ime_get_selection();
+                        const int32_t cursor_chars = std::max<int32_t>(0, static_cast<int32_t>(sel.x));
+                        const int32_t sel_len_chars = std::max<int32_t>(0, static_cast<int32_t>(sel.y));
+                        (void)dong_view_v2_set_text_composition(
+                            view_,
+                            DongStringView{u8.get_data(), static_cast<size_t>(u8.length())},
+                            cursor_chars,
+                            sel_len_chars);
+                    } else {
+                        (void)dong_view_v2_clear_text_composition(view_);
                     }
-                    active_ime_codepoints_ = static_cast<int32_t>(comp.length());
                     queue_redraw();
                 }
             }
@@ -1126,6 +1137,8 @@ bool DongViewControl::set_node_inline_style(
     const DongNodeHandle h = unpack_handle(node_id);
     if (!dong_dom_is_alive(view_, h)) return false;
 
+    // Note: dong_tsfg_abi.h / dong_view_v2.h currently expose attributes and inline styles,
+    // not computed DONG_PROP_CURSOR or element tag-name getters; map available public signals.
     DongAtomId style_atom = 0u;
     if (dong_atom_intern(view_, DongStringView{"style", 5u}, &style_atom) != DONG_RESULT_OK) {
         return false;
@@ -1208,12 +1221,12 @@ bool DongViewControl::dispatch_key_input(const godot::Ref<godot::InputEventKey>&
     if (!view_ || !ke.is_valid()) return false;
     const godot::Key keycode = ke->get_keycode();
     const uint32_t dong_key = map_godot_key(static_cast<int64_t>(keycode));
-    if (ke->is_pressed() && active_ime_codepoints_ > 0) {
+    if (ke->is_pressed()) {
         const char32_t uc = static_cast<char32_t>(ke->get_unicode());
         if ((uc >= 0x20 && uc != 0x7F) ||
             keycode == godot::KEY_ENTER || keycode == godot::KEY_KP_ENTER ||
             keycode == godot::KEY_ESCAPE) {
-            active_ime_codepoints_ = 0;
+            (void)dong_view_v2_clear_text_composition(view_);
         }
     }
     if (dong_key != DONG_KEY_UNKNOWN) {

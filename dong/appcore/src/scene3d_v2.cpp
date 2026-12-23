@@ -8,7 +8,12 @@
 #include "dong_render_v2.h"
 #include "dong_script_v2.h"
 #include "dong_view_v2.h"
+#if defined(DONG_ENABLE_VULKAN)
 #include "dong_gpu_vk_ops_v2.hpp"
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+#include "dong_gpu_mtl_ops_v2.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -19,10 +24,17 @@
 #include <string>
 #include <vector>
 
+#if defined(DONG_ENABLE_VULKAN) || (defined(__APPLE__) && defined(DONG_ENABLE_METAL))
 using dong::gpu_backend::v2::Scene3DOverlayDrawV2;
 using dong::gpu_backend::v2::Scene3DPassDescV2;
 using dong::gpu_backend::v2::Scene3DQuadDrawV2;
+#endif
+#if defined(DONG_ENABLE_VULKAN)
 using dong::gpu_backend::v2::VulkanOpsV2;
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+using dong::gpu_backend::v2::MetalOpsV2;
+#endif
 
 namespace {
 
@@ -52,6 +64,7 @@ std::string joinPath(const std::string& root, const char* file) {
     return root + "/" + file;
 }
 
+#if defined(DONG_ENABLE_VULKAN) || (defined(__APPLE__) && defined(DONG_ENABLE_METAL))
 template <typename Q>
 void setQuadTranslucent(Q& q, bool translucent) noexcept {
     if constexpr (requires { q.translucent = translucent; }) {
@@ -65,6 +78,7 @@ void setQuadMipmapsDirty(Q& q, bool mipmaps_dirty) noexcept {
         q.mipmaps_dirty = mipmaps_dirty;
     }
 }
+#endif
 
 struct DongRay {
     dong_vec3_t origin;
@@ -105,7 +119,12 @@ struct dong_screen3d_t {
 struct dong_scene3d_t {
     dong_app_t* app = nullptr;
     DongRenderContextV2* ctx = nullptr;
+#if defined(DONG_ENABLE_VULKAN)
     VulkanOpsV2* vk_ops = nullptr;
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+    MetalOpsV2* mtl_ops = nullptr;
+#endif
 
     DongRenderTargetV2 world_rt = DONG_INVALID_RENDER_TARGET_V2;
     uint32_t world_w = 0u;
@@ -114,8 +133,10 @@ struct dong_scene3d_t {
 
     std::vector<dong_screen3d_t*> screens;
     std::vector<dong_overlay_t*> overlays;
+#if defined(DONG_ENABLE_VULKAN) || (defined(__APPLE__) && defined(DONG_ENABLE_METAL))
     std::vector<Scene3DQuadDrawV2> frame_quads;
     std::vector<Scene3DOverlayDrawV2> frame_overlays;
+#endif
 
     std::string resource_root;
 
@@ -185,6 +206,7 @@ dong_mat4_t buildCameraVp(const dong_scene3d_t* scene, uint32_t w, uint32_t h) n
     return dong_mat4_multiply(proj, view);
 }
 
+#if defined(DONG_ENABLE_VULKAN) || (defined(__APPLE__) && defined(DONG_ENABLE_METAL))
 bool sceneImeCaretProvider(void* user_data, float* out_x, float* out_y, float* out_w, float* out_h) {
     auto* scene = static_cast<dong_scene3d_t*>(user_data);
     if (!scene) return false;
@@ -238,7 +260,9 @@ bool sceneImeCaretProvider(void* user_data, float* out_x, float* out_y, float* o
     }
     return false;
 }
+#endif
 
+#if defined(DONG_ENABLE_VULKAN) || (defined(__APPLE__) && defined(DONG_ENABLE_METAL))
 bool ensureWorldTarget(dong_scene3d_t* scene, uint32_t w, uint32_t h) {
     if (!scene || !scene->ctx || w == 0u || h == 0u) return false;
     if (scene->world_rt != DONG_INVALID_RENDER_TARGET_V2 &&
@@ -256,6 +280,7 @@ bool ensureWorldTarget(dong_scene3d_t* scene, uint32_t w, uint32_t h) {
     scene->world_rendered_once = false;
     return true;
 }
+#endif
 
 void refreshScreenTranslucency(dong_screen3d_t* scr) noexcept {
     if (!scr) return;
@@ -509,6 +534,7 @@ void updateCameraControls(dong_scene3d_t* scene, float dt) {
     }
 }
 
+#if defined(DONG_ENABLE_VULKAN) || (defined(__APPLE__) && defined(DONG_ENABLE_METAL))
 void maybeDumpWorldEnv(dong_scene3d_t* scene) {
     if (!scene || !scene->ctx || scene->world_rt == DONG_INVALID_RENDER_TARGET_V2) return;
     const char* dir = std::getenv("DONG_GPU_DUMP_WORLD_DIR");
@@ -533,6 +559,7 @@ void maybeDumpWorldEnv(dong_scene3d_t* scene) {
         std::fprintf(stderr, "[Scene3D/v2] Dumped world frame -> %s\n", bmp_path);
     }
 }
+#endif
 
 void destroyScreenObj(dong_scene3d_t* scene, dong_screen3d_t* scr) {
     if (!scr) return;
@@ -563,17 +590,42 @@ extern "C" {
 DONG_APPCORE_API dong_scene3d_t* dong_scene3d_create(dong_app_t* app) {
     if (!app) return nullptr;
     DongRenderContextV2* ctx = dong_app_get_render_context(app);
+    if (!ctx) return nullptr;
+
+#if defined(DONG_ENABLE_VULKAN)
     auto* vk_ops = static_cast<VulkanOpsV2*>(dong_app_get_gpu_device(app));
-    if (!ctx || !vk_ops) return nullptr;
+#else
+    void* vk_ops = nullptr;
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+    auto* mtl_ops = static_cast<MetalOpsV2*>(dong_render_ctx_v2_get_metal_ops(ctx));
+#else
+    void* mtl_ops = nullptr;
+#endif
+
+#if defined(DONG_ENABLE_VULKAN) || (defined(__APPLE__) && defined(DONG_ENABLE_METAL))
+    if (!vk_ops && !mtl_ops) return nullptr;
 
     auto* scene = new dong_scene3d_t();
     scene->app = app;
     scene->ctx = ctx;
+#if defined(DONG_ENABLE_VULKAN)
     scene->vk_ops = vk_ops;
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+    scene->mtl_ops = mtl_ops;
+#endif
     dong::appcore_v2::setImeCaretProvider(app, &sceneImeCaretProvider, scene);
-    std::printf("[Scene3D/v2] Created (shared Vulkan context: %s)\n",
+    const char* backend_name = vk_ops ? "Vulkan" : (mtl_ops ? "Metal" : "none");
+    std::printf("[Scene3D/v2] Created (shared %s context: %s)\n",
+                backend_name,
                 dong_render_ctx_v2_device_name(ctx));
     return scene;
+#else
+    (void)vk_ops;
+    (void)mtl_ops;
+    return nullptr;
+#endif
 }
 
 DONG_APPCORE_API void dong_scene3d_destroy(dong_scene3d_t* scene) {
@@ -1037,7 +1089,34 @@ DONG_APPCORE_API void dong_scene3d_update(dong_scene3d_t* scene, float dt) {
 }
 
 DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
-    if (!scene || !scene->ctx || !scene->vk_ops) return;
+#if !defined(DONG_ENABLE_VULKAN) && !(defined(__APPLE__) && defined(DONG_ENABLE_METAL))
+    (void)scene;
+    return;
+#else
+    if (!scene || !scene->ctx) return;
+    bool has_backend = false;
+#if defined(DONG_ENABLE_VULKAN)
+    if (scene->vk_ops) has_backend = true;
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+    if (scene->mtl_ops) has_backend = true;
+#endif
+    if (!has_backend) return;
+
+    auto hasSurfaceAndPresent = [&]() -> bool {
+        if (dong_app_is_headless(scene->app)) return false;
+#if defined(DONG_ENABLE_VULKAN)
+        if (scene->vk_ops && scene->vk_ops->hasSwapchain()) {
+            return scene->vk_ops->presentTexture(scene->world_rt);
+        }
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+        if (scene->mtl_ops && scene->mtl_ops->hasSurface()) {
+            return scene->mtl_ops->presentTexture(scene->world_rt);
+        }
+#endif
+        return false;
+    };
 
     if (dong::appcore_v2::isWindowMinimized(scene->app)) {
         return;
@@ -1079,10 +1158,8 @@ DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
     const bool want_dump_env = (dump_dir && dump_dir[0] != '\0');
     const bool force_present = dong::appcore_v2::consumeForceRedraw(scene->app);
     if (scene->world_rendered_once && !scene->dirty && !want_dump_env) {
-        if (force_present && !dong_app_is_headless(scene->app) && scene->vk_ops->hasSwapchain()) {
-            if (scene->vk_ops->presentTexture(scene->world_rt)) {
-                dong::appcore_v2::notifyFramePresented(scene->app);
-            }
+        if (force_present && hasSurfaceAndPresent()) {
+            dong::appcore_v2::notifyFramePresented(scene->app);
         }
         return;
     }
@@ -1202,7 +1279,19 @@ DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
     pass.overlays = scene->frame_overlays.empty() ? nullptr : scene->frame_overlays.data();
     pass.overlay_count = scene->frame_overlays.size();
 
-    if (scene->vk_ops->renderScene3DFrame(scene->world_rt, pass)) {
+    bool rendered = false;
+#if defined(DONG_ENABLE_VULKAN)
+    if (scene->vk_ops) {
+        rendered = scene->vk_ops->renderScene3DFrame(scene->world_rt, pass);
+    }
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+    if (!rendered && scene->mtl_ops) {
+        rendered = scene->mtl_ops->renderScene3DFrame(scene->world_rt, pass);
+    }
+#endif
+
+    if (rendered) {
         for (dong_screen3d_t* scr : scene->screens) {
             if (scr) scr->mipmap_dirty = false;
         }
@@ -1214,14 +1303,26 @@ DONG_APPCORE_API void dong_scene3d_render(dong_scene3d_t* scene) {
             maybeDumpWorldEnv(scene);
         }
 
-        if (!dong_app_is_headless(scene->app) && scene->vk_ops->hasSwapchain()) {
-            if (scene->vk_ops->presentTexture(scene->world_rt)) {
+        if (!dong_app_is_headless(scene->app)) {
+            bool swap_active = false;
+#if defined(DONG_ENABLE_VULKAN)
+            if (scene->vk_ops && scene->vk_ops->hasSwapchain()) swap_active = true;
+#endif
+#if defined(__APPLE__) && defined(DONG_ENABLE_METAL)
+            if (scene->mtl_ops && scene->mtl_ops->hasSurface()) swap_active = true;
+#endif
+            if (swap_active) {
+                if (hasSurfaceAndPresent()) {
+                    dong::appcore_v2::notifyFramePresented(scene->app);
+                }
+            } else {
                 dong::appcore_v2::notifyFramePresented(scene->app);
             }
         } else {
             dong::appcore_v2::notifyFramePresented(scene->app);
         }
     }
+#endif
 }
 
 DONG_APPCORE_API void dong_scene3d_get_camera_position(dong_scene3d_t* s, float* x, float* y, float* z) {

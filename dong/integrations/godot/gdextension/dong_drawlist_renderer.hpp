@@ -13,6 +13,7 @@
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector4.hpp>
@@ -45,6 +46,10 @@ public:
                 float inv_scale = 1.0f);
 
     void clear();
+
+    void set_video_texture(uint32_t video_id, const godot::Ref<godot::Texture2D>& texture);
+    void remove_video_texture(uint32_t video_id);
+    void clear_video_textures();
 
     uint32_t last_command_count() const { return last_command_count_; }
 
@@ -128,6 +133,7 @@ private:
                        int32_t grad_type,
                        float inv_scale);
     void draw_image(LayerFrame& frame, DongHostContextV2* host_ctx, const DongDrawCmdV2& cmd, float inv_scale);
+    void draw_video_frame(LayerFrame& frame, const DongDrawCmdV2& cmd, float inv_scale);
     void draw_nine_slice(LayerFrame& frame, DongHostContextV2* host_ctx, const DongDrawCmdV2& cmd, float inv_scale);
     void draw_backdrop_filter(LayerFrame& frame, const DongDrawCmdV2& cmd, float inv_scale);
     void draw_text(LayerFrame& frame, DongHostContextV2* host_ctx, const DongDrawListV2& list, const DongDrawCmdV2& cmd, float inv_scale);
@@ -137,6 +143,7 @@ private:
     std::vector<ClipState> clip_stack_;
 
     std::unordered_map<uint32_t, CachedTexture> texture_cache_;
+    std::unordered_map<uint32_t, godot::Ref<godot::Texture2D>> video_textures_;
     std::unordered_map<std::string, godot::Ref<godot::FontFile>> font_cache_;
     std::unordered_map<RasterGlyphKey, CachedRasterGlyph, RasterGlyphKeyHash> raster_glyph_cache_;
     std::vector<uint8_t> raster_scratch_;

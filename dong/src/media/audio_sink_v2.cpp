@@ -463,11 +463,11 @@ struct DongAudioSinkV2 {
     static constexpr uint32_t kAqBufferFrames = 1024;
     AudioQueueBufferRef aq_buffers[kAqBufferCount]{};
     double aq_start_sample_time = 0.0;
-    bool aq_start_latched = false;
+    std::atomic<bool> aq_start_latched{false};
 #elif defined(__ANDROID__) && !defined(__wasm__)
     AAudioStream* aa_stream = nullptr;
     int64_t aa_start_frames = 0;
-    bool aa_start_latched = false;
+    std::atomic<bool> aa_start_latched{false};
 #endif
 
     void renderToFloatInterleaved(float* out, uint32_t frames, uint32_t out_channels) noexcept {
@@ -828,9 +828,9 @@ struct DongAudioSinkV2 {
         AudioTimeStamp ts{};
         if (AudioQueueGetCurrentTime(aq, nullptr, &ts, nullptr) == 0 &&
             (ts.mFlags & kAudioTimeStampSampleTimeValid)) {
-            if (!self->aq_start_latched) {
+            if (!self->aq_start_latched.load(std::memory_order_acquire)) {
                 self->aq_start_sample_time = ts.mSampleTime;
-                self->aq_start_latched = true;
+                self->aq_start_latched.store(true, std::memory_order_release);
             }
             const double delta = ts.mSampleTime - self->aq_start_sample_time;
             if (delta >= 0.0) {
@@ -870,7 +870,7 @@ struct DongAudioSinkV2 {
             aq_buffers[i]->mAudioDataByteSize = byte_sz;
             (void)AudioQueueEnqueueBuffer(aq_queue, aq_buffers[i], 0, nullptr);
         }
-        aq_start_latched = false;
+        aq_start_latched.store(false, std::memory_order_release);
         hw_clock_us.store(base_pts_us.load(std::memory_order_relaxed), std::memory_order_release);
         hw_clock_valid.store(true, std::memory_order_release);
         return true;
@@ -1051,9 +1051,9 @@ struct DongAudioSinkV2 {
         if (rt.available && stream) {
             const int64_t f = rt.fn_frames_read(stream);
             if (f >= 0) {
-                if (!self->aa_start_latched) {
+                if (!self->aa_start_latched.load(std::memory_order_acquire)) {
                     self->aa_start_frames = f;
-                    self->aa_start_latched = true;
+                    self->aa_start_latched.store(true, std::memory_order_release);
                 }
                 if (f >= self->aa_start_frames) {
                     const uint64_t delta = static_cast<uint64_t>(f - self->aa_start_frames);
@@ -1084,9 +1084,13 @@ struct DongAudioSinkV2 {
         if (r != 0 || !stream) return false;
 
         aa_stream = stream;
-        sample_rate = static_cast<uint32_t>(std::max<int32_t>(8000, rt.fn_get_rate(stream)));
-        channels = static_cast<uint32_t>(std::max<int32_t>(1, rt.fn_get_ch(stream)));
-        aa_start_latched = false;
+        {
+            SinkLockGuard lock(ring_mutex);
+            sample_rate = static_cast<uint32_t>(std::max<int32_t>(8000, rt.fn_get_rate(stream)));
+            channels = static_cast<uint32_t>(std::max<int32_t>(1, rt.fn_get_ch(stream)));
+            ring.init(std::max<uint32_t>(ring.capacity_frames, sample_rate), channels, sample_rate);
+        }
+        aa_start_latched.store(false, std::memory_order_release);
         hw_clock_us.store(base_pts_us.load(std::memory_order_relaxed), std::memory_order_release);
         hw_clock_valid.store(true, std::memory_order_release);
         return true;
@@ -1251,12 +1255,12 @@ DONG_API DongAudioResult dong_audio_sink_v2_flush(DongAudioSinkV2* sink, uint64_
 #if defined(__APPLE__) && !defined(__wasm__)
     if (sink->aq_queue) {
         (void)AudioQueueReset(sink->aq_queue);
-        sink->aq_start_latched = false;
+        sink->aq_start_latched.store(false, std::memory_order_release);
     }
 #elif defined(__ANDROID__) && !defined(__wasm__)
     if (sink->aa_stream && aaudioRuntime().available) {
         (void)aaudioRuntime().fn_flush(sink->aa_stream);
-        sink->aa_start_latched = false;
+        sink->aa_start_latched.store(false, std::memory_order_release);
     }
 #elif !defined(__wasm__)
     sink->ctrl_cv.notify_all();

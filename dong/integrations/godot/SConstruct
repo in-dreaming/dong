@@ -9,6 +9,10 @@ dong_lib_dir = os.path.abspath(ARGUMENTS.get("dong_lib_dir", os.path.join(dong_r
 tsfg_sdk_dir = os.path.abspath(ARGUMENTS.get("tsfg_sdk_dir", os.path.join(dong_root, "third_party", "tsfg_sdk")))
 
 def _resolve_archive(base_name):
+    if base_name == "dong":
+        static_msvc = os.path.join(dong_lib_dir, "dong_static.lib")
+        if os.path.exists(static_msvc):
+            return static_msvc
     msvc_path = os.path.join(dong_lib_dir, base_name + ".lib")
     if os.path.exists(msvc_path):
         return msvc_path
@@ -21,7 +25,8 @@ env.Append(CPPPATH=[
     os.path.join(dong_root, "include"),
     os.path.join(dong_root, "deps", "taffy_ffi", "include"),
 ])
-dong_link_shared = ARGUMENTS.get("dong_link_shared", "0") in ("1", "true", "True", "yes")
+default_link_shared = "1" if (env["platform"] == "windows" and not env.get("use_mingw", False)) else "0"
+dong_link_shared = ARGUMENTS.get("dong_link_shared", default_link_shared) in ("1", "true", "True", "yes")
 if not dong_link_shared:
     env.Append(CPPDEFINES=["DONG_STATIC"])
 
@@ -51,7 +56,7 @@ if env["platform"] == "windows":
             "shell32",
             "advapi32",
         ])
-elif env["platform"] == "macos":
+elif env["platform"] in ("macos", "ios"):
     env.Append(CXXFLAGS=["-std=c++20"])
     env.Append(LIBS=[
         dong_core_lib,
@@ -59,7 +64,18 @@ elif env["platform"] == "macos":
         dong_taffy_lib,
         os.path.join(tsfg_sdk_dir, "lib", "libtsfg_runtime.a"),
     ])
-    env.Append(LINKFLAGS=["-framework", "CoreFoundation", "-framework", "CoreText"])
+    env.Append(LINKFLAGS=[
+        "-framework", "CoreFoundation",
+        "-framework", "CoreText",
+        "-framework", "Foundation",
+        "-framework", "AVFoundation",
+        "-framework", "CoreMedia",
+        "-framework", "CoreVideo",
+        "-framework", "AudioToolbox",
+        "-framework", "Metal",
+        "-framework", "QuartzCore",
+        "-framework", "IOSurface",
+    ])
 else:
     env.Append(CXXFLAGS=["-std=c++20", "-fPIC"])
     dong_linux_archives = [

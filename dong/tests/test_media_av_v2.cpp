@@ -459,6 +459,80 @@ void testAudioSinkV2Direct() {
 }
 
 // ============================================================================
+// Test 1b: Channel-count change safety (2->1 and 1->2) without ring overrun
+// ============================================================================
+void testAudioSinkChannelChangeSafety() {
+    std::printf("  [1b] DongAudioSinkV2 ring safety across 2->1 and 1->2 channel transitions...\n");
+    auto runChannelCase = [](uint32_t sink_ch, uint32_t src_ch) {
+        DongAudioSinkConfigV2 cfg{};
+        cfg.sample_rate = 48000u;
+        cfg.channels = sink_ch;
+        cfg.ring_capacity_frames = 4096u;
+        cfg.allow_virtual_fallback = 1u;
+        DongAudioSinkV2* sink = dong_audio_sink_v2_create(&cfg);
+        CHECK(sink != nullptr);
+        if (!sink) return;
+
+        HostMixProbe probe{};
+        probe.push_consume = false;
+        CHECK(dong_audio_sink_v2_set_host_callback(sink, &hostMixCb, &probe) == DONG_AUDIO_OK);
+        CHECK(dong_audio_sink_v2_start(sink) == DONG_AUDIO_OK);
+
+        const uint32_t active_sr = dong_audio_sink_v2_get_sample_rate(sink);
+        const uint32_t active_ch = dong_audio_sink_v2_get_channels(sink);
+        CHECK(active_ch >= 1u && active_ch <= 2u);
+
+        constexpr uint32_t kFrames = 1024u;
+        std::vector<float> src(static_cast<size_t>(kFrames) * src_ch, 0.0f);
+        for (uint32_t f = 0; f < kFrames; ++f) {
+            if (src_ch == 2u) {
+                src[static_cast<size_t>(f) * 2u + 0u] = 0.5f;
+                src[static_cast<size_t>(f) * 2u + 1u] = -0.25f;
+            } else {
+                src[f] = 0.75f;
+            }
+        }
+
+        // Write & pull across repeated flushes to confirm zero heap over-read or uninitialized tail.
+        for (int iter = 0; iter < 3; ++iter) {
+            uint32_t written = 0u;
+            CHECK(dong_audio_sink_v2_write_pcm(sink, src.data(), kFrames, src_ch, active_sr,
+                                               static_cast<uint64_t>(iter) * 10000ULL, &written) == DONG_AUDIO_OK);
+            CHECK(written == kFrames);
+            CHECK(dong_audio_sink_v2_queued_frames(sink) == kFrames);
+
+            constexpr float kSentinel = 1234.5f;
+            std::vector<float> out(static_cast<size_t>(kFrames) * active_ch, kSentinel);
+            uint32_t got = 0u;
+            uint64_t pts_us = 0ULL;
+            CHECK(dong_audio_sink_v2_pull_pcm(sink, out.data(), kFrames, &got, &pts_us) == DONG_AUDIO_OK);
+            CHECK(got == kFrames);
+
+            bool ok = true;
+            for (uint32_t f = 0; f < kFrames; ++f) {
+                for (uint32_t c = 0; c < active_ch; ++c) {
+                    const float s = out[static_cast<size_t>(f) * active_ch + c];
+                    const float expected = (src_ch == 1u)
+                                               ? 0.75f
+                                               : ((c == 0u) ? 0.5f : ((c == 1u) ? -0.25f : 0.0f));
+                    if (!std::isfinite(s) || std::fabs(s - expected) > 1e-4f) {
+                        ok = false;
+                    }
+                }
+            }
+            CHECK_MSG(ok, "channel-converted ring read must match expected samples without overrun");
+            CHECK(dong_audio_sink_v2_queued_frames(sink) == 0u);
+            CHECK(dong_audio_sink_v2_flush(sink, 0ULL) == DONG_AUDIO_OK);
+        }
+
+        dong_audio_sink_v2_destroy(sink);
+    };
+
+    runChannelCase(1u, 2u); // stereo -> mono
+    runChannelCase(2u, 1u); // mono -> stereo
+}
+
+// ============================================================================
 // Test 2: Audio Master Clock A/V Sync + Mute/Unmute Clock Handoff
 // ============================================================================
 void testAudioMasterClockAndMuteHandoff() {
@@ -737,6 +811,7 @@ void testRealMediaFoundationPlayback() {
 int main() {
     std::printf("Running test_media_av_v2...\n");
     testAudioSinkV2Direct();
+    testAudioSinkChannelChangeSafety();
     testAudioMasterClockAndMuteHandoff();
     testVfsOpenMemorySandboxing();
     testRealMediaFoundationPlayback();

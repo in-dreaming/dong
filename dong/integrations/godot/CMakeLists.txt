@@ -37,7 +37,12 @@ set(DONG_GODOT_SOURCES
 
 add_library(dong_godot SHARED ${DONG_GODOT_SOURCES})
 
-option(DONG_LINK_SHARED "Link against Dong v2 shared import library (dong.lib / dong.dll) instead of static archives on Windows. Recommended when mixing MSVC-built godot-cpp with GNU-built dong.dll across the C ABI boundary." OFF)
+if(MSVC)
+    set(_dong_default_link_shared ON)
+else()
+    set(_dong_default_link_shared OFF)
+endif()
+option(DONG_LINK_SHARED "Link against Dong v2 shared import library (dong.lib / dong.dll) instead of static archives on Windows. Defaults ON for MSVC to avoid GNU/MSVC C++ runtime mismatches across the C ABI boundary." ${_dong_default_link_shared})
 
 if(NOT DONG_LINK_SHARED)
     target_compile_definitions(dong_godot PRIVATE DONG_STATIC)
@@ -49,7 +54,9 @@ target_include_directories(dong_godot PRIVATE
 )
 
 function(_dong_resolve_archive out_var base_name)
-    if(EXISTS "${DONG_LIB_DIR}/${base_name}.lib")
+    if(base_name STREQUAL "dong" AND EXISTS "${DONG_LIB_DIR}/dong_static.lib")
+        set(${out_var} "${DONG_LIB_DIR}/dong_static.lib" PARENT_SCOPE)
+    elseif(EXISTS "${DONG_LIB_DIR}/${base_name}.lib")
         set(${out_var} "${DONG_LIB_DIR}/${base_name}.lib" PARENT_SCOPE)
     else()
         set(${out_var} "${DONG_LIB_DIR}/lib${base_name}.a" PARENT_SCOPE)
@@ -148,6 +155,14 @@ elseif(APPLE)
         "${DONG_GODOT_TSFG_RUNTIME_LIB}"
         "-framework CoreFoundation"
         "-framework CoreText"
+        "-framework Foundation"
+        "-framework AVFoundation"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework AudioToolbox"
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework IOSurface"
     )
 elseif(ANDROID)
     set(DONG_CORE_LIBS

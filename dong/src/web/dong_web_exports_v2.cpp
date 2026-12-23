@@ -1,4 +1,5 @@
 #include "../core/dong_runtime_v2.hpp"
+#include "../render/host_drawlist_v2.hpp"
 #include "../../include/dong_drawlist_v2.h"
 #include "../../include/dong_platform.h"
 #include "../../include/dong_script_v2.h"
@@ -716,6 +717,18 @@ DONG_WASM_EXPORT("dong_web_clear_memory_fonts")
 void dong_web_clear_memory_fonts(void) {
     g_memory_fonts.clear();
     g_memory_fonts.shrink_to_fit();
+    for (DongWebInstance* inst : g_instances) {
+        if (!inst) continue;
+        if (inst->host_ctx) {
+            dong::render::v2::clearHostContextMemoryFonts(inst->host_ctx);
+        }
+        if (inst->view) {
+            dong_view_v2_mark_dirty(inst->view);
+            if (inst->host_ctx) {
+                dong_host_ctx_v2_invalidate_view(inst->host_ctx, inst->view);
+            }
+        }
+    }
 }
 
 DONG_WASM_EXPORT("dong_web_invalidate_commands")

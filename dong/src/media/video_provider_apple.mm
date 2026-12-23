@@ -5,10 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
-#import <Foundation/Foundation.h>
-#if __has_include(<Metal/Metal.h>)
-#import <Metal/Metal.h>
-#endif
+#include <Foundation/Foundation.h>
 
 #include <algorithm>
 #include <atomic>
@@ -149,7 +146,6 @@ struct AppleDecoder {
     uint64_t consumer_epoch = 0;
     uint64_t last_delivered_pts_us = 0;
     bool delivered_any = false;
-    bool metal_tex_cache_ready = false;
     std::thread worker;
 
     ~AppleDecoder() {
@@ -186,16 +182,6 @@ struct AppleDecoder {
                 cv_init.notify_all();
                 return;
             }
-
-#if __has_include(<Metal/Metal.h>)
-            id<MTLDevice> mtl_dev = MTLCreateSystemDefaultDevice();
-            CVMetalTextureCacheRef tex_cache = nullptr;
-            if (mtl_dev && CVMetalTextureCacheCreate(nullptr, nullptr, mtl_dev, nullptr, &tex_cache) == kCVReturnSuccess) {
-                metal_tex_cache_ready = true;
-                CFRelease(tex_cache);
-            }
-            DONG_OBJC_RELEASE(mtl_dev);
-#endif
 
             AVURLAsset* asset = [[AVURLAsset alloc] initWithURL:url options:nil];
             NSArray<AVAssetTrack*>* vtracks = [asset tracksWithMediaType:AVMediaTypeVideo];
@@ -344,7 +330,7 @@ struct AppleDecoder {
                 audio_info.audio_sample_rate = audio_sr;
                 audio_info.audio_channels = audio_ch;
                 if (has_audio) audio_ring.init(audio_sr, audio_ch);
-                stats.is_hardware_accelerated = metal_tex_cache_ready ? 1u : 0u;
+                stats.is_hardware_accelerated = 0u;
                 init_ok = true;
                 init_done = true;
             }

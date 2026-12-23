@@ -226,6 +226,7 @@ struct MacOsWindowState {
     ev.mouse_button.pressed = pressed;
     ev.mouse_button.x = static_cast<int32_t>(std::lround(pt.x));
     ev.mouse_button.y = static_cast<int32_t>(std::lround(pt.y));
+    // macosDispatchEventCb updates app->held_mouse_mask so windowDidResignKey releases drags.
     _state->cbs.dispatch_event(_state->app, ev);
 }
 

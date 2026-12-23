@@ -46,7 +46,9 @@
 #include <time.h>
 #endif
 
+#if defined(DONG_ENABLE_VULKAN)
 using dong::gpu_backend::v2::VulkanOpsV2;
+#endif
 
 namespace {
 
@@ -1587,6 +1589,15 @@ void initX11Clipboard(dong_app_t* app) noexcept {
 
 #if DONG_APPCORE_HAS_MACOS
 void macosDispatchEventCb(dong_app_t* app, const dong_app_event_t& ev) {
+    if (app && ev.type == DONG_APP_EVENT_MOUSE_BUTTON &&
+        ev.mouse_button.button >= 1 && ev.mouse_button.button <= 3) {
+        const uint8_t bit = static_cast<uint8_t>(1u << ev.mouse_button.button);
+        if (ev.mouse_button.pressed) {
+            app->held_mouse_mask |= bit;
+        } else {
+            app->held_mouse_mask &= static_cast<uint8_t>(~bit);
+        }
+    }
     dispatchAppEvent(app, ev);
 }
 void macosReleaseInputsCb(dong_app_t* app) {

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -43,6 +44,7 @@ public:
                                   int32_t italic,
                                   const uint8_t* data,
                                   size_t len);
+    void clearMemoryFonts();
 
     DongResult attachView(DongView* view);
     DongResult detachView(DongView* view);
@@ -69,7 +71,7 @@ public:
     DongResult getStats(DongHostContextStatsV2* out_stats) const;
 
     FontFaceRegistry& fontRegistry() noexcept { return font_registry_; }
-    FontResolverV2& fontResolver() noexcept { return font_resolver_; }
+    FontResolverV2& fontResolver() noexcept { return *font_resolver_; }
 
 private:
     struct FontSlot {
@@ -171,7 +173,7 @@ private:
                                RectF& out_bounds);
 
     FontFaceRegistry font_registry_;
-    FontResolverV2 font_resolver_;
+    std::optional<FontResolverV2> font_resolver_;
     DongHostTextProviderV2 text_provider_{};
     bool has_text_provider_ = false;
 
@@ -196,5 +198,7 @@ private:
     uint32_t last_cmd_count_ = 0u;
     uint32_t last_glyph_count_ = 0u;
 };
+
+void clearHostContextMemoryFonts(DongHostContextV2* ctx);
 
 } // namespace dong::render::v2
