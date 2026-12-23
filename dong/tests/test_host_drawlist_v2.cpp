@@ -127,7 +127,7 @@ struct RecordingTextProvider {
     }
 
     static int canHandle(void*, uint32_t cp, const char*, size_t) {
-        return cp >= 0x1F000u || cp == 0x200Du || cp == 0xFE0Fu ? 1 : 0;
+        return cp >= 0x1F000u || cp == 0x200Du || cp == 0xFE0Fu || cp >= 0x4E00u ? 1 : 0;
     }
 
     static int measure(void* ud, const char* text, size_t len, const char*, size_t,
@@ -680,6 +680,30 @@ void testZwjEmojiClusterShaping() {
         if (s == zwj) saw_intact_zwj = true;
     }
     CHECK(saw_intact_zwj);
+
+    // Regression: consecutive host-fallback CJK clusters ("A中文B") must NOT merge
+    // into a single dropped glyph record when a primary HarfBuzz font is active.
+    rec.measured_texts.clear();
+    const char* cjk_html = "<body style='margin:0'><div>A\xE4\xB8\xAD\xE6\x96\x87" "B</div></body>";
+    CHECK(sc.loadAndBuild(cjk_html, dl));
+    bool found_zhong = false;
+    bool found_wen = false;
+    uint32_t cjk_glyph_total = 0u;
+    for (uint32_t i = 0; i < dl.command_count; ++i) {
+        if (dl.commands[i].type == DONG_DRAW_V2_TEXT) {
+            cjk_glyph_total += dl.commands[i].glyph_count;
+            for (uint32_t gi = 0; gi < dl.commands[i].glyph_count; ++gi) {
+                const auto& g = dl.glyphs[dl.commands[i].glyph_offset + gi];
+                if ((g.flags & DONG_GLYPH_V2_HOST_CODEPOINT) != 0u) {
+                    if (g.glyph_id == 0x4E2Du) found_zhong = true;
+                    if (g.glyph_id == 0x6587u) found_wen = true;
+                }
+            }
+        }
+    }
+    CHECK(cjk_glyph_total >= 4u);
+    CHECK(found_zhong);
+    CHECK(found_wen);
 }
 
 void testLruTextureEviction() {

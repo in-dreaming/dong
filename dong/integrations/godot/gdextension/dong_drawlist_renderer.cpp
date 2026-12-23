@@ -111,6 +111,7 @@ uniform vec2 quad_size = vec2(100.0, 40.0);
 uniform vec4 corner_radii = vec4(0.0, 0.0, 0.0, 0.0);
 uniform int is_elliptical = 0;
 uniform float blur_radius = 8.0;
+uniform float spread_radius = 0.0;
 uniform int is_inset = 0;
 uniform int clip_enabled = 0;
 uniform vec4 clip_rect = vec4(0.0, 0.0, 0.0, 0.0);
@@ -149,11 +150,11 @@ void fragment() {
     vec2 half_size = max(box_size * 0.5, vec2(0.001));
     vec2 p = doc_pos - (box_origin + half_size);
     float dist = sd_round_box_ex(p, half_size, corner_radii, is_elliptical);
-    float sigma = max(blur_radius * 0.6, 0.5);
+    float sigma = max(blur_radius * 0.6, 0.25);
     float alpha = 0.0;
     if (is_inset != 0) {
         float inside = 1.0 - smoothstep(-0.5, 0.5, dist);
-        float inner_fade = smoothstep(-sigma * 2.0, 0.0, dist);
+        float inner_fade = smoothstep(-sigma * 2.0, 0.0, dist + spread_radius);
         alpha = inside * inner_fade;
     } else {
         alpha = 1.0 - smoothstep(-sigma, sigma * 2.0, dist);
@@ -841,24 +842,39 @@ void DongDrawListRenderer::draw_shadow(
     if (base.size.x <= 0.0f || base.size.y <= 0.0f) return;
 
     const bool is_inset = (cmd.flags & DONG_DRAW_V2_FLAG_INSET_SHADOW) != 0u;
-    const float blur = std::max(0.5f, cmd.blur * inv_scale);
-    const float pad = is_inset ? 0.0f : (blur * 2.0f);
+    const float blur = std::max(0.0f, cmd.blur * inv_scale);
+    const float spread = cmd.spread * inv_scale;
+    godot::Rect2 shadow_box = base;
+    godot::Vector4 radii = to_godot_radii(cmd.radii, inv_scale);
+    if (!is_inset) {
+        shadow_box.position.x -= spread;
+        shadow_box.position.y -= spread;
+        shadow_box.size.x = std::max(0.0f, shadow_box.size.x + spread * 2.0f);
+        shadow_box.size.y = std::max(0.0f, shadow_box.size.y + spread * 2.0f);
+        if (shadow_box.size.x <= 0.0f || shadow_box.size.y <= 0.0f) return;
+        radii.x = std::max(0.0f, radii.x + spread);
+        radii.y = std::max(0.0f, radii.y + spread);
+        radii.z = std::max(0.0f, radii.z + spread);
+        radii.w = std::max(0.0f, radii.w + spread);
+    }
+    const float pad = is_inset ? 0.0f : std::max(blur * 2.0f, 1.0f);
     const godot::Rect2 quad(
-        base.position.x - pad,
-        base.position.y - pad,
-        base.size.x + pad * 2.0f,
-        base.size.y + pad * 2.0f);
+        shadow_box.position.x - pad,
+        shadow_box.position.y - pad,
+        shadow_box.size.x + pad * 2.0f,
+        shadow_box.size.y + pad * 2.0f);
 
     ensure_shaders();
     godot::RID child = acquire_ordered_child(frame);
     godot::Ref<godot::ShaderMaterial> mat =
         acquire_material(shadow_mats_, shadow_mat_cursor_, shadow_shader_);
-    apply_clip_uniforms(mat, base);
+    apply_clip_uniforms(mat, shadow_box);
     mat->set_shader_parameter("quad_origin", quad.position);
     mat->set_shader_parameter("quad_size", quad.size);
-    mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+    mat->set_shader_parameter("corner_radii", radii);
     mat->set_shader_parameter("is_elliptical", (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) ? 1 : 0);
     mat->set_shader_parameter("blur_radius", blur);
+    mat->set_shader_parameter("spread_radius", is_inset ? spread : 0.0f);
     mat->set_shader_parameter("is_inset", is_inset ? 1 : 0);
     rs->canvas_item_set_material(child, mat->get_rid());
     rs->canvas_item_add_rect(child, quad, to_godot_color(cmd.color));

@@ -541,6 +541,15 @@ void testPositionFixedExemptFromScrollAndClip() {
     }
     arena.appendChild(scroller, flow_child);
 
+    DongNodeHandle rel_wrap = arena.createElement("div");
+    {
+        auto s = makeDefaultStyle();
+        s.position = DONG_POSITION_RELATIVE; // pseudo-SC (z-index: auto)
+        arena.setStyleIndex(rel_wrap, pushStyle(styles, s));
+        boxes.set(rel_wrap, LayoutBoxV2{{10, 60, 280, 50}, {}, {}, 0, 0, 280, 50});
+    }
+    arena.appendChild(scroller, rel_wrap);
+
     DongNodeHandle fixed_child = arena.createElement("div");
     {
         auto s = makeDefaultStyle();
@@ -549,7 +558,7 @@ void testPositionFixedExemptFromScrollAndClip() {
         arena.setStyleIndex(fixed_child, pushStyle(styles, s));
         boxes.set(fixed_child, LayoutBoxV2{{220, 10, 60, 24}, {}, {}, 0, 0, 60, 24});
     }
-    arena.appendChild(scroller, fixed_child);
+    arena.appendChild(rel_wrap, fixed_child);
 
     PainterV2Input in;
     in.arena = &arena;
@@ -568,6 +577,7 @@ void testPositionFixedExemptFromScrollAndClip() {
     int clip_depth = 0;
     int flow_clip_depth = -1;
     int fixed_clip_depth = -1;
+    int fixed_emit_count = 0;
     uint16_t flow_slot = 0xFFFFu;
     uint16_t fixed_slot = 0xFFFFu;
     for (const auto& it : list.items) {
@@ -583,6 +593,7 @@ void testPositionFixedExemptFromScrollAndClip() {
             } else if (it.color_rgba8 == packRgba8Premul(255, 0, 0, 255)) {
                 fixed_clip_depth = clip_depth;
                 fixed_slot = it.scroll_slot;
+                ++fixed_emit_count;
             }
         }
     }
@@ -590,11 +601,38 @@ void testPositionFixedExemptFromScrollAndClip() {
     CHECK(flow_slot != kIdentityScrollSlot);
     CHECK(fixed_clip_depth == 0);
     CHECK(fixed_slot == kIdentityScrollSlot);
+    CHECK(fixed_emit_count == 1);
+
+    // Also verify stacking-context path (use_stacking_order = true) paints fixed once and unclipped.
+    in.use_stacking_order = true;
+    list.reset();
+    painter.paint(in, list, &info);
+    clip_depth = 0;
+    fixed_clip_depth = -1;
+    fixed_slot = 0xFFFFu;
+    fixed_emit_count = 0;
+    for (const auto& it : list.items) {
+        if (it.kind == DisplayItemKindV2::PushClipRect ||
+            it.kind == DisplayItemKindV2::PushClipRoundedRect) {
+            ++clip_depth;
+        } else if (it.kind == DisplayItemKindV2::PopClip) {
+            --clip_depth;
+        } else if (it.kind == DisplayItemKindV2::Rect &&
+                   it.color_rgba8 == packRgba8Premul(255, 0, 0, 255)) {
+            fixed_clip_depth = clip_depth;
+            fixed_slot = it.scroll_slot;
+            ++fixed_emit_count;
+        }
+    }
+    CHECK(fixed_clip_depth == 0);
+    CHECK(fixed_slot == kIdentityScrollSlot);
+    CHECK(fixed_emit_count == 1);
 
     // Also verify ordered-node path keeps fixed exempt from ancestor clip/scroll.
-    DongNodeHandle order[3] = {scroller, flow_child, fixed_child};
+    in.use_stacking_order = false;
+    DongNodeHandle order[4] = {scroller, flow_child, rel_wrap, fixed_child};
     in.ordered_nodes = order;
-    in.ordered_node_count = 3;
+    in.ordered_node_count = 4;
     list.reset();
     painter.paint(in, list, &info);
     clip_depth = 0;

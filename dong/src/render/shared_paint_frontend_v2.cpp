@@ -989,11 +989,16 @@ void SharedPaintFrontendV2::emitCanvasBackground(const dong::core::DongViewV2& v
             if (e && e->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Body)) {
                 const dom::ComputedStyleCore* body_st = findStyledCanvasSource(c);
                 if (body_st) {
-                    const bool has_radius =
-                        body_st->border_radius_16[0] > 0u ||
-                        body_st->border_radius_16[1] > 0u ||
-                        body_st->border_radius_16[2] > 0u ||
-                        body_st->border_radius_16[3] > 0u;
+                    bool has_radius = false;
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const float rv = body_st->isBorderRadiusPercent(ri)
+                            ? body_st->borderRadiusPercent(ri)
+                            : body_st->borderRadiusPx(ri);
+                        if (rv > 0.0f) {
+                            has_radius = true;
+                            break;
+                        }
+                    }
                     if (!has_radius) canvas_st = body_st;
                 }
                 break;

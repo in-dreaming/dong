@@ -579,9 +579,17 @@ void DongViewControl::update_cursor_shape(const godot::Vector2& local_pos) {
     DongAtomId style_atom = 0u;
     DongAtomId href_atom = 0u;
     DongAtomId ce_atom = 0u;
+    DongAtomId disabled_atom = 0u;
+    DongAtomId type_atom = 0u;
+    DongAtomId placeholder_atom = 0u;
+    DongAtomId onclick_atom = 0u;
     (void)dong_atom_intern(view_, DongStringView{"style", 5u}, &style_atom);
     (void)dong_atom_intern(view_, DongStringView{"href", 4u}, &href_atom);
     (void)dong_atom_intern(view_, DongStringView{"contenteditable", 15u}, &ce_atom);
+    (void)dong_atom_intern(view_, DongStringView{"disabled", 8u}, &disabled_atom);
+    (void)dong_atom_intern(view_, DongStringView{"type", 4u}, &type_atom);
+    (void)dong_atom_intern(view_, DongStringView{"placeholder", 11u}, &placeholder_atom);
+    (void)dong_atom_intern(view_, DongStringView{"onclick", 7u}, &onclick_atom);
 
     CursorShape shape = CURSOR_ARROW;
     DongNodeHandle cur = unpack_handle(hit_id);
@@ -589,6 +597,11 @@ void DongViewControl::update_cursor_shape(const godot::Vector2& local_pos) {
         DongNodeKind kind = DONG_NODE_INVALID;
         if (dong_dom_get_node_kind(view_, cur, &kind) == DONG_RESULT_OK && kind == DONG_NODE_ELEMENT) {
             DongStringView attr{};
+            if (disabled_atom != 0u &&
+                dong_dom_get_attr(view_, cur, disabled_atom, &attr) == DONG_RESULT_OK) {
+                shape = CURSOR_FORBIDDEN;
+                break;
+            }
             if (style_atom != 0u &&
                 dong_dom_get_attr(view_, cur, style_atom, &attr) == DONG_RESULT_OK &&
                 attr.ptr && attr.len > 0u) {
@@ -598,14 +611,35 @@ void DongViewControl::update_cursor_shape(const godot::Vector2& local_pos) {
                     break;
                 }
             }
-            if (href_atom != 0u &&
-                dong_dom_get_attr(view_, cur, href_atom, &attr) == DONG_RESULT_OK) {
+            if (type_atom != 0u &&
+                dong_dom_get_attr(view_, cur, type_atom, &attr) == DONG_RESULT_OK &&
+                attr.ptr && attr.len > 0u) {
+                const std::string_view tv = trim_ascii(std::string_view(attr.ptr, attr.len));
+                if (ascii_eq_ci(tv, "checkbox") || ascii_eq_ci(tv, "radio") ||
+                    ascii_eq_ci(tv, "button") || ascii_eq_ci(tv, "submit") ||
+                    ascii_eq_ci(tv, "reset") || ascii_eq_ci(tv, "range") ||
+                    ascii_eq_ci(tv, "color") || ascii_eq_ci(tv, "file")) {
+                    shape = CURSOR_POINTING_HAND;
+                    break;
+                }
+                if (ascii_eq_ci(tv, "text") || ascii_eq_ci(tv, "password") ||
+                    ascii_eq_ci(tv, "search") || ascii_eq_ci(tv, "email") ||
+                    ascii_eq_ci(tv, "url") || ascii_eq_ci(tv, "tel") ||
+                    ascii_eq_ci(tv, "number")) {
+                    shape = CURSOR_IBEAM;
+                    break;
+                }
+            }
+            if ((href_atom != 0u && dong_dom_get_attr(view_, cur, href_atom, &attr) == DONG_RESULT_OK) ||
+                (onclick_atom != 0u && dong_dom_get_attr(view_, cur, onclick_atom, &attr) == DONG_RESULT_OK)) {
                 shape = CURSOR_POINTING_HAND;
                 break;
             }
-            if (ce_atom != 0u &&
-                dong_dom_get_attr(view_, cur, ce_atom, &attr) == DONG_RESULT_OK &&
-                (!attr.ptr || !ascii_eq_ci(std::string_view(attr.ptr, attr.len), "false"))) {
+            if ((placeholder_atom != 0u &&
+                 dong_dom_get_attr(view_, cur, placeholder_atom, &attr) == DONG_RESULT_OK) ||
+                (ce_atom != 0u &&
+                 dong_dom_get_attr(view_, cur, ce_atom, &attr) == DONG_RESULT_OK &&
+                 (!attr.ptr || !ascii_eq_ci(std::string_view(attr.ptr, attr.len), "false")))) {
                 shape = CURSOR_IBEAM;
                 break;
             }

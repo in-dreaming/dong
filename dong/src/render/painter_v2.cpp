@@ -1289,6 +1289,18 @@ void PainterV2::paintStackingContext(const PainterV2Input& input,
     const dom::ComputedStyleCore* style = getStyle(input, elem);
     if (!elem || !style || style->display == DONG_DISPLAY_NONE || style->opacity == 0) return;
 
+    // Exempt position: fixed subtrees from root/ancestor scroll slots and overflow clips.
+    if (style->position == DONG_POSITION_FIXED &&
+        !(current_fixed_root_.generation != 0u &&
+          node.index == current_fixed_root_.index &&
+          node.generation == current_fixed_root_.generation)) {
+        const bool has_explicit_z = (style->z_index != dom::ComputedStyleCore::kZIndexAuto);
+        deferred_fixed_scratch_.push_back(DeferredFixedEntry{
+            node, has_explicit_z ? style->z_index : 0, fixed_order_counter_++,
+            createsRealStackingContext(*style, false)});
+        return;
+    }
+
     LayoutBoxV2 box{};
     if (!lookupBox(input, node, box)) return;
     ++out_info.stats.elements_visited;
@@ -1416,8 +1428,10 @@ void PainterV2::paintStackingContext(const PainterV2Input& input,
                 !(current_fixed_root_.generation != 0u &&
                   c.index == current_fixed_root_.index &&
                   c.generation == current_fixed_root_.generation)) {
-                deferred_fixed_scratch_.push_back(DeferredFixedEntry{
-                    c, has_explicit_z ? cs->z_index : 0, fixed_order_counter_++, real_sc});
+                if (!inside_pseudo_sc) {
+                    deferred_fixed_scratch_.push_back(DeferredFixedEntry{
+                        c, has_explicit_z ? cs->z_index : 0, fixed_order_counter_++, real_sc});
+                }
                 continue;
             }
 

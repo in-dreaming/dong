@@ -144,6 +144,7 @@ bool readFileViaPlatformOrDisk(const std::string& path, std::vector<uint8_t>& ou
                 return true;
             }
             if (fd.data) dong_fs_free_data(fs, &fd);
+            return false;
         }
     }
 #if !defined(__wasm__)
@@ -572,7 +573,10 @@ bool HostDrawListContextV2::textShaperCallback(void* user_data,
                 }
             }
 
-            if (!runs.empty() && runs.back().font_id == chosen_fid && runs.back().is_host == chosen_is_host) {
+            // Never merge host-provider clusters across cluster boundaries so each
+            // cluster is measured and emitted as its own glyph record (no dropped chars).
+            if (!runs.empty() && !chosen_is_host && !runs.back().is_host &&
+                runs.back().font_id == chosen_fid) {
                 runs.back().end = cluster_end;
             } else {
                 runs.push_back(Run{chosen_fid, chosen_is_host, cluster_start, cluster_end});
@@ -584,12 +588,15 @@ bool HostDrawListContextV2::textShaperCallback(void* user_data,
             const std::string_view sub = utf8_slice.substr(r.start, r.end - r.start);
             if (r.is_host && self->has_text_provider_ && self->text_provider_.measure_text) {
                 const float fsz = params.font_size > 0.0f ? params.font_size : 16.0f;
+                const FontSlot& hf = self->font_slots_[r.font_id];
+                const char* fam_ptr = hf.host_family.empty() ? "sans-serif" : hf.host_family.c_str();
+                const size_t fam_len = hf.host_family.empty() ? 10u : hf.host_family.size();
                 float metrics[4] = {fsz * 0.6f, fsz * 0.8f, fsz * 0.2f, fsz * 1.2f};
                 (void)self->text_provider_.measure_text(
                     self->text_provider_.user_data,
                     sub.data(), sub.size(),
-                    "sans-serif", 10u,
-                    static_cast<int32_t>(params.font_weight), params.italic ? 1 : 0,
+                    fam_ptr, fam_len,
+                    hf.host_weight, hf.host_italic,
                     fsz, metrics);
                 size_t cp_pos = 0u;
                 const uint32_t first_cp = decodeUtf8Next(sub, cp_pos);
