@@ -161,6 +161,7 @@ struct MetalOpsV2::Impl {
     bool active_cmd_holds_sem = false;
     bool in_copy_pass = false;
     bool in_render_pass = false;
+    bool scissor_empty = false;
     DongGpuHandleV2 active_rt = kInvalidGpuHandleV2;
     uint32_t active_rt_w = 0u;
     uint32_t active_rt_h = 0u;
@@ -225,6 +226,7 @@ struct MetalOpsV2::Impl {
         }
         bound_pso = nil;
         in_render_pass = false;
+        scissor_empty = false;
         active_rt = kInvalidGpuHandleV2;
         active_rt_w = 0u;
         active_rt_h = 0u;
@@ -945,14 +947,15 @@ bool MetalOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPass
     }
     [enc setViewport:MTLViewport{0.0, 0.0, static_cast<double>(rw), static_cast<double>(rh), 0.0, 1.0}];
     [enc setScissorRect:MTLScissorRect{0u, 0u, rw, rh}];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [enc setRenderPipelineState:impl_->scene3d_pso_depth];
-    [enc setFragmentSamplerState:impl_->scene3d_sampler atIndex:0u];
+    [enc setFragmentSamplerState:impl_->scene3d_sampler atIndex:1u];
 
     for (const auto& d : draws) {
         [enc setDepthStencilState:d.dss];
         [enc setFragmentTexture:d.tex atIndex:0u];
-        [enc setVertexBytes:&d.ubo length:sizeof(d.ubo) atIndex:0u];
-        [enc setFragmentBytes:&d.ubo length:sizeof(d.ubo) atIndex:0u];
+        [enc setVertexBytes:&d.ubo length:sizeof(d.ubo) atIndex:2u];
+        [enc setFragmentBytes:&d.ubo length:sizeof(d.ubo) atIndex:2u];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0u vertexCount:6u];
     }
     [enc endEncoding];
@@ -1472,6 +1475,7 @@ void MetalOpsV2::sBeginRenderPass(void* ctx, DongGpuHandleV2 target_rt,
     impl->active_render = enc;
     impl->bound_pso = nil;
     impl->in_render_pass = true;
+    impl->scissor_empty = false;
     impl->active_rt = target_rt;
     impl->active_rt_w = clamped_w;
     impl->active_rt_h = clamped_h;
@@ -1494,7 +1498,13 @@ void MetalOpsV2::sSetScissor(void* ctx, const DongGpuScissorV2* scissor) {
         sc.y = static_cast<NSUInteger>(y0);
         sc.width = static_cast<NSUInteger>(x1 - x0);
         sc.height = static_cast<NSUInteger>(y1 - y0);
+        if (sc.width == 0u || sc.height == 0u) {
+            self->impl_->scissor_empty = true;
+            return;
+        }
+        self->impl_->scissor_empty = false;
     } else {
+        self->impl_->scissor_empty = false;
         sc = MTLScissorRect{0u, 0u, self->impl_->active_rt_w, self->impl_->active_rt_h};
     }
     [self->impl_->active_render setScissorRect:sc];
@@ -1502,7 +1512,10 @@ void MetalOpsV2::sSetScissor(void* ctx, const DongGpuScissorV2* scissor) {
 
 void MetalOpsV2::sDrawInstanced(void* ctx, const DongGpuDrawDescV2* desc) {
     auto* self = static_cast<MetalOpsV2*>(ctx);
-    if (!self || !self->impl_ || !self->impl_->in_render_pass || !self->impl_->active_render || !desc) return;
+    if (!self || !self->impl_ || !self->impl_->in_render_pass || !self->impl_->active_render ||
+        self->impl_->scissor_empty || !desc) {
+        return;
+    }
     auto* impl = self->impl_;
     auto pit = impl->pipelines.find(desc->pipeline);
     if (pit == impl->pipelines.end() || !pit->second.pso) return;

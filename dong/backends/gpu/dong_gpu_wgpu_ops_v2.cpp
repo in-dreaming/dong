@@ -156,6 +156,7 @@ struct DongWgpuAdapterV2 {
     DongWgpuRenderPipeline bound_pipeline = nullptr;
     bool in_copy_pass = false;
     bool in_render_pass = false;
+    bool scissor_empty = false;
     DongGpuHandleV2 active_rt = DONG_INVALID_GPU_HANDLE_V2;
     uint32_t active_rt_w = 0u;
     uint32_t active_rt_h = 0u;
@@ -183,6 +184,7 @@ struct DongWgpuAdapterV2 {
         }
         bound_pipeline = nullptr;
         in_render_pass = false;
+        scissor_empty = false;
         active_rt = DONG_INVALID_GPU_HANDLE_V2;
         active_rt_w = 0u;
         active_rt_h = 0u;
@@ -557,6 +559,7 @@ void wgpuBeginRenderPass(void* ctx, DongGpuHandleV2 target_rt,
     a->active_pass = pass;
     a->bound_pipeline = nullptr;
     a->in_render_pass = true;
+    a->scissor_empty = false;
     a->active_rt = target_rt;
     a->active_rt_w = cw;
     a->active_rt_h = ch;
@@ -574,19 +577,23 @@ void wgpuSetScissor(void* ctx, const DongGpuScissorV2* scissor) {
         const int64_t y1 = std::clamp<int64_t>(static_cast<int64_t>(scissor->y) + scissor->h, y0, rt_h);
         const uint32_t sw = static_cast<uint32_t>(x1 - x0);
         const uint32_t sh = static_cast<uint32_t>(y1 - y0);
-        // WebGPU setScissorRect requires width >= 1 && height >= 1 on some validators; clamp safely.
-        if (sw > 0u && sh > 0u) {
-            a->procs.render_pass_set_scissor(a->active_pass, static_cast<uint32_t>(x0),
-                                             static_cast<uint32_t>(y0), sw, sh);
+        // WebGPU setScissorRect requires width >= 1 && height >= 1; suppress draws cleanly when empty.
+        if (sw == 0u || sh == 0u) {
+            a->scissor_empty = true;
+            return;
         }
+        a->scissor_empty = false;
+        a->procs.render_pass_set_scissor(a->active_pass, static_cast<uint32_t>(x0),
+                                         static_cast<uint32_t>(y0), sw, sh);
     } else {
+        a->scissor_empty = false;
         a->procs.render_pass_set_scissor(a->active_pass, 0u, 0u, a->active_rt_w, a->active_rt_h);
     }
 }
 
 void wgpuDrawInstanced(void* ctx, const DongGpuDrawDescV2* desc) {
     auto* a = static_cast<DongWgpuAdapterV2*>(ctx);
-    if (!a || !a->in_render_pass || !a->active_pass || !desc ||
+    if (!a || !a->in_render_pass || !a->active_pass || a->scissor_empty || !desc ||
         desc->binding_count > kMaxWgpuBindingsV2) {
         return;
     }
@@ -790,6 +797,7 @@ DongBool wgpuPresentSurfaceTexture(void* ctx, DongGpuHandleV2 src_rgba_tex) {
     DongWgpuCommandEncoder enc = a->ensureEncoder();
     if (!enc) {
         a->procs.texture_view_release(surf_view);
+        if (surf_tex && a->procs.texture_release) a->procs.texture_release(surf_tex);
         return DONG_FALSE;
     }
     static constexpr float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
