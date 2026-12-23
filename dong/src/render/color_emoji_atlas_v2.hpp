@@ -1,11 +1,13 @@
 #pragma once
 
+#include "../core/dong_mutex.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
+
+struct hb_font_t;
 
 namespace dong::render {
 
@@ -83,13 +85,34 @@ public:
     // Lookup a previously packed emoji by value (safe across page resets).
     bool find(const EmojiAtlasKey& key, EmojiAtlasEntry& out_entry) const;
 
-    // Decode a PNG blob from memory (via stb_image STBI_ONLY_PNG), convert to
+    // Decode a PNG blob from memory (via shared stb_image_impl), convert to
     // premultiplied RGBA8, shelf-pack into the lazy staging page, and return the
     // entry by value. Reuses an existing entry if already packed.
     bool getOrInsertPng(const EmojiAtlasKey& key,
                         const uint8_t* png_data,
                         size_t png_size,
                         EmojiAtlasEntry& out_entry);
+
+    // Rasterize a COLRv1 paint-tree glyph via HarfBuzz hb_paint_funcs_t (solid,
+    // linear, radial, and sweep gradients + clips + transforms + push/pop groups)
+    // into premultiplied RGBA8 and shelf-pack it into the lazy atlas page.
+    bool getOrInsertColrV1(const EmojiAtlasKey& key,
+                           hb_font_t* font,
+                           uint32_t glyph_id,
+                           uint32_t ppem,
+                           uint32_t foreground_rgba8,
+                           uint32_t palette_index,
+                           EmojiAtlasEntry& out_entry);
+
+    // Standalone software COLRv1 rasterizer helper outputting premultiplied RGBA8.
+    static bool rasterizeColrV1Glyph(hb_font_t* font,
+                                     uint32_t glyph_id,
+                                     uint32_t ppem,
+                                     uint32_t foreground_rgba8,
+                                     uint32_t palette_index,
+                                     uint32_t& out_width,
+                                     uint32_t& out_height,
+                                     std::vector<uint8_t>& out_premul_rgba);
 
     // Dirty row range for incremental GPU texture upload.
     EmojiDirtyRange getDirtyRange() const;
@@ -131,6 +154,11 @@ private:
         uint64_t last_used_frame = 0;
     };
 
+    bool packAndCommitPremulLocked(const EmojiAtlasKey& key,
+                                   uint32_t src_w, uint32_t src_h,
+                                   uint32_t dst_w, uint32_t dst_h,
+                                   const uint8_t* upload_src,
+                                   EmojiAtlasEntry& out_entry);
     bool ensureAllocatedLocked();
     void resetPageLocked();
     void markDirtyLocked(uint32_t y_begin, uint32_t y_end);
@@ -142,7 +170,7 @@ private:
 
     EmojiAtlasConfig config_;
 
-    mutable std::shared_mutex mutex_;
+    mutable dong::SharedMutex mutex_;
     std::vector<uint8_t> pixels_;  // Empty until first valid emoji insert
     std::unordered_map<EmojiAtlasKey, InternalEntry, EmojiAtlasKeyHash> entries_;
     uint32_t cursor_x_ = 0;

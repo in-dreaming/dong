@@ -5,12 +5,7 @@
 #include <cstring>
 #include <hb-ot.h>
 
-#define STB_IMAGE_STATIC
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_STDIO
-#define STBI_ONLY_PNG
-#define STBI_MAX_DIMENSIONS 2048
-#include "../../third_party/gpu_texture_compress/external/stb/stb_image.h"
+#include "stb_image_impl.hpp"
 
 namespace dong::render {
 
@@ -246,12 +241,12 @@ bool tryRasterizeCbdtPng(hb_font_t* font,
     }
 
     int src_w = 0, src_h = 0, comp = 0;
-    unsigned char* decoded = stbi_load_from_memory(
-        reinterpret_cast<const unsigned char*>(blob_data),
-        static_cast<int>(blob_len), &src_w, &src_h, &comp, 4);
+    unsigned char* decoded = stbiLoadFromMemory(
+        reinterpret_cast<const uint8_t*>(blob_data),
+        static_cast<size_t>(blob_len), &src_w, &src_h, &comp, 4);
     hb_blob_destroy(png_blob);
     if (!decoded || src_w <= 0 || src_h <= 0) {
-        if (decoded) stbi_image_free(decoded);
+        if (decoded) stbiImageFree(decoded);
         return false;
     }
 
@@ -293,7 +288,7 @@ bool tryRasterizeCbdtPng(hb_font_t* font,
         }
     }
 
-    stbi_image_free(decoded);
+    stbiImageFree(decoded);
     return true;
 }
 

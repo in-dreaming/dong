@@ -3,6 +3,7 @@
 #include "../core/dong_mutex.hpp"
 #include "font_face_registry.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -39,8 +40,18 @@ struct FontRecord {
     bool is_bold = false;
     bool is_monospace = false;
     bool is_serif = false;
-    bool is_color_emoji = false;     // Has CBDT/sbix PNG or COLRv0 layers
+    bool is_color_emoji = false;     // Has CBDT/sbix PNG, COLRv0 layers, or COLRv1 paint
     bool is_custom = false;          // Added via addCustomFontPath / addCustomFontDirectory
+    bool has_cmap_pages = false;     // True when cmap_pages bitset was populated from OpenType cmap
+    // 256-codepoint page coverage bitset across U+0000..U+10FFFF (4352 pages = 68 x 64-bit words).
+    std::array<uint64_t, 68> cmap_pages{};
+
+    bool hasCmapPage(uint32_t codepoint) const noexcept {
+        if (!has_cmap_pages) return true;
+        const uint32_t page = codepoint >> 8;
+        if (page >= 4352u) return false;
+        return (cmap_pages[page >> 6] & (1ULL << (page & 63u))) != 0ULL;
+    }
 };
 
 struct FontResolverStats {
@@ -50,6 +61,8 @@ struct FontResolverStats {
     size_t memo_entries = 0;
     uint64_t memo_hits = 0;
     uint64_t memo_misses = 0;
+    uint64_t cmap_skipped = 0;
+    uint64_t cmap_probed = 0;
     double last_scan_ms = 0.0;
 };
 
@@ -91,6 +104,9 @@ public:
 
     // Register all fonts recursively inside a custom directory.
     size_t addCustomFontDirectory(std::string_view dir_path);
+
+    // Ensure the built-in in-memory fallback font (embedded_fallback_font.cpp) is registered.
+    bool registerEmbeddedFallback();
 
     // Clear memoized resolution results (does not drop indexed fonts).
     void clearMemoCache();
@@ -149,6 +165,7 @@ private:
     size_t scanDirectoryLocked(const std::string& dir_path, bool is_custom);
     void registerRecordLocked(FontRecord rec);
     void ensureSystemScannedLocked();
+    bool ensureEmbeddedFallbackLocked();
 
     bool resolveFromIndexLocked(const std::vector<std::string>& families,
                                 uint16_t weight,
@@ -168,6 +185,7 @@ private:
 
     mutable dong::SharedMutex mutex_;
     bool system_scanned_ = false;
+    bool embedded_fallback_registered_ = false;
     double last_scan_ms_ = 0.0;
     std::unordered_set<std::string> indexed_files_;
     std::vector<FontRecord> records_;
@@ -178,6 +196,8 @@ private:
     std::atomic<uint64_t> memory_font_seq_{0};
     mutable std::atomic<uint64_t> memo_hits_{0};
     mutable std::atomic<uint64_t> memo_misses_{0};
+    mutable std::atomic<uint64_t> cmap_skipped_{0};
+    mutable std::atomic<uint64_t> cmap_probed_{0};
 };
 
 } // namespace dong::render

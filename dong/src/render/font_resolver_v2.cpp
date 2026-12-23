@@ -1,4 +1,5 @@
 #include "font_resolver_v2.hpp"
+#include "embedded_fallback_font.hpp"
 
 #include <hb.h>
 #include <hb-ot.h>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -336,6 +338,121 @@ bool isCjkLikely(uint32_t cp) noexcept {
            (cp >= 0x20000u && cp <= 0x2FA1Fu);
 }
 
+void markCmapPageRange(FontRecord& rec, uint32_t start_cp, uint32_t end_cp) noexcept {
+    if (start_cp > end_cp) return;
+    if (start_cp > 0x10FFFFu) return;
+    if (end_cp > 0x10FFFFu) end_cp = 0x10FFFFu;
+    const uint32_t p0 = start_cp >> 8;
+    const uint32_t p1 = end_cp >> 8;
+    for (uint32_t p = p0; p <= p1 && p < 4352u; ++p) {
+        rec.cmap_pages[p >> 6] |= (1ULL << (p & 63u));
+    }
+}
+
+void parseCmapFormat4Pages(const uint8_t* sub, size_t len, FontRecord& rec) noexcept {
+    if (len < 16) return;
+    const uint16_t seg_count_x2 = readBeU16(sub + 6);
+    if ((seg_count_x2 & 1u) != 0u || seg_count_x2 == 0u) return;
+    const size_t seg_count = seg_count_x2 / 2u;
+    const size_t end_off = 14u;
+    const size_t start_off = end_off + seg_count * 2u + 2u;
+    const size_t delta_off = start_off + seg_count * 2u;
+    const size_t range_off = delta_off + seg_count * 2u;
+    if (range_off + seg_count * 2u > len) return;
+
+    for (size_t i = 0; i < seg_count; ++i) {
+        const uint16_t end_c = readBeU16(sub + end_off + i * 2u);
+        const uint16_t start_c = readBeU16(sub + start_off + i * 2u);
+        if (start_c == 0xFFFFu && end_c == 0xFFFFu) break;
+        if (start_c > end_c) continue;
+        const int16_t id_delta = readBeS16(sub + delta_off + i * 2u);
+        const uint16_t id_range = readBeU16(sub + range_off + i * 2u);
+        if (id_range == 0u) {
+            markCmapPageRange(rec, start_c, end_c);
+        } else {
+            const size_t rpos = range_off + i * 2u + id_range;
+            for (uint32_t cp = start_c; cp <= end_c; ++cp) {
+                const size_t entry_off = rpos + static_cast<size_t>(cp - start_c) * 2u;
+                if (entry_off + 2u > len) break;
+                const uint16_t raw_gid = readBeU16(sub + entry_off);
+                if (raw_gid != 0u && static_cast<uint16_t>(raw_gid + id_delta) != 0u) {
+                    markCmapPageRange(rec, cp, cp);
+                }
+            }
+        }
+    }
+    rec.has_cmap_pages = true;
+}
+
+void parseCmapFormat6Pages(const uint8_t* sub, size_t len, FontRecord& rec) noexcept {
+    if (len < 10) return;
+    const uint16_t first_code = readBeU16(sub + 6);
+    const uint16_t entry_count = readBeU16(sub + 8);
+    if (10u + static_cast<size_t>(entry_count) * 2u > len) return;
+    for (uint16_t i = 0; i < entry_count; ++i) {
+        if (readBeU16(sub + 10u + i * 2u) != 0u) {
+            const uint32_t cp = static_cast<uint32_t>(first_code) + i;
+            markCmapPageRange(rec, cp, cp);
+        }
+    }
+    rec.has_cmap_pages = true;
+}
+
+void parseCmapFormat12Or13Pages(const uint8_t* sub, size_t len, FontRecord& rec) noexcept {
+    if (len < 16) return;
+    const uint32_t num_groups = readBeU32(sub + 12);
+    const size_t max_groups = (len - 16u) / 12u;
+    const size_t count = std::min<size_t>(num_groups, max_groups);
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* g = sub + 16u + i * 12u;
+        const uint32_t start_c = readBeU32(g + 0);
+        const uint32_t end_c = readBeU32(g + 4);
+        const uint32_t start_gid = readBeU32(g + 8);
+        if (start_gid == 0u && start_c == end_c) continue;
+        markCmapPageRange(rec, start_c, end_c);
+    }
+    rec.has_cmap_pages = true;
+}
+
+void populateCmapPages(hb_face_t* face, FontRecord& rec) noexcept {
+    rec.has_cmap_pages = false;
+    rec.cmap_pages.fill(0ULL);
+    OwnedHbBlob blob(hb_face_reference_table(face, HB_TAG('c', 'm', 'a', 'p')));
+    const uint8_t* data = blob.data();
+    const size_t size = blob.size();
+    if (!data || size < 4u) return;
+    const uint16_t num_tables = readBeU16(data + 2);
+    const size_t max_tables = (size - 4u) / 8u;
+    const size_t count = std::min<size_t>(num_tables, max_tables);
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* er = data + 4u + i * 8u;
+        const uint16_t platform_id = readBeU16(er + 0);
+        const uint16_t encoding_id = readBeU16(er + 2);
+        const uint32_t sub_off = readBeU32(er + 4);
+        const bool is_unicode = (platform_id == 0u) ||
+                                (platform_id == 3u && (encoding_id == 1u || encoding_id == 10u));
+        if (!is_unicode || sub_off >= size || size - sub_off < 4u) continue;
+        const uint8_t* sub = data + sub_off;
+        const size_t rem = size - sub_off;
+        const uint16_t format = readBeU16(sub + 0);
+        if (format == 4u) {
+            parseCmapFormat4Pages(sub, rem, rec);
+        } else if (format == 6u) {
+            parseCmapFormat6Pages(sub, rem, rec);
+        } else if (format == 12u || format == 13u) {
+            parseCmapFormat12Or13Pages(sub, rem, rec);
+        }
+    }
+}
+
+void pushUniqueDir(std::vector<std::string>& dirs, std::string path) {
+    if (path.empty()) return;
+    for (const auto& existing : dirs) {
+        if (existing == path) return;
+    }
+    dirs.push_back(std::move(path));
+}
+
 } // namespace
 
 // =============================================================================
@@ -360,13 +477,31 @@ FontResolverV2::FontResolverV2(FontFaceRegistry& registry)
 std::vector<std::string> FontResolverV2::defaultSystemFontDirs() {
     std::vector<std::string> dirs;
 #if defined(_WIN32)
-    dirs.emplace_back("C:\\Windows\\Fonts");
+    if (const char* windir = std::getenv("WINDIR"); windir && windir[0] != '\0') {
+        pushUniqueDir(dirs, std::string(windir) + "\\Fonts");
+    } else {
+        pushUniqueDir(dirs, "C:\\Windows\\Fonts");
+    }
+    if (const char* local_app = std::getenv("LOCALAPPDATA"); local_app && local_app[0] != '\0') {
+        pushUniqueDir(dirs, std::string(local_app) + "\\Microsoft\\Windows\\Fonts");
+    }
+#elif defined(__ANDROID__)
+    pushUniqueDir(dirs, "/system/fonts");
+    pushUniqueDir(dirs, "/product/fonts");
 #elif defined(__APPLE__)
-    dirs.emplace_back("/System/Library/Fonts");
-    dirs.emplace_back("/Library/Fonts");
+    pushUniqueDir(dirs, "/System/Library/Fonts");
+    pushUniqueDir(dirs, "/System/Library/Fonts/Supplemental");
+    pushUniqueDir(dirs, "/Library/Fonts");
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        pushUniqueDir(dirs, std::string(home) + "/Library/Fonts");
+    }
 #else
-    dirs.emplace_back("/usr/share/fonts");
-    dirs.emplace_back("/usr/local/share/fonts");
+    pushUniqueDir(dirs, "/usr/share/fonts");
+    pushUniqueDir(dirs, "/usr/local/share/fonts");
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        pushUniqueDir(dirs, std::string(home) + "/.local/share/fonts");
+        pushUniqueDir(dirs, std::string(home) + "/.fonts");
+    }
 #endif
     return dirs;
 }
@@ -494,7 +629,10 @@ std::vector<FontRecord> parseFontBlobMetadata(hb_blob_t* blob,
                        !containsAsciiCI(rec.family, "sans");
 
         rec.is_color_emoji = (hb_ot_color_has_png(face) != 0) ||
-                             (hb_ot_color_has_layers(face) != 0);
+                             (hb_ot_color_has_layers(face) != 0) ||
+                             (hb_ot_color_has_paint(face) != 0);
+
+        populateCmapPages(face, rec);
 
         hb_face_destroy(face);
         out.push_back(std::move(rec));
@@ -754,6 +892,44 @@ size_t FontResolverV2::addCustomFontPath(std::string_view file_path) {
     return indexFileLocked(std::string(file_path), true);
 }
 
+bool FontResolverV2::ensureEmbeddedFallbackLocked() {
+    if (embedded_fallback_registered_) {
+        return true;
+    }
+    const uint8_t* data = getEmbeddedFallbackFontData();
+    const size_t size = getEmbeddedFallbackFontSize();
+    if (!data || size == 0u) return false;
+
+    const std::string key(kEmbeddedFallbackFontPath);
+    if (registry_.registerMemoryBlob(key, data, size) == 0u) {
+        return false;
+    }
+    hb_blob_t* temp_blob = hb_blob_create(
+        reinterpret_cast<const char*>(data),
+        static_cast<unsigned int>(size),
+        HB_MEMORY_MODE_READONLY,
+        nullptr,
+        nullptr);
+    if (!temp_blob) return false;
+    hb_blob_make_immutable(temp_blob);
+    std::vector<FontRecord> parsed = parseFontBlobMetadata(temp_blob, key, false);
+    hb_blob_destroy(temp_blob);
+    if (parsed.empty()) return false;
+
+    embedded_fallback_registered_ = true;
+    indexed_files_.insert(key);
+    for (auto& rec : parsed) {
+        registerRecordLocked(std::move(rec));
+    }
+    memo_cache_.clear();
+    return true;
+}
+
+bool FontResolverV2::registerEmbeddedFallback() {
+    dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
+    return ensureEmbeddedFallbackLocked();
+}
+
 size_t FontResolverV2::addCustomFontDirectory(std::string_view dir_path) {
     return scanDirectory(dir_path, true);
 }
@@ -923,7 +1099,11 @@ ResolvedFont FontResolverV2::resolve(std::string_view css_font_family_list,
 
     const std::vector<std::string> families = parseFamilyList(css_font_family_list);
     ResolvedFont resolved;
-    resolveFromIndexLocked(families, weight, italic, resolved);
+    if (!resolveFromIndexLocked(families, weight, italic, resolved)) {
+        if (ensureEmbeddedFallbackLocked()) {
+            resolveFromIndexLocked(families, weight, italic, resolved);
+        }
+    }
 
     if (memo_cache_.size() >= kMaxMemoEntries) {
         memo_cache_.clear();
@@ -1086,9 +1266,36 @@ ResolvedFont FontResolverV2::findFallbackForCodepoint(uint32_t codepoint,
 
     ResolvedFont found;
     for (const auto& rec : candidates) {
+        if (!rec.hasCmapPage(codepoint)) {
+            cmap_skipped_.fetch_add(1u, std::memory_order_relaxed);
+            continue;
+        }
+        cmap_probed_.fetch_add(1u, std::memory_order_relaxed);
         if (faceCoversCodepoint(rec, codepoint)) {
             found = ResolvedFont{rec.path, rec.face_index};
             break;
+        }
+    }
+
+    if (!found.valid()) {
+        // Automatic in-memory fallback when no system/custom font covers this codepoint.
+        FontRecord fb_rec;
+        bool try_fb = false;
+        {
+            dong::UniqueLock<dong::SharedMutex> write_lock(mutex_);
+            if (ensureEmbeddedFallbackLocked()) {
+                const std::string key(kEmbeddedFallbackFontPath);
+                for (const auto& r : records_) {
+                    if (r.path == key) {
+                        fb_rec = r;
+                        try_fb = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (try_fb && fb_rec.hasCmapPage(codepoint) && faceCoversCodepoint(fb_rec, codepoint)) {
+            found = ResolvedFont{fb_rec.path, fb_rec.face_index};
         }
     }
 
@@ -1116,6 +1323,8 @@ FontResolverStats FontResolverV2::getStats() const {
     st.memo_entries = memo_cache_.size();
     st.memo_hits = memo_hits_.load(std::memory_order_relaxed);
     st.memo_misses = memo_misses_.load(std::memory_order_relaxed);
+    st.cmap_skipped = cmap_skipped_.load(std::memory_order_relaxed);
+    st.cmap_probed = cmap_probed_.load(std::memory_order_relaxed);
     st.last_scan_ms = last_scan_ms_;
     for (const auto& r : records_) {
         if (r.is_custom) ++st.custom_faces;

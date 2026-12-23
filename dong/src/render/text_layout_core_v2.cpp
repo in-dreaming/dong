@@ -84,16 +84,480 @@ inline void appendUtf8(uint32_t cp, std::string& out) {
     }
 }
 
-inline uint32_t toUpperSimple(uint32_t cp) {
-    if (cp >= 'a' && cp <= 'z') return cp - ('a' - 'A');
+inline uint32_t toUpperSimple(uint32_t cp) noexcept {
+    // Basic Latin
+    if (cp >= 'a' && cp <= 'z') return cp - 0x20u;
+    // Latin-1 Supplement
     if (cp >= 0xE0u && cp <= 0xFEu && cp != 0xF7u) return cp - 0x20u;
+    if (cp == 0x00B5u) return 0x039Cu; // micro sign -> Mu
+    if (cp == 0x00FFu) return 0x0178u; // ÿ -> Ÿ
+    // Latin Extended-A
+    if (cp == 0x0131u) return 'I';    // dotless i -> I
+    if (cp == 0x017Fu) return 'S';    // long s -> S
+    if ((cp >= 0x0101u && cp <= 0x012Fu && (cp & 1u) == 1u) ||
+        (cp >= 0x0133u && cp <= 0x0137u && (cp & 1u) == 1u) ||
+        (cp >= 0x013Au && cp <= 0x0148u && (cp & 1u) == 0u) ||
+        (cp >= 0x014Bu && cp <= 0x0177u && (cp & 1u) == 1u) ||
+        (cp >= 0x017Au && cp <= 0x017Eu && (cp & 1u) == 0u)) {
+        return cp - 1u;
+    }
+    // Latin Extended-B (major simple 1-to-1 pairs)
+    if ((cp >= 0x01CEu && cp <= 0x01DCu && (cp & 1u) == 0u) ||
+        (cp >= 0x01DFu && cp <= 0x01EFu && (cp & 1u) == 1u) ||
+        (cp >= 0x01F9u && cp <= 0x021Fu && (cp & 1u) == 1u) ||
+        (cp >= 0x0223u && cp <= 0x0233u && (cp & 1u) == 1u) ||
+        (cp >= 0x0247u && cp <= 0x024Fu && (cp & 1u) == 1u)) {
+        return cp - 1u;
+    }
+    // Greek and Coptic
+    if (cp == 0x03C2u) return 0x03A3u; // final sigma -> Sigma
+    if (cp >= 0x03B1u && cp <= 0x03C1u) return cp - 0x20u;
+    if (cp >= 0x03C3u && cp <= 0x03CBu) return cp - 0x20u;
+    if (cp == 0x03ACu) return 0x0386u; // ά -> Ά
+    if (cp >= 0x03ADu && cp <= 0x03AFu) return cp - 0x25u; // έ..ί -> Έ..Ί
+    if (cp == 0x03CCu) return 0x038Cu; // ό -> Ό
+    if (cp >= 0x03CDu && cp <= 0x03CEu) return cp - 0x3Fu; // ύ,ώ -> Ύ,Ώ
+    if (cp >= 0x03D9u && cp <= 0x03EFu && (cp & 1u) == 1u) return cp - 1u;
+    // Cyrillic
+    if (cp >= 0x0430u && cp <= 0x044Fu) return cp - 0x20u; // а..я -> А..Я
+    if (cp >= 0x0450u && cp <= 0x045Fu) return cp - 0x50u; // ѐ..џ -> Ѐ..Џ
+    if (cp == 0x04CFu) return 0x04C0u;
+    if ((cp >= 0x0461u && cp <= 0x0481u && (cp & 1u) == 1u) ||
+        (cp >= 0x048Bu && cp <= 0x04BFu && (cp & 1u) == 1u) ||
+        (cp >= 0x04C2u && cp <= 0x04CEu && (cp & 1u) == 0u) ||
+        (cp >= 0x04D1u && cp <= 0x052Fu && (cp & 1u) == 1u)) {
+        return cp - 1u;
+    }
     return cp;
 }
 
-inline uint32_t toLowerSimple(uint32_t cp) {
-    if (cp >= 'A' && cp <= 'Z') return cp + ('a' - 'A');
+inline uint32_t toLowerSimple(uint32_t cp) noexcept {
+    // Basic Latin
+    if (cp >= 'A' && cp <= 'Z') return cp + 0x20u;
+    // Latin-1 Supplement
     if (cp >= 0xC0u && cp <= 0xDEu && cp != 0xD7u) return cp + 0x20u;
+    // Latin Extended-A
+    if (cp == 0x0178u) return 0x00FFu; // Ÿ -> ÿ
+    if ((cp >= 0x0100u && cp <= 0x012Eu && (cp & 1u) == 0u) ||
+        (cp >= 0x0132u && cp <= 0x0136u && (cp & 1u) == 0u) ||
+        (cp >= 0x0139u && cp <= 0x0147u && (cp & 1u) == 1u) ||
+        (cp >= 0x014Au && cp <= 0x0176u && (cp & 1u) == 0u) ||
+        (cp >= 0x0179u && cp <= 0x017Du && (cp & 1u) == 1u)) {
+        return cp + 1u;
+    }
+    // Latin Extended-B (major simple 1-to-1 pairs)
+    if ((cp >= 0x01CDu && cp <= 0x01DBu && (cp & 1u) == 1u) ||
+        (cp >= 0x01DEu && cp <= 0x01EEu && (cp & 1u) == 0u) ||
+        (cp >= 0x01F8u && cp <= 0x021Eu && (cp & 1u) == 0u) ||
+        (cp >= 0x0222u && cp <= 0x0232u && (cp & 1u) == 0u) ||
+        (cp >= 0x0246u && cp <= 0x024Eu && (cp & 1u) == 0u)) {
+        return cp + 1u;
+    }
+    // Greek and Coptic
+    if (cp >= 0x0391u && cp <= 0x03A1u) return cp + 0x20u;
+    if (cp >= 0x03A3u && cp <= 0x03ABu) return cp + 0x20u;
+    if (cp == 0x0386u) return 0x03ACu;
+    if (cp >= 0x0388u && cp <= 0x038Au) return cp + 0x25u;
+    if (cp == 0x038Cu) return 0x03CCu;
+    if (cp >= 0x038Eu && cp <= 0x038Fu) return cp + 0x3Fu;
+    if (cp >= 0x03D8u && cp <= 0x03EEu && (cp & 1u) == 0u) return cp + 1u;
+    // Cyrillic
+    if (cp >= 0x0410u && cp <= 0x042Fu) return cp + 0x20u;
+    if (cp >= 0x0400u && cp <= 0x040Fu) return cp + 0x50u;
+    if (cp == 0x04C0u) return 0x04CFu;
+    if ((cp >= 0x0460u && cp <= 0x0480u && (cp & 1u) == 0u) ||
+        (cp >= 0x048Au && cp <= 0x04BEu && (cp & 1u) == 0u) ||
+        (cp >= 0x04C1u && cp <= 0x04CDu && (cp & 1u) == 1u) ||
+        (cp >= 0x04D0u && cp <= 0x052Eu && (cp & 1u) == 0u)) {
+        return cp + 1u;
+    }
     return cp;
+}
+
+inline bool isSeaScript(uint32_t cp) noexcept {
+    return (cp >= 0x0E00u && cp <= 0x0E7Fu) || // Thai
+           (cp >= 0x0E80u && cp <= 0x0EFFu) || // Lao
+           (cp >= 0x1000u && cp <= 0x109Fu) || // Myanmar
+           (cp >= 0x1780u && cp <= 0x17FFu) || // Khmer
+           (cp >= 0xA9E0u && cp <= 0xA9FFu) || // Myanmar Ext-B
+           (cp >= 0xAA60u && cp <= 0xAA7Fu);   // Myanmar Ext-A
+}
+
+inline bool isSeaLeadingVowel(uint32_t cp) noexcept {
+    return (cp >= 0x0E40u && cp <= 0x0E44u) || // Thai เ แ โ ใ ไ
+           (cp >= 0x0EC0u && cp <= 0x0EC4u);   // Lao ເ ແ ໂ ໃ ໄ
+}
+
+inline bool isSeaVirama(uint32_t cp) noexcept {
+    return cp == 0x17D2u || cp == 0x1039u || cp == 0x0E3Au; // Khmer COENG, Myanmar virama, Thai phinthu
+}
+
+inline bool isSeaDependentMark(uint32_t cp) noexcept {
+    return (cp >= 0x0E30u && cp <= 0x0E3Au) || (cp >= 0x0E47u && cp <= 0x0E4Eu) || // Thai vowels/tones
+           (cp >= 0x0EB0u && cp <= 0x0EBCu) || (cp >= 0x0EC8u && cp <= 0x0ECDu) || // Lao vowels/tones
+           (cp >= 0x102Bu && cp <= 0x103Eu) || (cp >= 0x1056u && cp <= 0x1059u) || // Myanmar marks
+           (cp >= 0x105Eu && cp <= 0x1060u) || (cp >= 0x1062u && cp <= 0x1064u) ||
+           (cp >= 0x1067u && cp <= 0x106Du) || (cp >= 0x1071u && cp <= 0x1074u) ||
+           (cp >= 0x1082u && cp <= 0x108Du) ||
+           (cp >= 0x17B4u && cp <= 0x17D3u) || cp == 0x17DDu;                      // Khmer marks
+}
+
+inline bool isBidiFormatControl(uint32_t cp) noexcept {
+    return cp == 0x200Eu || cp == 0x200Fu || cp == 0x061Cu ||
+           (cp >= 0x202Au && cp <= 0x202Eu) ||
+           (cp >= 0x2066u && cp <= 0x2069u);
+}
+
+// =============================================================================
+// Unicode UAX #9 Bidirectional Algorithm (embedding depth 0..125)
+// =============================================================================
+
+enum class BidiClass : uint8_t {
+    L, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS, ON,
+    LRE, RLE, LRO, RLO, PDF, LRI, RLI, FSI, PDI
+};
+
+inline constexpr uint8_t kMaxBidiDepth = 125;
+
+BidiClass getBidiClass(uint32_t cp) noexcept {
+    if (cp == '\n' || cp == '\r' || cp == 0x0085u || cp == 0x2029u) return BidiClass::B;
+    if (cp == '\t' || cp == 0x000Bu || cp == 0x001Fu) return BidiClass::S;
+    if (cp == ' ' || cp == '\f' || (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u || cp == 0x3000u) {
+        return BidiClass::WS;
+    }
+    if (cp == 0x200Eu) return BidiClass::L;   // LRM
+    if (cp == 0x200Fu) return BidiClass::R;   // RLM
+    if (cp == 0x061Cu) return BidiClass::AL;  // ALM
+    if (cp == 0x202Au) return BidiClass::LRE;
+    if (cp == 0x202Bu) return BidiClass::RLE;
+    if (cp == 0x202Cu) return BidiClass::PDF;
+    if (cp == 0x202Du) return BidiClass::LRO;
+    if (cp == 0x202Eu) return BidiClass::RLO;
+    if (cp == 0x2066u) return BidiClass::LRI;
+    if (cp == 0x2067u) return BidiClass::RLI;
+    if (cp == 0x2068u) return BidiClass::FSI;
+    if (cp == 0x2069u) return BidiClass::PDI;
+    if (cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0x2060u || cp == 0xFEFFu || cp == 0x00ADu) {
+        return BidiClass::BN;
+    }
+    if (cp < 0x20u || (cp >= 0x7Fu && cp <= 0x9Fu)) return BidiClass::BN;
+    // Digits & numeric punctuation
+    if (cp >= '0' && cp <= '9') return BidiClass::EN;
+    if (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u) return BidiClass::EN;
+    if (cp >= 0x06F0u && cp <= 0x06F9u) return BidiClass::EN; // Extended Arabic-Indic
+    if (cp >= 0x0660u && cp <= 0x0669u) return BidiClass::AN; // Arabic-Indic
+    if (cp == 0x066Bu || cp == 0x066Cu || (cp >= 0x0600u && cp <= 0x0605u)) return BidiClass::AN;
+    if (cp == '+' || cp == '-') return BidiClass::ES;
+    if (cp == '#' || cp == '$' || cp == '%' || (cp >= 0x00A2u && cp <= 0x00A5u) ||
+        cp == 0x00B0u || cp == 0x00B1u || cp == 0x20ACu || cp == 0x066Au) return BidiClass::ET;
+    if (cp == ',' || cp == '.' || cp == '/' || cp == ':' || cp == 0x00A0u || cp == 0x060Cu) {
+        return BidiClass::CS;
+    }
+    // Nonspacing marks
+    if ((cp >= 0x0300u && cp <= 0x036Fu) ||
+        (cp >= 0x0591u && cp <= 0x05BDu) || cp == 0x05BFu || cp == 0x05C1u || cp == 0x05C2u ||
+        cp == 0x05C4u || cp == 0x05C5u || cp == 0x05C7u ||
+        (cp >= 0x0610u && cp <= 0x061Au) || (cp >= 0x064Bu && cp <= 0x065Fu) ||
+        cp == 0x0670u || (cp >= 0x06D6u && cp <= 0x06DCu) || (cp >= 0x06DFu && cp <= 0x06E4u) ||
+        cp == 0x06E7u || cp == 0x06E8u || (cp >= 0x06EAu && cp <= 0x06EDu)) {
+        return BidiClass::NSM;
+    }
+    // Arabic Letter (AL)
+    if ((cp >= 0x0600u && cp <= 0x06FFu) ||
+        (cp >= 0x0750u && cp <= 0x077Fu) ||
+        (cp >= 0x0870u && cp <= 0x08FFu) ||
+        (cp >= 0xFB50u && cp <= 0xFDFFu) ||
+        (cp >= 0xFE70u && cp <= 0xFEFEu)) {
+        return BidiClass::AL;
+    }
+    // Hebrew & other RTL strong scripts (R)
+    if ((cp >= 0x0590u && cp <= 0x05FFu) ||
+        (cp >= 0x0700u && cp <= 0x074Fu) ||
+        (cp >= 0x0780u && cp <= 0x07FFu) ||
+        (cp >= 0x0800u && cp <= 0x086Fu) ||
+        (cp >= 0xFB1Du && cp <= 0xFB4Fu)) {
+        return BidiClass::R;
+    }
+    // Common ASCII punctuation / symbols / brackets -> ON
+    if ((cp >= 0x21u && cp <= 0x2Fu) || (cp >= 0x3Au && cp <= 0x40u) ||
+        (cp >= 0x5Bu && cp <= 0x60u) || (cp >= 0x7Bu && cp <= 0x7Eu) ||
+        (cp >= 0x2010u && cp <= 0x2027u) || (cp >= 0x2030u && cp <= 0x205Fu) ||
+        (cp >= 0x2190u && cp <= 0x2BFFu) || (cp >= 0x3001u && cp <= 0x303Fu) ||
+        (cp >= 0x1F000u && cp <= 0x1FAFFu)) {
+        return BidiClass::ON;
+    }
+    return BidiClass::L;
+}
+
+inline bool isIsolateInitiator(BidiClass c) noexcept {
+    return c == BidiClass::LRI || c == BidiClass::RLI || c == BidiClass::FSI;
+}
+
+inline bool isExplicitControl(BidiClass c) noexcept {
+    return c == BidiClass::LRE || c == BidiClass::RLE || c == BidiClass::LRO ||
+           c == BidiClass::RLO || c == BidiClass::PDF ||
+           c == BidiClass::LRI || c == BidiClass::RLI || c == BidiClass::FSI ||
+           c == BidiClass::PDI;
+}
+
+uint8_t findFirstStrongLevel(const std::vector<BidiClass>& classes, size_t start, size_t end) noexcept {
+    int isolate_depth = 0;
+    for (size_t i = start; i < end; ++i) {
+        const BidiClass c = classes[i];
+        if (isIsolateInitiator(c)) {
+            ++isolate_depth;
+            continue;
+        }
+        if (c == BidiClass::PDI) {
+            if (isolate_depth > 0) --isolate_depth;
+            continue;
+        }
+        if (isolate_depth > 0) continue;
+        if (c == BidiClass::L) return 0u;
+        if (c == BidiClass::R || c == BidiClass::AL) return 1u;
+    }
+    return 0u;
+}
+
+uint8_t resolveBidiParagraph(const std::vector<BidiClass>& orig,
+                             size_t seg_start,
+                             size_t seg_end,
+                             TextDirectionMode dir_mode,
+                             std::vector<uint8_t>& out_levels) {
+    const size_t len = seg_end - seg_start;
+    if (len == 0u) return (dir_mode == TextDirectionMode::Rtl) ? 1u : 0u;
+
+    uint8_t para_level = 0u;
+    if (dir_mode == TextDirectionMode::Ltr) para_level = 0u;
+    else if (dir_mode == TextDirectionMode::Rtl) para_level = 1u;
+    else para_level = findFirstStrongLevel(orig, seg_start, seg_end);
+
+    enum class Override : uint8_t { Neutral, L, R };
+    struct Status {
+        uint8_t level = 0;
+        Override override = Override::Neutral;
+        bool is_isolate = false;
+    };
+
+    std::vector<BidiClass> types(len);
+    std::vector<uint8_t> levels(len, para_level);
+    std::vector<Status> stack;
+    stack.reserve(16);
+    stack.push_back(Status{para_level, Override::Neutral, false});
+    uint32_t overflow_isolate = 0u;
+    uint32_t overflow_embed = 0u;
+    uint32_t valid_isolate = 0u;
+
+    auto nextOdd = [](uint8_t lv) noexcept -> uint8_t { return static_cast<uint8_t>((lv + 1u) | 1u); };
+    auto nextEven = [](uint8_t lv) noexcept -> uint8_t { return static_cast<uint8_t>((lv + 2u) & ~1u); };
+
+    // X1-X8
+    for (size_t i = 0; i < len; ++i) {
+        const BidiClass c = orig[seg_start + i];
+        types[i] = c;
+        if (c == BidiClass::RLE || c == BidiClass::LRE || c == BidiClass::RLO || c == BidiClass::LRO) {
+            const bool rtl = (c == BidiClass::RLE || c == BidiClass::RLO);
+            const uint8_t target = rtl ? nextOdd(stack.back().level) : nextEven(stack.back().level);
+            if (target <= kMaxBidiDepth && overflow_isolate == 0u && overflow_embed == 0u) {
+                Override ov = Override::Neutral;
+                if (c == BidiClass::LRO) ov = Override::L;
+                else if (c == BidiClass::RLO) ov = Override::R;
+                stack.push_back(Status{target, ov, false});
+                levels[i] = target;
+            } else if (overflow_isolate == 0u) {
+                ++overflow_embed;
+                levels[i] = stack.back().level;
+            } else {
+                levels[i] = stack.back().level;
+            }
+            types[i] = BidiClass::BN;
+        } else if (isIsolateInitiator(c)) {
+            levels[i] = stack.back().level;
+            if (stack.back().override == Override::L) types[i] = BidiClass::L;
+            else if (stack.back().override == Override::R) types[i] = BidiClass::R;
+            bool rtl = (c == BidiClass::RLI);
+            if (c == BidiClass::FSI) {
+                rtl = (findFirstStrongLevel(orig, seg_start + i + 1u, seg_end) == 1u);
+            }
+            const uint8_t target = rtl ? nextOdd(stack.back().level) : nextEven(stack.back().level);
+            if (target <= kMaxBidiDepth && overflow_isolate == 0u && overflow_embed == 0u) {
+                ++valid_isolate;
+                stack.push_back(Status{target, Override::Neutral, true});
+            } else {
+                ++overflow_isolate;
+            }
+        } else if (c == BidiClass::PDI) {
+            if (overflow_isolate > 0u) {
+                --overflow_isolate;
+            } else if (valid_isolate > 0u) {
+                overflow_embed = 0u;
+                while (stack.size() > 1u && !stack.back().is_isolate) stack.pop_back();
+                if (stack.size() > 1u) stack.pop_back();
+                --valid_isolate;
+            }
+            levels[i] = stack.back().level;
+            if (stack.back().override == Override::L) types[i] = BidiClass::L;
+            else if (stack.back().override == Override::R) types[i] = BidiClass::R;
+        } else if (c == BidiClass::PDF) {
+            if (overflow_isolate == 0u) {
+                if (overflow_embed > 0u) {
+                    --overflow_embed;
+                } else if (stack.size() > 1u && !stack.back().is_isolate) {
+                    stack.pop_back();
+                }
+            }
+            levels[i] = stack.back().level;
+            types[i] = BidiClass::BN;
+        } else if (c == BidiClass::B) {
+            levels[i] = para_level;
+        } else {
+            levels[i] = stack.back().level;
+            if (stack.back().override == Override::L) types[i] = BidiClass::L;
+            else if (stack.back().override == Override::R) types[i] = BidiClass::R;
+        }
+    }
+
+    // Group contiguous level runs (ignoring BN for weak/neutral resolution).
+    size_t r_start = 0;
+    while (r_start < len) {
+        const uint8_t run_lv = levels[r_start];
+        size_t r_end = r_start + 1u;
+        while (r_end < len && (levels[r_end] == run_lv || orig[seg_start + r_end] == BidiClass::BN)) {
+            ++r_end;
+        }
+        const uint8_t prev_lv = (r_start > 0u) ? levels[r_start - 1u] : para_level;
+        const uint8_t next_lv = (r_end < len) ? levels[r_end] : para_level;
+        const BidiClass sos = ((std::max(prev_lv, run_lv) & 1u) != 0u) ? BidiClass::R : BidiClass::L;
+        const BidiClass eos = ((std::max(run_lv, next_lv) & 1u) != 0u) ? BidiClass::R : BidiClass::L;
+
+        // W1: NSM -> previous non-BN type (or sos)
+        BidiClass prev_t = sos;
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (types[i] == BidiClass::BN) continue;
+            if (types[i] == BidiClass::NSM) {
+                types[i] = (orig[seg_start + i] == BidiClass::NSM && isIsolateInitiator(prev_t))
+                               ? BidiClass::ON
+                               : prev_t;
+            }
+            prev_t = types[i];
+        }
+        // W2: EN -> AN after AL
+        BidiClass last_strong = sos;
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (types[i] == BidiClass::AL || types[i] == BidiClass::R || types[i] == BidiClass::L) {
+                last_strong = types[i];
+            } else if (types[i] == BidiClass::EN && last_strong == BidiClass::AL) {
+                types[i] = BidiClass::AN;
+            }
+        }
+        // W3: AL -> R
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (types[i] == BidiClass::AL) types[i] = BidiClass::R;
+        }
+        // W4: single ES/CS between numbers
+        auto prevNonBn = [&](size_t idx) -> BidiClass {
+            for (size_t k = idx; k > r_start; --k) {
+                if (types[k - 1u] != BidiClass::BN) return types[k - 1u];
+            }
+            return sos;
+        };
+        auto nextNonBn = [&](size_t idx) -> BidiClass {
+            for (size_t k = idx + 1u; k < r_end; ++k) {
+                if (types[k] != BidiClass::BN) return types[k];
+            }
+            return eos;
+        };
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (types[i] == BidiClass::ES) {
+                if (prevNonBn(i) == BidiClass::EN && nextNonBn(i) == BidiClass::EN) {
+                    types[i] = BidiClass::EN;
+                }
+            } else if (types[i] == BidiClass::CS) {
+                const BidiClass p = prevNonBn(i);
+                const BidiClass nx = nextNonBn(i);
+                if (p == BidiClass::EN && nx == BidiClass::EN) types[i] = BidiClass::EN;
+                else if (p == BidiClass::AN && nx == BidiClass::AN) types[i] = BidiClass::AN;
+            }
+        }
+        // W5: ET sequences adjacent to EN -> EN
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (types[i] != BidiClass::ET) continue;
+            size_t j = i;
+            while (j < r_end && (types[j] == BidiClass::ET || types[j] == BidiClass::BN)) ++j;
+            if (prevNonBn(i) == BidiClass::EN || nextNonBn(j - 1u) == BidiClass::EN) {
+                for (size_t k = i; k < j; ++k) {
+                    if (types[k] == BidiClass::ET) types[k] = BidiClass::EN;
+                }
+            }
+            i = (j > i) ? (j - 1u) : i;
+        }
+        // W6: remaining separators/terminators -> ON
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (types[i] == BidiClass::ES || types[i] == BidiClass::ET || types[i] == BidiClass::CS) {
+                types[i] = BidiClass::ON;
+            }
+        }
+        // W7: EN -> L when previous strong is L
+        last_strong = sos;
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (types[i] == BidiClass::R || types[i] == BidiClass::L) {
+                last_strong = types[i];
+            } else if (types[i] == BidiClass::EN && last_strong == BidiClass::L) {
+                types[i] = BidiClass::L;
+            }
+        }
+        // N1 / N2: resolve neutrals
+        auto isNeutral = [](BidiClass c) noexcept -> bool {
+            return c == BidiClass::B || c == BidiClass::S || c == BidiClass::WS ||
+                   c == BidiClass::ON || c == BidiClass::BN || isExplicitControl(c);
+        };
+        auto strongForNeutral = [](BidiClass c) noexcept -> BidiClass {
+            if (c == BidiClass::L) return BidiClass::L;
+            if (c == BidiClass::R || c == BidiClass::EN || c == BidiClass::AN) return BidiClass::R;
+            return BidiClass::ON;
+        };
+        const BidiClass embed_dir = ((run_lv & 1u) != 0u) ? BidiClass::R : BidiClass::L;
+        for (size_t i = r_start; i < r_end; ++i) {
+            if (!isNeutral(types[i])) continue;
+            size_t j = i;
+            while (j < r_end && isNeutral(types[j])) ++j;
+            BidiClass lead = sos;
+            for (size_t k = i; k > r_start; --k) {
+                const BidiClass s = strongForNeutral(types[k - 1u]);
+                if (s != BidiClass::ON) { lead = s; break; }
+            }
+            BidiClass trail = eos;
+            for (size_t k = j; k < r_end; ++k) {
+                const BidiClass s = strongForNeutral(types[k]);
+                if (s != BidiClass::ON) { trail = s; break; }
+            }
+            const BidiClass resolved = (lead == trail) ? lead : embed_dir;
+            for (size_t k = i; k < j; ++k) {
+                if (types[k] != BidiClass::BN) types[k] = resolved;
+            }
+            i = j - 1u;
+        }
+        // I1 / I2: implicit levels
+        for (size_t i = r_start; i < r_end; ++i) {
+            const BidiClass t = types[i];
+            if (t == BidiClass::BN) continue;
+            const uint8_t lv = levels[i];
+            if ((lv & 1u) == 0u) {
+                if (t == BidiClass::R) levels[i] = static_cast<uint8_t>(lv + 1u);
+                else if (t == BidiClass::AN || t == BidiClass::EN) levels[i] = static_cast<uint8_t>(lv + 2u);
+            } else {
+                if (t == BidiClass::L || t == BidiClass::EN || t == BidiClass::AN) {
+                    levels[i] = static_cast<uint8_t>(lv + 1u);
+                }
+            }
+        }
+        r_start = r_end;
+    }
+
+    for (size_t i = 0; i < len; ++i) {
+        out_levels[seg_start + i] = levels[i];
+    }
+    return para_level;
 }
 
 inline bool isAsciiOrLatinSpace(uint32_t cp) {
@@ -349,6 +813,7 @@ uint64_t hashParagraphInput(const ParagraphStyle& style,
     fnv1aMix(h, style.base_font_size_px);
     fnv1aMix(h, style.fallback_font_handle);
     fnv1aMix(h, style.ellipsis_color_rgba8);
+    fnv1aMix(h, style.direction);
     fnv1aMixBytes(h, style.lang.data(), style.lang.size());
     fnv1aMix(h, span_count);
     for (size_t i = 0; i < span_count; ++i) {
@@ -359,6 +824,7 @@ uint64_t hashParagraphInput(const ParagraphStyle& style,
         fnv1aMix(h, s.font_size);
         fnv1aMix(h, s.font_weight);
         fnv1aMix(h, s.italic);
+        fnv1aMix(h, s.width_pct);
         fnv1aMix(h, s.letter_spacing_px);
         fnv1aMix(h, s.word_spacing_px);
         fnv1aMix(h, s.text_transform);
@@ -429,7 +895,8 @@ bool prepareParagraph(const ParagraphStyle& style,
         prev_was_word_sep = true;
     };
 
-    auto shapePiece = [&](uint32_t span_idx, const InlineSpanInput& sp, std::string_view piece) {
+    auto shapePiece = [&](uint32_t span_idx, const InlineSpanInput& sp, std::string_view piece,
+                          uint8_t bidi_level, uint8_t para_level) {
         if (piece.empty() || !shaper) return;
         FontRequestParams req;
         req.style_run_id = sp.style_run_id;
@@ -437,6 +904,8 @@ bool prepareParagraph(const ParagraphStyle& style,
         req.font_size = sp.font_size;
         req.font_weight = sp.font_weight;
         req.italic = sp.italic;
+        req.width_pct = sp.width_pct;
+        req.is_rtl = (bidi_level & 1u) != 0u;
         req.lang = sp.lang.empty() ? style.lang : sp.lang;
 
         raw_glyphs.clear();
@@ -490,6 +959,14 @@ bool prepareParagraph(const ParagraphStyle& style,
             cl.is_cjk = isCjkCodepoint(cp);
             cl.is_no_line_start = isNoLineStart(cp);
             cl.is_no_line_end = isNoLineEnd(cp);
+            cl.bidi_level = bidi_level;
+            cl.para_bidi_level = para_level;
+            const BidiClass bc = getBidiClass(cp);
+            cl.is_bidi_ws = (bc == BidiClass::WS || bc == BidiClass::S || bc == BidiClass::B);
+            cl.is_sea_script = isSeaScript(cp);
+            cl.is_sea_leading_vowel = isSeaLeadingVowel(cp);
+            cl.is_sea_dependent_mark = isSeaDependentMark(cp);
+            cl.is_sea_virama = isSeaVirama(cp);
 
             float extra = sp.letter_spacing_px;
             if (cl.is_space || cl.is_nbsp) {
@@ -507,6 +984,60 @@ bool prepareParagraph(const ParagraphStyle& style,
         }
     };
 
+    auto ensureSoftHyphenGlyph = [&](uint32_t span_idx, const InlineSpanInput& sp) {
+        auto& meta = out_prepared.spans[span_idx];
+        if (!meta.soft_hyphen_glyphs.empty() || !shaper) return;
+        FontRequestParams req;
+        req.style_run_id = sp.style_run_id;
+        req.font_handle = sp.font_handle;
+        req.font_size = sp.font_size;
+        req.font_weight = sp.font_weight;
+        req.italic = sp.italic;
+        req.width_pct = sp.width_pct;
+        req.lang = sp.lang.empty() ? style.lang : sp.lang;
+        raw_glyphs.clear();
+        ++local_calls;
+        if (shaper(user_data, "-", req, raw_glyphs) && !raw_glyphs.empty()) {
+            meta.soft_hyphen_width_px = 0.0f;
+            for (const auto& g : raw_glyphs) {
+                const float scale = (g.units_per_em > 0)
+                    ? (sp.font_size / static_cast<float>(g.units_per_em)) : 1.0f;
+                PreparedParagraph::GlyphItem item;
+                item.glyph_id = g.glyph_id;
+                item.cluster = g.cluster;
+                item.x_advance_px = g.x_advance * scale;
+                item.x_offset_px = g.x_offset * scale;
+                item.y_offset_px = g.y_offset * scale;
+                item.font_handle = (g.font_handle != kInvalidFontHandle) ? g.font_handle : sp.font_handle;
+                item.ascent_px = (g.ascender > 0.0f) ? (g.ascender * scale) : (sp.font_size * 0.8f);
+                item.descent_px = (g.descender < 0.0f) ? (-g.descender * scale) : (sp.font_size * 0.2f);
+                item.line_gap_px = g.line_gap * scale;
+                meta.soft_hyphen_width_px += item.x_advance_px;
+                meta.soft_hyphen_glyphs.push_back(item);
+            }
+        }
+    };
+
+    // Build flat normalized token stream across all spans for paragraph-wide UAX #9 Bidi.
+    enum class TokKind : uint8_t {
+        Text,
+        MandatoryBreak,
+        Tab,
+        AtomicBox,
+        Zwsp,
+        WordJoiner,
+        Bom,
+        SoftHyphen,
+        BidiControl,
+    };
+    struct NormTok {
+        uint32_t span_index = 0;
+        uint32_t cp = 0;
+        TokKind kind = TokKind::Text;
+    };
+    std::vector<NormTok> tokens;
+    std::vector<BidiClass> tok_classes;
+
     out_prepared.spans.reserve(span_count);
     for (size_t s_i = 0; s_i < span_count; ++s_i) {
         const auto& sp = spans[s_i];
@@ -515,6 +1046,9 @@ bool prepareParagraph(const ParagraphStyle& style,
         meta.font_handle = sp.font_handle;
         meta.color_rgba8 = sp.color_rgba8;
         meta.font_size = sp.font_size;
+        meta.font_weight = sp.font_weight;
+        meta.width_pct = sp.width_pct;
+        meta.italic = sp.italic;
         meta.letter_spacing_px = sp.letter_spacing_px;
         meta.word_spacing_px = sp.word_spacing_px;
         meta.vertical_align = sp.vertical_align;
@@ -535,22 +1069,20 @@ bool prepareParagraph(const ParagraphStyle& style,
         out_prepared.spans.push_back(meta);
 
         if (sp.is_atomic_box) {
-            PreparedParagraph::Cluster box_cl;
-            box_cl.span_index = span_idx;
-            box_cl.advance_px = sp.box_width_px;
-            box_cl.raw_advance_px = sp.box_width_px;
-            box_cl.is_atomic_box = true;
-            out_prepared.clusters.push_back(box_cl);
+            tokens.push_back(NormTok{span_idx, 0u, TokKind::AtomicBox});
             prev_was_collapsible_ws = false;
             prev_was_word_sep = true;
             continue;
         }
-
         if (sp.utf8_text.empty()) continue;
 
-        // Normalize whitespace (CRLF -> LF, collapsing when requested) and apply text-transform.
-        normalized.clear();
-        normalized.reserve(sp.utf8_text.size());
+        auto stripTokTrailingSpaces = [&]() {
+            if (!ws.collapses_ws) return;
+            while (!tokens.empty() && tokens.back().kind == TokKind::Text && tokens.back().cp == ' ') {
+                tokens.pop_back();
+            }
+        };
+
         size_t pos = 0;
         while (pos < sp.utf8_text.size()) {
             uint32_t cp = decodeUtf8(sp.utf8_text, pos);
@@ -558,43 +1090,62 @@ bool prepareParagraph(const ParagraphStyle& style,
                 if (pos < sp.utf8_text.size() && sp.utf8_text[pos] == '\n') ++pos;
                 cp = '\n';
             }
-
             if (cp == '\n') {
                 if (ws.preserves_nl) {
-                    shapePiece(span_idx, sp, normalized);
-                    normalized.clear();
-                    pushMandatoryBreak(span_idx);
+                    stripTokTrailingSpaces();
+                    tokens.push_back(NormTok{span_idx, '\n', TokKind::MandatoryBreak});
+                    prev_was_collapsible_ws = true;
+                    prev_was_word_sep = true;
                 } else if (ws.collapses_ws) {
                     if (!prev_was_collapsible_ws) {
-                        normalized.push_back(' ');
+                        tokens.push_back(NormTok{span_idx, ' ', TokKind::Text});
                         prev_was_collapsible_ws = true;
                     }
                     prev_was_word_sep = true;
                 }
                 continue;
             }
-
             if (cp == '\t') {
                 if (!ws.collapses_ws) {
-                    shapePiece(span_idx, sp, normalized);
-                    normalized.clear();
-                    pushTab(span_idx);
+                    tokens.push_back(NormTok{span_idx, '\t', TokKind::Tab});
+                    prev_was_word_sep = true;
                 } else if (!prev_was_collapsible_ws) {
-                    normalized.push_back(' ');
+                    tokens.push_back(NormTok{span_idx, ' ', TokKind::Text});
                     prev_was_collapsible_ws = true;
                     prev_was_word_sep = true;
                 }
                 continue;
             }
-
+            if (cp == 0x200Bu) {
+                tokens.push_back(NormTok{span_idx, cp, TokKind::Zwsp});
+                prev_was_word_sep = true;
+                continue;
+            }
+            if (cp == 0x2060u) {
+                tokens.push_back(NormTok{span_idx, cp, TokKind::WordJoiner});
+                continue;
+            }
+            if (cp == 0xFEFFu) {
+                tokens.push_back(NormTok{span_idx, cp, TokKind::Bom});
+                continue;
+            }
+            if (cp == 0x00ADu) {
+                tokens.push_back(NormTok{span_idx, cp, TokKind::SoftHyphen});
+                ensureSoftHyphenGlyph(span_idx, sp);
+                continue;
+            }
+            if (isBidiFormatControl(cp)) {
+                tokens.push_back(NormTok{span_idx, cp, TokKind::BidiControl});
+                continue;
+            }
             if (isAsciiOrLatinSpace(cp)) {
                 if (ws.collapses_ws) {
                     if (!prev_was_collapsible_ws) {
-                        normalized.push_back(' ');
+                        tokens.push_back(NormTok{span_idx, ' ', TokKind::Text});
                         prev_was_collapsible_ws = true;
                     }
                 } else {
-                    normalized.push_back(' ');
+                    tokens.push_back(NormTok{span_idx, ' ', TokKind::Text});
                 }
                 prev_was_word_sep = true;
                 continue;
@@ -611,14 +1162,133 @@ bool prepareParagraph(const ParagraphStyle& style,
                 }
             }
             prev_was_word_sep = isWordSepForCapitalize(cp);
-            appendUtf8(cp, normalized);
+            tokens.push_back(NormTok{span_idx, cp, TokKind::Text});
         }
-        shapePiece(span_idx, sp, normalized);
+    }
+
+    if (ws.collapses_ws) {
+        while (!tokens.empty() && tokens.back().kind == TokKind::Text && tokens.back().cp == ' ') {
+            tokens.pop_back();
+        }
+    }
+
+    // Resolve UAX #9 Bidi levels per hard-break-delimited paragraph segment.
+    tok_classes.resize(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tok_classes[i] = (tokens[i].kind == TokKind::AtomicBox)
+            ? BidiClass::ON
+            : (tokens[i].kind == TokKind::MandatoryBreak)
+                  ? BidiClass::B
+                  : (tokens[i].kind == TokKind::Tab)
+                        ? BidiClass::S
+                        : getBidiClass(tokens[i].cp);
+    }
+    std::vector<uint8_t> tok_levels(tokens.size(), 0u);
+    std::vector<uint8_t> tok_para_levels(tokens.size(), 0u);
+    uint8_t first_para_level = (style.direction == TextDirectionMode::Rtl) ? 1u : 0u;
+    bool got_first_para = false;
+    size_t seg_start = 0;
+    while (seg_start < tokens.size()) {
+        size_t seg_end = seg_start;
+        while (seg_end < tokens.size() && tokens[seg_end].kind != TokKind::MandatoryBreak) {
+            ++seg_end;
+        }
+        const uint8_t pl = resolveBidiParagraph(tok_classes, seg_start, seg_end, style.direction, tok_levels);
+        if (!got_first_para) {
+            first_para_level = pl;
+            got_first_para = true;
+        }
+        for (size_t k = seg_start; k < seg_end; ++k) tok_para_levels[k] = pl;
+        if (seg_end < tokens.size()) {
+            tok_levels[seg_end] = pl;
+            tok_para_levels[seg_end] = pl;
+            seg_start = seg_end + 1u;
+        } else {
+            break;
+        }
+    }
+    out_prepared.base_bidi_level = first_para_level;
+
+    // Shape contiguous (span_index, bidi_level) text runs in logical order.
+    size_t ti = 0;
+    while (ti < tokens.size()) {
+        const auto& tk = tokens[ti];
+        const uint8_t lv = tok_levels[ti];
+        const uint8_t plv = tok_para_levels[ti];
+        if (tk.kind == TokKind::Text) {
+            normalized.clear();
+            size_t tj = ti;
+            while (tj < tokens.size() &&
+                   tokens[tj].kind == TokKind::Text &&
+                   tokens[tj].span_index == tk.span_index &&
+                   tok_levels[tj] == lv) {
+                appendUtf8(tokens[tj].cp, normalized);
+                ++tj;
+            }
+            shapePiece(tk.span_index, spans[tk.span_index], normalized, lv, plv);
+            ti = tj;
+            continue;
+        }
+        if (tk.kind == TokKind::MandatoryBreak) {
+            pushMandatoryBreak(tk.span_index);
+            out_prepared.clusters.back().bidi_level = plv;
+            out_prepared.clusters.back().para_bidi_level = plv;
+            out_prepared.clusters.back().is_bidi_ws = true;
+        } else if (tk.kind == TokKind::Tab) {
+            pushTab(tk.span_index);
+            out_prepared.clusters.back().bidi_level = lv;
+            out_prepared.clusters.back().para_bidi_level = plv;
+            out_prepared.clusters.back().is_bidi_ws = true;
+        } else if (tk.kind == TokKind::AtomicBox) {
+            const auto& sp = spans[tk.span_index];
+            PreparedParagraph::Cluster box_cl;
+            box_cl.span_index = tk.span_index;
+            box_cl.advance_px = sp.box_width_px;
+            box_cl.raw_advance_px = sp.box_width_px;
+            box_cl.is_atomic_box = true;
+            box_cl.bidi_level = lv;
+            box_cl.para_bidi_level = plv;
+            out_prepared.clusters.push_back(box_cl);
+        } else if (tk.kind == TokKind::Zwsp) {
+            PreparedParagraph::Cluster z;
+            z.span_index = tk.span_index;
+            z.codepoint = 0x200Bu;
+            z.is_zwsp = true;
+            z.bidi_level = lv;
+            z.para_bidi_level = plv;
+            out_prepared.clusters.push_back(z);
+        } else if (tk.kind == TokKind::WordJoiner) {
+            PreparedParagraph::Cluster wj;
+            wj.span_index = tk.span_index;
+            wj.codepoint = 0x2060u;
+            wj.is_wj = true;
+            wj.bidi_level = lv;
+            wj.para_bidi_level = plv;
+            out_prepared.clusters.push_back(wj);
+        } else if (tk.kind == TokKind::Bom) {
+            PreparedParagraph::Cluster bm;
+            bm.span_index = tk.span_index;
+            bm.codepoint = 0xFEFFu;
+            bm.is_bom = true;
+            bm.bidi_level = lv;
+            bm.para_bidi_level = plv;
+            out_prepared.clusters.push_back(bm);
+        } else if (tk.kind == TokKind::SoftHyphen) {
+            PreparedParagraph::Cluster sh;
+            sh.span_index = tk.span_index;
+            sh.codepoint = 0x00ADu;
+            sh.is_soft_hyphen = true;
+            sh.is_hyphen = true;
+            sh.bidi_level = lv;
+            sh.para_bidi_level = plv;
+            out_prepared.clusters.push_back(sh);
+        }
+        ++ti;
     }
 
     stripTrailingCollapsibleSpaces();
 
-    // Compute soft break opportunities between adjacent clusters.
+    // Compute soft break opportunities between adjacent clusters in logical order.
     const size_t cn = out_prepared.clusters.size();
     for (size_t i = 0; i < cn; ++i) {
         auto& cur = out_prepared.clusters[i];
@@ -632,6 +1302,14 @@ bool prepareParagraph(const ParagraphStyle& style,
         }
         const auto& nxt = out_prepared.clusters[i + 1];
         if (!ws.allows_wrap || nxt.is_mandatory_break) {
+            continue;
+        }
+        // Word Joiner (U+2060) and BOM/ZWNBSP (U+FEFF) glue both neighbors.
+        if (cur.is_wj || cur.is_bom || nxt.is_wj || nxt.is_bom) {
+            continue;
+        }
+        if (cur.is_zwsp || cur.is_soft_hyphen) {
+            cur.can_break_after = true;
             continue;
         }
         if (cur.is_tab) {
@@ -652,7 +1330,7 @@ bool prepareParagraph(const ParagraphStyle& style,
         }
         if (style.word_break == WordBreakMode::BreakAll) {
             if (!cur.is_no_line_end && !nxt.is_no_line_start && !nxt.is_space &&
-                !cur.is_nbsp && !nxt.is_nbsp) {
+                !cur.is_nbsp && !nxt.is_nbsp && !nxt.is_sea_dependent_mark) {
                 cur.can_break_after = true;
             }
             continue;
@@ -665,6 +1343,15 @@ bool prepareParagraph(const ParagraphStyle& style,
             (cur.is_cjk || nxt.is_cjk) &&
             !cur.is_no_line_end && !nxt.is_no_line_start &&
             !nxt.is_space && !cur.is_nbsp && !nxt.is_nbsp) {
+            cur.can_break_after = true;
+            continue;
+        }
+        // Thai / Lao / Khmer / Myanmar cluster break opportunities (syllable bases only).
+        if (style.word_break == WordBreakMode::Normal &&
+            cur.is_sea_script && nxt.is_sea_script &&
+            !cur.is_sea_leading_vowel && !cur.is_sea_virama &&
+            !nxt.is_sea_dependent_mark && !nxt.is_no_line_start && !cur.is_no_line_end &&
+            !cur.is_nbsp && !nxt.is_nbsp) {
             cur.can_break_after = true;
         }
     }
@@ -685,6 +1372,7 @@ void layoutParagraph(const PreparedParagraph& prepared,
     out_layout.avail_width = avail_width;
     out_layout.min_content_width = prepared.min_content_width;
     out_layout.max_content_width = prepared.max_content_width;
+    out_layout.base_bidi_level = prepared.base_bidi_level;
 
     const size_t n = prepared.clusters.size();
     if (n == 0) return;
@@ -716,8 +1404,10 @@ void layoutParagraph(const PreparedParagraph& prepared,
         size_t line_start = idx;
         size_t line_end = idx;
         size_t last_break_end = idx;
+        size_t last_non_sh_break_end = idx;
         float pen_x = 0.0f;
         bool hard_break = false;
+        bool wrapped_soft = false;
 
         items.clear();
         for (size_t i = line_start; i < n; ++i) {
@@ -737,18 +1427,23 @@ void layoutParagraph(const PreparedParagraph& prepared,
                     items.push_back(PlacedLineItem{static_cast<uint32_t>(i), pen_x, adv, 0.0f, 0.0f, 0.0f, false});
                     pen_x += adv;
                     line_end = i + 1;
-                    if (c.can_break_after) last_break_end = i + 1;
+                    if (c.can_break_after) {
+                        last_break_end = i + 1;
+                        last_non_sh_break_end = i + 1;
+                    }
                     idx = i + 1;
                     continue;
                 }
                 if (last_break_end > line_start) {
                     line_end = last_break_end;
                     idx = last_break_end;
+                    wrapped_soft = true;
                     break;
                 }
                 if (can_force_break && i > line_start) {
                     line_end = i;
                     idx = i;
+                    wrapped_soft = true;
                     break;
                 }
             }
@@ -757,7 +1452,19 @@ void layoutParagraph(const PreparedParagraph& prepared,
             pen_x += adv;
             line_end = i + 1;
             idx = i + 1;
-            if (c.can_break_after) last_break_end = i + 1;
+            if (c.can_break_after) {
+                if (c.is_soft_hyphen) {
+                    const float sh_w = prepared.spans[c.span_index].soft_hyphen_width_px;
+                    if (!constrained || (pen_x + sh_w <= max_w + 1e-4f)) {
+                        last_break_end = i + 1;
+                    } else if (last_non_sh_break_end > line_start) {
+                        last_break_end = last_non_sh_break_end;
+                    }
+                } else {
+                    last_break_end = i + 1;
+                    last_non_sh_break_end = i + 1;
+                }
+            }
         }
 
         const size_t keep_count = line_end - line_start;
@@ -775,7 +1482,22 @@ void layoutParagraph(const PreparedParagraph& prepared,
         }
         items.resize(visible_count);
 
-        float line_w = items.empty() ? 0.0f : (items.back().x + items.back().advance);
+        // Check if this wrapped line broke directly after a soft hyphen (U+00AD).
+        bool synthesize_soft_hyphen = false;
+        uint32_t soft_hyphen_cluster_idx = 0;
+        if (wrapped_soft && !hard_break && idx < n && !items.empty()) {
+            const uint32_t last_ci = items.back().cluster_index;
+            const auto& last_cl = prepared.clusters[last_ci];
+            if (last_cl.is_soft_hyphen && !prepared.spans[last_cl.span_index].soft_hyphen_glyphs.empty()) {
+                synthesize_soft_hyphen = true;
+                soft_hyphen_cluster_idx = last_ci;
+            }
+        }
+
+        const float sh_extra_w = synthesize_soft_hyphen
+            ? prepared.spans[prepared.clusters[soft_hyphen_cluster_idx].span_index].soft_hyphen_width_px
+            : 0.0f;
+        float line_w = (items.empty() ? 0.0f : (items.back().x + items.back().advance)) + sh_extra_w;
         const bool is_last_line = (idx >= n);
         const bool clamped_here = (style.line_clamp > 0 && (line_idx + 1 == style.line_clamp) && !is_last_line);
         const bool wants_ellipsis =
@@ -857,17 +1579,78 @@ void layoutParagraph(const PreparedParagraph& prepared,
             }
         }
 
-        // Horizontal alignment & justify distribution.
+        const uint8_t line_base_level = (line_start < n)
+            ? prepared.clusters[line_start].para_bidi_level
+            : prepared.base_bidi_level;
+
+        // Horizontal alignment & justify distribution (with Start/End resolved via base direction).
         float align_dx = line_indent;
         extra_space_add.assign(items.size(), 0.0f);
         float final_line_w = total_line_w;
 
+        TextAlignMode effective_align = style.text_align;
+        if (effective_align == TextAlignMode::Start) {
+            effective_align = ((line_base_level & 1u) != 0u) ? TextAlignMode::Right : TextAlignMode::Left;
+        } else if (effective_align == TextAlignMode::End) {
+            effective_align = ((line_base_level & 1u) != 0u) ? TextAlignMode::Left : TextAlignMode::Right;
+        }
+
+        // Apply UAX #9 L1/L2 visual reordering to wrapped line items (logical -> visual).
+        std::vector<uint8_t> vis_levels(items.size(), line_base_level);
+        bool has_rtl_item = (line_base_level & 1u) != 0u;
+        for (size_t k = 0; k < items.size(); ++k) {
+            const auto& cl = prepared.clusters[items[k].cluster_index];
+            vis_levels[k] = cl.bidi_level;
+            if ((cl.bidi_level & 1u) != 0u) has_rtl_item = true;
+        }
+        if (has_rtl_item && !items.empty()) {
+            // L1: Reset segment/paragraph separators and trailing whitespace to line_base_level.
+            for (size_t k = items.size(); k > 0u; --k) {
+                const auto& cl = prepared.clusters[items[k - 1u].cluster_index];
+                if (cl.is_bidi_ws || cl.is_space || cl.is_tab) {
+                    vis_levels[k - 1u] = line_base_level;
+                } else {
+                    break;
+                }
+            }
+            for (size_t k = 0; k < items.size(); ++k) {
+                const auto& cl = prepared.clusters[items[k].cluster_index];
+                if (cl.is_tab || cl.is_mandatory_break) {
+                    vis_levels[k] = line_base_level;
+                }
+            }
+            // L2: Reverse contiguous subsequences from max_level down to lowest odd level.
+            uint8_t max_lv = 0u;
+            uint8_t min_odd = 255u;
+            for (uint8_t lv : vis_levels) {
+                if (lv > max_lv) max_lv = lv;
+                if ((lv & 1u) != 0u && lv < min_odd) min_odd = lv;
+            }
+            if (min_odd <= max_lv) {
+                for (int lv = static_cast<int>(max_lv); lv >= static_cast<int>(min_odd); --lv) {
+                    size_t s = 0;
+                    while (s < items.size()) {
+                        while (s < items.size() && vis_levels[s] < static_cast<uint8_t>(lv)) ++s;
+                        size_t e = s;
+                        while (e < items.size() && vis_levels[e] >= static_cast<uint8_t>(lv)) ++e;
+                        if (e - s > 1u) {
+                            std::reverse(items.begin() + static_cast<ptrdiff_t>(s),
+                                         items.begin() + static_cast<ptrdiff_t>(e));
+                            std::reverse(vis_levels.begin() + static_cast<ptrdiff_t>(s),
+                                         vis_levels.begin() + static_cast<ptrdiff_t>(e));
+                        }
+                        s = e;
+                    }
+                }
+            }
+        }
+
         if (constrained) {
-            if (style.text_align == TextAlignMode::Center) {
+            if (effective_align == TextAlignMode::Center) {
                 align_dx = line_indent + (max_w - total_line_w) * 0.5f;
-            } else if (style.text_align == TextAlignMode::Right) {
+            } else if (effective_align == TextAlignMode::Right) {
                 align_dx = line_indent + (max_w - total_line_w);
-            } else if (style.text_align == TextAlignMode::Justify &&
+            } else if (effective_align == TextAlignMode::Justify &&
                        !hard_break && !is_last_line && !add_ellipsis && !clamped_here &&
                        total_line_w < max_w - 1e-4f && items.size() > 1) {
                 size_t space_gaps = 0;
@@ -917,16 +1700,65 @@ void layoutParagraph(const PreparedParagraph& prepared,
         line.box_offset = static_cast<uint32_t>(out_layout.positioned_boxes.size());
         line.hard_break = hard_break;
         line.truncated_with_ellipsis = add_ellipsis;
+        line.base_bidi_level = line_base_level;
 
-        // Emit positioned runs, glyphs, and atomic boxes.
+        // Emit positioned runs, glyphs, and atomic boxes in visual order.
         float pen = align_dx;
         bool force_new_run = true;
+        auto emitExtraGlyphs = [&](uint32_t span_idx, const std::vector<PreparedParagraph::GlyphItem>& gvec,
+                                   float item_baseline_y, uint8_t item_bidi_lv) {
+            const auto& sp = prepared.spans[span_idx];
+            for (const auto& g : gvec) {
+                const bool can_merge =
+                    !force_new_run &&
+                    !out_layout.positioned_runs.empty() &&
+                    out_layout.positioned_runs.size() > line.run_offset &&
+                    !out_layout.positioned_runs.back().is_ellipsis &&
+                    out_layout.positioned_runs.back().font_handle == g.font_handle &&
+                    out_layout.positioned_runs.back().color_rgba8 == sp.color_rgba8 &&
+                    out_layout.positioned_runs.back().font_size == sp.font_size &&
+                    out_layout.positioned_runs.back().font_weight == sp.font_weight &&
+                    out_layout.positioned_runs.back().width_pct == sp.width_pct &&
+                    out_layout.positioned_runs.back().italic == sp.italic &&
+                    out_layout.positioned_runs.back().style_run_id == sp.style_run_id &&
+                    out_layout.positioned_runs.back().bidi_level == item_bidi_lv &&
+                    std::fabs(out_layout.positioned_runs.back().baseline_y - item_baseline_y) < 1e-3f;
+                if (!can_merge) {
+                    PositionedGlyphRun run;
+                    run.font_handle = g.font_handle;
+                    run.color_rgba8 = sp.color_rgba8;
+                    run.font_size = sp.font_size;
+                    run.font_weight = sp.font_weight;
+                    run.width_pct = sp.width_pct;
+                    run.italic = sp.italic;
+                    run.bidi_level = item_bidi_lv;
+                    run.style_run_id = sp.style_run_id;
+                    run.baseline_x = pen;
+                    run.baseline_y = item_baseline_y;
+                    run.glyph_offset = static_cast<uint32_t>(out_layout.positioned_glyphs.size());
+                    out_layout.positioned_runs.push_back(run);
+                    force_new_run = false;
+                }
+                PositionedGlyph pg;
+                pg.glyph_id = g.glyph_id;
+                pg.cluster = g.cluster;
+                pg.x = pen + g.x_offset_px;
+                pg.y = item_baseline_y - g.y_offset_px;
+                pg.x_advance = g.x_advance_px;
+                out_layout.positioned_glyphs.push_back(pg);
+                out_layout.positioned_runs.back().glyph_count += 1;
+                out_layout.positioned_runs.back().advance_width += g.x_advance_px;
+                pen += g.x_advance_px;
+            }
+        };
+
         for (size_t k = 0; k < items.size(); ++k) {
             const auto& it = items[k];
             const auto& c = prepared.clusters[it.cluster_index];
             const auto& sp = prepared.spans[c.span_index];
             const float item_baseline_y = line.baseline_y + it.rel_baseline;
             const float gap_add = extra_space_add[k];
+            const uint8_t item_bidi_lv = vis_levels[k];
 
             if (c.is_atomic_box) {
                 PositionedAtomicBox box;
@@ -940,6 +1772,11 @@ void layoutParagraph(const PreparedParagraph& prepared,
                 out_layout.positioned_boxes.push_back(box);
                 pen += it.advance + gap_add;
                 force_new_run = true;
+                continue;
+            }
+
+            if (synthesize_soft_hyphen && it.cluster_index == soft_hyphen_cluster_idx) {
+                emitExtraGlyphs(c.span_index, sp.soft_hyphen_glyphs, item_baseline_y, item_bidi_lv);
                 continue;
             }
 
@@ -960,13 +1797,21 @@ void layoutParagraph(const PreparedParagraph& prepared,
                     out_layout.positioned_runs.back().font_handle == g.font_handle &&
                     out_layout.positioned_runs.back().color_rgba8 == sp.color_rgba8 &&
                     out_layout.positioned_runs.back().font_size == sp.font_size &&
+                    out_layout.positioned_runs.back().font_weight == sp.font_weight &&
+                    out_layout.positioned_runs.back().width_pct == sp.width_pct &&
+                    out_layout.positioned_runs.back().italic == sp.italic &&
                     out_layout.positioned_runs.back().style_run_id == sp.style_run_id &&
+                    out_layout.positioned_runs.back().bidi_level == item_bidi_lv &&
                     std::fabs(out_layout.positioned_runs.back().baseline_y - item_baseline_y) < 1e-3f;
                 if (!can_merge) {
                     PositionedGlyphRun run;
                     run.font_handle = g.font_handle;
                     run.color_rgba8 = sp.color_rgba8;
                     run.font_size = sp.font_size;
+                    run.font_weight = sp.font_weight;
+                    run.width_pct = sp.width_pct;
+                    run.italic = sp.italic;
+                    run.bidi_level = item_bidi_lv;
                     run.style_run_id = sp.style_run_id;
                     run.baseline_x = pen;
                     run.baseline_y = item_baseline_y;

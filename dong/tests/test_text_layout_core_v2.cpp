@@ -520,6 +520,170 @@ void testCacheShapeOnceInvariant() {
     CHECK(el && el->lines.empty() && el->content_height == 0.0f);
 }
 
+void testBidiMultiLineRtlAndMixed() {
+    MockShaperState st;
+    ParagraphStyle style;
+    style.base_font_size_px = 10.0f;
+    style.line_height = 1.0f;
+    style.direction = TextDirectionMode::Auto;
+
+    // 1. Multi-line Hebrew RTL sentence:
+    // Logical words: "אבג דהו זחט יכל" (each Hebrew char = 5px, space = 2.5px; 2 words + space = 32.5px).
+    InlineSpanInput sp;
+    sp.font_handle = 1;
+    sp.font_size = 10.0f;
+    sp.utf8_text = "\xD7\x90\xD7\x91\xD7\x92 \xD7\x93\xD7\x94\xD7\x95 \xD7\x96\xD7\x97\xD7\x98 \xD7\x99\xD7\x9B\xD7\x9C";
+
+    PreparedParagraph prep;
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    CHECK(prep.base_bidi_level == 1u);
+
+    ParagraphLayout layout;
+    layoutParagraph(prep, 35.0f, layout);
+    CHECK(layout.base_bidi_level == 1u);
+    CHECK(layout.lines.size() == 2);
+    CHECK(layout.lines[0].base_bidi_level == 1u);
+    CHECK(layout.lines[1].base_bidi_level == 1u);
+
+    // Line 1 logical: "אבג דהו" -> visual L-to-R: "והד גבא"
+    auto l0 = lineCodepoints(layout, layout.lines[0]);
+    std::vector<uint32_t> exp0 = {0x05D5, 0x05D4, 0x05D3, ' ', 0x05D2, 0x05D1, 0x05D0};
+    CHECK(l0 == exp0);
+    // Line 2 logical: "זחט יכל" -> visual L-to-R: "לכי טחז"
+    auto l1 = lineCodepoints(layout, layout.lines[1]);
+    std::vector<uint32_t> exp1 = {0x05DC, 0x05DB, 0x05D9, ' ', 0x05D8, 0x05D7, 0x05D6};
+    CHECK(l1 == exp1);
+
+    // 2. Mixed English + Hebrew inside LTR paragraph: "Hi שלום end"
+    // Visual L-to-R: "Hi םולש end"
+    sp.utf8_text = "Hi \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D end";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    CHECK(prep.base_bidi_level == 0u);
+    layoutParagraph(prep, 200.0f, layout);
+    auto lm = lineCodepoints(layout, layout.lines[0]);
+    std::vector<uint32_t> expm = {'H', 'i', ' ', 0x05DD, 0x05D5, 0x05DC, 0x05E9, ' ', 'e', 'n', 'd'};
+    CHECK(lm == expm);
+
+    // 3. RTL paragraph with embedded English word and digits: "שלום Hello 123 עולם"
+    // Per UAX #9 W7+N1: EN after L resolves to L, so "Hello 123" stays LTR together!
+    // Visual L-to-R: "םלוע Hello 123 םולש"
+    sp.utf8_text = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D Hello 123 \xD7\xA2\xD7\x95\xD7\x9C\xD7\x9D";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    CHECK(prep.base_bidi_level == 1u);
+    layoutParagraph(prep, 300.0f, layout);
+    auto lr = lineCodepoints(layout, layout.lines[0]);
+    std::vector<uint32_t> expr = {
+        0x05DD, 0x05DC, 0x05D5, 0x05E2, ' ',
+        'H', 'e', 'l', 'l', 'o', ' ',
+        '1', '2', '3', ' ',
+        0x05DD, 0x05D5, 0x05DC, 0x05E9
+    };
+    CHECK(lr == expr);
+
+    // 4. Start/End alignment honors RTL base direction.
+    style.text_align = TextAlignMode::Start;
+    sp.utf8_text = "\xD7\x90\xD7\x91\xD7\x92"; // 15px in 100px -> right-aligned at x = 85
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    layoutParagraph(prep, 100.0f, layout);
+    CHECK_NEAR(layout.lines[0].x, 85.0f, 0.01f);
+
+    // 5. Explicit isolate U+2067 (RLI) ... U+2069 (PDI) inside forced LTR paragraph.
+    style.direction = TextDirectionMode::Ltr;
+    style.text_align = TextAlignMode::Left;
+    sp.utf8_text = "A \xE2\x81\xA7\xD7\x90\xD7\x91\xE2\x81\xA9 B";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    layoutParagraph(prep, 200.0f, layout);
+    auto li = lineCodepoints(layout, layout.lines[0]);
+    std::vector<uint32_t> expi = {'A', ' ', 0x05D1, 0x05D0, ' ', 'B'};
+    CHECK(li == expi);
+}
+
+void testInvisibleCharsSoftHyphenAndCaseAndSea() {
+    MockShaperState st;
+    ParagraphStyle style;
+    style.base_font_size_px = 10.0f;
+    style.line_height = 1.0f;
+
+    InlineSpanInput sp;
+    sp.font_handle = 1;
+    sp.font_size = 10.0f;
+    PreparedParagraph prep;
+    ParagraphLayout layout;
+
+    // 1. ZWSP (U+200B): breaks cleanly with 0 width and no visible glyph.
+    sp.utf8_text = "AAAA\xE2\x80\x8B" "BBBB"; // 20px + 20px
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    layoutParagraph(prep, 25.0f, layout);
+    CHECK(layout.lines.size() == 2);
+    CHECK(lineGlyphText(layout, layout.lines[0]) == "AAAA");
+    CHECK(lineGlyphText(layout, layout.lines[1]) == "BBBB");
+
+    // 2. Word Joiner (U+2060) and BOM (U+FEFF): suppress break opportunities.
+    sp.utf8_text = "AA-\xE2\x81\xA0" "BB";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    layoutParagraph(prep, 16.0f, layout);
+    CHECK(layout.lines.size() == 1);
+    sp.utf8_text = "AA-\xEF\xBB\xBF" "BB";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    layoutParagraph(prep, 16.0f, layout);
+    CHECK(layout.lines.size() == 1);
+
+    // 3. Soft hyphen (U+00AD): invisible when unbroken; synthesizes '-' when broken!
+    sp.utf8_text = "super\xC2\xAD" "cali";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    // Fits on one line (9 * 5 = 45px <= 100px): NO hyphen emitted!
+    layoutParagraph(prep, 100.0f, layout);
+    CHECK(layout.lines.size() == 1);
+    CHECK(lineGlyphText(layout, layout.lines[0]) == "supercali");
+    // Wraps at 32px ("super" = 25px + '-' = 5px = 30px <= 32px): visible '-' synthesized!
+    layoutParagraph(prep, 32.0f, layout);
+    CHECK(layout.lines.size() == 2);
+    CHECK(lineGlyphText(layout, layout.lines[0]) == "super-");
+    CHECK(lineGlyphText(layout, layout.lines[1]) == "cali");
+
+    // 4. Full Unicode basic case upper/lower: Latin Extended, Greek, Cyrillic.
+    sp.text_transform = TextTransformMode::Uppercase;
+    sp.utf8_text = "\xC4\x81\xC5\x82\xC5\xBE \xCE\xB1\xCF\x8E\xCF\x82 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82\xD1\x91"; // āłž αώς приветё
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    layoutParagraph(prep, 400.0f, layout);
+    auto up = lineCodepoints(layout, layout.lines[0]);
+    std::vector<uint32_t> exp_up = {
+        0x0100, 0x0141, 0x017D, ' ',
+        0x0391, 0x038F, 0x03A3, ' ',
+        0x041F, 0x0420, 0x0418, 0x0412, 0x0415, 0x0422, 0x0401
+    };
+    CHECK(up == exp_up);
+
+    sp.text_transform = TextTransformMode::Lowercase;
+    sp.utf8_text = "\xC4\x80\xC5\x81\xC5\xBD \xCE\x91\xCE\x8F \xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2\xD0\x81";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    layoutParagraph(prep, 400.0f, layout);
+    auto lo = lineCodepoints(layout, layout.lines[0]);
+    std::vector<uint32_t> exp_lo = {
+        0x0101, 0x0142, 0x017E, ' ',
+        0x03B1, 0x03CE, ' ',
+        0x043F, 0x0440, 0x0438, 0x0432, 0x0435, 0x0442, 0x0451
+    };
+    CHECK(lo == exp_lo);
+
+    // 5. Thai cluster line-break opportunities:
+    // "กิขุคง" -> U+0E01, U+0E34 (mark!), U+0E02, U+0E38 (mark!), U+0E04, U+0E07
+    // Must NEVER split combining mark (U+0E34 / U+0E38) from its base consonant!
+    sp.text_transform = TextTransformMode::None;
+    sp.utf8_text = "\xE0\xB8\x81\xE0\xB8\xB4\xE0\xB8\x82\xE0\xB8\xB8\xE0\xB8\x84\xE0\xB8\x87";
+    CHECK(prepareParagraph(style, &sp, 1, mockShape, &st, prep));
+    // Each codepoint is 5px (mockShape); width 16px fits 3 cps -> wraps at syllable boundaries:
+    // Line 0: "กิ" (10px), Line 1: "ขุค" (15px), Line 2: "ง" (5px) — NEVER splits combining marks!
+    layoutParagraph(prep, 16.0f, layout);
+    CHECK(layout.lines.size() == 3);
+    auto tl0 = lineCodepoints(layout, layout.lines[0]);
+    auto tl1 = lineCodepoints(layout, layout.lines[1]);
+    auto tl2 = lineCodepoints(layout, layout.lines[2]);
+    CHECK(tl0.size() == 2 && tl0[0] == 0x0E01 && tl0[1] == 0x0E34);
+    CHECK(tl1.size() == 3 && tl1[0] == 0x0E02 && tl1[1] == 0x0E38 && tl1[2] == 0x0E04);
+    CHECK(tl2.size() == 1 && tl2[0] == 0x0E07);
+}
+
 } // namespace
 
 int main() {
@@ -531,6 +695,8 @@ int main() {
     testAtomicBoxesAndVerticalAlign();
     testDesignUnitScalingAndSpacing();
     testCacheShapeOnceInvariant();
+    testBidiMultiLineRtlAndMixed();
+    testInvisibleCharsSoftHyphenAndCaseAndSea();
 
     std::printf("text_layout_core_v2 tests: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

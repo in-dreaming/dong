@@ -227,12 +227,86 @@ void testDirtyCoalescingAndEviction() {
     CHECK(cache.stats().cached_glyphs > 0, "concurrent stress leaves valid cache");
 }
 
+void testFramePinningAndDynamicGrowth() {
+    SlugCacheConfig cfg{};
+    cfg.curve_width = 16;
+    cfg.curve_max_rows = 2;
+    cfg.curve_hard_max_rows = 8;
+    cfg.curve_block_rows = 1;
+    cfg.band_width = 64;
+    cfg.band_max_rows = 2;
+    cfg.band_hard_max_rows = 8;
+    cfg.band_block_rows = 1;
+    SlugCacheV2 cache(cfg);
+
+    BBox bbox;
+    auto curves = makeUnitSquareGlyph(bbox); // 5 curve texels -> 3 glyphs/row
+
+    // Pin blocks in frame 1; filling beyond initial 2 rows must GROW instead of evicting!
+    cache.beginFrame(1);
+    CHECK(cache.currentFrame() == 1, "currentFrame == 1");
+    for (uint32_t g = 1; g <= 8; ++g) {
+        GlyphEntryV2 e{};
+        CHECK(cache.insertGlyph(10, g, curves, bbox, e), "frame 1 insert succeeds without failure");
+    }
+    const SlugCacheStats st1 = cache.stats();
+    CHECK(st1.evictions == 0, "frame-pinned blocks MUST NOT be evicted mid-frame");
+    CHECK(st1.growths > 0, "pool dynamically grew when all blocks were pinned");
+    CHECK(st1.curve_max_rows > 2, "curve_max_rows grew dynamically");
+    CHECK(st1.cached_glyphs == 8, "all 8 active-frame glyphs retained");
+
+    // Verify texel integrity of earliest glyph g1 after dynamic growth.
+    GlyphEntryV2 g1{};
+    CHECK(cache.getGlyph(10, 1, g1), "g1 still cached");
+    std::vector<CurveTexelFP16> row0(cfg.curve_width);
+    CHECK(cache.copyCurveRows(0, 1, row0.data(), row0.size()) == cfg.curve_width, "copy row0");
+    CHECK(std::fabs(halfToFloat(row0[0].h[0]) - 0.10f) < 1e-3f, "g1 curve texels intact after growth");
+
+    // Advance to frame 2: touch only g1 (pins block 0 in frame 2); other blocks are now evictable.
+    cache.beginFrame(2);
+    CHECK(cache.getGlyph(10, 1, g1), "pin g1 block in frame 2");
+    for (uint32_t g = 20; g <= 40; ++g) {
+        GlyphEntryV2 e{};
+        (void)cache.insertGlyph(10, g, curves, bbox, e);
+    }
+    CHECK(cache.getGlyph(10, 1, g1), "frame-2 pinned g1 survives eviction pressure");
+    CHECK(cache.stats().evictions > 0, "unpinned frame-1 blocks evicted in frame 2");
+
+    // Multi-row single-glyph span test on full 4096-wide cache (curves > 4096 texels & bands > 4096 texels).
+    SlugCacheConfig big_cfg{};
+    big_cfg.curve_width = 4096;
+    big_cfg.curve_max_rows = 64;
+    big_cfg.curve_block_rows = 64;
+    big_cfg.band_width = 4096;
+    big_cfg.band_max_rows = 64;
+    big_cfg.band_block_rows = 64;
+    SlugCacheV2 big_cache(big_cfg);
+
+    // 2500 disconnected curves -> 5000 curve texels (> 4096 single row!).
+    std::vector<QuadraticBezier> many_curves;
+    BBox big_bbox;
+    for (int i = 0; i < 2500; ++i) {
+        const float x0 = 0.01f + static_cast<float>(i % 50) * 0.018f;
+        const float y0 = 0.01f + static_cast<float>(i / 50) * 0.018f;
+        QuadraticBezier q{{x0, y0}, {x0 + 0.005f, y0 + 0.010f}, {x0 + 0.010f, y0 + 0.002f}};
+        BBox cb = computeCurveBBox(q);
+        big_bbox.expand(cb.min_x, cb.min_y);
+        big_bbox.expand(cb.max_x, cb.max_y);
+        many_curves.push_back(q);
+    }
+    GlyphEntryV2 big_entry{};
+    CHECK(big_cache.insertGlyph(99, 1, many_curves, big_bbox, big_entry),
+          "multi-row single glyph (>4096 curve texels) inserts cleanly");
+    CHECK(big_entry.curve_texels_used >= 5000, "curve_texels_used reflects full span");
+}
+
 } // namespace
 
 int main() {
     testHalfConversion();
     testRoundTripAndShaderDecoding();
     testDirtyCoalescingAndEviction();
+    testFramePinningAndDynamicGrowth();
     std::printf("SlugCacheV2 tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
