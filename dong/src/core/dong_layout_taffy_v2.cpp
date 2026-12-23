@@ -2726,8 +2726,8 @@ DongResult DongViewV2::computeLayout() {
     // Check for any direct DOMArena mutations that set dirty flags without calling markStylesDirty/markLayoutDirty.
     bool any_arena_style_dirty = false;
     bool any_arena_layout_dirty = false;
-    const size_t check_limit = std::max(styles_.size(), taffy_nodes_.size()) + 16u;
-    for (uint32_t s = 1; s < static_cast<uint32_t>(check_limit); ++s) {
+    const uint32_t check_limit = arena_.slotBound();
+    for (uint32_t s = 1; s < check_limit; ++s) {
         const dom::NodeHeader* h = arena_.headerBySlot(s);
         if (!h) continue;
         if ((h->flags & dom::kNodeFlagDirtyStyle) != 0) any_arena_style_dirty = true;
@@ -3091,8 +3091,8 @@ DongResult DongViewV2::computeLayout() {
 
     // Clear kNodeFlagDirtyLayout across all live DOM slots (including document_ and display:none subtrees
     // like <head>/<style>/<option>) so subsequent incremental style passes only see post-layout mutations.
-    const size_t clear_limit = std::max(styles_.size(), taffy_nodes_.size()) + 16u;
-    for (uint32_t s = 1; s < static_cast<uint32_t>(clear_limit); ++s) {
+    const uint32_t clear_limit = arena_.slotBound();
+    for (uint32_t s = 1; s < clear_limit; ++s) {
         if (const dom::NodeHeader* h = arena_.headerBySlot(s);
             h && (h->flags & dom::kNodeFlagDirtyLayout) != 0) {
             (void)arena_.clearDirty(arena_.handleBySlot(s), dom::kNodeFlagDirtyLayout);

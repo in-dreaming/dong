@@ -102,8 +102,8 @@ void inheritFromParent(const dom::ComputedStyleCore& parent, dom::ComputedStyleC
             pr.list_style_type != DONG_LIST_STYLE_NONE ||
             pr.list_style_position != DONG_LIST_STYLE_OUTSIDE ||
             pr.border_collapse != DONG_BORDER_COLLAPSE_SEPARATE ||
-            pr.border_spacing_x != 0.0f ||
-            pr.border_spacing_y != 0.0f ||
+            std::fabs(pr.border_spacing_x - 2.0f) > 1e-4f ||
+            std::fabs(pr.border_spacing_y - 2.0f) > 1e-4f ||
             pr.caption_side != DONG_CAPTION_SIDE_TOP ||
             pr.has_caret_color != 0 ||
             pr.has_accent_color != 0 ||
@@ -2235,7 +2235,9 @@ DongResult DongViewV2::setElementTextContent(DongNodeHandle node, std::string_vi
         return r;
     }
     bool had_style = false;
+    bool had_pseudo = false;
     for (DongNodeHandle c = arena_.firstChild(node); arena_.isAlive(c); c = arena_.nextSibling(c)) {
+        if (arena_.nodeKind(c) == DONG_NODE_PSEUDO_ELEMENT) had_pseudo = true;
         if (subtreeContainsStyleOrLink(c)) had_style = true;
         purgeSubtreeCaches(c);
     }
@@ -2250,6 +2252,9 @@ DongResult DongViewV2::setElementTextContent(DongNodeHandle node, std::string_vi
         had_style || (e && e->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Style))) {
         collectStylesheetsFromDom();
         markFullStylesDirty();
+    } else if (had_pseudo) {
+        (void)arena_.markDirty(node, dom::kNodeFlagDirtyStyle);
+        markStylesDirty();
     }
     markLayoutDirty();
     return DONG_RESULT_OK;

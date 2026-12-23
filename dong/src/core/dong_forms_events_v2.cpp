@@ -1593,7 +1593,10 @@ DongResult DongViewV2::sendMouseButton(int32_t button, int32_t pressed, int32_t 
     last_mouse_y_ = y;
 
     if (button >= 0 && button < 8) {
-        const uint8_t bit = static_cast<uint8_t>(1u << button);
+        const uint8_t bit = (button == 0) ? 1u
+                          : (button == 2) ? 2u
+                          : (button == 1) ? 4u
+                                          : static_cast<uint8_t>(1u << button);
         if (pressed) mouse_buttons_ |= bit;
         else mouse_buttons_ &= static_cast<uint8_t>(~bit);
     }

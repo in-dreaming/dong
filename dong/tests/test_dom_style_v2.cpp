@@ -1034,6 +1034,34 @@ static int test_w2_css_keywords_border_image_radius_transforms_selectors() {
     return 0;
 }
 
+static int test_w5_slot_bound_and_rare_defaults() {
+    DOMArena arena;
+    CHECK(arena.slotBound() == 1u);
+    CHECK(arena.headerBySlot(0u) == nullptr);
+    CHECK(arena.headerBySlot(1u) == nullptr);
+
+    const DongNodeHandle doc = arena.createDocument();
+    const DongNodeHandle a = arena.createElement("div");
+    const DongNodeHandle b = arena.createElement("span");
+    CHECK(arena.appendChild(doc, a) == DONG_RESULT_OK);
+    CHECK(arena.appendChild(a, b) == DONG_RESULT_OK);
+    CHECK(arena.slotBound() == 4u);
+    CHECK(arena.headerBySlot(3u) != nullptr);
+    CHECK(arena.headerBySlot(arena.slotBound()) == nullptr);
+
+    const uint32_t bound_before_recycle = arena.slotBound();
+    CHECK(arena.destroyNode(b) == DONG_RESULT_OK);
+    const DongNodeHandle b_reused = arena.createElement("p");
+    CHECK(b_reused.index == b.index);
+    CHECK(arena.slotBound() == bound_before_recycle);
+
+    ComputedStyleCore def_style;
+    CHECK(def_style.hasDefaultRare());
+    CHECK(std::fabs(def_style.rare().border_spacing_x - 2.0f) < 1e-5f);
+    CHECK(std::fabs(def_style.rare().border_spacing_y - 2.0f) < 1e-5f);
+    return 0;
+}
+
 int main() {
     if (test_sizeof_invariants() != 0) return 1;
     if (test_atom_table() != 0) return 1;
@@ -1049,6 +1077,7 @@ int main() {
     if (test_tokenizer_url_quotes_comments() != 0) return 1;
     if (test_selector_bloom_and_cascade() != 0) return 1;
     if (test_w2_css_keywords_border_image_radius_transforms_selectors() != 0) return 1;
+    if (test_w5_slot_bound_and_rare_defaults() != 0) return 1;
     std::printf("ALL test_dom_style_v2 CHECKS PASSED\n");
     return 0;
 }

@@ -155,6 +155,7 @@ public:
     const TextData* getTextData(DongNodeHandle handle) const noexcept;
 
     // Direct slot helpers for internal tree/style walkers
+    uint32_t slotBound() const noexcept { return static_cast<uint32_t>(nodes_.size()); }
     const NodeHeader* headerBySlot(uint32_t slot) const noexcept;
     const ElementData* elementBySlot(uint32_t slot) const noexcept;
     DongNodeHandle handleBySlot(uint32_t slot) const noexcept;

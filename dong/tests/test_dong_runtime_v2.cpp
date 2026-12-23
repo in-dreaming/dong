@@ -1,9 +1,25 @@
 #include "../deps/taffy_ffi/include/dong_taffy.h"
 #include "../include/dong_dom_abi.h"
 #include "../include/dong_platform.h"
+#include "../include/dong_script_v2.h"
 #include "../include/dong_tsfg_abi.h"
 #include "../src/core/dong_runtime_v2.hpp"
 #include "../src/render/render_ir_v2.hpp"
+#if __has_include("tsfg_runtime.h")
+#include "../src/script/tsfg_script_engine_v2.hpp"
+#define DONG_TEST_HAS_TSFG_ENGINE 1
+#else
+#define DONG_TEST_HAS_TSFG_ENGINE 0
+#endif
+
+extern "C" {
+DONG_API DongResult dong_dom_get_last_child(const DongView* view,
+                                            DongNodeHandle node,
+                                            DongNodeHandle* out_child);
+DONG_API DongResult dong_dom_get_prev_sibling(const DongView* view,
+                                              DongNodeHandle node,
+                                              DongNodeHandle* out_sibling);
+}
 
 #include <cmath>
 #include <cstdio>
@@ -1144,6 +1160,242 @@ line3</textarea>
     return 0;
 }
 
+struct ButtonsRecord {
+    DongUiEventKind kind = DONG_EVT_NONE;
+    int8_t button = -1;
+    uint8_t buttons = 0u;
+};
+
+static uint8_t recordButtonsCb(void* ud, DongView* /*view*/, const DongUiEvent* evt) {
+    auto* vec = static_cast<std::vector<ButtonsRecord>*>(ud);
+    if (vec && evt &&
+        (evt->kind == DONG_EVT_MOUSE_DOWN ||
+         evt->kind == DONG_EVT_MOUSE_UP ||
+         evt->kind == DONG_EVT_MOUSE_MOVE)) {
+        vec->push_back(ButtonsRecord{evt->kind, evt->button, evt->buttons});
+    }
+    return DONG_EVT_ACTION_NONE;
+}
+
+static int test_w5_pseudo_survival_rare_cow_buttons_and_script_detach() {
+    // 1. ::before / ::after survival across setElementTextContent + filtering in dong_dom_get_*
+    {
+        DongView* view = dong_view_v2_create(640, 480);
+        CHECK(view != nullptr);
+        const char* html = R"(<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    #badge::before { content: "["; color: #ff0000; }
+    #badge::after  { content: "]"; color: #00ff00; }
+  </style>
+</head>
+<body>
+  <div id="badge"><span id="s1">A</span><span id="s2">B</span></div>
+</body>
+</html>)";
+        CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+        CHECK(dong_view_v2_layout(view) == DONG_RESULT_OK);
+
+        DongNodeHandle badge{}, s1{}, s2{};
+        CHECK(dong_dom_query_id_str(view, sv("badge"), &badge) == DONG_RESULT_OK);
+        CHECK(dong_dom_query_id_str(view, sv("s1"), &s1) == DONG_RESULT_OK);
+        CHECK(dong_dom_query_id_str(view, sv("s2"), &s2) == DONG_RESULT_OK);
+
+        const auto& arena = view->impl.arena();
+        CHECK(arena.nodeKind(arena.firstChild(badge)) == DONG_NODE_PSEUDO_ELEMENT);
+        CHECK(arena.nodeKind(arena.lastChild(badge)) == DONG_NODE_PSEUDO_ELEMENT);
+
+        // Public dong_dom_get_* must skip DONG_NODE_PSEUDO_ELEMENT in all 4 directions.
+        DongNodeHandle fc{}, lc{}, prev{}, next{};
+        CHECK(dong_dom_get_first_child(view, badge, &fc) == DONG_RESULT_OK);
+        CHECK(fc.index == s1.index && fc.generation == s1.generation);
+        CHECK(dong_dom_get_last_child(view, badge, &lc) == DONG_RESULT_OK);
+        CHECK(lc.index == s2.index && lc.generation == s2.generation);
+        CHECK(dong_dom_get_prev_sibling(view, s1, &prev) == DONG_RESULT_OK);
+        CHECK(prev.index == 0u && prev.generation == 0u);
+        CHECK(dong_dom_get_next_sibling(view, s1, &next) == DONG_RESULT_OK);
+        CHECK(next.index == s2.index && next.generation == s2.generation);
+        CHECK(dong_dom_get_prev_sibling(view, s2, &prev) == DONG_RESULT_OK);
+        CHECK(prev.index == s1.index && prev.generation == s1.generation);
+        CHECK(dong_dom_get_next_sibling(view, s2, &next) == DONG_RESULT_OK);
+        CHECK(next.index == 0u && next.generation == 0u);
+
+        // Replace textContent via batch DONG_MUT_SET_ELEMENT_TEXT -> ::before and ::after must survive!
+        const char* new_txt = "UPDATED";
+        DongDomMutation mut{};
+        mut.op = DONG_MUT_SET_ELEMENT_TEXT;
+        mut.target = badge;
+        mut.payload.slice = DongDomSlice32{0u, 7u};
+        DongDomMutationBatch batch{};
+        batch.mutations = DongReadSpan_DomMutation{&mut, 1u};
+        batch.string_data = DongReadSpan_u8{reinterpret_cast<const uint8_t*>(new_txt), 7u};
+        CHECK(dong_dom_apply_mutations(view, &batch, nullptr) == DONG_RESULT_OK);
+        CHECK(dong_view_v2_layout(view) == DONG_RESULT_OK);
+
+        CHECK(arena.nodeKind(arena.firstChild(badge)) == DONG_NODE_PSEUDO_ELEMENT);
+        CHECK(arena.nodeKind(arena.lastChild(badge)) == DONG_NODE_PSEUDO_ELEMENT);
+        CHECK(view->impl.collectTextContent(badge) == "UPDATED");
+
+        DongNodeHandle only_txt{};
+        CHECK(dong_dom_get_first_child(view, badge, &only_txt) == DONG_RESULT_OK);
+        CHECK(arena.isAlive(only_txt) && arena.nodeKind(only_txt) == DONG_NODE_TEXT);
+        CHECK(dong_dom_get_last_child(view, badge, &lc) == DONG_RESULT_OK);
+        CHECK(lc.index == only_txt.index && lc.generation == only_txt.generation);
+        CHECK(dong_dom_get_prev_sibling(view, only_txt, &prev) == DONG_RESULT_OK && prev.index == 0u);
+        CHECK(dong_dom_get_next_sibling(view, only_txt, &next) == DONG_RESULT_OK && next.index == 0u);
+
+        // Clearing to empty textContent also preserves ::before / ::after while public children report empty.
+        CHECK(view->impl.setElementTextContent(badge, "") == DONG_RESULT_OK);
+        CHECK(dong_view_v2_layout(view) == DONG_RESULT_OK);
+        CHECK(arena.nodeKind(arena.firstChild(badge)) == DONG_NODE_PSEUDO_ELEMENT);
+        CHECK(arena.nodeKind(arena.lastChild(badge)) == DONG_NODE_PSEUDO_ELEMENT);
+        CHECK(dong_dom_get_first_child(view, badge, &fc) == DONG_RESULT_OK && fc.index == 0u);
+        CHECK(dong_dom_get_last_child(view, badge, &lc) == DONG_RESULT_OK && lc.index == 0u);
+
+        dong_view_v2_destroy(view);
+    }
+
+    // 2. StyleRareData CoW sharing on descendants of an ancestor with non-inherited StyleRareData
+    {
+        DongView* view = dong_view_v2_create(640, 480);
+        CHECK(view != nullptr);
+        const char* html = R"(<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    #anc {
+      min-width: 120px;
+      aspect-ratio: 2 / 1;
+      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
+    }
+    #child { width: 80px; height: 24px; color: #224466; }
+    #grand { width: 40px; height: 12px; background-color: #ddeeff; }
+    #tbl   { display: table; border-spacing: 9px 13px; }
+    #cell  { display: table-cell; }
+  </style>
+</head>
+<body>
+  <div id="anc"><div id="child"><span id="grand">ok</span></div></div>
+  <table id="tbl"><tr><td id="cell">c</td></tr></table>
+</body>
+</html>)";
+        CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+        CHECK(dong_view_v2_layout(view) == DONG_RESULT_OK);
+
+        DongNodeHandle anc{}, child{}, grand{}, tbl{}, cell{};
+        CHECK(dong_dom_query_id_str(view, sv("anc"), &anc) == DONG_RESULT_OK);
+        CHECK(dong_dom_query_id_str(view, sv("child"), &child) == DONG_RESULT_OK);
+        CHECK(dong_dom_query_id_str(view, sv("grand"), &grand) == DONG_RESULT_OK);
+        CHECK(dong_dom_query_id_str(view, sv("tbl"), &tbl) == DONG_RESULT_OK);
+        CHECK(dong_dom_query_id_str(view, sv("cell"), &cell) == DONG_RESULT_OK);
+
+        const auto* st_anc = view->impl.styleFor(anc);
+        const auto* st_child = view->impl.styleFor(child);
+        const auto* st_grand = view->impl.styleFor(grand);
+        const auto* st_cell = view->impl.styleFor(cell);
+        CHECK(st_anc && st_child && st_grand && st_cell);
+        CHECK(!st_anc->hasDefaultRare());
+        CHECK(st_child->hasDefaultRare());
+        CHECK(st_grand->hasDefaultRare());
+        CHECK(&st_child->rare() == &st_grand->rare());
+        CHECK(!st_cell->hasDefaultRare());
+        CHECK(near(st_cell->rare().border_spacing_x, 9.0f, 0.01f));
+        CHECK(near(st_cell->rare().border_spacing_y, 13.0f, 0.01f));
+
+        dong_view_v2_destroy(view);
+    }
+
+    // 3. DongUiEvent::buttons W3C bitmask mapping (Left=1, Right=2, Middle=4)
+    {
+        DongView* view = dong_view_v2_create(320, 240);
+        CHECK(view != nullptr);
+        CHECK(dong_view_v2_load_html(
+                  view,
+                  sv("<html><body style='margin:0'><div id='pad' style='width:200px;height:200px'></div></body></html>")) ==
+              DONG_RESULT_OK);
+        CHECK(dong_view_v2_layout(view) == DONG_RESULT_OK);
+
+        DongNodeHandle pad{};
+        CHECK(dong_dom_query_id_str(view, sv("pad"), &pad) == DONG_RESULT_OK);
+
+        std::vector<ButtonsRecord> recs;
+        CHECK(dong_event_set_callback(view, &recordButtonsCb, &recs) == DONG_RESULT_OK);
+        uint64_t lid_down = 0, lid_up = 0, lid_move = 0;
+        CHECK(dong_event_listen(view, pad, DONG_EVT_MOUSE_DOWN, DONG_EVT_MASK_TARGET, &lid_down) == DONG_RESULT_OK);
+        CHECK(dong_event_listen(view, pad, DONG_EVT_MOUSE_UP, DONG_EVT_MASK_TARGET, &lid_up) == DONG_RESULT_OK);
+        CHECK(dong_event_listen(view, pad, DONG_EVT_MOUSE_MOVE, DONG_EVT_MASK_TARGET, &lid_move) == DONG_RESULT_OK);
+
+        // Right button (button=2) -> buttons=2
+        CHECK(dong_view_v2_send_mouse_button(view, 2, 1, 40, 40) == DONG_RESULT_OK);
+        CHECK(!recs.empty() && recs.back().kind == DONG_EVT_MOUSE_DOWN &&
+              recs.back().button == 2 && recs.back().buttons == 2u);
+
+        // Middle button (button=1) while Right held -> buttons = 2 | 4 = 6
+        CHECK(dong_view_v2_send_mouse_button(view, 1, 1, 40, 40) == DONG_RESULT_OK);
+        CHECK(recs.back().kind == DONG_EVT_MOUSE_DOWN &&
+              recs.back().button == 1 && recs.back().buttons == 6u);
+
+        // Mouse move preserves buttons = 6
+        CHECK(dong_view_v2_send_mouse_move(view, 50, 50) == DONG_RESULT_OK);
+        CHECK(recs.back().kind == DONG_EVT_MOUSE_MOVE && recs.back().buttons == 6u);
+
+        // Release Right -> buttons = 4 (Middle still held)
+        CHECK(dong_view_v2_send_mouse_button(view, 2, 0, 50, 50) == DONG_RESULT_OK);
+        CHECK(recs.back().kind == DONG_EVT_MOUSE_UP &&
+              recs.back().button == 2 && recs.back().buttons == 4u);
+
+        // Press Left (button=0) -> buttons = 4 | 1 = 5
+        CHECK(dong_view_v2_send_mouse_button(view, 0, 1, 50, 50) == DONG_RESULT_OK);
+        CHECK(recs.back().kind == DONG_EVT_MOUSE_DOWN &&
+              recs.back().button == 0 && recs.back().buttons == 5u);
+
+        // Release Middle and Left -> buttons = 0
+        CHECK(dong_view_v2_send_mouse_button(view, 1, 0, 50, 50) == DONG_RESULT_OK);
+        CHECK(recs.back().buttons == 1u);
+        CHECK(dong_view_v2_send_mouse_button(view, 0, 0, 50, 50) == DONG_RESULT_OK);
+        CHECK(recs.back().buttons == 0u);
+
+        dong_view_v2_destroy(view);
+    }
+
+#if DONG_TEST_HAS_TSFG_ENGINE
+    // 4. TsfgScriptEngineV2 detachView core-listener cleanup & non-zero invalid view_id isolation
+    {
+        DongView* v1 = dong_view_v2_create(320, 240);
+        DongView* v2 = dong_view_v2_create(320, 240);
+        CHECK(v1 && v2);
+        CHECK(dong_view_v2_load_html(v1, sv("<html><body><div id='shared_id'>1</div></body></html>")) == DONG_RESULT_OK);
+        CHECK(dong_view_v2_load_html(v2, sv("<html><body><div id='shared_id'>2</div></body></html>")) == DONG_RESULT_OK);
+
+        DongScriptEngineV2* eng = dong_script_v2_create(v1, "v1");
+        CHECK(eng != nullptr);
+        uint32_t vid2 = 0u;
+        CHECK(dong_script_v2_attach_view(eng, v2, "v2", &vid2) == DONG_RESULT_OK);
+        CHECK(vid2 != 0u);
+
+        const uint64_t v2_box = eng->impl.dong_host_get_by_id(vid2, "shared_id");
+        CHECK(v2_box != 0u);
+        eng->impl.dong_host_listen(vid2, v2_box, "click", 101u, DONG_EVT_MASK_TARGET | DONG_EVT_MASK_BUBBLE);
+        eng->impl.dong_host_timer_set(vid2, 201u, 5.0, true);
+        eng->impl.dong_host_raf_request(vid2, 301u);
+        CHECK(v2->impl.listeners().size() == 1u);
+
+        // Detaching v2 MUST remove core listeners from v2 AND isolate stale vid2 from falling back to v1!
+        CHECK(dong_script_v2_detach_view(eng, v2) == DONG_RESULT_OK);
+        CHECK(v2->impl.listeners().empty());
+        CHECK(eng->impl.dong_host_get_by_id(vid2, "shared_id") == 0u);
+        CHECK(eng->impl.dong_host_get_by_id(0u, "shared_id") != 0u);
+
+        dong_script_v2_destroy(eng);
+        dong_view_v2_destroy(v2);
+        dong_view_v2_destroy(v1);
+    }
+#endif
+
+    return 0;
+}
+
 int main() {
     if (test_abi_contract_hash() != 0) return 1;
     if (test_html_css_grid_flex_taffy_layout() != 0) return 1;
@@ -1155,6 +1407,7 @@ int main() {
     if (test_w2_multispan_ifc_and_inline_block_baseline() != 0) return 1;
     if (test_w2_grid_units_calc_percent_table_and_transforms() != 0) return 1;
     if (test_w2_forms_keyboard_spatial_nav_ime_and_strict_vfs() != 0) return 1;
+    if (test_w5_pseudo_survival_rare_cow_buttons_and_script_detach() != 0) return 1;
     std::printf("ALL test_dong_runtime_v2 CHECKS PASSED\n");
     return 0;
 }
