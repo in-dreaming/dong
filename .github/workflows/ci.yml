@@ -57,10 +57,13 @@ jobs:
       - name: Build WebAssembly single-.wasm reactor
         run: zig build -Doptimize=ReleaseSmall web
 
-      - name: Run @dong/web & @dong/minigame Node smoke checks
+      - name: Run @dong/web & @dong/minigame Node test suites
         shell: pwsh
         run: |
-          node --input-type=module -e "import * as w from './packages/dong-web/src/index.mjs'; import * as m from './packages/dong-minigame/src/index.mjs'; if (!Object.keys(w).length || !Object.keys(m).length) process.exit(1); console.log('@dong/web exports:', Object.keys(w).length, '@dong/minigame exports:', Object.keys(m).length);"
+          node packages/dong-web/test/run_tests.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node packages/dong-minigame/test/run_tests.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-and-test-linux:
     name: Linux (x64, Dong v2 + Lavapipe Vulkan)
@@ -131,9 +134,10 @@ jobs:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: zig build -Doptimize=ReleaseSmall test-v2
 
-      - name: Run @dong/web & @dong/minigame Node checks
+      - name: Run @dong/web & @dong/minigame Node test suites
         run: |
-          node --input-type=module -e "import * as w from './packages/dong-web/src/index.mjs'; import * as m from './packages/dong-minigame/src/index.mjs'; if (!Object.keys(w).length || !Object.keys(m).length) process.exit(1); console.log('@dong/web exports:', Object.keys(w).length, '@dong/minigame exports:', Object.keys(m).length);"
+          node packages/dong-web/test/run_tests.mjs
+          node packages/dong-minigame/test/run_tests.mjs
 
       - name: Run headless 2D HTML & 3D multi-screen smoke tests (Lavapipe)
         env:

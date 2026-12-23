@@ -409,6 +409,7 @@ fn configureCoreModule(
     include_default_static_registry: bool,
     is_shared: bool,
     include_external_archives: bool,
+    taffy_archive_path: []const u8,
 ) void {
     mod.addIncludePath(b.path("include"));
     mod.addIncludePath(b.path("src"));
@@ -458,8 +459,7 @@ fn configureCoreModule(
 
     mod.linkLibrary(hb_lib);
     if (include_external_archives) {
-        const taffy_paths = taffyArchivePaths(b, target);
-        mod.addObjectFile(b.path(taffy_paths.stripped));
+        mod.addObjectFile(b.path(taffy_archive_path));
     }
 
     const os = target.result.os.tag;
@@ -473,7 +473,7 @@ fn configureCoreModule(
     }
 }
 
-fn taffyArchivePaths(b: *std.Build, target: std.Build.ResolvedTarget) struct { raw: []const u8, stripped: []const u8, triple: ?[]const u8 } {
+fn taffyArchivePaths(b: *std.Build, target: std.Build.ResolvedTarget, prefer_prestaged: bool) struct { raw: []const u8, stripped: []const u8, triple: ?[]const u8 } {
     const t = target.result;
     const host = b.graph.host.result;
     const is_msvc = (t.os.tag == .windows and t.abi == .msvc);
@@ -495,9 +495,33 @@ fn taffyArchivePaths(b: *std.Build, target: std.Build.ResolvedTarget) struct { r
     }
     const triple = rustTargetTriple(t);
     if (triple) |tr| {
+        const raw_triple = b.fmt("deps/taffy_ffi/target/{s}/release/{s}", .{ tr, lib_name });
+        const stripped_triple = b.fmt("deps/taffy_ffi/target/{s}/release/{s}", .{ tr, stripped_name });
+        if (prefer_prestaged and t.os.tag == .windows and t.abi != .msvc and
+            t.os.tag == host.os.tag and t.cpu.arch == host.cpu.arch)
+        {
+            const has_triple = blk: {
+                std.Io.Dir.cwd().access(b.graph.io, stripped_triple, .{}) catch break :blk false;
+                break :blk true;
+            };
+            if (!has_triple) {
+                const stripped_prestaged = b.fmt("deps/taffy_ffi/target/release/{s}", .{stripped_name});
+                const has_prestaged = blk: {
+                    std.Io.Dir.cwd().access(b.graph.io, stripped_prestaged, .{}) catch break :blk false;
+                    break :blk true;
+                };
+                if (has_prestaged) {
+                    return .{
+                        .raw = raw_triple,
+                        .stripped = stripped_prestaged,
+                        .triple = tr,
+                    };
+                }
+            }
+        }
         return .{
-            .raw = b.fmt("deps/taffy_ffi/target/{s}/release/{s}", .{ tr, lib_name }),
-            .stripped = b.fmt("deps/taffy_ffi/target/{s}/release/{s}", .{ tr, stripped_name }),
+            .raw = raw_triple,
+            .stripped = stripped_triple,
             .triple = tr,
         };
     }
@@ -508,9 +532,9 @@ fn taffyArchivePaths(b: *std.Build, target: std.Build.ResolvedTarget) struct { r
     };
 }
 
-fn buildTaffyStepFor(b: *std.Build, target: std.Build.ResolvedTarget, step_name: ?[]const u8) struct { step: *std.Build.Step, stripped: []const u8 } {
+fn buildTaffyStepFor(b: *std.Build, target: std.Build.ResolvedTarget, step_name: ?[]const u8, prefer_prestaged: bool) struct { step: *std.Build.Step, stripped: []const u8 } {
     const py = resolvePythonExe(b);
-    const paths = taffyArchivePaths(b, target);
+    const paths = taffyArchivePaths(b, target, prefer_prestaged);
     const cargo = b.addSystemCommand(&.{
         "cargo",
         "build",
@@ -599,7 +623,7 @@ pub fn build(b: *std.Build) void {
         "third_party/tsfg_sdk/bin/tsfgc";
 
     const is_debug = (optimize == .Debug);
-    const taffy_info = buildTaffyStepFor(b, target, "taffy");
+    const taffy_info = buildTaffyStepFor(b, target, "taffy", !build_taffy);
     const taffy_step = taffy_info.step;
     const taffy_archive = taffy_info.stripped;
 
@@ -682,7 +706,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .strip = !is_debug,
         });
-        configureCoreModule(b, shared_mod, target, optimize, hb_lib, enable_vulkan, enable_tsfg, true, true, true);
+        configureCoreModule(b, shared_mod, target, optimize, hb_lib, enable_vulkan, enable_tsfg, true, true, true, taffy_archive);
 
         const dong_shared = b.addLibrary(.{
             .name = "dong",
@@ -713,7 +737,7 @@ pub fn build(b: *std.Build) void {
         .pic = true,
         .strip = false,
     });
-    configureCoreModule(b, static_mod, target, optimize, hb_lib, enable_vulkan, enable_tsfg, true, false, false);
+    configureCoreModule(b, static_mod, target, optimize, hb_lib, enable_vulkan, enable_tsfg, true, false, false, taffy_archive);
 
     const dong_static = b.addLibrary(.{
         .name = "dong",
@@ -1184,7 +1208,7 @@ pub fn build(b: *std.Build) void {
             .cpu_arch = .wasm32,
             .os_tag = .wasi,
         });
-        const web_taffy = buildTaffyStepFor(b, web_target, null);
+        const web_taffy = buildTaffyStepFor(b, web_target, null, !build_taffy);
         const web_hb = buildHarfBuzzLean(b, web_target, web_opt);
 
         const web_mod = b.createModule(.{
