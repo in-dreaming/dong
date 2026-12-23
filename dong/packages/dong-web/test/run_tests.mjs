@@ -717,8 +717,10 @@ await test("WebGL2 renderer handles ABI v3 NINE_SLICE, VIDEO_FRAME (registered &
   const videoUploadCount2 = texUploads.filter((a) => a[a.length - 1] === fakeVideo).length;
   assert.equal(videoUploadCount2, 1, "unchanged currentTime must skip redundant video upload");
 
-  // Backdrop filter must capture via copyTexSubImage2D and run 2-pass blur with color matrix.
-  assert.ok(calls.some((c) => c.op === "copyTexSubImage2D"));
+  // Backdrop filter must capture a blur-padded region via copyTexSubImage2D and run 2-pass blur with color matrix.
+  const copyCall = calls.find((c) => c.op === "copyTexSubImage2D");
+  assert.ok(copyCall, "BACKDROP_FILTER must call copyTexSubImage2D");
+  assert.deepEqual(copyCall.a.slice(2), [0, 189, 0, 189, 161, 102], "BACKDROP_FILTER capture box must be padded by ceil(sigma * 3.5)");
   assert.ok(calls.some((c) => c.op === "uniform1i" && c.name === "u_useColorMtx" && c.v === 1));
   assert.ok(calls.filter((c) => c.op === "createFramebuffer").length >= 2);
 

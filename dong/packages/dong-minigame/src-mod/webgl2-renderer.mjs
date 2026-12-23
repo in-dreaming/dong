@@ -97,10 +97,12 @@ export function createWebGL2Renderer(g, rt, H, o) {
           let cp = getF(pw, ph), ab = transformRectAabb([rx, ry, rw, rh0], cm);
           let px = clamp(Math.floor(ab[0] * dp), 0, pw), pt = clamp(Math.floor(ab[1] * dp), 0, ph);
           let bw = clamp(Math.ceil(ab[2] * dp), 1, pw - px), bh = clamp(Math.ceil(ab[3] * dp), 1, ph - pt), pb = Math.max(0, ph - pt - bh);
-          bt(cp.tex); g.copyTexSubImage2D?.(T, 0, px, pb, px, pb, bw, bh);
+          let pd = Math.ceil(sg * 2), cx = clamp(px - pd, 0, pw), ct = clamp(pt - pd, 0, ph);
+          let ce = Math.min(pw, px + bw + pd), cf = Math.min(ph, pt + bh + pd), cw = ce - cx, ch = cf - ct, cb = ph - cf;
+          bt(cp.tx); cw > 0 && ch > 0 && g.copyTexSubImage2D?.(T, 0, cx, cb, cx, cb, cw, ch);
           hm && (sC.set(fv.subarray(c + 52, c + 68)), g.uniform4fv(uL, sC));
           bl(1); g.uniform4f(uG, sg / pw, sg / ph, fo, hm);
-          ps(cp.tex, rx, ry, rw, rh0, 1, 1, 1, 1, px / pw, (pb + bh) / ph, (px + bw) / pw, pb / ph, 11, 0, 0, 0, rd); fl();
+          ps(cp.tx, rx, ry, rw, rh0, 1, 1, 1, 1, px / pw, (pb + bh) / ph, (px + bw) / pw, pb / ph, 11, 0, 0, 0, rd); fl();
           bl(770); cp.inUse = 0; st.backdropFilters++;
         } else if (tp > 4 && tp < 8) {
           fl(); let sn = Math.min(wu[c + 31], 16);

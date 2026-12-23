@@ -1562,11 +1562,20 @@ export class WebGL2DrawListRenderer {
     const pw = Math.max(1, Math.min(this._physW - px, Math.ceil(aabb.width * this.dpr)));
     const ph = Math.max(1, Math.min(this._physH - pyTop, Math.ceil(aabb.height * this.dpr)));
     const pyBottom = Math.max(0, this._physH - (pyTop + ph));
+    const sigma = useBlur ? Math.min(blur * 0.5 * this.dpr, 16) : 0;
+    const pad = useBlur ? Math.ceil(sigma * 3.5) : 0;
+    const cx = Math.max(0, px - pad);
+    const cyTop = Math.max(0, pyTop - pad);
+    const cxEnd = Math.min(this._physW, px + pw + pad);
+    const cyEnd = Math.min(this._physH, pyTop + ph + pad);
+    const cw = cxEnd - cx;
+    const ch = cyEnd - cyTop;
+    const cyBottom = Math.max(0, this._physH - cyEnd);
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, cap.tex);
-    if (typeof gl.copyTexSubImage2D === "function") {
-      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, px, pyBottom, px, pyBottom, pw, ph);
+    if (cw > 0 && ch > 0 && typeof gl.copyTexSubImage2D === "function") {
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, cx, cyBottom, cx, cyBottom, cw, ch);
     }
 
     const u0 = px / this._physW;
@@ -1582,7 +1591,6 @@ export class WebGL2DrawListRenderer {
     gl.uniform2f(L.viewport, this._viewportW, this._viewportH);
 
     if (useBlur && tmp) {
-      const sigma = Math.min(blur * 0.5 * this.dpr, 16);
       gl.disable(gl.SCISSOR_TEST);
       gl.disable(gl.STENCIL_TEST);
       gl.disable(gl.BLEND);

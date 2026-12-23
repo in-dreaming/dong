@@ -182,8 +182,12 @@ function makeMockGl() {
     vertexAttribPointer: () => {},
     vertexAttribDivisor: () => {},
     pixelStorei: () => {},
-    createTexture: () => ({ id: id++ }),
-    bindTexture: () => {},
+    createTexture: () => {
+      const tex = { id: id++ };
+      calls.push(["createTexture", tex]);
+      return tex;
+    },
+    bindTexture: (_t, tex) => calls.push(["bindTexture", tex]),
     texParameteri: () => {},
     texImage2D: () => {},
     texSubImage2D: () => {},
@@ -710,7 +714,11 @@ await test("ABI v3 NINE_SLICE, VIDEO_FRAME, BACKDROP_FILTER, and dashed/dotted b
   const { gl, calls } = makeMockGl();
   const batches = [];
   const uploads = [];
-  gl.bufferSubData = (_t, _o, data) => batches.push(new Float32Array(data));
+  gl.bufferSubData = (_t, _o, data) => {
+    const copy = new Float32Array(data);
+    batches.push(copy);
+    calls.push(["bufferSubData", copy]);
+  };
   gl.texImage2D = (...a) => uploads.push(a);
   const wx = makeFakeWx(makeMockCtx2d());
   const wglApp = await createDongMinigameApp({
@@ -728,7 +736,37 @@ await test("ABI v3 NINE_SLICE, VIDEO_FRAME, BACKDROP_FILTER, and dashed/dotted b
   assert.equal(wStats.backdropFilters, 1);
   assert.ok(batches.some((b) => b.length === 9 * 20), "WebGL2 NINE_SLICE must emit 9 quads");
   assert.equal(uploads.filter((a) => a[a.length - 1] === fakeVideo).length, 1);
-  assert.ok(calls.some((c) => c[0] === "copyTexSubImage2D"));
+  const createdTex = calls.filter((c) => c[0] === "createTexture").map((c) => c[1]);
+  const whiteTex = createdTex[0];
+  const copyIdx = calls.findIndex((c) => c[0] === "copyTexSubImage2D");
+  assert.ok(copyIdx > 0, "BACKDROP_FILTER must call copyTexSubImage2D");
+  const copyCall = calls[copyIdx];
+  assert.deepEqual(copyCall.slice(3), [0, 180, 0, 180, 100, 60], "BACKDROP_FILTER capture box must be padded by blur margin");
+  let copyBindTex = null;
+  for (let i = copyIdx - 1; i >= 0; i--) {
+    if (calls[i][0] === "bindTexture") { copyBindTex = calls[i][1]; break; }
+  }
+  assert.ok(copyBindTex, "bindTexture before copyTexSubImage2D must bind a non-null FBO texture");
+  assert.notEqual(copyBindTex, whiteTex, "bindTexture before copyTexSubImage2D must not bind the 1x1 white fallback texture");
+  const mode11BufIdx = calls.findIndex((c) => c[0] === "bufferSubData" && c[1].length >= 20 && c[1][12] === 11);
+  assert.ok(mode11BufIdx > 0, "BACKDROP_FILTER must upload mode-11 quad");
+  let mode11DrawIdx = -1;
+  for (let i = mode11BufIdx + 1; i < calls.length; i++) {
+    if (calls[i][0] === "drawArraysInstanced") { mode11DrawIdx = i; break; }
+  }
+  assert.ok(mode11DrawIdx > mode11BufIdx, "BACKDROP_FILTER must issue mode-11 drawArraysInstanced");
+  let mode11BindTex = null;
+  for (let i = mode11DrawIdx - 1; i >= 0; i--) {
+    if (calls[i][0] === "bindTexture") { mode11BindTex = calls[i][1]; break; }
+  }
+  assert.ok(mode11BindTex, "bindTexture before mode-11 drawArraysInstanced must be non-null");
+  assert.notEqual(mode11BindTex, whiteTex, "bindTexture before mode-11 drawArraysInstanced must not bind the 1x1 white fallback texture");
+  assert.equal(mode11BindTex, copyBindTex, "mode-11 draw must sample the captured FBO texture");
+  const mode11Batch = calls[mode11BufIdx][1];
+  assert.equal(mode11Batch[8], Math.fround(10 / 320));
+  assert.equal(mode11Batch[9], Math.fround(230 / 240));
+  assert.equal(mode11Batch[10], Math.fround(90 / 320));
+  assert.equal(mode11Batch[11], Math.fround(190 / 240));
   const p1Vals = batches.flatMap((b) => {
     const out = [];
     for (let i = 0; i < b.length; i += 20) if (b[i + 12] === 1 && b[i + 14] > 0) out.push(b[i + 13]);
