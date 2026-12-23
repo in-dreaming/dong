@@ -374,6 +374,9 @@ export class Canvas2DDrawListRenderer {
     const baseY = hasMetrics ? cmd.textBaselineY : (cmd.rect.y + cmd.rect.height * 0.8);
     const glyphSize = this.layout.glyphSize;
     const fillCss = colorToCss(cmd.color);
+    const cr8 = Math.max(0, Math.min(255, Math.round(cmd.color.r * 255)));
+    const cg8 = Math.max(0, Math.min(255, Math.round(cmd.color.g * 255)));
+    const cb8 = Math.max(0, Math.min(255, Math.round(cmd.color.b * 255)));
 
     for (let i = 0; i < cmd.glyphCount; i += 1) {
       const dv = memoryView.dv();
@@ -383,20 +386,47 @@ export class Canvas2DDrawListRenderer {
       const penYUnits = dv.getFloat32(gp + 8, true);
       const fontId = dv.getUint32(gp + 12, true);
       const unitsPerEm = dv.getUint32(gp + 16, true);
+      const glyphFlags = dv.getUint32(gp + 20, true);
       const scale = unitsPerEm > 0 ? fontPx / unitsPerEm : 1;
       const gx = baseX + penXUnits * scale;
       const gy = baseY + penYUnits * scale;
 
       const fontPath = this._resolveFontPath(exports, memoryView, enginePtr, fontId);
-      const cacheKey = `${fontId}|${fontPath}|${glyphId}|${Math.round(fontPx * 2)}|${this.dpr}`;
+      // DONG_GLYPH_V2_HOST_CODEPOINT = 1u << 1 (2)
+      const isHostCodepoint = (glyphFlags & 2) !== 0 || fontPath.startsWith("host://");
+      if (isHostCodepoint && typeof ctx.fillText === "function" && glyphId > 0 && glyphId <= 0x10ffff) {
+        const match = /^host:\/\/(.*):(\d+):(\d+)$/.exec(fontPath);
+        const fam = (match ? match[1] : (fontPath.startsWith("host://") ? fontPath.slice(7) : "")).trim() || "sans-serif";
+        const weight = match ? Number(match[2]) || 400 : 400;
+        const italic = match && Number(match[3]) !== 0 ? "italic " : "";
+        ctx.fillStyle = fillCss;
+        ctx.font = `${italic}${weight} ${fontPx}px ${fam}`;
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(String.fromCodePoint(glyphId), gx, gy);
+        this.lastFrameStats.textGlyphs += 1;
+        continue;
+      }
+
+      const tintKey = (glyphFlags & 1) !== 0 ? "c" : `${cr8},${cg8},${cb8}`;
+      const cacheKey = `${fontId}|${fontPath}|${glyphId}|${Math.round(fontPx * 2)}|${this.dpr}|${tintKey}`;
       let entry = this._glyphCache.get(cacheKey);
       if (entry === undefined) {
         entry = null;
         if (fontPath.startsWith("host://") && this.textProvider) {
           const bmp = this.textProvider.rasterizeHostGlyph(fontPath, glyphId, fontPx, this.dpr);
           if (bmp && bmp.width > 0 && bmp.height > 0) {
+            let pixels = bmp.pixels;
+            if (!bmp.isRgba) {
+              pixels = new Uint8Array(bmp.width * bmp.height * 4);
+              for (let p = 0; p < bmp.width * bmp.height; p += 1) {
+                pixels[p * 4 + 0] = cr8;
+                pixels[p * 4 + 1] = cg8;
+                pixels[p * 4 + 2] = cb8;
+                pixels[p * 4 + 3] = bmp.pixels[p * 4 + 3];
+              }
+            }
             entry = {
-              canvas: this._makeBitmapCanvas(bmp.width, bmp.height, bmp.pixels),
+              canvas: this._makeBitmapCanvas(bmp.width, bmp.height, pixels),
               width: bmp.width / bmp.dpr,
               height: bmp.height / bmp.dpr,
               bearingX: bmp.bearingX / bmp.dpr,
@@ -408,12 +438,27 @@ export class Canvas2DDrawListRenderer {
           this._ensureScratchBuffers(exports);
           if (this._rasterInfoPtr && this._rasterScratchPtr) {
             const rasterPx = Math.max(1, fontPx * this.dpr);
-            const rc = exports.dong_web_rasterize_glyph(
+            let rc = exports.dong_web_rasterize_glyph(
               enginePtr >>> 0, fontId >>> 0, glyphId >>> 0, rasterPx,
               this._rasterScratchPtr, this._rasterScratchCap, this._rasterInfoPtr,
             ) | 0;
+            let idv = memoryView.dv();
+            const required = idv.getUint32(this._rasterInfoPtr + 24, true);
+            if (!rc && required > this._rasterScratchCap && typeof exports.dong_web_alloc === "function") {
+              const nextCap = Math.max(required, this._rasterScratchCap * 2);
+              const nextPtr = exports.dong_web_alloc(nextCap) >>> 0;
+              if (nextPtr) {
+                exports.dong_web_free?.(this._rasterScratchPtr);
+                this._rasterScratchPtr = nextPtr;
+                this._rasterScratchCap = nextCap;
+                rc = exports.dong_web_rasterize_glyph(
+                  enginePtr >>> 0, fontId >>> 0, glyphId >>> 0, rasterPx,
+                  this._rasterScratchPtr, this._rasterScratchCap, this._rasterInfoPtr,
+                ) | 0;
+                idv = memoryView.dv();
+              }
+            }
             if (rc) {
-              const idv = memoryView.dv();
               const bw = idv.getUint32(this._rasterInfoPtr + 0, true);
               const bh = idv.getUint32(this._rasterInfoPtr + 4, true);
               const bx = idv.getInt32(this._rasterInfoPtr + 8, true);
@@ -429,9 +474,9 @@ export class Canvas2DDrawListRenderer {
                 } else {
                   rgba = new Uint8Array(bw * bh * 4);
                   for (let p = 0; p < bw * bh; p += 1) {
-                    rgba[p * 4 + 0] = 255;
-                    rgba[p * 4 + 1] = 255;
-                    rgba[p * 4 + 2] = 255;
+                    rgba[p * 4 + 0] = cr8;
+                    rgba[p * 4 + 1] = cg8;
+                    rgba[p * 4 + 2] = cb8;
                     rgba[p * 4 + 3] = u8[this._rasterScratchPtr + p];
                   }
                 }
@@ -451,13 +496,10 @@ export class Canvas2DDrawListRenderer {
       }
 
       if (entry && entry.canvas && typeof ctx.drawImage === "function") {
+        const prevAlpha = ctx.globalAlpha;
+        if (cmd.color.a < 0.999) ctx.globalAlpha = prevAlpha * Math.max(0, cmd.color.a);
         ctx.drawImage(entry.canvas, gx + entry.bearingX, gy - entry.bearingY, entry.width, entry.height);
-        this.lastFrameStats.textGlyphs += 1;
-      } else if (fontPath.startsWith("host://") && typeof ctx.fillText === "function" && glyphId > 0 && glyphId <= 0x10ffff) {
-        ctx.fillStyle = fillCss;
-        ctx.font = `${fontPx}px sans-serif`;
-        ctx.textBaseline = "alphabetic";
-        ctx.fillText(String.fromCodePoint(glyphId), gx, gy);
+        if (cmd.color.a < 0.999) ctx.globalAlpha = prevAlpha;
         this.lastFrameStats.textGlyphs += 1;
       }
     }

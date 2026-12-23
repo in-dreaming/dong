@@ -555,4 +555,88 @@ await test("createDongWebApp forwards dtMs to dong_web_tick_dt and falls back to
   app.destroy();
 });
 
+await test("Canvas2DDrawListRenderer tints monochrome rasterized glyphs and draws host:// glyphs directly with cmd.color", () => {
+  const putPixels = [];
+  const glyphCanvas = { width: 0, height: 0, getContext: () => ({
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: (img) => putPixels.push(Array.from(img.data)),
+  }) };
+  const mainCtx = createMockCtx2d();
+  const env = { OffscreenCanvas: class { constructor(w, h) { glyphCanvas.width = w; glyphCanvas.height = h; return glyphCanvas; } } };
+  const mem = new WebAssembly.Memory({ initial: 2 });
+  const mv = new LinearMemoryView(mem);
+  const cmdPtr = 1024;
+  const glyphPtr = 2048;
+  const fontPathPtr = 3072;
+  const scratchAlloc = (() => { let cur = 4096; return (sz) => { const p = cur; cur += (sz + 15) & ~15; return p; }; })();
+  const dv = mv.dv();
+  // Glyph 0: HarfBuzz index 36 (flags=0, non-host)
+  dv.setUint32(glyphPtr + 0, 36, true);
+  dv.setFloat32(glyphPtr + 4, 0, true);
+  dv.setFloat32(glyphPtr + 8, 0, true);
+  dv.setUint32(glyphPtr + 12, 1, true);
+  dv.setUint32(glyphPtr + 16, 1000, true);
+  dv.setUint32(glyphPtr + 20, 0, true);
+  // Glyph 1: host codepoint 'A' (65, flags=2 = DONG_GLYPH_V2_HOST_CODEPOINT)
+  dv.setUint32(glyphPtr + 24, 65, true);
+  dv.setFloat32(glyphPtr + 28, 12, true);
+  dv.setFloat32(glyphPtr + 32, 0, true);
+  dv.setUint32(glyphPtr + 36, 2, true);
+  dv.setUint32(glyphPtr + 40, 0, true);
+  dv.setUint32(glyphPtr + 44, 2, true);
+
+  const enc = new TextEncoder();
+  const fp1 = enc.encode("embedded://fallback\0");
+  const fp2 = enc.encode("host://Inter:700:1\0");
+  mv.writeBytes(fontPathPtr, fp1);
+  mv.writeBytes(fontPathPtr + 64, fp2);
+
+  writeCmd(dv, cmdPtr, {
+    type: DONG_DRAW_CMD.TEXT,
+    rect: [10, 20, 100, 20],
+    color: [17 / 255, 34 / 255, 51 / 255, 1],
+    glyphOffset: 0,
+    glyphCount: 2,
+    textFontSize: 16,
+    textBaselineX: 10,
+    textBaselineY: 36,
+  });
+
+  const exports = {
+    memory: mem,
+    dong_web_alloc: scratchAlloc,
+    dong_web_free: () => {},
+    dong_web_get_font_path: (_eng, fid) => (fid === 1 ? fontPathPtr : fontPathPtr + 64),
+    dong_web_rasterize_glyph(_eng, _fid, _gid, _px, outPx, _cap, outInfo) {
+      mv.u8()[outPx] = 200; // 1x1 alpha8 pixel
+      const idv = mv.dv();
+      idv.setUint32(outInfo + 0, 1, true);
+      idv.setUint32(outInfo + 4, 1, true);
+      idv.setInt32(outInfo + 8, 0, true);
+      idv.setInt32(outInfo + 12, 10, true);
+      idv.setUint32(outInfo + 20, 0, true); // alpha8 (!isRgba)
+      idv.setUint32(outInfo + 24, 1, true);
+      idv.setUint32(outInfo + 28, 16, true);
+      return 1;
+    },
+    dong_web_get_drawlist(_eng, outListPtr) {
+      const d = mv.dv();
+      d.setUint32(outListPtr + 0, cmdPtr, true);
+      d.setUint32(outListPtr + 4, 1, true);
+      d.setUint32(outListPtr + 8, glyphPtr, true);
+      d.setUint32(outListPtr + 12, 2, true);
+      d.setUint32(outListPtr + 16, 0, true);
+      d.setUint32(outListPtr + 20, 0, true);
+      return 0;
+    },
+  };
+  const renderer = new Canvas2DDrawListRenderer(mainCtx, { env, clearColor: [0, 0, 0, 0] });
+  const stats = renderer.render(exports, mv, 1, 200, 100, 1);
+  assert.equal(stats.textGlyphs, 2);
+  assert.deepEqual(putPixels[0], [17, 34, 51, 200], "monochrome glyph bitmap must be tinted with cmd.color RGB, not pure white");
+  assert.ok(mainCtx.ops.some((op) => op[0] === "fillText" && op[1] === "A"), "host:// glyph must draw codepoint 'A' via fillText");
+  assert.equal(mainCtx.fillStyle, "rgba(17,34,51,1)");
+  assert.equal(mainCtx.font, "italic 700 16px Inter");
+});
+
 console.log(`All ${passed} @dong/web tests passed.`);

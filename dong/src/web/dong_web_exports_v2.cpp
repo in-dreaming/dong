@@ -1,3 +1,4 @@
+#include "../core/dong_runtime_v2.hpp"
 #include "../../include/dong_drawlist_v2.h"
 #include "../../include/dong_platform.h"
 #include "../../include/dong_script_v2.h"
@@ -154,6 +155,26 @@ bool equalsAsciiIgnoreCase(std::string_view a, std::string_view b) {
         }
     }
     return true;
+}
+
+const char* cursorEnumToCss(uint8_t cursor_val) {
+    switch (cursor_val) {
+        case DONG_CURSOR_DEFAULT:     return "default";
+        case DONG_CURSOR_POINTER:     return "pointer";
+        case DONG_CURSOR_TEXT:        return "text";
+        case DONG_CURSOR_MOVE:        return "move";
+        case DONG_CURSOR_NOT_ALLOWED: return "not-allowed";
+        case DONG_CURSOR_CROSSHAIR:   return "crosshair";
+        case DONG_CURSOR_WAIT:        return "wait";
+        case DONG_CURSOR_HELP:        return "help";
+        case DONG_CURSOR_E_RESIZE:    return "e-resize";
+        case DONG_CURSOR_W_RESIZE:    return "w-resize";
+        case DONG_CURSOR_N_RESIZE:    return "n-resize";
+        case DONG_CURSOR_S_RESIZE:    return "s-resize";
+        case DONG_CURSOR_GRAB:        return "grab";
+        case DONG_CURSOR_GRABBING:    return "grabbing";
+        default:                      return nullptr;
+    }
 }
 
 const char* matchCursorKeyword(std::string_view raw) {
@@ -539,88 +560,130 @@ int32_t dong_web_text_editing(DongWebInstance* inst, const char* text_ptr, uint3
 DONG_WASM_EXPORT("dong_web_get_cursor")
 const char* dong_web_get_cursor(DongWebInstance* inst, int32_t x, int32_t y) {
     if (!inst || !inst->view) return "default";
+    auto& impl = inst->view->impl;
+    if (impl.isStylesDirty() || impl.isLayoutDirty()) {
+        (void)dong_view_v2_layout(inst->view);
+    }
+
     DongNodeHandle node = DONG_NODE_HANDLE_INVALID;
     if (dong_view_v2_hit_test(inst->view, x, y, DONG_FALSE, &node) != DONG_RESULT_OK) {
         return "default";
     }
-    if (!dong_dom_is_alive(inst->view, node)) {
+    if (!impl.arena().isAlive(node)) {
         return "default";
     }
 
+    const auto& arena = impl.arena();
+    const auto* styles = impl.stylesData();
+    const size_t style_count = impl.stylesCount();
     bool saw_text = false;
-    for (int depth = 0; depth < 64 && dong_dom_is_alive(inst->view, node); ++depth) {
-        DongNodeKind kind = DONG_NODE_INVALID;
-        if (dong_dom_get_node_kind(inst->view, node, &kind) == DONG_RESULT_OK) {
-            if (kind == DONG_NODE_TEXT) {
-                saw_text = true;
-            } else if (kind == DONG_NODE_ELEMENT) {
-                std::string_view val;
-                if (getAttrValue(inst->view, node, "style", &val)) {
-                    bool explicit_auto = false;
-                    if (const char* css_cursor = parseCursorFromStyle(val, &explicit_auto)) {
-                        return css_cursor;
-                    }
-                    if (explicit_auto) {
-                        return saw_text ? "text" : "default";
-                    }
+
+    for (int depth = 0; depth < 64 && arena.isAlive(node); ++depth) {
+        const DongNodeKind kind = arena.nodeKind(node);
+        if (kind == DONG_NODE_TEXT) {
+            saw_text = true;
+        } else if (kind == DONG_NODE_ELEMENT) {
+            const dong::dom::ElementData* el = arena.getElement(node);
+            std::string_view val;
+            bool has_inline_cursor = false;
+            bool explicit_auto = false;
+            const char* inline_cursor = nullptr;
+            if (getAttrValue(inst->view, node, "style", &val)) {
+                inline_cursor = parseCursorFromStyle(val, &explicit_auto);
+                has_inline_cursor = (inline_cursor != nullptr) || explicit_auto;
+            }
+            if (inline_cursor) {
+                return inline_cursor;
+            }
+            if (getAttrValue(inst->view, node, "disabled", nullptr) && !has_inline_cursor) {
+                return "not-allowed";
+            }
+            if (el && el->style_index < style_count && styles) {
+                if (const char* css_cursor = cursorEnumToCss(styles[el->style_index].cursor)) {
+                    return css_cursor;
                 }
-                if (getAttrValue(inst->view, node, "disabled", nullptr)) {
-                    return "not-allowed";
-                }
-                if (getAttrValue(inst->view, node, "href", nullptr) ||
-                    getAttrValue(inst->view, node, "onclick", nullptr)) {
+            }
+            if (explicit_auto) {
+                return saw_text ? "text" : "default";
+            }
+            if (el) {
+                using B = dong::dom::BuiltinAtom;
+                const DongAtomId tag = el->tag;
+                if (tag == static_cast<DongAtomId>(B::A) ||
+                    tag == static_cast<DongAtomId>(B::Button) ||
+                    tag == static_cast<DongAtomId>(B::Select) ||
+                    tag == static_cast<DongAtomId>(B::Summary)) {
                     return "pointer";
                 }
-                if (getAttrValue(inst->view, node, "role", &val)) {
-                    if (equalsAsciiIgnoreCase(val, "button") ||
-                        equalsAsciiIgnoreCase(val, "link") ||
-                        equalsAsciiIgnoreCase(val, "tab") ||
-                        equalsAsciiIgnoreCase(val, "menuitem") ||
-                        equalsAsciiIgnoreCase(val, "checkbox") ||
-                        equalsAsciiIgnoreCase(val, "radio") ||
-                        equalsAsciiIgnoreCase(val, "switch")) {
-                        return "pointer";
-                    }
-                    if (equalsAsciiIgnoreCase(val, "textbox")) {
-                        return "text";
-                    }
-                }
-                if (getAttrValue(inst->view, node, "contenteditable", &val)) {
-                    if (val.empty() || equalsAsciiIgnoreCase(val, "true") ||
-                        equalsAsciiIgnoreCase(val, "plaintext-only")) {
-                        return "text";
-                    }
-                }
-                if (getAttrValue(inst->view, node, "placeholder", nullptr)) {
+                if (tag == static_cast<DongAtomId>(B::Textarea)) {
                     return "text";
                 }
-                if (getAttrValue(inst->view, node, "type", &val)) {
-                    if (equalsAsciiIgnoreCase(val, "text") ||
-                        equalsAsciiIgnoreCase(val, "password") ||
-                        equalsAsciiIgnoreCase(val, "email") ||
-                        equalsAsciiIgnoreCase(val, "search") ||
-                        equalsAsciiIgnoreCase(val, "url") ||
-                        equalsAsciiIgnoreCase(val, "tel") ||
-                        equalsAsciiIgnoreCase(val, "number")) {
-                        return "text";
-                    }
-                    if (equalsAsciiIgnoreCase(val, "button") ||
-                        equalsAsciiIgnoreCase(val, "submit") ||
-                        equalsAsciiIgnoreCase(val, "reset") ||
-                        equalsAsciiIgnoreCase(val, "checkbox") ||
-                        equalsAsciiIgnoreCase(val, "radio") ||
-                        equalsAsciiIgnoreCase(val, "range") ||
-                        equalsAsciiIgnoreCase(val, "color") ||
-                        equalsAsciiIgnoreCase(val, "file")) {
+                if (tag == static_cast<DongAtomId>(B::Input)) {
+                    if (getAttrValue(inst->view, node, "type", &val) &&
+                        (equalsAsciiIgnoreCase(val, "button") ||
+                         equalsAsciiIgnoreCase(val, "submit") ||
+                         equalsAsciiIgnoreCase(val, "reset") ||
+                         equalsAsciiIgnoreCase(val, "checkbox") ||
+                         equalsAsciiIgnoreCase(val, "radio") ||
+                         equalsAsciiIgnoreCase(val, "range") ||
+                         equalsAsciiIgnoreCase(val, "color") ||
+                         equalsAsciiIgnoreCase(val, "file"))) {
                         return "pointer";
                     }
+                    return "text";
+                }
+            }
+            if (getAttrValue(inst->view, node, "href", nullptr) ||
+                getAttrValue(inst->view, node, "onclick", nullptr)) {
+                return "pointer";
+            }
+            if (getAttrValue(inst->view, node, "role", &val)) {
+                if (equalsAsciiIgnoreCase(val, "button") ||
+                    equalsAsciiIgnoreCase(val, "link") ||
+                    equalsAsciiIgnoreCase(val, "tab") ||
+                    equalsAsciiIgnoreCase(val, "menuitem") ||
+                    equalsAsciiIgnoreCase(val, "checkbox") ||
+                    equalsAsciiIgnoreCase(val, "radio") ||
+                    equalsAsciiIgnoreCase(val, "switch")) {
+                    return "pointer";
+                }
+                if (equalsAsciiIgnoreCase(val, "textbox")) {
+                    return "text";
+                }
+            }
+            if (getAttrValue(inst->view, node, "contenteditable", &val)) {
+                if (val.empty() || equalsAsciiIgnoreCase(val, "true") ||
+                    equalsAsciiIgnoreCase(val, "plaintext-only")) {
+                    return "text";
+                }
+            }
+            if (getAttrValue(inst->view, node, "placeholder", nullptr)) {
+                return "text";
+            }
+            if (getAttrValue(inst->view, node, "type", &val)) {
+                if (equalsAsciiIgnoreCase(val, "text") ||
+                    equalsAsciiIgnoreCase(val, "password") ||
+                    equalsAsciiIgnoreCase(val, "email") ||
+                    equalsAsciiIgnoreCase(val, "search") ||
+                    equalsAsciiIgnoreCase(val, "url") ||
+                    equalsAsciiIgnoreCase(val, "tel") ||
+                    equalsAsciiIgnoreCase(val, "number")) {
+                    return "text";
+                }
+                if (equalsAsciiIgnoreCase(val, "button") ||
+                    equalsAsciiIgnoreCase(val, "submit") ||
+                    equalsAsciiIgnoreCase(val, "reset") ||
+                    equalsAsciiIgnoreCase(val, "checkbox") ||
+                    equalsAsciiIgnoreCase(val, "radio") ||
+                    equalsAsciiIgnoreCase(val, "range") ||
+                    equalsAsciiIgnoreCase(val, "color") ||
+                    equalsAsciiIgnoreCase(val, "file")) {
+                    return "pointer";
                 }
             }
         }
-        DongNodeHandle parent = DONG_NODE_HANDLE_INVALID;
-        if (dong_dom_get_parent(inst->view, node, &parent) != DONG_RESULT_OK) {
-            break;
-        }
+        DongNodeHandle parent = arena.parent(node);
+        if (!arena.isAlive(parent)) break;
         node = parent;
     }
 

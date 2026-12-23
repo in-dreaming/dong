@@ -197,6 +197,26 @@ export function createMinigameHostImports(opts = {}) {
     for (let i = 0, r; i < d0.length; i += 4) if (d0[i + 3] > 16 && (Math.abs((r = d0[i]) - d0[i + 1]) > 12 || Math.abs(r - d0[i + 2]) > 12)) { rg = 1; break; }
     return [w, h, -dx, dy, toU8(d0, enc), rg];
   };
+  let rB = 0, rC0 = 32768, rI = 0, tI = 0, dg = 0, dn = 0;
+  let rastG = (fn, g, fi, id, q0, qr, dp, r8 = 255, g8 = 255, b8 = 255) => {
+    if (!fn) return 0;
+    rI || (rI = al0(32), rB = al0(rC0));
+    let go = () => fn(g, fi, id, q0, rB, rC0, rI), ok = go(), w = V(), j = rI >>> 2, rq = w[j + 6];
+    !ok && rq > rC0 && (rq = al0(rq) >>> 0) && (fr(rB), rB = rq, rC0 = w[j + 6], ok = go(), w = V());
+    if (!ok) return 0;
+    let m = U(), [w1, h1, x1, y1, , rg, , ap] = w.subarray(j, j + 8), np = w1 * h1, ds = ap ? ap / qr : q0 < 4 || q0 > 256 ? Math.max(4, Math.min(256, Math.round(q0))) / qr : dp;
+    if (!np || np * (rg ? 4 : 1) > rC0) return 0;
+    let p1 = rg ? m.subarray(rB, rB + np * 4) : new Uint8Array(np * 4);
+    if (!rg) for (let z = 0; z < np * 4; z += 4) p1[z] = r8, p1[z + 1] = g8, p1[z + 2] = b8, p1[z + 3] = m[rB + (z >> 2)];
+    return [w1, h1, x1 | 0, y1 | 0, p1, rg, ds];
+  };
+  let loadImg = (g, id, onP, onI) => {
+    tI || (tI = al0(24));
+    if (!dw("get_texture_info")?.(g, id, tI)) return;
+    let j = tI >>> 2, t = V(), w = t[j + 1], h = t[j + 2], p = t[j + 4] >>> 0, s = rt?.createImage && rC(t[j + 3]), d = dg;
+    if (p && t[j + 5] >= w * h * 4 && w && h && onP) return onP(w, h, U().subarray(p, p + w * h * 4));
+    if (s) { let m = rt.createImage(); m.onload = () => !dn && d == dg && (onI(m), dw("set_image_dimensions")?.(g, id, m.width, m.height), nr()); m.src = s; }
+  };
   let readDL = (e, p) => wz(32, (ptr) => e.dong_web_get_drawlist(p, ptr) ? [0, 0, 0, 0] : [V()[ptr >>> 2] >>> 0, V()[(ptr >>> 2) + 1], V()[(ptr >>> 2) + 2] >>> 0, V()[(ptr >>> 2) + 4] >>> 0]);
   return {
     imports, enc, dec, logs: L0, fontStats: st,
@@ -210,6 +230,6 @@ export function createMinigameHostImports(opts = {}) {
     flushPending: () => Promise.allSettled(P0).then(z0),
     get lastTrap() { return lt; },
     get growCount() { return gc; },
-    _: [U, V, F, rC, wz, rh, al0, fr, dw, nr, D, wb, ws, rf, readDL, () => ts, (x, p, f) => { ex = x; g0 = p >>> 0; f != null && (oF = f); }],
+    _: [U, V, F, rC, wz, rh, al0, fr, dw, nr, D, wb, ws, rf, readDL, () => ts, (x, p, f) => { ex = x; g0 = p >>> 0; f != null && (oF = f); }, rastG, () => (dn = 1, fr(rB), fr(rI), fr(tI), rB = rI = tI = 0), loadImg, () => ++dg],
   };
 }

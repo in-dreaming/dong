@@ -453,6 +453,79 @@ await test("text_measure LRU cache hits, invalidates on registerFont, clipboard 
   assert.match(fetchResults[0].err, /network timeout/);
 });
 
+await test("Canvas2D fallback distinguishes DONG_GLYPH_V2_HOST_CODEPOINT (flags & 2) from HarfBuzz glyph indices (flags == 0) and tints monochrome glyphs", async () => {
+  const cmds = [{
+    type: DONG_DRAW_CMD.TEXT,
+    rect: [0, 0, 100, 24],
+    color: [17 / 255, 34 / 255, 51 / 255, 1],
+    glyphOffset: 0,
+    glyphCount: 2,
+    textFontSize: 16,
+    textBaselineX: 4,
+    textBaselineY: 20,
+  }];
+  const { mem, exports } = makeFakeWasm(cmds);
+  const glyphPtr = 4096;
+  const dv = new DataView(mem.buffer);
+  // Glyph 0: HarfBuzz index 36 (flags=0; must NOT call fillText('$'))
+  dv.setUint32(glyphPtr + 0, 36, true);
+  dv.setFloat32(glyphPtr + 4, 0, true);
+  dv.setFloat32(glyphPtr + 8, 0, true);
+  dv.setUint32(glyphPtr + 12, 1, true);
+  dv.setUint32(glyphPtr + 16, 1000, true);
+  dv.setUint32(glyphPtr + 20, 0, true);
+  // Glyph 1: host codepoint 'A' (65, flags=2 = DONG_GLYPH_V2_HOST_CODEPOINT)
+  dv.setUint32(glyphPtr + 24, 65, true);
+  dv.setFloat32(glyphPtr + 28, 12, true);
+  dv.setFloat32(glyphPtr + 32, 0, true);
+  dv.setUint32(glyphPtr + 36, 2, true);
+  dv.setUint32(glyphPtr + 40, 0, true);
+  dv.setUint32(glyphPtr + 44, 2, true);
+  const origGetDl = exports.dong_web_get_drawlist;
+  exports.dong_web_get_drawlist = (eng, ptr) => {
+    origGetDl(eng, ptr);
+    const d = new DataView(mem.buffer);
+    d.setUint32(ptr + 8, glyphPtr, true);
+    d.setUint32(ptr + 12, 2, true);
+    return 0;
+  };
+  let rasterCalls = 0;
+  exports.dong_web_rasterize_glyph = (_eng, _fid, gid, _px, outPx, _cap, outInfo) => {
+    rasterCalls += 1;
+    assert.equal(gid, 36);
+    new Uint8Array(mem.buffer)[outPx] = 180;
+    const d = new DataView(mem.buffer);
+    d.setUint32(outInfo + 0, 1, true);
+    d.setUint32(outInfo + 4, 1, true);
+    d.setInt32(outInfo + 8, 0, true);
+    d.setInt32(outInfo + 12, 10, true);
+    d.setUint32(outInfo + 20, 0, true);
+    d.setUint32(outInfo + 24, 1, true);
+    d.setUint32(outInfo + 28, 16, true);
+    return 1;
+  };
+  const putPixels = [];
+  const offCtx = makeMockCtx2d();
+  offCtx.createImageData = (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+  offCtx.putImageData = (img) => putPixels.push(Array.from(img.data));
+  const mainCtx = makeMockCtx2d();
+  const wx = makeFakeWx(mainCtx, offCtx);
+  const app = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports }) }, wx },
+    canvas: { width: 200, height: 100, getContext: (k) => (k === "2d" ? mainCtx : null) },
+    width: 200,
+    height: 100,
+  });
+  const { stats } = app.tickAndRender(16);
+  assert.equal(stats.textGlyphs, 2);
+  assert.equal(rasterCalls, 1, "non-host HarfBuzz glyph index must rasterize via dong_web_rasterize_glyph");
+  assert.deepEqual(putPixels[0], [17, 34, 51, 180], "monochrome glyph bitmap must be tinted with cmd.color");
+  assert.ok(!mainCtx.ops.some((op) => op[0] === "fillText" && op[1] === "$"), "must never treat glyph index 36 as '$'");
+  assert.ok(mainCtx.ops.some((op) => op[0] === "fillText" && op[1] === "A"), "HOST_CODEPOINT flag must draw 'A' via fillText");
+  app.destroy();
+});
+
 await test("bundle size gate (brotli < 18,500 bytes, raw < 31,000 bytes)", () => {
   const buf = fs.readFileSync(BUNDLE_PATH);
   const brotli = zlib.brotliCompressSync(buf).length;
