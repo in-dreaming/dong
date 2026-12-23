@@ -49,6 +49,14 @@ enum class TextAlignMode : uint8_t {
     Center,
     Right,
     Justify,
+    Start,
+    End,
+};
+
+enum class TextDirectionMode : uint8_t {
+    Auto = 0, // Detect base direction per paragraph from first strong UAX #9 character
+    Ltr,
+    Rtl,
 };
 
 enum class TextOverflowMode : uint8_t {
@@ -89,6 +97,8 @@ struct FontRequestParams {
     uint16_t font_weight = 400;
     bool italic = false;
     std::string_view lang{};
+    float width_pct = 100.0f;
+    bool is_rtl = false;
 };
 
 // Abstract shaping hook (decouples IFC from HarfBuzz/FontFaceRegistry).
@@ -121,6 +131,7 @@ struct InlineSpanInput {
     float box_height_px = 0.0f;
     // Distance from top of box to baseline; negative means use box_height_px (bottom edge).
     float box_baseline_px = -1.0f;
+    float width_pct = 100.0f;
 };
 
 struct ParagraphStyle {
@@ -139,6 +150,7 @@ struct ParagraphStyle {
     FontHandle fallback_font_handle = kInvalidFontHandle;
     ColorRgba8 ellipsis_color_rgba8 = 0x000000FFu;
     std::string_view lang{};
+    TextDirectionMode direction = TextDirectionMode::Auto;
 };
 
 // One glyph placed in final paragraph coordinates (top-left origin, Y-down).
@@ -162,6 +174,10 @@ struct PositionedGlyphRun {
     uint32_t glyph_offset = 0;
     uint32_t glyph_count = 0;
     bool is_ellipsis = false;
+    uint16_t font_weight = 400;
+    float width_pct = 100.0f;
+    bool italic = false;
+    uint8_t bidi_level = 0;
 };
 
 struct PositionedAtomicBox {
@@ -188,6 +204,7 @@ struct ParagraphLine {
     uint32_t box_count = 0;
     bool hard_break = false;
     bool truncated_with_ellipsis = false;
+    uint8_t base_bidi_level = 0;
 };
 
 // Immutable output of IFC layout; safe to read directly from Painter with zero shaping.
@@ -202,6 +219,7 @@ struct ParagraphLayout {
     float min_content_width = 0.0f;
     float max_content_width = 0.0f;
     bool truncated = false;
+    uint8_t base_bidi_level = 0;
 };
 
 // Phase 1 reusable shaped representation (shape once per dirty paragraph, then
@@ -237,6 +255,17 @@ struct PreparedParagraph {
         bool is_no_line_end = false;
         bool can_break_after = false;
         bool can_break_before = false;
+        uint8_t bidi_level = 0;
+        uint8_t para_bidi_level = 0;
+        bool is_bidi_ws = false;
+        bool is_zwsp = false;
+        bool is_wj = false;
+        bool is_bom = false;
+        bool is_soft_hyphen = false;
+        bool is_sea_script = false;
+        bool is_sea_leading_vowel = false;
+        bool is_sea_dependent_mark = false;
+        bool is_sea_virama = false;
     };
 
     struct SpanMeta {
@@ -256,6 +285,11 @@ struct PreparedParagraph {
         float box_width_px = 0.0f;
         float box_height_px = 0.0f;
         float box_baseline_px = 0.0f;
+        uint16_t font_weight = 400;
+        float width_pct = 100.0f;
+        bool italic = false;
+        std::vector<GlyphItem> soft_hyphen_glyphs;
+        float soft_hyphen_width_px = 0.0f;
     };
 
     ParagraphStyle style{};
@@ -269,6 +303,7 @@ struct PreparedParagraph {
     float min_content_width = 0.0f;
     float max_content_width = 0.0f;
     bool has_hard_break = false;
+    uint8_t base_bidi_level = 0;
 };
 
 struct IntrinsicWidths {

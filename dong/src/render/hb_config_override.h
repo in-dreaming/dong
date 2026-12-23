@@ -3,7 +3,7 @@
 
 /*
  * Minimal HarfBuzz 12.x build configuration for Dong's zero-FreeType text stack
- * (HarfBuzz-lean -> Slug curve outline extraction + COLRv0/CBDT/sbix color emoji).
+ * (HarfBuzz-lean -> Slug curve outline extraction + COLRv0/COLRv1/CBDT/sbix color emoji).
  *
  * Usage:
  *   Compile harfbuzz.cc with:
@@ -123,9 +123,7 @@
 #ifndef HB_NO_OT_SHAPE_FRACTIONS
 #define HB_NO_OT_SHAPE_FRACTIONS
 #endif
-#ifndef HB_NO_PAINT
-#define HB_NO_PAINT          /* COLRv1 paint API unused; COLRv0 layers + PNG kept */
-#endif
+#undef HB_NO_PAINT          /* COLRv1 paint API enabled for ColorEmojiAtlasV2 software rasterizer */
 #ifndef HB_NO_SETLOCALE
 #define HB_NO_SETLOCALE
 #endif

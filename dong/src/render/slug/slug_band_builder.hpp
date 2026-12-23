@@ -9,9 +9,12 @@ namespace dong::render::slug {
 // Result of building band data for one glyph.
 struct BandBuildResult {
     std::vector<BandTexel> texels;
+    std::vector<uint32_t> band_curve_indices; // curve index (in input `curves`) for each data texel
     uint32_t texels_used = 0;
     uint16_t hband_count = 0;   // horizontal bands (Y direction)
     uint16_t vband_count = 0;   // vertical bands (X direction)
+    std::vector<uint16_t> hband_counts;
+    std::vector<uint16_t> vband_counts;
     float band_scale_x = 0.0f;
     float band_scale_y = 0.0f;
 };
@@ -26,5 +29,11 @@ BandBuildResult buildBands(const std::vector<QuadraticBezier>& curves,
                            const BBox& bbox,
                            uint32_t curve_tex_base_x,
                            uint32_t curve_tex_base_y);
+
+// Build band metadata in curve-index space (no single-row curve-texture assumption).
+// Callers place each curve on a row-safe (x, y) and each band's curve-index list on
+// a single row, rebasing headers to linear offsets relative to glyphLoc.
+BandBuildResult buildBandsUnplaced(const std::vector<QuadraticBezier>& curves,
+                                   const BBox& bbox);
 
 } // namespace dong::render::slug

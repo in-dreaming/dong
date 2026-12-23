@@ -318,11 +318,39 @@ FontFaceMetrics extractMetrics(hb_face_t* face, hb_font_t* font) {
 
     m.line_height = m.ascender - m.descender + m.line_gap;
 
-    // 5. Color font capability flags (COLRv0 layers + CBDT/sbix PNG).
+    // 5. Color font capability flags (COLRv0 layers + COLRv1 paint + CBDT/sbix PNG).
     m.has_color_layers = hb_ot_color_has_layers(face) != 0;
+    m.has_color_paint = hb_ot_color_has_paint(face) != 0;
     m.has_color_png = hb_ot_color_has_png(face) != 0;
 
     return m;
+}
+
+uint64_t packVariationKey(const FontVariationParams& v) noexcept {
+    const uint64_t w = static_cast<uint64_t>(std::clamp<int>(static_cast<int>(std::lround(v.weight * 10.0f)), 0, 10000));
+    const uint64_t wd = static_cast<uint64_t>(std::clamp<int>(static_cast<int>(std::lround(v.width_pct * 10.0f)), 0, 3000));
+    const uint64_t it = v.italic ? 1ULL : 0ULL;
+    const uint64_t opsz = static_cast<uint64_t>(std::clamp<int>(static_cast<int>(std::lround(v.font_size * 10.0f)), 0, 20000));
+    return (w) | (wd << 16) | (it << 30) | (opsz << 32);
+}
+
+std::vector<VariationAxisInfo> extractVariationAxes(hb_face_t* face) {
+    std::vector<VariationAxisInfo> out;
+    if (!face || !hb_ot_var_has_data(face)) return out;
+    unsigned int count = hb_ot_var_get_axis_count(face);
+    if (count == 0u) return out;
+    std::vector<hb_ot_var_axis_info_t> infos(count);
+    hb_ot_var_get_axis_infos(face, 0, &count, infos.data());
+    out.reserve(count);
+    for (unsigned int i = 0; i < count; ++i) {
+        out.push_back(VariationAxisInfo{
+            static_cast<uint32_t>(infos[i].tag),
+            infos[i].min_value,
+            infos[i].default_value,
+            infos[i].max_value,
+        });
+    }
+    return out;
 }
 
 } // namespace
@@ -378,6 +406,15 @@ size_t FontFaceKeyHash::operator()(const FontFaceKey& k) const noexcept {
 // FontFaceEntry
 // =============================================================================
 
+uint64_t hashFontVariation(const FontVariationParams& vars) noexcept {
+    const uint64_t k = packVariationKey(vars);
+    uint64_t x = k ^ 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return x;
+}
+
 FontFaceEntry::FontFaceEntry(std::string path,
                              uint32_t face_index,
                              std::shared_ptr<OwnedHbBlob> file_blob,
@@ -389,9 +426,17 @@ FontFaceEntry::FontFaceEntry(std::string path,
       file_blob_(std::move(file_blob)),
       face_(face),
       font_(font),
-      metrics_(metrics) {}
+      metrics_(metrics),
+      axes_(extractVariationAxes(face)) {}
 
 FontFaceEntry::~FontFaceEntry() {
+    {
+        dong::UniqueLock<dong::SharedMutex> lock(var_mutex_);
+        for (auto& [_, vf] : variation_fonts_) {
+            if (vf) hb_font_destroy(vf);
+        }
+        variation_fonts_.clear();
+    }
     if (font_) {
         hb_font_destroy(font_);
         font_ = nullptr;
@@ -400,6 +445,74 @@ FontFaceEntry::~FontFaceEntry() {
         hb_face_destroy(face_);
         face_ = nullptr;
     }
+}
+
+hb_font_t* FontFaceEntry::getOrCreateVariationFont(const FontVariationParams& vars) const {
+    if (axes_.empty() || !face_ || !font_) {
+        return font_;
+    }
+
+    // Build clamped axis settings only for axes present in fvar.
+    std::vector<hb_variation_t> hvars;
+    hvars.reserve(axes_.size());
+    bool differs_from_default = false;
+    for (const auto& ax : axes_) {
+        float target = ax.default_value;
+        if (ax.tag == HB_OT_TAG_VAR_AXIS_WEIGHT) {
+            target = std::clamp(vars.weight, ax.min_value, ax.max_value);
+        } else if (ax.tag == HB_OT_TAG_VAR_AXIS_WIDTH) {
+            target = std::clamp(vars.width_pct, ax.min_value, ax.max_value);
+        } else if (ax.tag == HB_OT_TAG_VAR_AXIS_ITALIC) {
+            target = std::clamp(vars.italic ? 1.0f : 0.0f, ax.min_value, ax.max_value);
+        } else if (ax.tag == HB_OT_TAG_VAR_AXIS_SLANT) {
+            target = std::clamp(vars.italic ? -12.0f : 0.0f, ax.min_value, ax.max_value);
+        } else if (ax.tag == HB_OT_TAG_VAR_AXIS_OPTICAL_SIZE && vars.font_size > 0.0f) {
+            target = std::clamp(vars.font_size, ax.min_value, ax.max_value);
+        } else {
+            continue;
+        }
+        if (std::fabs(target - ax.default_value) > 1e-3f) {
+            differs_from_default = true;
+        }
+        hvars.push_back(hb_variation_t{ax.tag, target});
+    }
+    if (!differs_from_default || hvars.empty()) {
+        return font_;
+    }
+
+    // Quantize key based on effective clamped axis values to avoid redundant sub-fonts.
+    const uint64_t key = packVariationKey(vars);
+    {
+        dong::SharedLock<dong::SharedMutex> rlock(var_mutex_);
+        if (auto it = variation_fonts_.find(key); it != variation_fonts_.end()) {
+            return it->second;
+        }
+    }
+
+    dong::UniqueLock<dong::SharedMutex> wlock(var_mutex_);
+    if (auto it = variation_fonts_.find(key); it != variation_fonts_.end()) {
+        return it->second;
+    }
+
+    hb_font_t* vf = hb_font_create(face_);
+    if (!vf || vf == hb_font_get_empty()) {
+        if (vf) hb_font_destroy(vf);
+        return font_;
+    }
+    const unsigned int upem = metrics_.units_per_em;
+    const int scale = static_cast<int>(upem > 0u ? upem : 1000u);
+    hb_font_set_scale(vf, scale, scale);
+    hb_ot_font_set_funcs(vf);
+    hb_font_set_variations(vf, hvars.data(), static_cast<unsigned int>(hvars.size()));
+    hb_font_make_immutable(vf);
+
+    // Keep variation cache bounded with zero memory leaks.
+    if (variation_fonts_.size() >= 128u) {
+        hb_font_destroy(vf);
+        return font_;
+    }
+    variation_fonts_.emplace(key, vf);
+    return vf;
 }
 
 // =============================================================================
@@ -580,11 +693,12 @@ bool FontFaceRegistry::getMetrics(const FontFaceEntry& entry, FontFaceMetrics& o
 bool FontFaceRegistry::getGlyphOutline(const FontFaceEntry& entry,
                                        uint32_t glyph_id,
                                        std::vector<QuadraticBezier>& out_curves,
-                                       BBox* out_bbox) {
+                                       BBox* out_bbox,
+                                       const FontVariationParams* vars) {
     out_curves.clear();
     if (out_bbox) *out_bbox = BBox{};
 
-    hb_font_t* font = entry.hbFont();
+    hb_font_t* font = vars ? entry.getOrCreateVariationFont(*vars) : entry.hbFont();
     if (!font) return false;
 
     const uint32_t upem = entry.metrics().units_per_em;
@@ -622,9 +736,10 @@ bool FontFaceRegistry::getNominalGlyph(const FontFaceEntry& entry,
 
 bool FontFaceRegistry::getGlyphAdvance(const FontFaceEntry& entry,
                                        uint32_t glyph_id,
-                                       int32_t& out_x_advance) {
+                                       int32_t& out_x_advance,
+                                       const FontVariationParams* vars) {
     out_x_advance = 0;
-    hb_font_t* font = entry.hbFont();
+    hb_font_t* font = vars ? entry.getOrCreateVariationFont(*vars) : entry.hbFont();
     if (!font) return false;
     out_x_advance = static_cast<int32_t>(
         hb_font_get_glyph_h_advance(font, static_cast<hb_codepoint_t>(glyph_id)));
@@ -645,6 +760,10 @@ ColorGlyphInfo FontFaceRegistry::detectColorGlyph(const FontFaceEntry& entry,
             info.has_layers = true;
             info.layer_count = total;
         }
+    }
+
+    if (entry.metrics().has_color_paint) {
+        info.has_paint = hb_ot_color_glyph_has_paint(face, static_cast<hb_codepoint_t>(glyph_id)) != 0;
     }
 
     if (entry.metrics().has_color_png) {
@@ -732,11 +851,15 @@ bool FontFaceRegistry::shapeUtf8(const FontFaceEntry& entry,
                                  std::string_view utf8,
                                  std::vector<RegistryShapedGlyph>& out_glyphs,
                                  int32_t* out_total_advance,
-                                 const char* bcp47_lang) {
+                                 const char* bcp47_lang,
+                                 const FontVariationParams* vars,
+                                 int8_t direction_override,
+                                 bool* out_is_rtl) {
     out_glyphs.clear();
     if (out_total_advance) *out_total_advance = 0;
+    if (out_is_rtl) *out_is_rtl = false;
 
-    hb_font_t* font = entry.hbFont();
+    hb_font_t* font = vars ? entry.getOrCreateVariationFont(*vars) : entry.hbFont();
     if (!font) return false;
     if (utf8.empty()) return true;
 
@@ -749,11 +872,19 @@ bool FontFaceRegistry::shapeUtf8(const FontFaceEntry& entry,
                        0,
                        static_cast<int>(utf8.size()));
     hb_buffer_guess_segment_properties(buf);
+    if (direction_override > 0) {
+        hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+    } else if (direction_override < 0) {
+        hb_buffer_set_direction(buf, HB_DIRECTION_RTL);
+    }
     if (bcp47_lang && bcp47_lang[0] != '\0') {
         hb_buffer_set_language(buf, hb_language_from_string(bcp47_lang, -1));
     }
 
     hb_shape(font, buf, nullptr, 0);
+    if (out_is_rtl) {
+        *out_is_rtl = (hb_buffer_get_direction(buf) == HB_DIRECTION_RTL);
+    }
 
     unsigned int glyph_count = 0;
     const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buf, &glyph_count);

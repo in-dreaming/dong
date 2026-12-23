@@ -26,6 +26,7 @@ struct ColorEmojiDrawV2 {
     uint32_t color_rgba8 = 0xFFFFFFFFu; // Premultiplied tint 0xRRGGBBAA
     uint32_t clip_index = DONG_NO_CLIP_INDEX;
     uint32_t ppem = 0;
+    bool is_colr_paint = false;
 };
 
 struct SlugEmitStats {
@@ -126,6 +127,7 @@ private:
     bool ensureSlugGlyph(const FontFaceEntry& face,
                          FontHandle font_handle,
                          uint32_t glyph_id,
+                         const FontVariationParams* vars,
                          GlyphEntryV2& out_entry,
                          SlugEmitStats& stats);
 

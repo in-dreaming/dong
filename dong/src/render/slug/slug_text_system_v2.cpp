@@ -81,6 +81,48 @@ void pushShapedGlyph(const RegistryShapedGlyph& g,
     out.push_back(sg);
 }
 
+void reverseGlyphClustersToLogical(std::vector<RegistryShapedGlyph>& glyphs) {
+    if (glyphs.size() <= 1u) return;
+    // Reverse order of cluster groups while keeping intra-cluster glyph order intact,
+    // so L2 cluster reversal during line layout restores HarfBuzz's exact visual glyph order.
+    struct Range { size_t begin; size_t end; };
+    std::vector<Range> ranges;
+    size_t i = 0;
+    while (i < glyphs.size()) {
+        size_t j = i + 1u;
+        const uint32_t cl = glyphs[i].cluster;
+        while (j < glyphs.size() && glyphs[j].cluster == cl) {
+            ++j;
+        }
+        ranges.push_back(Range{i, j});
+        i = j;
+    }
+    if (ranges.size() <= 1u) return;
+    std::vector<RegistryShapedGlyph> reordered;
+    reordered.reserve(glyphs.size());
+    for (size_t ri = ranges.size(); ri > 0u; --ri) {
+        const auto& r = ranges[ri - 1u];
+        for (size_t k = r.begin; k < r.end; ++k) {
+            reordered.push_back(glyphs[k]);
+        }
+    }
+    glyphs.swap(reordered);
+}
+
+uint64_t makeCacheFontId(FontHandle handle, const FontFaceEntry& face,
+                         const FontVariationParams* vars) noexcept {
+    if (!vars || !face.isVariable()) {
+        return handle;
+    }
+    const uint64_t vh = hashFontVariation(*vars);
+    // Derive a deterministic distinct cache namespace preserving high entropy from handle & variation.
+    uint64_t mixed = handle ^ (vh * 0x9e3779b97f4a7c15ULL);
+    mixed ^= mixed >> 30;
+    mixed *= 0xbf58476d1ce4e5b9ULL;
+    mixed ^= mixed >> 27;
+    return mixed | (1ULL << 63); // keep variable instances separated from static handle space
+}
+
 } // namespace
 
 uint32_t premultiplyRgba8(uint32_t straight_rgba8) noexcept {
@@ -181,11 +223,24 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
         lang_cstr = lang_owned.c_str();
     }
 
+    const FontVariationParams vars{
+        static_cast<float>(params.font_weight > 0u ? params.font_weight : 400u),
+        params.width_pct > 0.0f ? params.width_pct : 100.0f,
+        params.italic,
+        params.font_size,
+    };
+    const int8_t dir_override = params.is_rtl ? -1 : 1;
+
     // Fast path: no fallbacks or dynamic resolver configured, shape whole slice once.
     if (fallbacks.empty() && !missing_resolver) {
         std::vector<RegistryShapedGlyph> tmp;
-        if (!FontFaceRegistry::shapeUtf8(*primary, utf8_slice, tmp, nullptr, lang_cstr)) {
+        bool shaped_rtl = false;
+        const FontVariationParams* vp = primary->isVariable() ? &vars : nullptr;
+        if (!FontFaceRegistry::shapeUtf8(*primary, utf8_slice, tmp, nullptr, lang_cstr, vp, dir_override, &shaped_rtl)) {
             return false;
+        }
+        if (shaped_rtl) {
+            reverseGlyphClustersToLogical(tmp);
         }
         const FontFaceMetrics& m = primary->metrics();
         out_glyphs.reserve(tmp.size());
@@ -280,14 +335,16 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
 
         uint32_t gid = 0;
         const bool primary_has = FontFaceRegistry::getNominalGlyph(*primary, base_cp, gid) && gid != 0;
-        const bool primary_is_color = primary->metrics().has_color_png || primary->metrics().has_color_layers;
+        const bool primary_is_color = primary->metrics().has_color_png ||
+                                      primary->metrics().has_color_layers ||
+                                      primary->metrics().has_color_paint;
         const bool prefer_color = !has_vs15 && !primary_is_color &&
                                   (has_vs16 || has_zwj || has_emoji_mod || is_ri_pair || isEmojiPresentation(base_cp));
 
         if (!primary_has || prefer_color) {
             if (prefer_color) {
                 for (const auto& [fh, fe] : fallbacks) {
-                    if (!(fe->metrics().has_color_png || fe->metrics().has_color_layers)) {
+                    if (!(fe->metrics().has_color_png || fe->metrics().has_color_layers || fe->metrics().has_color_paint)) {
                         continue;
                     }
                     uint32_t fgid = 0;
@@ -351,8 +408,13 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
     for (const auto& r : runs) {
         tmp.clear();
         const std::string_view sub = utf8_slice.substr(r.start, r.end - r.start);
-        if (!FontFaceRegistry::shapeUtf8(*r.face, sub, tmp, nullptr, lang_cstr)) {
+        bool shaped_rtl = false;
+        const FontVariationParams* vp = r.face->isVariable() ? &vars : nullptr;
+        if (!FontFaceRegistry::shapeUtf8(*r.face, sub, tmp, nullptr, lang_cstr, vp, dir_override, &shaped_rtl)) {
             return false;
+        }
+        if (shaped_rtl) {
+            reverseGlyphClustersToLogical(tmp);
         }
         const FontFaceMetrics& m = r.face->metrics();
         for (const auto& g : tmp) {
@@ -365,21 +427,23 @@ bool SlugTextSystemV2::shape(std::string_view utf8_slice,
 bool SlugTextSystemV2::ensureSlugGlyph(const FontFaceEntry& face,
                                        FontHandle font_handle,
                                        uint32_t glyph_id,
+                                       const FontVariationParams* vars,
                                        GlyphEntryV2& out_entry,
                                        SlugEmitStats& stats) {
-    if (slug_cache_.getGlyph(font_handle, glyph_id, out_entry)) {
+    const uint64_t cache_font_id = makeCacheFontId(font_handle, face, vars);
+    if (slug_cache_.getGlyph(cache_font_id, glyph_id, out_entry)) {
         ++stats.cache_hits;
         return true;
     }
 
     std::vector<QuadraticBezier> curves;
     BBox bbox;
-    if (!FontFaceRegistry::getGlyphOutline(face, glyph_id, curves, &bbox) || curves.empty() || !bbox.valid()) {
+    if (!FontFaceRegistry::getGlyphOutline(face, glyph_id, curves, &bbox, vars) || curves.empty() || !bbox.valid()) {
         ++stats.skipped_empty_glyphs;
         return false;
     }
 
-    if (!slug_cache_.insertGlyph(font_handle, glyph_id, curves, bbox, out_entry)) {
+    if (!slug_cache_.insertGlyph(cache_font_id, glyph_id, curves, bbox, out_entry)) {
         ++stats.skipped_empty_glyphs;
         return false;
     }
@@ -447,20 +511,28 @@ SlugEmitStats SlugTextSystemV2::emitGlyphInstances(
             static_cast<size_t>(run.glyph_offset) + run.glyph_count,
             layout.positioned_glyphs.size());
 
+        const FontVariationParams run_vars{
+            static_cast<float>(run.font_weight > 0u ? run.font_weight : 400u),
+            run.width_pct > 0.0f ? run.width_pct : 100.0f,
+            run.italic,
+            run.font_size,
+        };
+        const FontVariationParams* vp = face->isVariable() ? &run_vars : nullptr;
+
         for (size_t gi = run.glyph_offset; gi < end; ++gi) {
             const auto& g = layout.positioned_glyphs[gi];
             const float gx = origin_x + g.x;
             const float gy = origin_y + g.y;
 
             // 1) Color emoji check (only pay the query when the face actually has color tables).
-            if (metrics.has_color_png || metrics.has_color_layers) {
+            if (metrics.has_color_png || metrics.has_color_layers || metrics.has_color_paint) {
                 const ColorGlyphInfo cinfo = FontFaceRegistry::detectColorGlyph(*face, g.glyph_id, ppem);
                 if (cinfo.has_layers) {
                     colr_layers.clear();
                     if (FontFaceRegistry::getColorGlyphLayers(*face, g.glyph_id, colr_layers)) {
                         for (const auto& layer : colr_layers) {
                             GlyphEntryV2 lentry{};
-                            if (!ensureSlugGlyph(*face, run.font_handle, layer.glyph_id, lentry, stats)) {
+                            if (!ensureSlugGlyph(*face, run.font_handle, layer.glyph_id, vp, lentry, stats)) {
                                 continue;
                             }
                             const uint32_t lcolor = layer.is_foreground
@@ -474,7 +546,7 @@ SlugEmitStats SlugTextSystemV2::emitGlyphInstances(
                         continue;
                     }
                 }
-                if (cinfo.has_png) {
+                if (cinfo.has_png || cinfo.has_paint) {
                     if (out_emoji_draws) {
                         const float asc_px = metrics.ascender * scale;
                         const float desc_px = metrics.descender * scale; // negative
@@ -492,6 +564,7 @@ SlugEmitStats SlugTextSystemV2::emitGlyphInstances(
                             emoji_tint,
                             clip_index,
                             ppem,
+                            !cinfo.has_png && cinfo.has_paint,
                         });
                     }
                     ++stats.emoji_glyphs_emitted;
@@ -501,7 +574,7 @@ SlugEmitStats SlugTextSystemV2::emitGlyphInstances(
 
             // 2) Standard monochrome Slug vector glyph.
             GlyphEntryV2 entry{};
-            if (!ensureSlugGlyph(*face, run.font_handle, g.glyph_id, entry, stats)) {
+            if (!ensureSlugGlyph(*face, run.font_handle, g.glyph_id, vp, entry, stats)) {
                 continue;
             }
             // Note: PositionedGlyphRun stores font_size (px); SlugCacheV2 stores EM-normalized curves.

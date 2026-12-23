@@ -233,4 +233,75 @@ BandBuildResult buildBands(const std::vector<QuadraticBezier>& curves,
     return result;
 }
 
+BandBuildResult buildBandsUnplaced(const std::vector<QuadraticBezier>& curves,
+                                   const BBox& bbox) {
+    BandBuildResult result;
+    if (curves.empty() || !bbox.valid()) return result;
+
+    std::vector<BBox> curve_boxes;
+    curve_boxes.reserve(curves.size());
+    for (const auto& c : curves) {
+        curve_boxes.push_back(curveBBox(c));
+    }
+
+    result.hband_count = findOptimalBandCount(curve_boxes, bbox.min_y, bbox.max_y, true);
+    result.vband_count = findOptimalBandCount(curve_boxes, bbox.min_x, bbox.max_x, false);
+
+    const float w = bbox.width();
+    const float h = bbox.height();
+    result.band_scale_x = (w > 0.0f) ? (static_cast<float>(result.vband_count) / w) : 0.0f;
+    result.band_scale_y = (h > 0.0f) ? (static_cast<float>(result.hband_count) / h) : 0.0f;
+
+    auto hbands = buildBandCurveLists(curve_boxes, result.hband_count,
+                                      bbox.min_y, bbox.max_y, true);
+    auto vbands = buildBandCurveLists(curve_boxes, result.vband_count,
+                                      bbox.min_x, bbox.max_x, false);
+
+    sortBandCurves(hbands, curve_boxes, true);
+    sortBandCurves(vbands, curve_boxes, false);
+
+    const uint32_t header_count = static_cast<uint32_t>(result.hband_count) +
+                                  static_cast<uint32_t>(result.vband_count);
+    uint64_t total_data = 0;
+    result.hband_counts.reserve(result.hband_count);
+    for (const auto& b : hbands) {
+        if (b.curve_count > 0xFFFFu) return BandBuildResult{};
+        result.hband_counts.push_back(static_cast<uint16_t>(b.curve_count));
+        total_data += b.curve_count;
+    }
+    result.vband_counts.reserve(result.vband_count);
+    for (const auto& b : vbands) {
+        if (b.curve_count > 0xFFFFu) return BandBuildResult{};
+        result.vband_counts.push_back(static_cast<uint16_t>(b.curve_count));
+        total_data += b.curve_count;
+    }
+    if (static_cast<uint64_t>(header_count) + total_data > 0xFFFFu) {
+        return BandBuildResult{};
+    }
+
+    result.band_curve_indices.reserve(static_cast<size_t>(total_data));
+    result.texels.resize(static_cast<size_t>(header_count) + static_cast<size_t>(total_data));
+    uint32_t data_offset = header_count;
+
+    for (uint16_t b = 0; b < result.hband_count; ++b) {
+        result.texels[b].u[0] = static_cast<uint16_t>(hbands[b].curve_count);
+        result.texels[b].u[1] = static_cast<uint16_t>(data_offset);
+        for (uint32_t ci : hbands[b].curve_indices) {
+            result.band_curve_indices.push_back(ci);
+            ++data_offset;
+        }
+    }
+    for (uint16_t b = 0; b < result.vband_count; ++b) {
+        const uint32_t header_idx = result.hband_count + b;
+        result.texels[header_idx].u[0] = static_cast<uint16_t>(vbands[b].curve_count);
+        result.texels[header_idx].u[1] = static_cast<uint16_t>(data_offset);
+        for (uint32_t ci : vbands[b].curve_indices) {
+            result.band_curve_indices.push_back(ci);
+            ++data_offset;
+        }
+    }
+    result.texels_used = data_offset;
+    return result;
+}
+
 } // namespace dong::render::slug

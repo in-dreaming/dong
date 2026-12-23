@@ -56,8 +56,32 @@ struct FontFaceMetrics {
     bool has_os2 = false;
     bool use_typo_metrics = false;
     bool has_color_layers = false;  // Face contains COLRv0 table
+    bool has_color_paint = false;   // Face contains COLRv1 paint table
     bool has_color_png = false;     // Face contains CBDT or sbix PNG table
 };
+
+// OpenType Variable Font axis descriptor cached on FontFaceEntry.
+struct VariationAxisInfo {
+    uint32_t tag = 0;       // OpenType tag ('wght', 'wdth', 'ital', 'slnt', 'opsz')
+    float min_value = 0.0f;
+    float default_value = 0.0f;
+    float max_value = 0.0f;
+};
+
+// CSS-mapped variation instance parameters applied via hb_font_set_variations.
+struct FontVariationParams {
+    float weight = 400.0f;     // CSS font-weight (100..900) -> 'wght'
+    float width_pct = 100.0f;  // CSS font-stretch % (50..200) -> 'wdth'
+    bool italic = false;       // -> 'ital' (1.0/0.0) and 'slnt' (-12.0/0.0)
+    float font_size = 0.0f;    // Optical size px (> 0) -> 'opsz'
+
+    bool operator==(const FontVariationParams& o) const noexcept {
+        return weight == o.weight && width_pct == o.width_pct &&
+               italic == o.italic && font_size == o.font_size;
+    }
+};
+
+uint64_t hashFontVariation(const FontVariationParams& vars) noexcept;
 
 // Cache key identifying a face inside a TTF/OTF/TTC file.
 struct FontFaceKey {
@@ -96,6 +120,10 @@ public:
     hb_face_t* hbFace() const noexcept { return face_; }
     hb_font_t* hbFont() const noexcept { return font_; }
     const FontFaceMetrics& metrics() const noexcept { return metrics_; }
+    bool isVariable() const noexcept { return !axes_.empty(); }
+    const std::vector<VariationAxisInfo>& variationAxes() const noexcept { return axes_; }
+    // Returns cached immutable variation hb_font_t* (or base hbFont() if non-variable/default).
+    hb_font_t* getOrCreateVariationFont(const FontVariationParams& vars) const;
 
 private:
     std::string path_;
@@ -104,12 +132,16 @@ private:
     hb_face_t* face_ = nullptr;
     hb_font_t* font_ = nullptr;
     FontFaceMetrics metrics_{};
+    std::vector<VariationAxisInfo> axes_;
+    mutable dong::SharedMutex var_mutex_;
+    mutable std::unordered_map<uint64_t, hb_font_t*> variation_fonts_;
 };
 
 // Color emoji capability summary for a single glyph.
 struct ColorGlyphInfo {
     bool has_layers = false;    // COLRv0 layered vector glyph
     uint32_t layer_count = 0;
+    bool has_paint = false;     // COLRv1 paint-tree glyph
     bool has_png = false;       // CBDT/sbix embedded PNG glyph
 };
 
@@ -180,7 +212,8 @@ public:
     static bool getGlyphOutline(const FontFaceEntry& entry,
                                 uint32_t glyph_id,
                                 std::vector<slug::QuadraticBezier>& out_curves,
-                                slug::BBox* out_bbox = nullptr);
+                                slug::BBox* out_bbox = nullptr,
+                                const FontVariationParams* vars = nullptr);
 
     // Lookup nominal glyph ID for a Unicode codepoint.
     static bool getNominalGlyph(const FontFaceEntry& entry,
@@ -190,9 +223,10 @@ public:
     // Query horizontal advance in design units.
     static bool getGlyphAdvance(const FontFaceEntry& entry,
                                 uint32_t glyph_id,
-                                int32_t& out_x_advance);
+                                int32_t& out_x_advance,
+                                const FontVariationParams* vars = nullptr);
 
-    // Check COLRv0 vector layer & CBDT/sbix PNG availability for a glyph.
+    // Check COLRv0 vector layer, COLRv1 paint, & CBDT/sbix PNG availability for a glyph.
     // If ppem > 0, checks PNG lookup using a temporary sub-font at that ppem.
     static ColorGlyphInfo detectColorGlyph(const FontFaceEntry& entry,
                                            uint32_t glyph_id,
@@ -212,11 +246,15 @@ public:
 
     // Shape a UTF-8 string using a thread-local pooled hb_buffer_t.
     // Outputs glyph IDs, UTF-8 byte clusters, and design-unit advances/offsets.
+    // direction_override: 0 = auto-guess, >0 = force LTR, <0 = force RTL.
     static bool shapeUtf8(const FontFaceEntry& entry,
                           std::string_view utf8,
                           std::vector<RegistryShapedGlyph>& out_glyphs,
                           int32_t* out_total_advance = nullptr,
-                          const char* bcp47_lang = nullptr);
+                          const char* bcp47_lang = nullptr,
+                          const FontVariationParams* vars = nullptr,
+                          int8_t direction_override = 0,
+                          bool* out_is_rtl = nullptr);
 
 private:
     std::shared_ptr<OwnedHbBlob> getOrMapBlobLocked(const std::string& path);

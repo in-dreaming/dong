@@ -1,7 +1,9 @@
 #include "font_resolver_v2.hpp"
+#include "embedded_fallback_font.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -223,6 +225,102 @@ int main() {
         for (auto& th : threads) th.join();
         CHECK(mt_failures.load() == 0, "MT failures: %d", mt_failures.load());
         std::printf("  [MT] 4 threads x 100 resolve+fallback iterations: OK\n");
+    }
+
+    // 8. Platform font directories & cmap bitset skipping stats.
+    {
+        const auto sys_dirs = FontResolverV2::defaultSystemFontDirs();
+        CHECK(!sys_dirs.empty(), "defaultSystemFontDirs must not be empty");
+#if defined(_WIN32)
+        bool has_windows_fonts = false;
+        for (const auto& d : sys_dirs) {
+            if (d.find("Fonts") != std::string::npos || d.find("fonts") != std::string::npos) {
+                has_windows_fonts = true;
+            }
+        }
+        CHECK(has_windows_fonts, "Windows system dirs must include Fonts folder");
+#endif
+        const auto indexed = resolver.getIndexedFonts();
+        size_t with_cmap = 0;
+        for (const auto& rec : indexed) {
+            if (rec.has_cmap_pages) ++with_cmap;
+        }
+        // Symbol-only legacy fonts (platform 3 encoding 0, e.g. Webdings/Wingdings) lack Unicode cmap.
+        CHECK(with_cmap > 0 && with_cmap * 10 >= indexed.size() * 9,
+              "Expected Unicode cmap page bitset populated on >=90%% of indexed fonts (%zu/%zu)",
+              with_cmap, indexed.size());
+        resolver.clearMemoCache();
+        const uint64_t skip_before = resolver.getStats().cmap_skipped;
+        ResolvedFont r_emoji = resolver.findFallbackForCodepoint(0x1F600u, "Liberation Sans, sans-serif", 400, false);
+        const uint64_t skip_after = resolver.getStats().cmap_skipped;
+        CHECK(r_emoji.valid(), "Emoji fallback with cmap bitset failed");
+        if (indexed.size() > 2) {
+            CHECK(skip_after > skip_before,
+                  "Expected cmap bitset to skip inapplicable fonts (delta=%llu)",
+                  static_cast<unsigned long long>(skip_after - skip_before));
+        }
+        std::printf("  [CmapBitset] fonts=%zu skipped_on_emoji=%llu\n",
+                    with_cmap, static_cast<unsigned long long>(skip_after - skip_before));
+    }
+
+    // 9. Embedded fallback font activates automatically when zero system fonts are available.
+    {
+        FontFaceRegistry empty_reg;
+        FontResolverV2 empty_res(empty_reg);
+        ResolvedFont fb = empty_res.resolve("NonExistentFamily, sans-serif", 400, false, false);
+        CHECK(fb.valid() && fb.path == dong::render::kEmbeddedFallbackFontPath,
+              "Expected automatic embedded fallback font, got '%s'", fb.path.c_str());
+        auto entry = empty_reg.getOrLoadFace(fb.path, fb.face_index);
+        CHECK(entry != nullptr, "Failed to load embedded fallback font face");
+        if (entry) {
+            std::vector<dong::render::RegistryShapedGlyph> shaped;
+            int32_t total_adv = 0;
+            CHECK(FontFaceRegistry::shapeUtf8(*entry, "Hello!", shaped, &total_adv) &&
+                      shaped.size() == 6 && total_adv > 0,
+                  "Embedded fallback failed to shape 'Hello!'");
+        }
+        std::printf("  [EmbeddedFallback] resolved=%s\n", fb.path.c_str());
+    }
+
+    // 10. HarfBuzz Variable Font variations (wght axis changes advance / outline width).
+    {
+        const char* vf_candidates[] = {
+            "C:/Windows/Fonts/SegUIVar.ttf",
+            "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-VF.ttf",
+        };
+        const char* vf_path = nullptr;
+        std::error_code ec;
+        for (const char* p : vf_candidates) {
+            if (std::filesystem::exists(p, ec) && !ec) {
+                vf_path = p;
+                break;
+            }
+        }
+        if (vf_path) {
+            auto vf = registry.getOrLoadFace(vf_path, 0);
+            CHECK(vf != nullptr && vf->isVariable(), "Expected variable font at %s", vf_path);
+            if (vf && vf->isVariable()) {
+                uint32_t gid = 0;
+                CHECK(FontFaceRegistry::getNominalGlyph(*vf, 'H', gid) && gid != 0,
+                      "Variable font missing glyph 'H'");
+                dong::render::FontVariationParams light{200.0f, 100.0f, false, 16.0f};
+                dong::render::FontVariationParams heavy{800.0f, 100.0f, false, 16.0f};
+                int32_t adv_light = 0, adv_heavy = 0;
+                CHECK(FontFaceRegistry::getGlyphAdvance(*vf, gid, adv_light, &light), "light advance");
+                CHECK(FontFaceRegistry::getGlyphAdvance(*vf, gid, adv_heavy, &heavy), "heavy advance");
+                std::vector<dong::render::slug::QuadraticBezier> c_light, c_heavy;
+                dong::render::slug::BBox b_light, b_heavy;
+                CHECK(FontFaceRegistry::getGlyphOutline(*vf, gid, c_light, &b_light, &light), "light outline");
+                CHECK(FontFaceRegistry::getGlyphOutline(*vf, gid, c_heavy, &b_heavy, &heavy), "heavy outline");
+                const bool changed = (adv_light != adv_heavy) ||
+                                     (std::fabs(b_light.width() - b_heavy.width()) > 1e-4f);
+                CHECK(changed, "Variable font wght=200 vs wght=800 must change advance or outline (adv %d vs %d, w %.4f vs %.4f)",
+                      adv_light, adv_heavy, b_light.width(), b_heavy.width());
+                std::printf("  [VarFont] %s: adv(200)=%d adv(800)=%d w(200)=%.4f w(800)=%.4f\n",
+                            vf_path, adv_light, adv_heavy, b_light.width(), b_heavy.width());
+            }
+        }
     }
 
     if (g_failures == 0) {

@@ -1,38 +1,10 @@
 #include "image_atlas_v2.hpp"
+#include "stb_image_impl.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <mutex>
-
-// Isolated single-TU stb_image (zero ODR conflict with color_emoji_atlas_v2.cpp
-// or texture_loader.cpp). Memory-only decode supporting PNG/JPEG/BMP/GIF/TGA.
-#define STB_IMAGE_STATIC
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_STDIO
-#define STBI_NO_HDR
-#define STBI_NO_LINEAR
-#define STBI_NO_PSD
-#define STBI_NO_PIC
-#define STBI_NO_PNM
-#define STBI_MAX_DIMENSIONS 8192
-
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#pragma GCC diagnostic ignored "-Wsign-compare"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#if defined(__clang__)
-#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
-#endif
-#endif
-
-#include "../../third_party/gpu_texture_compress/external/stb/stb_image.h"
-
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 namespace dong::render {
 
@@ -389,9 +361,9 @@ bool ImageAtlasV2::getOrInsertEncoded(std::string_view key,
     int w = 0;
     int h = 0;
     int comp = 0;
-    stbi_uc* decoded = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, 4);
+    uint8_t* decoded = stbiLoadFromMemory(data, size, &w, &h, &comp, 4);
     if (!decoded || w <= 0 || h <= 0) {
-        if (decoded) stbi_image_free(decoded);
+        if (decoded) stbiImageFree(decoded);
         return false;
     }
     decode_count_.fetch_add(1u, std::memory_order_relaxed);
@@ -412,7 +384,7 @@ bool ImageAtlasV2::getOrInsertEncoded(std::string_view key,
                                     decoded, out_info, out_standalone_rgba);
         }
     }
-    stbi_image_free(decoded);
+    stbiImageFree(decoded);
     return ok;
 }
 

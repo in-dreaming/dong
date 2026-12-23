@@ -93,10 +93,12 @@ struct SlugCacheConfig {
     // Texture widths are locked to 4096 by kLogBandTextureWidth=12 in slug_text_v2.slang / buildBands.
     uint32_t curve_width = kMaxCurveTextureWidth;
     uint32_t curve_max_rows = kMaxCurveTextureHeight;
+    uint32_t curve_hard_max_rows = 8192;
     uint32_t curve_block_rows = 64;
 
     uint32_t band_width = kMaxBandTextureWidth;
     uint32_t band_max_rows = kMaxBandTextureHeight;
+    uint32_t band_hard_max_rows = 16384;
     uint32_t band_block_rows = 64;
 };
 
@@ -104,9 +106,12 @@ struct SlugCacheStats {
     uint32_t cached_glyphs = 0;
     uint32_t curve_rows_allocated = 0;
     uint32_t band_rows_allocated = 0;
+    uint32_t curve_max_rows = 0;
+    uint32_t band_max_rows = 0;
     uint32_t curve_blocks_used = 0;
     uint32_t band_blocks_used = 0;
     uint64_t evictions = 0;
+    uint64_t growths = 0;
     uint64_t epoch = 1;
     size_t curve_bytes_allocated = 0;
     size_t band_bytes_allocated = 0;
@@ -136,6 +141,13 @@ public:
 
     SlugCacheV2(const SlugCacheV2&) = delete;
     SlugCacheV2& operator=(const SlugCacheV2&) = delete;
+
+    // Frame-pinning guard: blocks accessed or inserted during current_frame_ are never
+    // evicted mid-frame; if all blocks are pinned, the pool grows dynamically up to the
+    // GPU texture cap (curve_hard_max_rows=8192 / band_hard_max_rows=16384).
+    void beginFrame() noexcept;
+    void beginFrame(uint64_t frame_id) noexcept;
+    uint64_t currentFrame() const noexcept;
 
     // Lookup a cached glyph by value. Safe under concurrent eviction.
     bool getGlyph(uint64_t font_id, uint32_t glyph_id, GlyphEntryV2& out_entry) const;
@@ -196,11 +208,13 @@ private:
         uint32_t write_y = 0; // relative to start_row
         bool in_use = false;
         std::atomic<uint64_t> last_use{0};
+        std::atomic<uint64_t> pinned_frame{0};
     };
 
     struct BlockPool {
         uint32_t width = 0;
         uint32_t max_rows = 0;
+        uint32_t hard_max_rows = 0;
         uint32_t block_rows = 0;
         uint32_t allocated_rows = 0;
         uint32_t active_block = 0;
@@ -212,7 +226,11 @@ private:
                                 uint32_t& out_block,
                                 uint32_t& out_x,
                                 uint32_t& out_y);
-        uint32_t pickEvictionVictim() const;
+        bool allocateRows(uint32_t rows_needed,
+                          uint32_t& out_block,
+                          uint32_t& out_start_row);
+        bool pickEvictionVictim(uint64_t current_frame, uint32_t& out_victim) const;
+        bool grow();
         void resetBlock(uint32_t block_idx);
     };
 
@@ -221,11 +239,14 @@ private:
     void evictCurveBlock(uint32_t block_idx);
     void evictBandBlock(uint32_t block_idx);
     bool allocateCurveWithEviction(uint32_t texels_needed, uint32_t& out_block, uint32_t& out_x, uint32_t& out_y);
+    bool allocateCurveRowsWithEviction(uint32_t rows_needed, uint32_t& out_block, uint32_t& out_start_row);
     bool allocateBandWithEviction(uint32_t texels_needed, uint32_t& out_block, uint32_t& out_x, uint32_t& out_y);
+    bool allocateBandRowsWithEviction(uint32_t rows_needed, uint32_t& out_block, uint32_t& out_start_row);
 
     SlugCacheConfig cfg_;
     mutable std::shared_mutex mutex_;
     mutable std::atomic<uint64_t> access_clock_{1};
+    std::atomic<uint64_t> current_frame_{0};
 
     std::unordered_map<GlyphKeyV2, GlyphEntryV2, GlyphKeyV2Hash> entries_;
     std::vector<CurveTexelFP16> curve_texels_;
@@ -236,6 +257,7 @@ private:
 
     uint64_t epoch_ = 1;
     uint64_t evictions_ = 0;
+    uint64_t growths_ = 0;
 };
 
 } // namespace dong::render::slug
