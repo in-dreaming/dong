@@ -229,10 +229,17 @@ private:
     void unlinkSlot(uint32_t child_slot);
     bool isAncestorOrSelf(uint32_t maybe_ancestor, uint32_t node) const noexcept;
     void propagateInDocument(uint32_t root_slot, bool in_doc);
+    void unregisterSubtreeIds(uint32_t root_slot);
 
-    // Pooled string / class / attr allocation with power-of-two bucket reuse
+    struct FreeBlock {
+        uint32_t offset = 0;
+        uint32_t cap = 0;
+    };
+
+    // Pooled string / class / attr allocation with power-of-two bucket + large-block reuse
     static uint32_t roundCap(uint32_t need, uint32_t min_cap) noexcept;
     static int bucketIndex(uint32_t cap) noexcept;
+    static bool popLargeBlock(std::vector<FreeBlock>& list, uint32_t need, uint32_t max_slack, FreeBlock* out) noexcept;
 
     uint32_t allocString(std::string_view sv, uint32_t* out_cap);
     void freeString(uint32_t offset, uint32_t cap);
@@ -274,8 +281,14 @@ private:
     uint32_t free_attr_buckets_[kNumBuckets]{};
     uint32_t free_str_buckets_[kNumBuckets]{};
 
+    // Dynamic free lists for oversized blocks (> 128 classes/attrs, > 512 string bytes)
+    std::vector<FreeBlock> free_large_classes_;
+    std::vector<FreeBlock> free_large_attrs_;
+    std::vector<FreeBlock> free_large_strings_;
+
     std::vector<IdSlot> id_map_;
     uint32_t id_map_count_ = 0;
+    uint32_t id_map_tombstones_ = 0;
 
     AtomTable atoms_;
 };

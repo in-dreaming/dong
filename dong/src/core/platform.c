@@ -4,9 +4,18 @@
 #include "dong_platform.h"
 
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+#if defined(_WIN32) || defined(_WIN64)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winhttp.h>
+#endif
 
 // Override the macro for this implementation file
 #undef DONG_PLATFORM_API
@@ -28,13 +37,48 @@ extern "C" {
 // Default FileSystem
 // =============================================================================
 
+#if defined(_WIN32) || defined(_WIN64)
+static wchar_t* utf8_to_wide(const char* utf8) {
+    if (!utf8 || !utf8[0]) {
+        return NULL;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (wlen <= 0) {
+        return NULL;
+    }
+    wchar_t* wbuf = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wbuf) {
+        return NULL;
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wlen) <= 0) {
+        free(wbuf);
+        return NULL;
+    }
+    return wbuf;
+}
+
+static FILE* fs_fopen_rb_utf8(const char* path) {
+    wchar_t* wpath = utf8_to_wide(path);
+    if (!wpath) {
+        return NULL;
+    }
+    FILE* f = _wfopen(wpath, L"rb");
+    free(wpath);
+    return f;
+}
+#else
+static FILE* fs_fopen_rb_utf8(const char* path) {
+    return fopen(path, "rb");
+}
+#endif
+
 static int default_fs_exists(DongFileSystem* fs, const char* path) {
     (void)fs;
     if (!path || !path[0]) {
         return 0;
     }
 
-    FILE* f = fopen(path, "rb");
+    FILE* f = fs_fopen_rb_utf8(path);
     if (!f) {
         return 0;
     }
@@ -42,10 +86,33 @@ static int default_fs_exists(DongFileSystem* fs, const char* path) {
     return 1;
 }
 
-static long default_fs_file_size(FILE* f) {
+static int64_t default_fs_file_size(FILE* f) {
     if (!f) {
         return -1;
     }
+#if defined(_WIN32) || defined(_WIN64)
+    int64_t cur = (int64_t)_ftelli64(f);
+    if (cur < 0) {
+        return -1;
+    }
+    if (_fseeki64(f, 0, SEEK_END) != 0) {
+        return -1;
+    }
+    int64_t size = (int64_t)_ftelli64(f);
+    (void)_fseeki64(f, cur, SEEK_SET);
+    return size;
+#elif defined(_POSIX_C_SOURCE) || defined(__unix__) || defined(__APPLE__) || defined(__linux__) || defined(__wasm__)
+    off_t cur = ftello(f);
+    if (cur < 0) {
+        return -1;
+    }
+    if (fseeko(f, 0, SEEK_END) != 0) {
+        return -1;
+    }
+    off_t size = ftello(f);
+    (void)fseeko(f, cur, SEEK_SET);
+    return (int64_t)size;
+#else
     long cur = ftell(f);
     if (cur < 0) {
         return -1;
@@ -55,7 +122,8 @@ static long default_fs_file_size(FILE* f) {
     }
     long size = ftell(f);
     (void)fseek(f, cur, SEEK_SET);
-    return size;
+    return (int64_t)size;
+#endif
 }
 
 static DongFileSystemResult default_fs_read_all(DongFileSystem* fs, const char* path, DongFileData* out_data) {
@@ -70,13 +138,13 @@ static DongFileSystemResult default_fs_read_all(DongFileSystem* fs, const char* 
         return DONG_FS_ERR_INVALID_ARG;
     }
 
-    FILE* f = fopen(path, "rb");
+    FILE* f = fs_fopen_rb_utf8(path);
     if (!f) {
         return DONG_FS_ERR_NOT_FOUND;
     }
 
-    long size = default_fs_file_size(f);
-    if (size < 0) {
+    int64_t size = default_fs_file_size(f);
+    if (size < 0 || (uint64_t)size > (uint64_t)SIZE_MAX) {
         fclose(f);
         return DONG_FS_ERR_IO;
     }
@@ -107,11 +175,13 @@ static DongFileSystemResult default_fs_read_all(DongFileSystem* fs, const char* 
 
 static void default_fs_free_data(DongFileSystem* fs, DongFileData* data) {
     (void)fs;
-    if (!data || !data->data) {
+    if (!data) {
         return;
     }
-    free(data->data);
-    data->data = NULL;
+    if (data->data) {
+        free(data->data);
+        data->data = NULL;
+    }
     data->size = 0;
 }
 
@@ -171,24 +241,14 @@ static DongLogger g_default_logger = {
 // =============================================================================
 
 #if defined(_WIN32) || defined(_WIN64)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <winhttp.h>
-
 static DongHttpResult default_http_get(DongHttpClient* client, const char* url,
                                        DongHttpResponse* out) {
     (void)client;
     if (!url || !out) return DONG_HTTP_ERR_INVALID_URL;
     memset(out, 0, sizeof(*out));
 
-    // Convert URL to wide string
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, url, -1, NULL, 0);
-    if (wlen <= 0) return DONG_HTTP_ERR_INVALID_URL;
-    wchar_t* wurl = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
-    if (!wurl) return DONG_HTTP_ERR_NETWORK;
-    MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, wlen);
+    wchar_t* wurl = utf8_to_wide(url);
+    if (!wurl) return DONG_HTTP_ERR_INVALID_URL;
 
     // Crack URL
     URL_COMPONENTS uc;
@@ -320,11 +380,8 @@ static DongHttpClient g_default_http = {
 // =============================================================================
 
 typedef struct DongPlatformImpl {
-    _Atomic(DongGPUDriver*) gpu_driver;
-    _Atomic(DongSurfaceFactory*) surface_factory;
     _Atomic(DongFileSystem*) file_system;
     _Atomic(DongLogger*) logger;
-    _Atomic(DongImageDecoder*) image_decoder;
     _Atomic(DongClipboard*) clipboard;
     _Atomic(DongHttpClient*) http_client;
 } DongPlatformImpl;
@@ -361,11 +418,8 @@ static void platform_init_defaults(DongPlatformImpl* impl) {
     if (!impl) {
         return;
     }
-    atomic_store_explicit(&impl->gpu_driver, NULL, memory_order_release);
-    atomic_store_explicit(&impl->surface_factory, NULL, memory_order_release);
     atomic_store_explicit(&impl->file_system, &g_default_fs, memory_order_release);
     atomic_store_explicit(&impl->logger, &g_default_logger, memory_order_release);
-    atomic_store_explicit(&impl->image_decoder, NULL, memory_order_release);
     atomic_store_explicit(&impl->clipboard, NULL, memory_order_release);
     atomic_store_explicit(&impl->http_client, &g_default_http, memory_order_release);
 }
@@ -394,18 +448,6 @@ DONG_PLATFORM_API void dong_platform_reset(void) {
     platform_unlock();
 }
 
-DONG_PLATFORM_API void dong_platform_set_gpu_driver(DongPlatform* platform, DongGPUDriver* driver) {
-    if (!platform) return;
-    DongPlatformImpl* impl = platform_to_impl(platform);
-    atomic_store_explicit(&impl->gpu_driver, driver, memory_order_release);
-}
-
-DONG_PLATFORM_API void dong_platform_set_surface_factory(DongPlatform* platform, DongSurfaceFactory* factory) {
-    if (!platform) return;
-    DongPlatformImpl* impl = platform_to_impl(platform);
-    atomic_store_explicit(&impl->surface_factory, factory, memory_order_release);
-}
-
 DONG_PLATFORM_API void dong_platform_set_file_system(DongPlatform* platform, DongFileSystem* fs) {
     if (!platform) return;
     DongPlatformImpl* impl = platform_to_impl(platform);
@@ -418,24 +460,6 @@ DONG_PLATFORM_API void dong_platform_set_logger(DongPlatform* platform, DongLogg
     atomic_store_explicit(&impl->logger, logger ? logger : &g_default_logger, memory_order_release);
 }
 
-DONG_PLATFORM_API void dong_platform_set_image_decoder(DongPlatform* platform, DongImageDecoder* decoder) {
-    if (!platform) return;
-    DongPlatformImpl* impl = platform_to_impl(platform);
-    atomic_store_explicit(&impl->image_decoder, decoder, memory_order_release);
-}
-
-DONG_PLATFORM_API DongGPUDriver* dong_platform_get_gpu_driver(DongPlatform* platform) {
-    if (!platform) return NULL;
-    DongPlatformImpl* impl = platform_to_impl(platform);
-    return atomic_load_explicit(&impl->gpu_driver, memory_order_acquire);
-}
-
-DONG_PLATFORM_API DongSurfaceFactory* dong_platform_get_surface_factory(DongPlatform* platform) {
-    if (!platform) return NULL;
-    DongPlatformImpl* impl = platform_to_impl(platform);
-    return atomic_load_explicit(&impl->surface_factory, memory_order_acquire);
-}
-
 DONG_PLATFORM_API DongFileSystem* dong_platform_get_file_system(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
@@ -446,12 +470,6 @@ DONG_PLATFORM_API DongLogger* dong_platform_get_logger(DongPlatform* platform) {
     if (!platform) return NULL;
     DongPlatformImpl* impl = platform_to_impl(platform);
     return atomic_load_explicit(&impl->logger, memory_order_acquire);
-}
-
-DONG_PLATFORM_API DongImageDecoder* dong_platform_get_image_decoder(DongPlatform* platform) {
-    if (!platform) return NULL;
-    DongPlatformImpl* impl = platform_to_impl(platform);
-    return atomic_load_explicit(&impl->image_decoder, memory_order_acquire);
 }
 
 DONG_PLATFORM_API void dong_platform_set_clipboard(DongPlatform* platform, DongClipboard* clipboard) {

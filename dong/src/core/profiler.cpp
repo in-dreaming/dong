@@ -40,30 +40,38 @@ struct ProfileEvent {
 };
 
 
-// 每线程缓冲区
+// 每线程缓冲区（永不在 shutdown 时释放，避免跨线程 tls_buffer 悬垂 UAF）
 struct ThreadBuffer {
+    dong::Mutex mutex;
     std::vector<ProfileEvent> events;
     uint32_t thread_id = 0;
-    
+    uint64_t generation = 0;
+    bool active = false;
+
     ThreadBuffer() {
         events.reserve(16384);  // 预分配避免频繁扩容
     }
 };
+
+// 单调时钟微秒数
+int64_t nowSteadyUs() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+}
 
 // 全局状态
 struct ProfilerState {
     std::atomic<bool> initialized{false};
     std::atomic<bool> enabled{false};
     std::atomic<uint64_t> frame_count{0};
+    std::atomic<uint64_t> generation{1};
+    std::atomic<int64_t> start_time_us{0};
 
-    // 起始时间点
-    std::chrono::high_resolution_clock::time_point start_time;
-
-    // 线程缓冲区管理
+    // 线程缓冲区管理（锁顺序：buffers_mutex -> buf->mutex）
     dong::Mutex buffers_mutex;
     std::vector<ThreadBuffer*> all_buffers;
 
-    // 线程局部缓冲区
+    // 线程局部缓冲区（指向由 all_buffers 长期持有的对象）
     static thread_local ThreadBuffer* tls_buffer;
 
     ProfilerState() {
@@ -79,16 +87,16 @@ struct ProfilerState {
         if (initialized.load(std::memory_order_acquire)) {
             const char* auto_output = std::getenv("DONG_PROFILER_OUTPUT");
             if (auto_output && auto_output[0]) {
-                // Temporarily ensure initialized so dump works
                 dong_profiler_dump(auto_output);
             }
         }
-        // 清理所有缓冲区
+        // 清理所有缓冲区（静态析构阶段，工作线程已退出）
         dong::LockGuard<dong::Mutex> lock(buffers_mutex);
         for (auto* buf : all_buffers) {
             delete buf;
         }
         all_buffers.clear();
+        tls_buffer = nullptr;
     }
 };
 
@@ -113,25 +121,41 @@ uint32_t getCurrentThreadId() {
 // 获取当前时间戳（微秒）
 int64_t getTimestampUs() {
     auto& state = getState();
-    auto now = std::chrono::high_resolution_clock::now();
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-        now - state.start_time
-    ).count();
+    return nowSteadyUs() - state.start_time_us.load(std::memory_order_acquire);
+}
+
+// 仅在尚未初始化时加锁初始化（避免多线程并发自动初始化相互清空事件）
+void ensureInitialized(ProfilerState& state) {
+    if (state.initialized.load(std::memory_order_acquire)) return;
+    dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
+    if (state.initialized.load(std::memory_order_relaxed)) return;
+    const uint64_t cur_gen = state.generation.load(std::memory_order_acquire);
+    state.start_time_us.store(nowSteadyUs(), std::memory_order_release);
+    state.frame_count.store(0, std::memory_order_relaxed);
+    for (auto* buf : state.all_buffers) {
+        dong::LockGuard<dong::Mutex> bl(buf->mutex);
+        buf->events.clear();
+        buf->generation = cur_gen;
+        buf->active = true;
+    }
+    state.initialized.store(true, std::memory_order_release);
 }
 
 // 获取或创建当前线程的缓冲区
 ThreadBuffer* getThreadBuffer() {
     auto& state = getState();
-    
+
     if (!ProfilerState::tls_buffer) {
         auto* buf = new ThreadBuffer();
         buf->thread_id = getCurrentThreadId();
-        
+
         dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
+        buf->generation = state.generation.load(std::memory_order_acquire);
+        buf->active = true;
         state.all_buffers.push_back(buf);
         ProfilerState::tls_buffer = buf;
     }
-    
+
     return ProfilerState::tls_buffer;
 }
 
@@ -171,53 +195,47 @@ const char* internString(const char* s) {
 }
 
 // 记录事件
-void recordEvent(const char* name, const char* category, EventType type) {
+void recordEventWithValue(const char* name, const char* category, EventType type, int64_t value) {
     auto& state = getState();
-    
+
     if (!state.enabled.load(std::memory_order_relaxed)) {
         return;
     }
-    
-    // 确保已初始化
-    if (!state.initialized.load(std::memory_order_acquire)) {
-        dong_profiler_init();
-    }
-    
+
+    ensureInitialized(state);
+
+    // 先完成字符串驻留，避免与 buffers_mutex / buf->mutex 嵌套持锁
+    const char* interned_name = internString(name);
+    const char* interned_cat = internString(category);
     ThreadBuffer* buf = getThreadBuffer();
-    
+
     ProfileEvent event;
-    event.name = internString(name);
-    event.category = internString(category);
+    event.name = interned_name;
+    event.category = interned_cat;
     event.timestamp_us = getTimestampUs();
     event.thread_id = buf->thread_id;
     event.type = type;
-    event.value = 0;
-    
+    event.value = value;
+
+    dong::LockGuard<dong::Mutex> lock(buf->mutex);
+    if (!state.initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint64_t cur_gen = state.generation.load(std::memory_order_acquire);
+    if (!buf->active || buf->generation != cur_gen) {
+        buf->events.clear();
+        buf->generation = cur_gen;
+        buf->active = true;
+    }
     buf->events.push_back(event);
 }
 
+void recordEvent(const char* name, const char* category, EventType type) {
+    recordEventWithValue(name, category, type, 0);
+}
+
 static void recordSampleI64(const char* name, const char* category, int64_t value) {
-    auto& state = getState();
-
-    if (!state.enabled.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    if (!state.initialized.load(std::memory_order_acquire)) {
-        dong_profiler_init();
-    }
-
-    ThreadBuffer* buf = getThreadBuffer();
-
-    ProfileEvent event;
-    event.name = internString(name);
-    event.category = internString(category);
-    event.timestamp_us = getTimestampUs();
-    event.thread_id = buf->thread_id;
-    event.type = EventType::SampleI64;
-    event.value = value;
-
-    buf->events.push_back(event);
+    recordEventWithValue(name, category, EventType::SampleI64, value);
 }
 
 
@@ -239,6 +257,127 @@ void writeJsonString(FILE* fp, const char* str) {
     fputc('"', fp);
 }
 
+int dumpImpl(ProfilerState& state, const char* filepath, bool require_initialized) {
+#if defined(__wasm__)
+    (void)state;
+    (void)filepath;
+    (void)require_initialized;
+    return -1;
+#else
+    if (!filepath || !filepath[0]) {
+        return -1;
+    }
+    if (require_initialized && !state.initialized.load(std::memory_order_acquire)) {
+        return -1;
+    }
+
+    FILE* fp = fopen(filepath, "w");
+    if (!fp) {
+        return -1;
+    }
+
+    // Chrome Trace JSON 格式
+    fputs("{\"traceEvents\":[\n", fp);
+
+    bool first = true;
+    std::vector<uint32_t> active_tids;
+
+    // 收集所有活跃线程的事件（锁顺序：buffers_mutex -> buf->mutex）
+    dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
+    const uint64_t cur_gen = state.generation.load(std::memory_order_acquire);
+
+    for (auto* buf : state.all_buffers) {
+        dong::LockGuard<dong::Mutex> bl(buf->mutex);
+        if (!buf->active || buf->generation != cur_gen) {
+            continue;
+        }
+        active_tids.push_back(buf->thread_id);
+
+        struct StackEntry {
+            const char* name;
+            const char* category;
+        };
+
+        // 用于匹配 begin/end 的栈（同时恢复 name + category，保证 Chrome Trace 能配对统计）
+        std::vector<StackEntry> stack;
+
+        for (const auto& event : buf->events) {
+            if (!first) {
+                fputs(",\n", fp);
+            }
+            first = false;
+
+            const char* name = event.name;
+            const char* category = event.category;
+            char ph = static_cast<char>(event.type);
+
+            if (event.type == EventType::Begin) {
+                stack.push_back({event.name, event.category ? event.category : "default"});
+                ph = 'B';
+                category = event.category ? event.category : "default";
+            } else if (event.type == EventType::End) {
+                if (!stack.empty()) {
+                    const auto top = stack.back();
+                    stack.pop_back();
+                    name = top.name ? top.name : "";
+                    category = top.category ? top.category : "default";
+                } else {
+                    name = "unknown";
+                    category = "default";
+                }
+                ph = 'E';
+            } else if (event.type == EventType::Instant) {
+                ph = 'i';
+                category = event.category ? event.category : "default";
+            } else if (event.type == EventType::SampleI64) {
+                ph = 'i';
+                category = event.category ? event.category : "default";
+            }
+
+            // 写入事件
+            fputs("{", fp);
+            fputs("\"name\":", fp);
+            writeJsonString(fp, name ? name : "");
+            fputs(",\"cat\":", fp);
+            writeJsonString(fp, category ? category : "default");
+            fprintf(fp, ",\"ph\":\"%c\"", ph);
+            fprintf(fp, ",\"ts\":%" PRId64, event.timestamp_us);
+            fprintf(fp, ",\"pid\":1");
+            fprintf(fp, ",\"tid\":%u", event.thread_id);
+
+            // Instant 事件需要 scope
+            if (event.type == EventType::Instant) {
+                fputs(",\"s\":\"g\"", fp);  // global scope
+            } else if (event.type == EventType::SampleI64) {
+                fputs(",\"s\":\"g\"", fp);
+                fprintf(fp, ",\"args\":{\"value\":%" PRId64 "}", event.value);
+            }
+
+            fputs("}", fp);
+        }
+    }
+
+    // 添加元数据事件
+    if (!first) {
+        fputs(",\n", fp);
+    }
+
+    // 进程名
+    fputs("{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"args\":{\"name\":\"Dong Engine\"}}", fp);
+
+    // 线程名
+    for (uint32_t tid : active_tids) {
+        fprintf(fp, ",\n{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":%u,\"args\":{\"name\":\"Thread %u\"}}",
+                tid, tid);
+    }
+
+    fputs("\n]}\n", fp);
+    fclose(fp);
+
+    return 0;
+#endif
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -251,14 +390,16 @@ void dong_profiler_init(void) {
     auto& state = getState();
 
     // 无论是否已初始化，都重置时间戳并清空已有事件，避免“自动初始化”把早期噪声写进 trace
-    state.start_time = std::chrono::high_resolution_clock::now();
+    dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
+    const uint64_t cur_gen = state.generation.load(std::memory_order_acquire);
+    state.start_time_us.store(nowSteadyUs(), std::memory_order_release);
     state.frame_count.store(0, std::memory_order_relaxed);
 
-    {
-        dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
-        for (auto* buf : state.all_buffers) {
-            buf->events.clear();
-        }
+    for (auto* buf : state.all_buffers) {
+        dong::LockGuard<dong::Mutex> bl(buf->mutex);
+        buf->events.clear();
+        buf->generation = cur_gen;
+        buf->active = true;
     }
 
     state.initialized.store(true, std::memory_order_release);
@@ -271,18 +412,17 @@ void dong_profiler_shutdown(void) {
         // Auto-dump if DONG_PROFILER_OUTPUT is set (P0-7 bench autostop support)
         const char* auto_output = std::getenv("DONG_PROFILER_OUTPUT");
         if (auto_output && auto_output[0]) {
-            // Re-mark as initialized briefly so dump works
-            state.initialized.store(true, std::memory_order_release);
-            dong_profiler_dump(auto_output);
-            state.initialized.store(false, std::memory_order_release);
+            dumpImpl(state, auto_output, false);
         }
 
+        // 保留 ThreadBuffer 实例仅标记失活并推进 generation，避免其他线程 tls_buffer 悬垂 UAF
         dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
+        state.generation.fetch_add(1, std::memory_order_release);
         for (auto* buf : state.all_buffers) {
-            delete buf;
+            dong::LockGuard<dong::Mutex> bl(buf->mutex);
+            buf->events.clear();
+            buf->active = false;
         }
-        state.all_buffers.clear();
-        ProfilerState::tls_buffer = nullptr;
     }
 }
 
@@ -313,120 +453,15 @@ void dong_profiler_frame_end(void) {
 }
 
 int dong_profiler_dump(const char* filepath) {
-#if defined(__wasm__)
-    (void)filepath;
-    return -1;
-#else
-    auto& state = getState();
-    
-    if (!state.initialized.load(std::memory_order_acquire)) {
-        return -1;
-    }
-    
-    FILE* fp = fopen(filepath, "w");
-    if (!fp) {
-        return -1;
-    }
-    
-    // Chrome Trace JSON 格式
-    fputs("{\"traceEvents\":[\n", fp);
-    
-    bool first = true;
-    
-    // 收集所有线程的事件
-    dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
-    
-    for (const auto* buf : state.all_buffers) {
-        struct StackEntry {
-            const char* name;
-            const char* category;
-        };
-
-        // 用于匹配 begin/end 的栈（同时恢复 name + category，保证 Chrome Trace 能配对统计）
-        std::vector<StackEntry> stack;
-        
-        for (const auto& event : buf->events) {
-            if (!first) {
-                fputs(",\n", fp);
-            }
-            first = false;
-            
-            const char* name = event.name;
-            const char* category = event.category;
-            char ph = static_cast<char>(event.type);
-            
-            if (event.type == EventType::Begin) {
-                stack.push_back({event.name, event.category ? event.category : "default"});
-                ph = 'B';
-                category = event.category ? event.category : "default";
-            } else if (event.type == EventType::End) {
-                if (!stack.empty()) {
-                    const auto top = stack.back();
-                    stack.pop_back();
-                    name = top.name ? top.name : "";
-                    category = top.category ? top.category : "default";
-                } else {
-                    name = "unknown";
-                    category = "default";
-                }
-                ph = 'E';
-            } else if (event.type == EventType::Instant) {
-                ph = 'i';
-                category = event.category ? event.category : "default";
-            } else if (event.type == EventType::SampleI64) {
-                ph = 'i';
-                category = event.category ? event.category : "default";
-            }
-            
-            // 写入事件
-            fputs("{", fp);
-            fputs("\"name\":", fp);
-            writeJsonString(fp, name ? name : "");
-            fputs(",\"cat\":", fp);
-            writeJsonString(fp, category ? category : "default");
-            fprintf(fp, ",\"ph\":\"%c\"", ph);
-            fprintf(fp, ",\"ts\":%" PRId64, event.timestamp_us);
-            fprintf(fp, ",\"pid\":1");
-            fprintf(fp, ",\"tid\":%u", event.thread_id);
-            
-            // Instant 事件需要 scope
-            if (event.type == EventType::Instant) {
-                fputs(",\"s\":\"g\"", fp);  // global scope
-            } else if (event.type == EventType::SampleI64) {
-                fputs(",\"s\":\"g\"", fp);
-                fprintf(fp, ",\"args\":{\"value\":%" PRId64 "}", event.value);
-            }
-            
-            fputs("}", fp);
-        }
-    }
-    
-    // 添加元数据事件
-    if (!first) {
-        fputs(",\n", fp);
-    }
-    
-    // 进程名
-    fputs("{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"args\":{\"name\":\"Dong Engine\"}}", fp);
-    
-    // 线程名
-    for (const auto* buf : state.all_buffers) {
-        fprintf(fp, ",\n{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":%u,\"args\":{\"name\":\"Thread %u\"}}",
-                buf->thread_id, buf->thread_id);
-    }
-    
-    fputs("\n]}\n", fp);
-    fclose(fp);
-    
-    return 0;
-#endif
+    return dumpImpl(getState(), filepath, true);
 }
 
 void dong_profiler_clear(void) {
     auto& state = getState();
-    
+
     dong::LockGuard<dong::Mutex> lock(state.buffers_mutex);
     for (auto* buf : state.all_buffers) {
+        dong::LockGuard<dong::Mutex> bl(buf->mutex);
         buf->events.clear();
     }
     state.frame_count.store(0, std::memory_order_relaxed);

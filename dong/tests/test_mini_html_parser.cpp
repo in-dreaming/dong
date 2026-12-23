@@ -382,6 +382,45 @@ void testEntitiesAndUtf8() {
     CHECK_EQ_STR(sink.textContent(p), "1\n2\n3");
 }
 
+void testExpandedNamedEntities() {
+    MiniHtmlParser parser;
+    ArenaSink sink;
+
+    struct EntityCase {
+        const char* html;
+        const char* utf8;
+    };
+    const EntityCase cases[] = {
+        {"&euro;", "\xE2\x82\xAC"},   {"&pound;", "\xC2\xA3"},    {"&yen;", "\xC2\xA5"},
+        {"&cent;", "\xC2\xA2"},       {"&sect;", "\xC2\xA7"},     {"&para;", "\xC2\xB6"},
+        {"&bull;", "\xE2\x80\xA2"},   {"&middot;", "\xC2\xB7"},   {"&hellip;", "\xE2\x80\xA6"},
+        {"&ndash;", "\xE2\x80\x93"},  {"&mdash;", "\xE2\x80\x94"},{"&lsquo;", "\xE2\x80\x98"},
+        {"&rsquo;", "\xE2\x80\x99"},  {"&ldquo;", "\xE2\x80\x9C"},{"&rdquo;", "\xE2\x80\x9D"},
+        {"&laquo;", "\xC2\xAB"},      {"&raquo;", "\xC2\xBB"},    {"&larr;", "\xE2\x86\x90"},
+        {"&uarr;", "\xE2\x86\x91"},   {"&rarr;", "\xE2\x86\x92"}, {"&darr;", "\xE2\x86\x93"},
+        {"&harr;", "\xE2\x86\x94"},   {"&ensp;", "\xE2\x80\x82"}, {"&emsp;", "\xE2\x80\x83"},
+        {"&thinsp;", "\xE2\x80\x89"}, {"&nbsp;", "\xC2\xA0"},     {"&times;", "\xC3\x97"},
+        {"&divide;", "\xC3\xB7"},     {"&plusmn;", "\xC2\xB1"},   {"&minus;", "\xE2\x88\x92"},
+        {"&deg;", "\xC2\xB0"},        {"&micro;", "\xC2\xB5"},    {"&trade;", "\xE2\x84\xA2"},
+        {"&reg;", "\xC2\xAE"},        {"&copy;", "\xC2\xA9"},     {"&hearts;", "\xE2\x99\xA5"},
+        {"&diams;", "\xE2\x99\xA6"},  {"&clubs;", "\xE2\x99\xA3"},{"&spades;", "\xE2\x99\xA0"},
+        {"&check;", "\xE2\x9C\x93"},  {"&cross;", "\xE2\x9C\x97"},
+    };
+    std::string html = "<p>";
+    std::string expected;
+    for (const auto& c : cases) {
+        html.append(c.html);
+        expected.append(c.utf8);
+    }
+    html.append("</p>");
+    const ParseResult r = parser.parse(html, sink);
+    CHECK(r.ok);
+    CHECK(r.error_count == 0);
+    const NodeId p = sink.findFirst(r.root, "p");
+    CHECK(p != kInvalidNodeId);
+    CHECK_EQ_STR(sink.textContent(p), expected);
+}
+
 void testRawTextRcDataAndPre() {
     MiniHtmlParser parser;
     ArenaSink sink;
@@ -739,6 +778,7 @@ int main(int argc, char** argv) {
     testDoctypeAndComments();
     testTagsAttrsAndVoidElements();
     testEntitiesAndUtf8();
+    testExpandedNamedEntities();
     testRawTextRcDataAndPre();
     testSynthesisAndImplicitClosing();
     testFragments();

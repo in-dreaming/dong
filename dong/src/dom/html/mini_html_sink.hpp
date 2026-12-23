@@ -20,6 +20,11 @@ struct InlineDeclRange {
 };
 
 struct InlineStyleStore {
+    struct FreeSlice {
+        uint32_t offset = 0;
+        uint32_t cap = 0;
+    };
+
     std::vector<InlineDeclRange> ranges; // slot 0 reserved empty
     std::vector<CSSDeclaration> decls;
     std::string string_arena;
@@ -31,15 +36,41 @@ struct InlineStyleStore {
         ranges[0] = InlineDeclRange{};
         decls.clear();
         string_arena.clear();
+        free_range_slots_.clear();
+        free_decl_slices_.clear();
+        free_string_slices_.clear();
     }
 
     uint32_t addDeclarations(std::string_view css_decl_block, AtomTable& atoms);
     uint32_t addSingleDeclaration(const CSSDeclaration& decl, std::string_view raw_value = {});
+    void replaceDeclarations(uint32_t& slot_index, std::string_view css_decl_block, AtomTable& atoms);
     void setOrReplaceInline(uint32_t& slot_index,
                             DongPropertyId prop_id,
                             const CSSDeclaration& decl,
                             std::string_view raw_value = {});
+    bool unsetProperty(uint32_t& slot_index, DongPropertyId prop_id);
+    void freeRange(uint32_t slot_index);
     InlineDeclRange range(uint32_t one_based_index) const noexcept;
+
+    size_t freeRangeSlotCount() const noexcept { return free_range_slots_.size(); }
+    size_t freeDeclSliceCount() const noexcept { return free_decl_slices_.size(); }
+    size_t freeStringSliceCount() const noexcept { return free_string_slices_.size(); }
+
+private:
+    static bool allocSlice(std::vector<FreeSlice>& free_list, uint32_t need, uint32_t& out_offset);
+    static void freeSlice(std::vector<FreeSlice>& free_list, uint32_t offset, uint32_t cap);
+    void trimTrailingFreeDecls();
+    void trimTrailingFreeStrings();
+    uint32_t allocRangeSlot(InlineDeclRange r);
+    uint32_t allocStringSlice(std::string_view raw_value);
+    void freeStringSlice(uint32_t offset, uint32_t len);
+    void freeDeclStrings(const CSSDeclaration& d);
+    uint32_t allocDeclSlice(uint32_t count);
+    void freeDeclSlice(uint32_t offset, uint32_t count);
+
+    std::vector<uint32_t> free_range_slots_;
+    std::vector<FreeSlice> free_decl_slices_;
+    std::vector<FreeSlice> free_string_slices_;
 };
 
 // Direct HtmlTreeSink -> DOMArena + AtomTable adapter (zero intermediate DOM tree).

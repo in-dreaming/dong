@@ -1,12 +1,20 @@
+#include "../include/dong_platform.h"
+#include "../src/core/dong_parse_utils.hpp"
+#include "../src/core/profiler.h"
 #include "../src/dom/atom_table.hpp"
 #include "../src/dom/css/style_v2.hpp"
 #include "../src/dom/dom_arena.hpp"
+#include "../src/dom/html/mini_html_sink.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace dong::dom;
@@ -479,10 +487,334 @@ static int test_selector_bloom_and_cascade() {
     return 0;
 }
 
+static int test_id_map_tombstones_and_detach() {
+    DOMArena arena;
+    const DongNodeHandle doc = arena.createDocument();
+    const DongAtomId id_attr = static_cast<DongAtomId>(BuiltinAtom::Id);
+
+    // 256-cycle create/destroy id stress (exceeds initial 32-slot id_map_ many times).
+    const DongNodeHandle anchor = arena.createElement("div");
+    CHECK(arena.appendChild(doc, anchor) == DONG_RESULT_OK);
+    CHECK(arena.setAttr(anchor, id_attr, "anchor-node") == DONG_RESULT_OK);
+
+    size_t pool_after_warmup = 0;
+    for (int i = 0; i < 256; ++i) {
+        const std::string id_str = "churn-id-" + std::to_string(i);
+        const DongNodeHandle el = arena.createElement("div");
+        CHECK(arena.setAttr(el, id_attr, id_str) == DONG_RESULT_OK);
+        CHECK(arena.appendChild(doc, el) == DONG_RESULT_OK);
+        CHECK(arena.queryId(id_str).index == el.index);
+        CHECK(arena.destroyNode(el) == DONG_RESULT_OK);
+        CHECK(arena.queryId(id_str).index == 0);
+        CHECK(arena.queryId("anchor-node").index == anchor.index);
+        if (i == 4) {
+            pool_after_warmup = arena.memoryStats().pool_bytes;
+        }
+    }
+    CHECK(arena.memoryStats().pool_bytes <= pool_after_warmup + 4096u);
+
+    // remove() must detach subtree IDs from queryId; re-attaching restores them.
+    const DongNodeHandle parent = arena.createElement("section");
+    const DongNodeHandle child = arena.createElement("span");
+    CHECK(arena.setAttr(parent, id_attr, "sec-root") == DONG_RESULT_OK);
+    CHECK(arena.setAttr(child, id_attr, "sec-child") == DONG_RESULT_OK);
+    CHECK(arena.appendChild(parent, child) == DONG_RESULT_OK);
+    CHECK(arena.appendChild(doc, parent) == DONG_RESULT_OK);
+    CHECK(arena.queryId("sec-root").index == parent.index);
+    CHECK(arena.queryId("sec-child").index == child.index);
+
+    CHECK(arena.remove(parent) == DONG_RESULT_OK);
+    CHECK(arena.queryId("sec-root").index == 0);
+    CHECK(arena.queryId("sec-child").index == 0);
+
+    CHECK(arena.appendChild(doc, parent) == DONG_RESULT_OK);
+    CHECK(arena.queryId("sec-root").index == parent.index);
+    CHECK(arena.queryId("sec-child").index == child.index);
+
+    // insertBefore re-attach also restores subtree IDs.
+    CHECK(arena.remove(parent) == DONG_RESULT_OK);
+    CHECK(arena.queryId("sec-root").index == 0);
+    CHECK(arena.queryId("sec-child").index == 0);
+    CHECK(arena.insertBefore(doc, parent, anchor) == DONG_RESULT_OK);
+    CHECK(arena.queryId("sec-root").index == parent.index);
+    CHECK(arena.queryId("sec-child").index == child.index);
+
+    // Detached DocumentFragment child with id must NOT be indexed until attached to doc.
+    const DongNodeHandle frag = arena.createDocumentFragment();
+    const DongNodeHandle fchild = arena.createElement("div");
+    CHECK(arena.setAttr(fchild, id_attr, "frag-child") == DONG_RESULT_OK);
+    CHECK(arena.queryId("frag-child").index == 0);
+    CHECK(arena.appendChild(frag, fchild) == DONG_RESULT_OK);
+    CHECK(arena.queryId("frag-child").index == 0);
+    CHECK(arena.appendChild(doc, fchild) == DONG_RESULT_OK);
+    CHECK(arena.queryId("frag-child").index == fchild.index);
+    CHECK(arena.remove(fchild) == DONG_RESULT_OK);
+    CHECK(arena.queryId("frag-child").index == 0);
+    CHECK(arena.destroyNode(fchild) == DONG_RESULT_OK);
+    CHECK(arena.destroyNode(frag) == DONG_RESULT_OK);
+
+    // Detached element with same id as live in-document element must NOT clobber or erase it.
+    const DongNodeHandle clone = arena.createElement("div");
+    CHECK(arena.setAttr(clone, id_attr, "anchor-node") == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
+    CHECK(arena.setAttr(clone, id_attr, "other-detached-id") == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
+    CHECK(arena.queryId("other-detached-id").index == 0);
+    CHECK(arena.setAttr(clone, id_attr, "anchor-node") == DONG_RESULT_OK);
+    CHECK(arena.removeAttr(clone, id_attr) == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
+    CHECK(arena.setAttr(clone, id_attr, "anchor-node") == DONG_RESULT_OK);
+    CHECK(arena.destroyNode(clone) == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
+
+    // clearChildren() removes subtree IDs.
+    CHECK(arena.clearChildren(doc) == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == 0);
+    CHECK(arena.queryId("sec-root").index == 0);
+    CHECK(arena.queryId("sec-child").index == 0);
+    CHECK(arena.destroyNode(doc) == DONG_RESULT_OK);
+    return 0;
+}
+
+static int test_large_pool_reuse() {
+    DOMArena arena;
+    const std::string big_str_a(700, 'A');
+    const std::string big_str_b(680, 'B');
+    std::string_view sv;
+
+    // >512B string pool reuse.
+    size_t baseline_pool = 0;
+    for (int i = 0; i < 64; ++i) {
+        const std::string& payload = (i % 2 == 0) ? big_str_a : big_str_b;
+        const DongNodeHandle t = arena.createText(payload);
+        CHECK(arena.getText(t, &sv) == DONG_RESULT_OK && sv == payload);
+        if (i == 0) {
+            baseline_pool = arena.memoryStats().pool_bytes;
+        } else {
+            CHECK(arena.memoryStats().pool_bytes == baseline_pool);
+        }
+        CHECK(arena.destroyNode(t) == DONG_RESULT_OK);
+    }
+
+    // >128 class list and attr list reuse.
+    std::vector<DongAtomId> many_classes;
+    many_classes.reserve(200);
+    for (int i = 0; i < 200; ++i) {
+        many_classes.push_back(arena.atoms().intern("c" + std::to_string(i)));
+    }
+    std::vector<DongAtomId> attr_names;
+    attr_names.reserve(200);
+    for (int i = 0; i < 200; ++i) {
+        attr_names.push_back(arena.atoms().intern("data-k" + std::to_string(i)));
+    }
+
+    size_t after_first_large_elem = 0;
+    for (int cycle = 0; cycle < 16; ++cycle) {
+        const DongNodeHandle el = arena.createElement("div");
+        CHECK(arena.setClasses(el, many_classes) == DONG_RESULT_OK);
+        for (int i = 0; i < 200; ++i) {
+            CHECK(arena.setAttr(el, attr_names[static_cast<size_t>(i)], "v") == DONG_RESULT_OK);
+        }
+        CHECK(arena.classes(el).size() == 200);
+        CHECK(arena.attrs(el).size() == 200);
+        if (cycle == 0) {
+            after_first_large_elem = arena.memoryStats().pool_bytes;
+        } else {
+            CHECK(arena.memoryStats().pool_bytes == after_first_large_elem);
+        }
+        CHECK(arena.destroyNode(el) == DONG_RESULT_OK);
+    }
+    return 0;
+}
+
+static int test_inline_style_store_reuse() {
+    AtomTable atoms;
+    InlineStyleStore store;
+
+    CSSDeclaration raw_decl{};
+    raw_decl.value_kind = DeclValueKind::RawString;
+    const std::string val1 = "url(https://example.com/assets/bg-panel-v1.png)";
+    const std::string val2 = "url(https://example.com/assets/bg-panel-v2.png)";
+
+    for (int i = 0; i < 64; ++i) {
+        uint32_t slot = 0;
+        store.setOrReplaceInline(slot, DONG_PROP_BACKGROUND_IMAGE, raw_decl, val1);
+        CHECK(slot == 1u);
+        store.setOrReplaceInline(slot, DONG_PROP_BACKGROUND_IMAGE, raw_decl, val2);
+        const InlineDeclRange r = store.range(slot);
+        CHECK(r.count == 1u);
+        const CSSDeclaration& d = store.decls[r.offset];
+        CHECK(std::string_view(store.string_arena.data() + d.raw_offset, d.v.raw_len) == val2);
+
+        CHECK(store.unsetProperty(slot, DONG_PROP_BACKGROUND_IMAGE));
+        CHECK(slot == 0u);
+        CHECK(store.decls.empty());
+        CHECK(store.string_arena.empty());
+    }
+
+    // Overwrite via replaceDeclarations + freeRange + tombstone reclamation.
+    uint32_t s1 = store.addDeclarations("color: #ff0000; background-image: url(a.png);", atoms);
+    uint32_t s2 = store.addDeclarations("content: \"hello-world-slice\";", atoms);
+    CHECK(s1 != 0 && s2 != 0);
+    const size_t peak_decls = store.decls.size();
+    const size_t peak_str = store.string_arena.size();
+    for (int i = 0; i < 32; ++i) {
+        store.replaceDeclarations(s1, "color: #00ff00; background-image: url(b.png);", atoms);
+        CHECK(store.decls.size() <= peak_decls);
+        CHECK(store.string_arena.size() <= peak_str);
+    }
+    // Simulate legacy prop_id = DONG_PROP_NONE tombstone left by external caller.
+    InlineDeclRange r2 = store.range(s2);
+    CHECK(r2.count == 1u);
+    store.decls[r2.offset].prop_id = DONG_PROP_NONE;
+    store.setOrReplaceInline(s2, DONG_PROP_CONTENT, raw_decl, "\"reclaimed\"");
+    store.freeRange(s1);
+    store.freeRange(s2);
+    CHECK(store.decls.empty());
+    CHECK(store.string_arena.empty());
+    CHECK(store.freeRangeSlotCount() == 2u);
+    return 0;
+}
+
+static int test_parse_utils_locale_independent() {
+    float f = 0.0f;
+    size_t pos = 0;
+    CHECK(dong::parse::tryParseFloat("12.25", f) && std::fabs(f - 12.25f) < 1e-5f);
+    CHECK(!dong::parse::tryParseFloat("12.25px", f));
+    CHECK(dong::parse::tryParseFloat("12.25px", f, &pos) && std::fabs(f - 12.25f) < 1e-5f && pos == 5u);
+    CHECK(dong::parse::parseFloatOr("bad", -3.5f) == -3.5f);
+
+    double d = 0.0;
+    CHECK(dong::parse::tryParseDouble("-42.75", d) && std::fabs(d + 42.75) < 1e-9);
+    CHECK(dong::parse::tryParseDouble("3.5em", d, &pos) && std::fabs(d - 3.5) < 1e-9 && pos == 3u);
+    return 0;
+}
+
+static int test_platform_utf8_fs() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(
+            "dong_utf8_\xE6\xB5\x8B\xE8\xAF\x95_dir")));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    CHECK(!ec);
+
+    const fs::path data_file = tmp_dir /
+        fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(
+            "\xE6\x96\x87\xE4\xBB\xB6_\xE8\xB7\xAF\xE5\xBE\x84.txt")));
+    const fs::path empty_file = tmp_dir /
+        fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(
+            "\xE7\xA9\xBA\xE6\x96\x87\xE4\xBB\xB6.txt")));
+
+    const std::string payload = "hello \xE4\xB8\xAD\xE6\x96\x87 UTF-8!";
+    {
+        std::ofstream ofs(data_file, std::ios::binary);
+        CHECK(static_cast<bool>(ofs));
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    {
+        std::ofstream ofs(empty_file, std::ios::binary);
+        CHECK(static_cast<bool>(ofs));
+    }
+
+    const std::u8string data_u8 = data_file.u8string();
+    const std::string data_utf8(reinterpret_cast<const char*>(data_u8.data()), data_u8.size());
+    const std::u8string empty_u8 = empty_file.u8string();
+    const std::string empty_utf8(reinterpret_cast<const char*>(empty_u8.data()), empty_u8.size());
+
+    DongPlatform* plat = dong_platform_get();
+    DongFileSystem* fs_api = dong_platform_get_file_system(plat);
+    CHECK(fs_api != nullptr);
+    CHECK(dong_fs_exists(fs_api, data_utf8.c_str()) == 1);
+    CHECK(dong_fs_exists(fs_api, empty_utf8.c_str()) == 1);
+
+    DongFileData fd{};
+    CHECK(dong_fs_read_all(fs_api, data_utf8.c_str(), &fd) == DONG_FS_OK);
+    CHECK(fd.size == payload.size());
+    CHECK(fd.data != nullptr);
+    CHECK(std::memcmp(fd.data, payload.data(), payload.size()) == 0);
+    dong_fs_free_data(fs_api, &fd);
+    CHECK(fd.data == nullptr && fd.size == 0);
+
+    CHECK(dong_fs_read_all(fs_api, empty_utf8.c_str(), &fd) == DONG_FS_OK);
+    CHECK(fd.size == 0 && fd.data == nullptr);
+    dong_fs_free_data(fs_api, &fd);
+    CHECK(fd.data == nullptr && fd.size == 0);
+
+    fs::remove_all(tmp_dir, ec);
+    return 0;
+}
+
+static int test_profiler_multithreaded_stress() {
+    namespace fs = std::filesystem;
+    const fs::path dump_path = fs::temp_directory_path() / "dong_profiler_stress_test.json";
+    const std::string dump_str = dump_path.string();
+
+    dong_profiler_set_enabled(1);
+    dong_profiler_init();
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&stop, t]() {
+            const std::string label = "worker_" + std::to_string(t);
+            int iter = 0;
+            while (!stop.load(std::memory_order_acquire) || iter < 200) {
+                dong_profiler_begin(label.c_str(), "stress");
+                dong_profiler_instant("tick", "stress");
+                dong_profiler_sample_i64("iter", "stress", iter);
+                dong_profiler_end();
+                ++iter;
+                if (iter >= 2000) break;
+            }
+        });
+    }
+
+    int dump_ok = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (dong_profiler_dump(dump_str.c_str()) == 0) ++dump_ok;
+        if (i == 3) {
+            dong_profiler_clear();
+        }
+        if (i == 5) {
+            dong_profiler_shutdown();
+            dong_profiler_init();
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& w : workers) w.join();
+
+    // Ensure final dump succeeds after concurrent shutdown/re-init cycles.
+    dong_profiler_begin("final", "stress");
+    dong_profiler_end();
+    CHECK(dong_profiler_dump(dump_str.c_str()) == 0);
+    CHECK(dump_ok >= 1);
+
+    {
+        std::ifstream ifs(dump_path, std::ios::binary);
+        CHECK(static_cast<bool>(ifs));
+        std::string json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(json.find("\"traceEvents\"") != std::string::npos);
+        CHECK(json.find("\"final\"") != std::string::npos);
+    }
+
+    dong_profiler_shutdown();
+    dong_profiler_set_enabled(0);
+    std::error_code ec;
+    fs::remove(dump_path, ec);
+    return 0;
+}
+
 int main() {
     if (test_sizeof_invariants() != 0) return 1;
     if (test_atom_table() != 0) return 1;
     if (test_dom_arena_handles_and_tree() != 0) return 1;
+    if (test_id_map_tombstones_and_detach() != 0) return 1;
+    if (test_large_pool_reuse() != 0) return 1;
+    if (test_inline_style_store_reuse() != 0) return 1;
+    if (test_parse_utils_locale_independent() != 0) return 1;
+    if (test_platform_utf8_fs() != 0) return 1;
+    if (test_profiler_multithreaded_stress() != 0) return 1;
     if (test_1000_element_memory() != 0) return 1;
     if (test_cow_rare_data_and_bitset() != 0) return 1;
     if (test_tokenizer_url_quotes_comments() != 0) return 1;
