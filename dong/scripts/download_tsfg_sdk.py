@@ -18,6 +18,7 @@ Options:
     --sha256 HEX               Override expected archive SHA-256 hex digest
     --sha256sums PATH          Optional local SHA256SUMS.txt for SDK, AOT, & runtime-targets archives
     --local-zip PATH           Use a local SDK archive instead of downloading
+    --from-dir DIR             Offline cache/mirror directory to search for SDK, AOT, & runtime-targets archives
     --with-aot-toolchain       Also install companion tsfg-aot-toolchain-<platform>
     --local-aot-toolchain PATH Use a local AOT toolchain archive (alias: --local-aot-zip)
     --with-runtime-targets     Also install tsfg-runtime-targets-1.0.0.tar.gz into <output>/runtime-targets/
@@ -27,6 +28,7 @@ Options:
 
 Environment variables:
     TSFG_SDK_MIRROR_BASE            Optional mirror base URL (replaces GitHub releases base)
+    TSFG_SDK_CACHE_DIR              Optional local directory to resolve archives offline before downloading
     TSFG_SDK_LOCAL_ZIP              Optional local SDK archive path
     TSFG_SDK_LOCAL_AOT_ZIP          Optional local AOT toolchain archive path
     TSFG_SDK_LOCAL_RUNTIME_TARGETS  Optional local runtime-targets archive path
@@ -93,13 +95,13 @@ KNOWN_RELEASES: Dict[Tuple[str, str], Dict[str, Any]] = {
         "aot_asset": "tsfg-aot-toolchain-windows-x64.zip",
         "runtime_targets_asset": DEFAULT_RUNTIME_TARGETS_ASSET,
         "archive_ext": ".zip",
-        "archive_sha256": None,
+        "archive_sha256": "853a0ad925199cedc31517e26035e69e427cdafd2f4db1687ea8ab4cd5781877",
         "manifest_sha256": None,
-        "aot_sha256": None,
+        "aot_sha256": "04654fa9a6572dcc07c751e9f7c4f9a2d8fd61049bf657a3fcacc2fa54df76b7",
         "aot_manifest_sha256": None,
-        "runtime_targets_sha256": "10d8c6b613b99d97a826d025734396e6bc90e3022d4db1f43e3afbf50a335ebb",
-        "runtime_targets_manifest_sha256": "3ad18d95cdb73f6a8cbe694b3d39495058408939288ffe77c0c777711fed3505",
-        "published": False,
+        "runtime_targets_sha256": "99618ac0d91c164fa794f39bd036db061e8c900801a7601924eeb4a6ffa78d09",
+        "runtime_targets_manifest_sha256": None,
+        "published": True,
     },
     ("v1.0.0-rc.8", "macos-arm64"): {
         "asset": "tsfg-sdk-macos-arm64.tar.gz",
@@ -325,7 +327,7 @@ def format_unpublished_platform_error(version: str, plat: str, asset_kind: str) 
         f"Prebuilt tsfg {asset_kind} for {version} is not published for host platform '{plat}'.",
         f"  Published host platforms for {version}: {pub_str}",
         "  Actionable options:",
-        f"    1) Pass a locally built archive via {local_opt}",
+        f"    1) Pass a locally built archive via {local_opt} or --from-dir <dir> (TSFG_SDK_CACHE_DIR)",
         "    2) Point dong/build.env TSFG_SDK_PATH=<unpacked-sdk-dir> to a locally built SDK",
     ]
     if plat == "windows-x64":
@@ -975,6 +977,11 @@ def main() -> int:
         help="Use a local SDK archive (.zip or .tar.gz) instead of downloading",
     )
     parser.add_argument(
+        "--from-dir",
+        default=None,
+        help="Offline cache/mirror directory to search for SDK, AOT toolchain, and runtime-targets archives",
+    )
+    parser.add_argument(
         "--with-aot-toolchain",
         action="store_true",
         help="Also download/install the companion tsfg-aot-toolchain-<platform> sibling directory",
@@ -1036,16 +1043,34 @@ def main() -> int:
     asset_name = spec["asset"] or ""
     aot_asset_name = spec.get("aot_asset") or f"tsfg-aot-toolchain-{plat}{spec['archive_ext']}"
     rt_asset_name = spec.get("runtime_targets_asset") or DEFAULT_RUNTIME_TARGETS_ASSET
-    local_zip = args.local_zip or os.environ.get("TSFG_SDK_LOCAL_ZIP", "").strip() or None
+    cache_dir_raw = args.from_dir or os.environ.get("TSFG_SDK_CACHE_DIR", "").strip() or None
+    cache_dir = Path(cache_dir_raw).resolve() if cache_dir_raw else None
+
+    def find_cached_asset(name: str) -> Optional[str]:
+        if cache_dir is None or not name:
+            return None
+        for candidate in (cache_dir / name, cache_dir / args.version / name):
+            if candidate.is_file():
+                return str(candidate)
+        return None
+
+    local_zip = (
+        args.local_zip
+        or os.environ.get("TSFG_SDK_LOCAL_ZIP", "").strip()
+        or find_cached_asset(asset_name)
+        or None
+    )
     local_aot = (
         args.local_aot_toolchain
         or os.environ.get("TSFG_SDK_LOCAL_AOT_TOOLCHAIN", "").strip()
         or os.environ.get("TSFG_SDK_LOCAL_AOT_ZIP", "").strip()
+        or find_cached_asset(aot_asset_name)
         or None
     )
     local_rt = (
         args.local_runtime_targets
         or os.environ.get("TSFG_SDK_LOCAL_RUNTIME_TARGETS", "").strip()
+        or find_cached_asset(rt_asset_name)
         or None
     )
     has_mirror = bool(os.environ.get("TSFG_SDK_MIRROR_BASE", "").strip())

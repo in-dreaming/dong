@@ -25,6 +25,8 @@ jobs:
 
       - name: Setup Rust (for taffy_ffi)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu, wasm32-wasip1
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -36,8 +38,32 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build Dong v2 (core, AppCore v2, flagship examples)
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Bootstrap tsfg SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/download_tsfg_sdk.py --with-runtime-targets
+
+      - name: Build Dong v2 core without tsfg (-Dtsfg=false)
+        run: zig build -Doptimize=ReleaseSmall -Dvulkan=false -Dtsfg=false dong-core
+
+      - name: Build Dong v2 core with tsfg
         run: zig build -Doptimize=ReleaseSmall -Dvulkan=false dong-core
+
+      - name: Build WebAssembly single-.wasm reactor
+        run: zig build -Doptimize=ReleaseSmall web
+
+      - name: Run @dong/web & @dong/minigame Node test suites
+        shell: pwsh
+        run: |
+          node packages/dong-web/test/run_tests.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node packages/dong-minigame/test/run_tests.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-and-test-linux:
     name: Linux (x64, Dong v2 + Lavapipe Vulkan)
@@ -51,7 +77,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install system build and headless Vulkan dependencies
+      - name: Install system build, fonts, and headless Vulkan dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -62,10 +88,15 @@ jobs:
             xvfb \
             libx11-dev \
             fonts-dejavu-core \
+            fonts-dejavu-extra \
+            fonts-liberation \
+            fonts-noto-cjk \
             fonts-noto-color-emoji
 
       - name: Setup Rust (for taffy_ffi)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -77,13 +108,36 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Bootstrap tsfg SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/download_tsfg_sdk.py --with-runtime-targets
+
       - name: Build Dong v2 (libdong, libdong_appcore, 4 flagship apps)
         run: zig build -Doptimize=ReleaseSmall
 
-      - name: Run Dong v2 test suite (19/19, including Vulkan E2E)
+      - name: Build Dong v2 without tsfg (-Dtsfg=false dong-core & web)
+        run: |
+          zig build -Doptimize=ReleaseSmall -Dtsfg=false dong-core
+          zig build -Doptimize=ReleaseSmall -Dtsfg=false web
+
+      - name: Build WebAssembly single-.wasm reactor
+        run: zig build -Doptimize=ReleaseSmall web
+
+      - name: Run Dong v2 test suite (21/21, including Taffy C-ABI & Vulkan E2E)
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: zig build -Doptimize=ReleaseSmall test-v2
+
+      - name: Run @dong/web & @dong/minigame Node test suites
+        run: |
+          node packages/dong-web/test/run_tests.mjs
+          node packages/dong-minigame/test/run_tests.mjs
 
       - name: Run headless 2D HTML & 3D multi-screen smoke tests (Lavapipe)
         env:

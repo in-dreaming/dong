@@ -1,119 +1,82 @@
-# 架构概览
+# 架构概览（Dong v2）
 
 ## 设计原则
 
-**Core 层完全平台无关**：`dong.dll` 单次编译包含全部核心模块，平台图形与窗口能力通过 Plugin 接口注入。
+Dong v2 是以纯 **Zig 0.16** 单源构建的轻量原生 HTML / CSS / TypeScript UI 引擎，零 CMake、零 FreeType、零 Yoga、零 Lexbor、零 QuickJS、零 SDL3、零运行时着色器编译。
 
-```
-Applications (dong_app / dong_appcore / 游戏引擎)
+```text
+游戏应用 / 编辑器 / Godot 4.3+ / 浏览器与微信・抖音小游戏宿主
          │
-    dong.dll (Core: DOM/CSS/Animation/Layout/Script/Render IR/GlobalShared)
-         │ Platform Singleton (接口注入点)
-         │  - DongGPUDriver*
-         │  - DongImageDecoder*
-         │  - DongFileSystem*
-         │
-    backends/gpu/ (in-dreaming/gpu + Slang 唯一官方 GPU 后端)
+         ▼  include/dong_view_v2.h · dong_render_v2.h · dong_drawlist_v2.h · dong_script_v2.h · dong_tsfg_abi.h
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                         Dong v2 Core (libdong.a / .so / .dll)                │
+│  MiniHTML + DOMArena + StyleV2 (144 B CoW) + AnimationV2                     │
+│  Taffy 0.17 Rust FFI (Flexbox / Grid / Named Areas / Table / baseline)       │
+│  HarfBuzz-lean + FontResolverV2 + TextLayoutCoreV2 + Slug + ColorEmoji + stb │
+│  tsfg v1.0.0-rc.8 ScriptEngineV2（或 -Dtsfg=false 下的 tsfg_script_stub_v2） │
+│  PainterV2 (CSS 2.2 Appendix E + 2D Transform) -> DisplayListV2 -> BatchIR   │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+         │                             │
+         ▼                             ▼
+  backends/gpu/ (Vulkan + Slang)   HostDrawListContextV2 (DongDrawListV2 C ABI)
+  appcore/ v2 (Window + Scene3D)   @dong/web · @dong/minigame · Godot 4.3+
 ```
-
-## 库职责
-
-| 库 | 职责 |
-|----|------|
-| **dong.dll** | 平台无关 Core：DOM、CSS、Animation、Layout、tsfg 脚本引擎、Render IR、UI Graph、GlobalShared、GTC |
-| **dong_gpu_backend.dll** | 唯一官方 GPU 后端：`in-dreaming/gpu`（`slang-rhi`）驱动、Slang 着色器、窗口与输入平台 |
-| **dong_appcore.dll** | 高层 C API：`dong_app`、`dong_scene3d`、`dong_overlay`、`dong_dock` |
 
 ## 渲染管线
 
-1. **HTML 解析** — Lexbor → DOM 树（每文档独立 `DocumentContext`）
-2. **CSS 处理** — 112B 紧凑 `CSSRule` 声明列表与预编译从右到左 Selector AST、`var(--*)` / `@media` 解析、零分配 CoW `ComputedStyle`（1,400B + 惰性 `StyleRareData`）与非破坏性过渡/关键帧动画覆盖
-3. **布局** — 持久化增量 Yoga Flexbox / Grid 引擎（`YGMeasureFunc` 期间缓存段落整形结果供 Painter 复用）
-4. **紧凑 GPU IR / DrawList** — Painter 只读遍历生成 24B `GPUCommand` 头 + `FrameArena` 负载 + 驻留 `FontId`/`ImageId` 表（同时支持公开 C `DongDrawList` 输出）
-5. **GPU 执行** — `in-dreaming/gpu`（`slang-rhi`）+ Slang 着色器（构建期通过 `scripts/precompile_slang_shaders.py` 预编译为 SPIR-V / DXIL / MSL，缺失时自动回退运行时 `.slang` 编译）
+1. **HTML 解析** (`src/dom/html/mini_html_parser.cpp`)：流式解析直接写入代际句柄 `DOMArena`（32 B `NodeHeader`、48 B `ElementData`）。
+2. **CSS 与动画解析** (`src/dom/css/style_v2.cpp`, `animation_v2.cpp`)：支持 `@font-face`、`@media`、`@keyframes`、`animation*`/`transition*`、从右到左 Bloom 过滤选择器、`var(--*)`、`calc()`、144 B CoW `ComputedStyleCore` 与 `StyleRareData`、`::before`/`::after` 伪元素物化。
+3. **布局** (`deps/taffy_ffi/`, `src/core/dong_runtime_v2.cpp`)：同步 DOM 至持久化 Taffy 0.17 树（Flexbox、CSS Grid、`grid-template-areas`、原生 `<table>` 2D 网格映射、`aspect-ratio`、`display: contents`、`position: sticky` 与字母 `baseline` 对齐），通过 HarfBuzz / IFC 测量回调计算文本尺寸。
+4. **绘制与合批** (`src/render/painter_v2.cpp`, `render_ir_v2.cpp`)：按 CSS 2.2 Appendix E 层叠顺序只读遍历（Painter 内零整形），生成 48 B `DisplayItemV2` 记录，经 `RenderBatchCompilerV2` 空间不相交分桶产出 32 B `GPUCommandV2` 指令流，或降级为宿主无关的 `DongDrawListV2`。
+5. **执行**：
+   - **原生 Vulkan**：`GpuDriverV2` + `dong_gpu_vk_ops_v2.cpp` 上传增量 Slug 曲线/带纹理与图集脏区，调度离线预编译 Slang 管线（`uber_quad_v2`、`slug_text_v2`、`video_yuv_v2`、`filter_blur_v2`、`scene3d_textured_v2`），输出预乘 RGBA（`One, InvSrcAlpha, Add`）。
+   - **Web / 小游戏 / Godot**：`HostDrawListContextV2` 与纯 C++ 二次贝塞尔字形栅格化器驱动宿主 WebGL2 / `RenderingServer`。
 
-## Core 模块
+## 核心模块映射
 
 | 目录 | 职责 |
 |------|------|
-| `src/core/` | 模块化核心：`engine_view`（生命周期/帧驱动）、`dong_context`（`dong_context_t`）、`hit_tester`、`input_controller`、`media_controller`、`live_reloader`、`global_shared` |
-| `src/dom/` | DOM 树、HTML/CSS 紧凑规则与预编译选择器、CoW `ComputedStyle`、事件与焦点系统 |
-| `src/animation/` | 每 View 独立 `AnimationController`（transition / `@keyframes`，非破坏性覆盖） |
-| `src/layout/` | 模块化持久化 Yoga 引擎：`layout_engine`、`layout_text_measure`（共享整形缓存）、`layout_yoga_sync`、`layout_style_map`、`layout_bfc_ifc`、`layout_positioned`、Grid、Table、sticky、aspect-ratio |
-| `src/script/` | `tsfg v1.0.0-rc.8` 静态 TypeScript 引擎（`ScriptEngine`、`ScriptHostBridge`、`TsfgModuleSlot`、`TsfgCmdDecoder`） |
-| `packages/dong-ui/` | `@dong/ui` 官方 TypeScript UI 标准包（`Signal`、DOM、SceneGraph、零 GC DirectDraw） |
-| `src/render/` | `FrameArena`、24B `GPUCommand` IR、Painter、`DrawListEmitter`、GlyphAtlas、Slug、UI Graph、GTC、OverlayDraw |
-| `backends/gpu/` | `in-dreaming/gpu` GPU 驱动、Slang 着色器（`shaders/*.slang`）与离线预编译管线、输入/窗口平台 |
-| `include/` | 公开 C API（`dong.h`、`dong_drawlist.h`、`dong_global_shared.h`、`dong_ui_graph.h`、`dong_gtc.h`） |
-| `tests/` | 无头 C++ 核心单元测试（`css_anim_unit_tests`、`layout_render_unit_tests`、`core_hit_test_unit_tests`） |
+| `include/` | 公开 C ABI：`dong_dom_abi.h`、`dong_tsfg_abi.h`、`dong_view_v2.h`、`dong_render_v2.h`、`dong_drawlist_v2.h`、`dong_script_v2.h`、`dong_platform.h` |
+| `src/core/` | `DongViewV2` 运行时、`DongRenderContextV2` 多 View 离屏上下文、`dong_tsfg_abi.cpp`、`LiveReloaderV2`、`profiler` |
+| `src/dom/` | `AtomTable`、`DOMArena`、MiniHTML 解析器、`StyleV2`、`AnimationV2` |
+| `src/media/` | `VideoControllerV2` 与 Win32 Media Foundation 异步硬解（NV12/BGRA8） |
+| `src/render/` | `PainterV2`、`RenderIRV2`、`TextLayoutCoreV2`、`FontFaceRegistry`、`FontResolverV2`、`ColorEmojiAtlasV2`、`ImageAtlasV2`（`stb_image_impl.cpp`）、`embedded_fallback_font.cpp`、`BezierGlyphRasterizer`、`HostDrawListV2`、`slug/` |
+| `src/script/` | `tsfg_script_engine_v2`、`tsfg_module_slot`、`tsfg_static_registry_default`、`tsfg_script_stub_v2`（`-Dtsfg=false`） |
+| `src/web/` | `dong_web_exports_v2.cpp`（单 `.wasm` Reactor 导出） |
+| `backends/gpu/` | `GpuDriverV2`、`dong_gpu_vk_ops_v2.cpp`、`shaders/*_v2.slang`、`generated_shaders/dong_shaders_embedded.hpp` |
+| `deps/taffy_ffi/` | Taffy 0.17 Rust FFI 静态库、`include/dong_taffy.h`、`tests/test_dong_taffy.c`、`strip_builtins.py` |
+| `appcore/` | Win32/X11/无头窗口、DPI、Unicode/IME、Vulkan Swapchain、3D HTML 屏幕与射线拾取（`dong_app.h`、`dong_scene3d.h`） |
+| `packages/` | `@dong/ui`、`@dong/web`、`@dong/minigame`、`@dong/devtools` |
+| `integrations/godot/` | Godot 4.3+ GDExtension（`DongContextSingleton`、`DongViewControl`、`DongScreen3D`） |
 
-## 公开 C API
-
-**显式上下文与引擎生命周期**（`dong.h`）：
-
-```c
-dong_context_create(&ctx_desc, &ctx);     // 可选；desc.context = NULL 时使用进程默认上下文
-dong_context_get_stats(ctx, &stats);
-
-desc.context = ctx;
-dong_engine_create(&desc, &engine);
-dong_engine_load_html(engine, html);
-dong_engine_load_tsfg_module(engine, "app.tbc");
-dong_engine_tick(engine);
-dong_engine_resize(engine, w, h);
-dong_engine_send_mouse_move(engine, x, y);
-dong_engine_call_tsfg(engine, "onAction", args, argc, &result);
-dong_engine_destroy(engine);
-dong_context_destroy(ctx);
-```
-
-**DrawList C ABI**（`dong_drawlist.h`，适用于自定义渲染器 / 游戏引擎）：
+## 公开 C API 速览
 
 ```c
-dong_engine_get_drawlist(engine, &drawlist);
-dong_engine_get_drawlist_texture_info(engine, image_id, &tex_info);
-const dong_draw_glyph_t* glyphs = dong_draw_cmd_get_glyphs(cmd, &glyph_count);
-const dong_draw_gradient_stop_t* stops = dong_draw_cmd_get_gradient_stops(cmd, &stop_count);
+// 1. 视图与渲染上下文
+DongRenderContextV2* ctx = dong_render_ctx_v2_create(&ctx_desc);
+DongView* view = dong_view_v2_create(&view_desc);
+dong_view_v2_load_html(view, html, html_len);
+dong_view_v2_layout(view, width, height);
+
+// 2. 脚本引擎（tsfg v1.0.0-rc.8；-Dtsfg=false 下返回 DONG_RESULT_ERR_NOT_IMPLEMENTED）
+DongScriptEngineV2* script = dong_script_v2_create(view, "main");
+dong_script_v2_load_module(script, "app.tbc");
+dong_script_v2_tick(script, dt_ms);
+
+// 3. 宿主无关 DrawList v2（Web / 小游戏 / Godot）
+DongHostContextV2* host = dong_host_ctx_v2_create();
+const DongDrawListV2* list = dong_host_ctx_v2_render_view(host, view);
 ```
 
-**AppCore**（`dong_app.h`）：
+## 输入与渲染约定
 
-```c
-dong_app_t* app = dong_app_create(&cfg);
-dong_app_load_html(app, html);
-dong_app_run(app, NULL, NULL);
-dong_app_destroy(app);
-```
-
-**3D 场景**（`dong_scene3d.h`）：
-
-```c
-dong_scene3d_t* scene = dong_scene3d_create(app);
-dong_scene3d_add_screen(scene, &scfg);
-dong_scene3d_update(scene, dt);
-dong_scene3d_render(scene);
-```
-
-## 多 View 上下文与 GlobalShared
-
-同进程多 View 通过显式 **`dong_context_t`**（`dong_context_create/destroy/get_stats`）共享 MSDF `GlyphAtlas` 与 `SlugFontCache`，避免每 View 独立创建图集；`dong_app`、`dong_scene3d`、`dong_overlay`、`dong_dock` 已内置上下文共享。`GlobalShared` 单例继续作为进程默认共享层由 `dong.dll` 唯一拥有并导出 `DONG_API`（`dong_global_shared.h`）。
-
-## 使用场景
-
-| 场景 | 推荐方案 |
-|------|----------|
-| 独立应用 | `dong_app` + `dong_appcore.dll` + `dong.dll` + `dong_gpu_backend.dll` |
-| 游戏引擎集成 | `dong.dll`（`-Dbackend=none`）+ 自定义 `DongGPUDriver` 插件或 Tier-2 UI Graph |
-| 3D 内嵌 UI | `dong_scene3d` / 离屏纹理 / DrawList C ABI |
-
-## 输入约定
-
-滚轮语义：`delta_y` 正值 = 向下滚动（内容向上移动）。键盘事件使用平台中立的 `dong_key_code_t`（定义于 `include/dong.h`）。调用方需转换平台原始值。
+- **滚轮方向**：`delta_y > 0` 表示向下滚动（内容向上移动），平台符号反转在 AppCore 边界完成。
+- **预乘 Alpha**：所有 v2 GPU 着色器输出预乘 RGBA（`One, InvSrcAlpha, Add`）。
+- **着色器跨端兼容**：避免 `fwidth(float2)`（使用 `abs(ddx(v)) + abs(ddy(v))`），确保 `slangc` 无警告编译到 SPIR-V / MSL / WGSL。
 
 ## 相关文档
 
-- [渲染管线优化](./render-pipeline.md)
-- [渲染模式](../guide/render-modes.md)
-- [Dong 扩展](../reference/extensions.md)
-
-更详细的库职责与分层图见 [developer/arch/libraries-and-legacy.md](../developer/arch/libraries-and-legacy.md)。
+- [渲染管线](./render-pipeline.md)
+- [文本渲染](./text-rendering.md)
+- [从源码构建](../getting-started/build-from-source.md)
+- [第三方许可证](../reference/third-party-licenses.md)

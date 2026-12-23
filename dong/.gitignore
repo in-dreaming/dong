@@ -34,6 +34,12 @@ third_party/*/build-zig/
 # DXC binaries (auto-downloaded during build)
 third_party/dxc/
 
+# Obsolete third-party checkouts kept untracked
+third_party/sdl/
+third_party/freetype/
+third_party/msdfgen/
+third_party/SDL_shadercross/
+
 # tsfg Binary SDK (auto-downloaded during build)
 third_party/tsfg_sdk/
 third_party/tsfg_sdk.tmp.*/

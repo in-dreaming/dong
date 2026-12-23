@@ -1,11 +1,3 @@
-[submodule "dong/third_party/gpu"]
-	path = dong/third_party/gpu
-	url = https://github.com/in-dreaming/gpu.git
-	branch = main
 [submodule "dong/third_party/harfbuzz"]
 	path = dong/third_party/harfbuzz
 	url = https://github.com/harfbuzz/harfbuzz.git
-[submodule "dong/third_party/gpu_texture_compress"]
-	path = dong/third_party/gpu_texture_compress
-	url = https://github.com/in-dreaming/gpu_texture_compress.git
-	branch = main

@@ -16,7 +16,8 @@
         "appcore",
         "examples",
         "tests",
-        "zig",
+        "packages",
+        "integrations",
     },
     .dependencies = .{},
 }

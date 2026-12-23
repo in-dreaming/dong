@@ -46,6 +46,10 @@ tmp/
 tmp_check/
 dump_2d/
 dong/third_party/harfbuzz/build-zig/
+dong/third_party/sdl/
+dong/third_party/freetype/
+dong/third_party/msdfgen/
+dong/third_party/SDL_shadercross/
 dong/third_party/tsfg_sdk/
 dong/third_party/tsfg_sdk.tmp.*/
 dong/third_party/tsfg_sdk.old.*/

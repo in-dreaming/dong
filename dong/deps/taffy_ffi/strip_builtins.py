@@ -4,14 +4,16 @@
 Stable Rust staticlib archives bundle prebuilt compiler_builtins objects
 (including fallback math routines such as weak `fmodf` that reference
 `rust_eh_personality`). Keeping only `dong_taffy-*.rcgu.o` shrinks the
-archive from ~5.3 MiB to ~510 KiB and lets lld / ld.lld / GNU ld resolve
-all remaining imports cleanly from libc and libm without `-u fmodf` hacks.
+archive from ~3.7-5.3 MiB to ~350-510 KiB and lets lld / ld.lld / GNU ld
+resolve all remaining imports cleanly from libc and libm without `-u fmodf`
+hacks.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -47,28 +49,35 @@ ALLOWED_UNDEFINED_SYMBOLS = frozenset({
 })
 
 
-def resolve_binutil(env_var: str, names: list[str]) -> str:
-    val = os.environ.get(env_var)
-    if val:
-        return val
-    for name in names:
+def resolve_ar_cmd(explicit: str | None) -> list[str]:
+    if explicit:
+        return shlex.split(explicit, posix=(os.name != "nt"))
+    env_ar = os.environ.get("AR", "").strip()
+    if env_ar:
+        return shlex.split(env_ar, posix=(os.name != "nt"))
+    for name in ("llvm-ar", "ar"):
         found = shutil.which(name)
         if found:
-            return found
-    # Common Windows LLVM / VS Build Tools fallback locations
-    if os.name == "nt":
-        candidates = [
-            Path(r"E:\env\vs2022buildtools\VC\Tools\Llvm\x64\bin"),
-            Path(r"C:\Program Files\LLVM\bin"),
-            Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"),
-            Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin"),
-        ]
-        for base in candidates:
-            for name in names:
-                exe = base / (name if name.endswith(".exe") else f"{name}.exe")
-                if exe.is_file():
-                    return str(exe)
-    return names[0]
+            return [found]
+    zig = shutil.which("zig")
+    if zig:
+        return [zig, "ar"]
+    raise RuntimeError(
+        "No archive tool found. Install llvm-ar/ar or ensure `zig` is on PATH, or pass --ar."
+    )
+
+
+def resolve_nm_cmd(explicit: str | None) -> list[str] | None:
+    if explicit:
+        return shlex.split(explicit, posix=(os.name != "nt"))
+    env_nm = os.environ.get("NM", "").strip()
+    if env_nm:
+        return shlex.split(env_nm, posix=(os.name != "nt"))
+    for name in ("llvm-nm", "nm"):
+        found = shutil.which(name)
+        if found:
+            return [found]
+    return None
 
 
 def run_tool(cmd: list[str]) -> str:
@@ -76,8 +85,8 @@ def run_tool(cmd: list[str]) -> str:
     return proc.stdout
 
 
-def extract_undefined_symbols(nm_tool: str, obj_path: Path) -> set[str]:
-    out = run_tool([nm_tool, "-u", str(obj_path)])
+def extract_undefined_symbols(nm_cmd: list[str], obj_path: Path) -> set[str]:
+    out = run_tool([*nm_cmd, "-u", str(obj_path)])
     syms: set[str] = set()
     for line in out.splitlines():
         parts = line.split()
@@ -93,50 +102,68 @@ def extract_undefined_symbols(nm_tool: str, obj_path: Path) -> set[str]:
     return syms
 
 
-def strip_archive(input_path: Path, output_path: Path, ar_tool: str, nm_tool: str) -> int:
+def strip_archive(
+    input_path: Path,
+    output_path: Path,
+    ar_cmd: list[str],
+    nm_cmd: list[str] | None,
+    dry_run: bool = False,
+) -> int:
     if not input_path.is_file():
         print(f"ERROR: input archive not found: {input_path}", file=sys.stderr)
         return 1
 
     before_size = input_path.stat().st_size
-    members = [m.strip() for m in run_tool([ar_tool, "t", str(input_path)]).splitlines() if m.strip()]
+    members = [m.strip() for m in run_tool([*ar_cmd, "t", str(input_path)]).splitlines() if m.strip()]
     keep_members = [m for m in members if m.startswith("dong_taffy-") and m.endswith(".rcgu.o")]
     if not keep_members:
         print(f"ERROR: no dong_taffy-*.rcgu.o members found in {input_path}", file=sys.stderr)
         return 1
+
+    if dry_run:
+        print(
+            f"DRY-RUN {input_path}: {len(members)} -> {len(keep_members)} member(s) "
+            f"kept: {', '.join(keep_members)}"
+        )
+        return 0
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dong_taffy_strip_") as tmpdir:
         tmp = Path(tmpdir)
         for member in keep_members:
             subprocess.run(
-                [ar_tool, "x", str(input_path.resolve()), member],
+                [*ar_cmd, "x", str(input_path.resolve()), member],
                 cwd=tmp,
                 check=True,
             )
 
         extracted = [tmp / m for m in keep_members]
         all_undef: set[str] = set()
-        for obj in extracted:
-            all_undef |= extract_undefined_symbols(nm_tool, obj)
+        if nm_cmd is not None:
+            for obj in extracted:
+                all_undef |= extract_undefined_symbols(nm_cmd, obj)
 
-        unexpected = sorted(all_undef - ALLOWED_UNDEFINED_SYMBOLS)
-        if unexpected:
+            unexpected = sorted(all_undef - ALLOWED_UNDEFINED_SYMBOLS)
+            if unexpected:
+                print(
+                    f"ERROR: unexpected non-libc/libm undefined symbol(s) in {keep_members}: "
+                    + ", ".join(unexpected),
+                    file=sys.stderr,
+                )
+                return 1
+        else:
             print(
-                f"ERROR: unexpected non-libc/libm undefined symbol(s) in {keep_members}: "
-                + ", ".join(unexpected),
-                file=sys.stderr,
+                "NOTE: llvm-nm/nm not found; skipping undefined-symbol audit "
+                "(archive filtering still runs via " + " ".join(ar_cmd) + ")."
             )
-            return 1
 
         tmp_out = output_path.with_name(output_path.name + ".tmp")
         if tmp_out.exists():
             tmp_out.unlink()
 
         # Prefer deterministic archive creation when GNU/LLVM ar supports 'D'.
-        ar_flags = "rcsD"
         probe = subprocess.run(
-            [ar_tool, ar_flags, str(tmp_out.resolve()), *[str(p) for p in extracted]],
+            [*ar_cmd, "rcsD", str(tmp_out.resolve()), *[str(p) for p in extracted]],
             capture_output=True,
             text=True,
         )
@@ -144,7 +171,7 @@ def strip_archive(input_path: Path, output_path: Path, ar_tool: str, nm_tool: st
             if tmp_out.exists():
                 tmp_out.unlink()
             subprocess.run(
-                [ar_tool, "rcs", str(tmp_out.resolve()), *[str(p) for p in extracted]],
+                [*ar_cmd, "rcs", str(tmp_out.resolve()), *[str(p) for p in extracted]],
                 check=True,
             )
 
@@ -157,7 +184,8 @@ def strip_archive(input_path: Path, output_path: Path, ar_tool: str, nm_tool: st
         f"{before_size} -> {after_size} bytes "
         f"(saved {before_size - after_size} bytes)"
     )
-    print("Undefined symbols: " + ", ".join(sorted(all_undef)))
+    if nm_cmd is not None:
+        print("Undefined symbols: " + ", ".join(sorted(all_undef)))
     return 0
 
 
@@ -174,18 +202,30 @@ def main() -> int:
     )
     parser.add_argument(
         "--ar",
-        default=resolve_binutil("AR", ["llvm-ar", "ar"]),
-        help="ar executable",
+        default=None,
+        help="Archive executable command (default: $AR, llvm-ar, ar, or `zig ar`)",
     )
     parser.add_argument(
         "--nm",
-        default=resolve_binutil("NM", ["llvm-nm", "nm"]),
-        help="nm executable",
+        default=None,
+        help="Symbol listing executable command (default: $NM, llvm-nm, or nm; optional)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect archive members without writing --output",
     )
     args = parser.parse_args()
 
+    try:
+        ar_cmd = resolve_ar_cmd(args.ar)
+    except RuntimeError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    nm_cmd = resolve_nm_cmd(args.nm)
+
     out = args.output if args.output is not None else args.input
-    return strip_archive(args.input, out, args.ar, args.nm)
+    return strip_archive(args.input, out, ar_cmd, nm_cmd, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
