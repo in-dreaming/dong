@@ -539,15 +539,33 @@ static int test_id_map_tombstones_and_detach() {
     CHECK(arena.queryId("sec-root").index == parent.index);
     CHECK(arena.queryId("sec-child").index == child.index);
 
-    // remove() from a detached fragment also unregisters subtree IDs.
+    // Detached DocumentFragment child with id must NOT be indexed until attached to doc.
     const DongNodeHandle frag = arena.createDocumentFragment();
     const DongNodeHandle fchild = arena.createElement("div");
     CHECK(arena.setAttr(fchild, id_attr, "frag-child") == DONG_RESULT_OK);
+    CHECK(arena.queryId("frag-child").index == 0);
     CHECK(arena.appendChild(frag, fchild) == DONG_RESULT_OK);
+    CHECK(arena.queryId("frag-child").index == 0);
+    CHECK(arena.appendChild(doc, fchild) == DONG_RESULT_OK);
+    CHECK(arena.queryId("frag-child").index == fchild.index);
     CHECK(arena.remove(fchild) == DONG_RESULT_OK);
     CHECK(arena.queryId("frag-child").index == 0);
     CHECK(arena.destroyNode(fchild) == DONG_RESULT_OK);
     CHECK(arena.destroyNode(frag) == DONG_RESULT_OK);
+
+    // Detached element with same id as live in-document element must NOT clobber or erase it.
+    const DongNodeHandle clone = arena.createElement("div");
+    CHECK(arena.setAttr(clone, id_attr, "anchor-node") == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
+    CHECK(arena.setAttr(clone, id_attr, "other-detached-id") == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
+    CHECK(arena.queryId("other-detached-id").index == 0);
+    CHECK(arena.setAttr(clone, id_attr, "anchor-node") == DONG_RESULT_OK);
+    CHECK(arena.removeAttr(clone, id_attr) == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
+    CHECK(arena.setAttr(clone, id_attr, "anchor-node") == DONG_RESULT_OK);
+    CHECK(arena.destroyNode(clone) == DONG_RESULT_OK);
+    CHECK(arena.queryId("anchor-node").index == anchor.index);
 
     // clearChildren() removes subtree IDs.
     CHECK(arena.clearChildren(doc) == DONG_RESULT_OK);

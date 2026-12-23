@@ -555,7 +555,9 @@ DongResult DOMArena::destroyNode(DongNodeHandle handle) {
             if (e.pseudo_before != 0) stack.push_back(e.pseudo_before);
             if (e.pseudo_after != 0) stack.push_back(e.pseudo_after);
             if (e.pseudo_marker != 0) stack.push_back(e.pseudo_marker);
-            if (e.id_atom != DONG_ATOM_INVALID) idMapErase(e.id_atom, slot);
+            if (e.id_atom != DONG_ATOM_INVALID && (h.flags & kNodeFlagInDocument) != 0) {
+                idMapErase(e.id_atom, slot);
+            }
             freeElementData(h.data_index);
         } else if (h.kind == DONG_NODE_TEXT) {
             freeTextData(h.data_index);
@@ -961,11 +963,12 @@ DongResult DOMArena::setAttr(DongNodeHandle node, DongAtomId name_atom, std::str
     ElementData& e = elements_[h.data_index];
 
     if (name_atom == static_cast<DongAtomId>(BuiltinAtom::Id)) {
-        if (e.id_atom != DONG_ATOM_INVALID) {
+        const bool in_doc = (h.flags & kNodeFlagInDocument) != 0;
+        if (in_doc && e.id_atom != DONG_ATOM_INVALID) {
             idMapErase(e.id_atom, node.index);
         }
         e.id_atom = value.empty() ? DONG_ATOM_INVALID : atoms_.intern(value);
-        if (e.id_atom != DONG_ATOM_INVALID) {
+        if (in_doc && e.id_atom != DONG_ATOM_INVALID) {
             idMapSet(e.id_atom, node.index);
         }
     }
@@ -1044,7 +1047,9 @@ DongResult DOMArena::removeAttr(DongNodeHandle node, DongAtomId name_atom) {
     }
     ElementData& e = elements_[h.data_index];
     if (name_atom == static_cast<DongAtomId>(BuiltinAtom::Id) && e.id_atom != DONG_ATOM_INVALID) {
-        idMapErase(e.id_atom, node.index);
+        if ((h.flags & kNodeFlagInDocument) != 0) {
+            idMapErase(e.id_atom, node.index);
+        }
         e.id_atom = DONG_ATOM_INVALID;
     }
     for (uint16_t i = 0; i < e.attr_count; ++i) {
