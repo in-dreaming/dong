@@ -784,6 +784,7 @@ pub fn build(b: *std.Build) void {
     // iOS targets embed libdong.a statically; cross-compiling Darwin .dylib without a
     // macOS SDK sysroot cannot link host libSystem stubs.
     const build_shared = target.result.os.tag != .ios and
+        target.result.cpu.arch != .wasm32 and
         !(target.result.os.tag.isDarwin() and b.graph.host.result.os.tag != .macos);
 
     var install_shared_step: ?*std.Build.Step = null;
@@ -875,6 +876,7 @@ pub fn build(b: *std.Build) void {
         .{ .src = "include/dong_view_v2.h", .dst = "include/dong_view_v2.h" },
         .{ .src = "include/dong_render_v2.h", .dst = "include/dong_render_v2.h" },
         .{ .src = "include/dong_gpu_ops_v2.h", .dst = "include/dong_gpu_ops_v2.h" },
+        .{ .src = "include/dong_gpu_wgpu_ops_v2.h", .dst = "include/dong_gpu_wgpu_ops_v2.h" },
         .{ .src = "include/dong_drawlist_v2.h", .dst = "include/dong_drawlist_v2.h" },
         .{ .src = "include/dong_platform.h", .dst = "include/dong_platform.h" },
         .{ .src = "include/dong_file_system.h", .dst = "include/dong_file_system.h" },
