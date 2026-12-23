@@ -202,7 +202,7 @@ export function createMinigameHostImports(opts = {}) {
     if (!fn) return 0;
     rI || (rI = al0(32), rB = al0(rC0));
     let go = () => fn(g, fi, id, q0, rB, rC0, rI), ok = go(), w = V(), j = rI >>> 2, rq = w[j + 6];
-    !ok && rq > rC0 && (rq = al0(rq) >>> 0) && (fr(rB), rB = rq, rC0 = w[j + 6], ok = go(), w = V());
+    !ok && rq > rC0 && (ok = al0(rq) >>> 0) && (fr(rB), rB = ok, rC0 = rq, ok = go(), w = V());
     if (!ok) return 0;
     let m = U(), [w1, h1, x1, y1, , rg, , ap] = w.subarray(j, j + 8), np = w1 * h1, ds = ap ? ap / qr : q0 < 4 || q0 > 256 ? Math.max(4, Math.min(256, Math.round(q0))) / qr : dp;
     if (!np || np * (rg ? 4 : 1) > rC0) return 0;

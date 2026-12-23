@@ -66,11 +66,12 @@ export function createCanvas2DRenderer(c0, rt, H, o) {
             else {
               let ck = `${fi}:${id}:${Math.round(sz * 2)}:${ds}:${gf & 1 ? "c" : r8 + "," + g8 + "," + b8}`, ge = gc.get(ck);
               if (ge === undefined) {
-                let b = rastG(fn, g0, fi, id, sz * ds, sz, ds, r8, g8, b8), cv = b && (rt?.createOffscreenCanvas?.({ type: "2d", width: b[0], height: b[1] }) || rt?.createCanvas?.()), cx = cv?.getContext?.("2d"), id0, sk;
-                ge = cv && cx?.createImageData ? (cv.width = b[0], cv.height = b[1], (id0 = cx.createImageData(b[0], b[1])).data.set(b[4]), cx.putImageData(id0, 0, 0), sk = b[6], [cv, b[0] / sk, b[1] / sk, b[2] / sk, b[3] / sk]) : 0;
+                let b = rastG(fn, g0, fi, id, sz * ds, sz, ds, r8, g8, b8), [bw, bh, bx1, by1, px1, , sk] = b || [], cv = b && (rt?.createOffscreenCanvas?.({ type: "2d", width: bw, height: bh }) || rt?.createCanvas?.()), cx = cv?.getContext?.("2d"), id0;
+                wu = V(); fv = F();
+                ge = cv && cx?.createImageData ? (cv.width = bw, cv.height = bh, (id0 = cx.createImageData(bw, bh)).data.set(px1), cx.putImageData(id0, 0, 0), [cv, bw / sk, bh / sk, bx1 / sk, by1 / sk]) : 0;
                 gc.set(ck, ge);
               }
-              ge && x.drawImage && (() => { let pa = x.globalAlpha; ca < .999 && (x.globalAlpha = pa * ca); x.drawImage(ge[0], gx + ge[3], gy - ge[4], ge[1], ge[2]); x.globalAlpha = pa; st.textGlyphs++; })();
+              if (ge && x.drawImage) { let pa = x.globalAlpha; ca < .999 && (x.globalAlpha = pa * ca); x.drawImage(ge[0], gx + ge[3], gy - ge[4], ge[1], ge[2]); x.globalAlpha = pa; st.textGlyphs++; }
             }
           }
           st.drawCalls++;

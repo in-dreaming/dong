@@ -76,12 +76,12 @@ export function createWebGL2Renderer(g, rt, H, o) {
         if (tp < 2) qs(rx, ry, rw, rh0, cr, cg, cb, ca, tp && (mx > .25 || sw > 0) ? 1 : 0, sw, 0, rd);
         else if (tp == 4) { let br = Math.max(.5, b0), pd = Math.max(br * 2 + Math.max(0, spr), 1); f0 & 1 ? qs(rx, ry, rw, rh0, cr, cg, cb, ca, 6, br, spr, rd) : qs(rx - pd, ry - pd, rw + pd * 2, rh0 + pd * 2, cr, cg, cb, ca, 2, br, pd - spr, rd); }
         else if (tp == 2) {
-          let id = wu[c + 18], uv = fv.subarray(c + 19, c + 23), tx = img.get(id); uv.some(Boolean) || (uv = [0, 0, 1, 1]);
+          let id = wu[c + 18], uv = [...fv.subarray(c + 19, c + 23)], tx = img.get(id); uv.some(Boolean) || (uv = [0, 0, 1, 1]);
           if (id && tx == null) {
             img.set(id, 0);
             loadImg(g0, id, (iw, ih, px) => img.set(id, (tx = mkT(iw, ih, px))), (im) => { let pv = g.getParameter(32873); img.set(id, mkT(0, 0, im)); bt(pv); });
           }
-          tx && ps(tx, rx, ry, rw, rh0, ca ? cr : 1, ca ? cg : 1, ca ? cb : 1, (ca || 1) * (op >= 0 ? Math.min(1, op) : 1), uv[0], uv[1], uv[2], uv[3], 3, 0, 0, 0, ...rd);
+          tx && ps(tx, rx, ry, rw, rh0, ca ? cr : 1, ca ? cg : 1, ca ? cb : 1, (ca || 1) * (op >= 0 ? Math.min(1, op) : 1), ...uv, 3, 0, 0, 0, ...rd);
         } else if (tp > 4 && tp < 8) {
           fl(); let sn = Math.min(wu[c + 31], 16);
           for (let j = 0, p0 = (sp0 + wu[c + 30] * 20) >>> 2; j < sn; j++, p0 += 5) sP[j] = fv[p0], sC.set(fv.subarray(p0 + 1, p0 + 5), j * 4);

@@ -526,6 +526,137 @@ await test("Canvas2D fallback distinguishes DONG_GLYPH_V2_HOST_CODEPOINT (flags 
   app.destroy();
 });
 
+await test("rastG resize, Canvas2D glyph loop, and WebGL2 image UV survive Wasm memory.grow()", async () => {
+  // 1) Canvas2D multi-glyph loop where glyph 0 triggers rastG buffer grow + mem.grow(1).
+  const textCmds = [{
+    type: DONG_DRAW_CMD.TEXT,
+    rect: [0, 0, 100, 24],
+    color: [0.2, 0.4, 0.6, 1],
+    glyphOffset: 0,
+    glyphCount: 2,
+    textFontSize: 16,
+    textBaselineX: 0,
+    textBaselineY: 16,
+  }];
+  const c2 = makeFakeWasm(textCmds);
+  const gPtr = 4096;
+  const cdv = new DataView(c2.mem.buffer);
+  cdv.setUint32(gPtr + 0, 12, true);
+  cdv.setUint32(gPtr + 12, 1, true);
+  cdv.setUint32(gPtr + 16, 1000, true);
+  cdv.setUint32(gPtr + 20, 0, true);
+  cdv.setUint32(gPtr + 24, 66, true); // 'B'
+  cdv.setFloat32(gPtr + 28, 10, true);
+  cdv.setUint32(gPtr + 36, 2, true);
+  cdv.setUint32(gPtr + 44, 2, true);
+  const origC2Dl = c2.exports.dong_web_get_drawlist;
+  c2.exports.dong_web_get_drawlist = (eng, ptr) => {
+    origC2Dl(eng, ptr);
+    const d = new DataView(c2.mem.buffer);
+    d.setUint32(ptr + 8, gPtr, true);
+    d.setUint32(ptr + 12, 2, true);
+    return 0;
+  };
+  const origC2Alloc = c2.exports.dong_web_alloc;
+  let grewOnRaster = false;
+  c2.exports.dong_web_alloc = (sz) => {
+    if (sz >= 40000) {
+      grewOnRaster = true;
+      c2.mem.grow(1);
+    }
+    return origC2Alloc(sz);
+  };
+  let rasterAttempts = 0;
+  c2.exports.dong_web_rasterize_glyph = (_eng, _fid, _gid, _px, outPx, outCap, outInfo) => {
+    rasterAttempts += 1;
+    const d = new DataView(c2.mem.buffer);
+    if (outCap < 40000) {
+      d.setUint32(outInfo + 24, 40000, true);
+      return 0;
+    }
+    new Uint8Array(c2.mem.buffer)[outPx] = 200;
+    d.setUint32(outInfo + 0, 1, true);
+    d.setUint32(outInfo + 4, 1, true);
+    d.setInt32(outInfo + 8, 0, true);
+    d.setInt32(outInfo + 12, 10, true);
+    d.setUint32(outInfo + 20, 0, true);
+    d.setUint32(outInfo + 24, 40000, true);
+    d.setUint32(outInfo + 28, 16, true);
+    return 1;
+  };
+  const offCtx = makeMockCtx2d();
+  offCtx.createImageData = (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) });
+  offCtx.putImageData = () => {};
+  const mainCtx = makeMockCtx2d();
+  const c2App = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports: c2.exports }) }, wx: makeFakeWx(mainCtx, offCtx) },
+    canvas: { width: 200, height: 100, getContext: (k) => (k === "2d" ? mainCtx : null) },
+    width: 200,
+    height: 100,
+  });
+  const c2Stats = c2App.tickAndRender(16).stats;
+  assert.equal(grewOnRaster, true);
+  assert.equal(rasterAttempts, 2);
+  assert.equal(c2Stats.textGlyphs, 2);
+  assert.ok(mainCtx.ops.some((op) => op[0] === "fillText" && op[1] === "B"), "glyph 1 must survive mem.grow() during glyph 0");
+  c2App.destroy();
+
+  // 2) WebGL2 image UV copy survives mem.grow(1) inside loadImg's al0(24).
+  const imgCmds = [{
+    type: DONG_DRAW_CMD.IMAGE,
+    rect: [10, 20, 40, 30],
+    color: [1, 1, 1, 1],
+    opacity: 1,
+    imageId: 7,
+    uv: [0.25, 0.5, 0.75, 1],
+  }];
+  const wgl = makeFakeWasm(imgCmds);
+  const pxPtr = 8192;
+  new Uint8Array(wgl.mem.buffer).set([255, 0, 0, 255], pxPtr);
+  const origWglAlloc = wgl.exports.dong_web_alloc;
+  let grewOnTexInfo = false;
+  wgl.exports.dong_web_alloc = (sz) => {
+    if (sz === 24) {
+      grewOnTexInfo = true;
+      wgl.mem.grow(1);
+    }
+    return origWglAlloc(sz);
+  };
+  wgl.exports.dong_web_get_texture_info = (_eng, id, outPtr) => {
+    if (id !== 7) return 0;
+    const d = new DataView(wgl.mem.buffer);
+    d.setUint32(outPtr + 0, id, true);
+    d.setUint32(outPtr + 4, 1, true);
+    d.setUint32(outPtr + 8, 1, true);
+    d.setUint32(outPtr + 12, 0, true);
+    d.setUint32(outPtr + 16, pxPtr, true);
+    d.setUint32(outPtr + 20, 4, true);
+    return 1;
+  };
+  const { gl, calls } = makeMockGl();
+  let uploadedUv = null;
+  const origBufSubData = gl.bufferSubData.bind(gl);
+  gl.bufferSubData = (target, offset, data) => {
+    if (data instanceof Float32Array && data.length >= 20 && data[0] === 10 && data[1] === 20) {
+      uploadedUv = [data[8], data[9], data[10], data[11]];
+    }
+    return origBufSubData(target, offset, data);
+  };
+  const wglApp = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports: wgl.exports }) }, wx: makeFakeWx(makeMockCtx2d()) },
+    canvas: { width: 200, height: 100, getContext: (k) => (k === "webgl2" ? gl : null) },
+    width: 200,
+    height: 100,
+  });
+  wglApp.tickAndRender(16);
+  assert.equal(grewOnTexInfo, true);
+  assert.ok(calls.some((c) => c[0] === "drawArraysInstanced"), "image quad must draw even after mem.grow(1) inside loadImg");
+  assert.deepEqual(uploadedUv, [0.25, 0.5, 0.75, 1]);
+  wglApp.destroy();
+});
+
 await test("bundle size gate (brotli < 18,500 bytes, raw < 31,000 bytes)", () => {
   const buf = fs.readFileSync(BUNDLE_PATH);
   const brotli = zlib.brotliCompressSync(buf).length;
