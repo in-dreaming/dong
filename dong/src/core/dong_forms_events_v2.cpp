@@ -1356,6 +1356,11 @@ bool DongViewV2::activateControlDefault(DongNodeHandle ctrl,
                 } else {
                     (void)arena_.removeAttr(parent_det, static_cast<DongAtomId>(B::Open));
                 }
+                (void)arena_.markDirty(parent_det, dom::kNodeFlagDirtyStyle | dom::kNodeFlagDirtyLayout);
+                for (DongNodeHandle ch = arena_.firstChild(parent_det);
+                     arena_.isAlive(ch); ch = arena_.nextSibling(ch)) {
+                    (void)arena_.markDirty(ch, dom::kNodeFlagDirtyStyle | dom::kNodeFlagDirtyLayout);
+                }
                 markStylesDirty();
                 layout_dirty_ = true;
                 DongUiEvent te{};
@@ -2556,7 +2561,10 @@ DongResult DongViewV2::dispatchEvent(const DongUiEvent& evt, uint8_t* out_action
         }
     }
 
-    if (!any_listener_invoked && arena_.isAlive(evt.target) && e.kind != DONG_EVT_MOUSE_MOVE) {
+    if (!any_listener_invoked && arena_.isAlive(evt.target) &&
+        e.kind != DONG_EVT_MOUSE_MOVE &&
+        e.kind != DONG_EVT_MOUSE_ENTER &&
+        e.kind != DONG_EVT_MOUSE_LEAVE) {
         e.current_target = evt.target;
         e.phase = DONG_EVT_PHASE_AT_TARGET;
         if (event_cb_) {

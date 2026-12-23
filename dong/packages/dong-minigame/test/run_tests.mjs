@@ -28,7 +28,7 @@ import {
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUNDLE_PATH = path.join(PKG_ROOT, "src", "index.mjs");
-const LAYOUT_HEADER = [2, 32, 168, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96];
+const LAYOUT_HEADER = [3, 32, 288, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96];
 
 let passed = 0;
 async function test(name, fn) {
@@ -78,10 +78,10 @@ function makeFakeWasm(cmds = [], stops = []) {
     cursor += (Math.max(1, sz) + 15) & ~15;
     return p;
   };
-  const cmdPtr = alloc(Math.max(1, cmds.length) * 168);
+  const cmdPtr = alloc(Math.max(1, cmds.length) * 288);
   const stopPtr = alloc(Math.max(1, stops.length) * 20);
   const dv = new DataView(mem.buffer);
-  cmds.forEach((cmd, i) => writeCmd(dv, cmdPtr + i * 168, cmd));
+  cmds.forEach((cmd, i) => writeCmd(dv, cmdPtr + i * 288, cmd));
   stops.forEach((st, i) => {
     const p = stopPtr + i * 20;
     dv.setFloat32(p + 0, st.pos, true);

@@ -41,7 +41,7 @@ export function createCanvas2DRenderer(c0, rt, H, o) {
       let x = c0, cm = IDENTITY_MATRIX, cd = 0, lo = []; sm(x, cm, ds);
       !o.overlayMode && o.clearColor !== null && (x.clearRect?.(0, 0, vw, vh), o.clearColor?.[3] > 0 && (x.fillStyle = rgba(...o.clearColor), x.fillRect?.(0, 0, vw, vh)));
       for (let i = 0; i < cn0; i++) {
-        let wu = V(), fv = F(), c = (cp0 + i * 168) >>> 2, tp = wu[c], fl = wu[c + 1];
+        let wu = V(), fv = F(), c = (cp0 + i * 288) >>> 2, tp = wu[c], fl = wu[c + 1];
         let [rx, ry, rw, rh, cr, cg, cb, ca, r0, r1, r2, r3, sw, bl, sp, op] = fv.subarray(c + 2, c + 18), col = rgba(cr, cg, cb, ca);
         if (!tp) x.fillStyle = col, x.fillRect?.(rx, ry, rw, rh), st.drawCalls++;
         else if (tp == 1) rr(x, rx, ry, rw, rh, r0, r1, r2, r3), sw > 0 ? (x.strokeStyle = col, x.lineWidth = sw, x.setLineDash?.(fl & 2 ? [sw * 3, sw * 2] : fl & 4 ? [sw, sw * 1.5] : []), x.stroke?.(), x.setLineDash?.([])) : (x.fillStyle = col, x.fill?.()), st.drawCalls++;

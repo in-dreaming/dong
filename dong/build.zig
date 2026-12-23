@@ -13,6 +13,9 @@ const std = @import("std");
 const core_cpp_sources = [_][]const u8{
     // Core runtime, integrated v2 render context & tsfg C ABI
     "src/core/dong_runtime_v2.cpp",
+    "src/core/dong_layout_taffy_v2.cpp",
+    "src/core/dong_forms_events_v2.cpp",
+    "src/core/dong_hit_test_v2.cpp",
     "src/core/dong_render_context_v2.cpp",
     "src/core/dong_tsfg_abi.cpp",
     "src/core/live_reloader_v2.cpp",
@@ -23,6 +26,8 @@ const core_cpp_sources = [_][]const u8{
     "src/dom/html/mini_html_parser.cpp",
     "src/dom/html/mini_html_sink.cpp",
     "src/dom/css/style_v2.cpp",
+    "src/dom/css/style_parser_v2.cpp",
+    "src/dom/css/style_selectors_v2.cpp",
     "src/dom/css/animation_v2.cpp",
     // Native <video> controller & platform hardware decoder (Win32 Media Foundation / stub)
     "src/media/video_controller_v2.cpp",
@@ -37,6 +42,7 @@ const core_cpp_sources = [_][]const u8{
     "src/render/text_layout_core_v2.cpp",
     "src/render/render_ir_v2.cpp",
     "src/render/painter_v2.cpp",
+    "src/render/shared_paint_frontend_v2.cpp",
     "src/render/stacking_context_v2.cpp",
     "src/render/bezier_glyph_rasterizer.cpp",
     "src/render/host_drawlist_v2.cpp",
@@ -52,6 +58,9 @@ const core_cpp_sources = [_][]const u8{
 const web_core_cpp_sources = [_][]const u8{
     // Lean WebAssembly core (DOM/CSS/Layout/Text/Painter/Stacking/BezierRasterizer/HostDrawList)
     "src/core/dong_runtime_v2.cpp",
+    "src/core/dong_layout_taffy_v2.cpp",
+    "src/core/dong_forms_events_v2.cpp",
+    "src/core/dong_hit_test_v2.cpp",
     "src/core/dong_tsfg_abi.cpp",
     "src/core/live_reloader_v2.cpp",
     "src/core/profiler.cpp",
@@ -60,6 +69,8 @@ const web_core_cpp_sources = [_][]const u8{
     "src/dom/html/mini_html_parser.cpp",
     "src/dom/html/mini_html_sink.cpp",
     "src/dom/css/style_v2.cpp",
+    "src/dom/css/style_parser_v2.cpp",
+    "src/dom/css/style_selectors_v2.cpp",
     "src/dom/css/animation_v2.cpp",
     "src/media/video_controller_v2.cpp",
     "src/media/video_provider_mf.cpp",
@@ -70,6 +81,7 @@ const web_core_cpp_sources = [_][]const u8{
     "src/render/text_layout_core_v2.cpp",
     "src/render/render_ir_v2.cpp",
     "src/render/painter_v2.cpp",
+    "src/render/shared_paint_frontend_v2.cpp",
     "src/render/stacking_context_v2.cpp",
     "src/render/bezier_glyph_rasterizer.cpp",
     "src/render/host_drawlist_v2.cpp",
@@ -115,6 +127,7 @@ const v2_unit_tests = [_][]const u8{
     "test_slug_text_system_v2",
     "test_v2_text_stack",
     "test_dong_runtime_v2",
+    "test_host_drawlist_v2",
 };
 
 const v2_vulkan_tests = [_][]const u8{
@@ -606,6 +619,11 @@ pub fn build(b: *std.Build) void {
         "tsfg-aot-profile",
         "tsfg AOT profile (dev-hotreload | release-patchable | release-lto)",
     ) orelse "release-patchable";
+    const tsfg_static_modules = b.option(
+        []const u8,
+        "tsfg-static-modules",
+        "Optional comma-separated tsfg app names to compile as static AOT .o and register explicitly",
+    );
     const include_gtc = b.option(
         bool,
         "include-gtc",
@@ -643,12 +661,20 @@ pub fn build(b: *std.Build) void {
         "bindgen",
         "--lang",
         "cpp",
-        "packages/dong-ui/src/host.ts",
-        "-o",
+        "--input",
+        "packages/dong-ui/src/dong_host_abi.d.ts",
+        "--output",
         "src/script/tsfg_host_bindings_gen.hpp",
+        "--namespace",
+        "dong::script::gen",
+        "--class",
+        "DongHostBindings",
+        "--exports",
+        "--exports-class",
+        "DongScriptExports",
     });
     tsfg_bindgen_cmd.setCwd(b.path("."));
-    const tsfg_bindgen_step = b.step("tsfg-bindgen", "Regenerate src/script/tsfg_host_bindings_gen.hpp from packages/dong-ui/src/host.ts");
+    const tsfg_bindgen_step = b.step("tsfg-bindgen", "Regenerate src/script/tsfg_host_bindings_gen.hpp from packages/dong-ui/src/dong_host_abi.d.ts");
     tsfg_bindgen_step.dependOn(&tsfg_bindgen_cmd.step);
 
     const tsfg_ui_cmd = b.addSystemCommand(&.{
@@ -665,6 +691,13 @@ pub fn build(b: *std.Build) void {
     });
     tsfg_ui_cmd.setCwd(b.path("."));
     if (enable_tsfg_aot) tsfg_ui_cmd.addArg("--aot");
+    if (tsfg_static_modules) |mods| {
+        if (mods.len > 0) {
+            tsfg_ui_cmd.addArg("--static-aot");
+            tsfg_ui_cmd.addArg("--only");
+            tsfg_ui_cmd.addArg(mods);
+        }
+    }
     const tsfg_ui_step = b.step("tsfg-ui", "Compile @dong/ui (dong_ui.tpkg) and all tsfg examples/tests");
     tsfg_ui_step.dependOn(&tsfg_ui_cmd.step);
 
@@ -1190,7 +1223,29 @@ pub fn build(b: *std.Build) void {
 
         const run_tsfg_tests = b.addRunArtifact(tsfg_test_exe);
         run_tsfg_tests.setCwd(b.path("."));
-        run_tsfg_tests.step.dependOn(tsfg_ui_step);
+        const desktop_aot_supported =
+            target.result.os.tag != .ios and
+            target.result.cpu.arch != .wasm32 and
+            !target.result.abi.isAndroid();
+        if (!enable_tsfg_aot and desktop_aot_supported and tsfg_static_modules == null) {
+            const tsfg_ui_aot_cmd = b.addSystemCommand(&.{
+                py,
+                "packages/dong-ui/tools/compile_tsfg_apps.py",
+                "--tsfgc",
+                tsfgc_bin,
+                "--dong-root",
+                ".",
+                "--out-prefix",
+                b.install_prefix,
+                "--aot-profile",
+                tsfg_aot_profile,
+                "--aot",
+            });
+            tsfg_ui_aot_cmd.setCwd(b.path("."));
+            run_tsfg_tests.step.dependOn(&tsfg_ui_aot_cmd.step);
+        } else {
+            run_tsfg_tests.step.dependOn(tsfg_ui_step);
+        }
         if (b.args) |args| run_tsfg_tests.addArgs(args);
 
         const tsfg_test_step = b.step("run-tsfg-unit-tests", "Build & run Dong v2 tsfg VM + AOT unit tests");

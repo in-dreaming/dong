@@ -106,35 +106,12 @@ struct DongWebInstance {
     int32_t last_mouse_y = 0;
     uint32_t width = 0u;
     uint32_t height = 0u;
-    size_t active_composition_codepoints = 0u;
     DongDrawListV2 drawlist{};
 };
 
 std::vector<DongWebInstance*> g_instances;
 std::vector<StoredMemoryFont> g_memory_fonts;
 bool g_platform_bound = false;
-
-size_t countUtf8Codepoints(const char* ptr, size_t len) {
-    if (!ptr || len == 0u) return 0u;
-    size_t count = 0u;
-    for (size_t i = 0u; i < len; ++i) {
-        const auto byte = static_cast<uint8_t>(ptr[i]);
-        if ((byte & 0xC0u) != 0x80u) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-void eraseActiveComposition(DongWebInstance* inst) {
-    if (!inst || !inst->view || inst->active_composition_codepoints == 0u) return;
-    const size_t n = inst->active_composition_codepoints;
-    inst->active_composition_codepoints = 0u;
-    for (size_t i = 0u; i < n; ++i) {
-        (void)dong_view_v2_send_key(inst->view, DONG_KEY_BACKSPACE, 1);
-        (void)dong_view_v2_send_key(inst->view, DONG_KEY_BACKSPACE, 0);
-    }
-}
 
 std::string_view trimAscii(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
@@ -469,7 +446,7 @@ void dong_web_destroy(DongWebInstance* inst) {
 DONG_WASM_EXPORT("dong_web_load_html")
 int32_t dong_web_load_html(DongWebInstance* inst, const char* html_ptr, uint32_t html_len) {
     if (!inst || !inst->view) return DONG_RESULT_ERR_INVALID_ARG;
-    inst->active_composition_codepoints = 0u;
+    (void)dong_view_v2_clear_text_composition(inst->view);
     const DongStringView sv{html_ptr ? html_ptr : "", static_cast<size_t>(html_len)};
     const DongResult rc = dong_view_v2_load_html(inst->view, sv);
     if (rc == DONG_RESULT_OK) {
@@ -538,23 +515,23 @@ int32_t dong_web_key(DongWebInstance* inst, uint32_t key_code, int32_t pressed) 
 DONG_WASM_EXPORT("dong_web_text")
 int32_t dong_web_text(DongWebInstance* inst, const char* text_ptr, uint32_t text_len) {
     if (!inst || !inst->view) return DONG_RESULT_ERR_INVALID_ARG;
-    eraseActiveComposition(inst);
+    (void)dong_view_v2_clear_text_composition(inst->view);
     return static_cast<int32_t>(dong_view_v2_send_text(
         inst->view, DongStringView{text_ptr ? text_ptr : "", static_cast<size_t>(text_len)}));
 }
 
 DONG_WASM_EXPORT("dong_web_text_editing")
 int32_t dong_web_text_editing(DongWebInstance* inst, const char* text_ptr, uint32_t text_len,
-                              int32_t /*cursor*/, int32_t /*selection_len*/) {
+                              int32_t cursor, int32_t selection_len) {
     if (!inst || !inst->view) return DONG_RESULT_ERR_INVALID_ARG;
-    eraseActiveComposition(inst);
-    if (!text_ptr || text_len == 0u) return DONG_RESULT_OK;
-    const DongResult rc = dong_view_v2_send_text(
-        inst->view, DongStringView{text_ptr, static_cast<size_t>(text_len)});
-    if (rc == DONG_RESULT_OK) {
-        inst->active_composition_codepoints = countUtf8Codepoints(text_ptr, static_cast<size_t>(text_len));
+    if (!text_ptr || text_len == 0u) {
+        return static_cast<int32_t>(dong_view_v2_clear_text_composition(inst->view));
     }
-    return static_cast<int32_t>(rc);
+    return static_cast<int32_t>(dong_view_v2_set_text_composition(
+        inst->view,
+        DongStringView{text_ptr, static_cast<size_t>(text_len)},
+        cursor,
+        selection_len));
 }
 
 DONG_WASM_EXPORT("dong_web_get_cursor")

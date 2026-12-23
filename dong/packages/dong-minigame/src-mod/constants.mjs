@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 export const DONG_WEB_ABI_VERSION = 2;
-export const DONG_DRAWLIST_ABI_VERSION = 2;
+export const DONG_DRAWLIST_ABI_VERSION = 3;
 export const TSFG_CAPABILITY_DENIED = -100;
 export const DONG_KEY = Object.freeze({ ENTER: 40, BACKSPACE: 42 });
 export const DONG_DRAW_CMD = Object.freeze({
@@ -13,7 +13,7 @@ export const DONG_DRAW_FLAG = Object.freeze({
 });
 
 const TRAPS = "fuel,depth,divide-zero,bounds,borrow-conflict,span-expired,span-readonly,span-escape,undefined-numeric,tdz,narrow,oom,invalid-handle,remainder-zero,shift-count,invalid-utf8".split(",");
-export const LAYOUT = [2, 32, 168, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96];
+export const LAYOUT = [3, 32, 288, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96];
 export const SANS = "sans-serif";
 export const NS_MS = 1000000n;
 export const SM_G = 0x9e3779b97f4a7c15n;

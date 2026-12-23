@@ -520,7 +520,7 @@ await test("createDongWebApp forwards dtMs to dong_web_tick_dt and falls back to
     dong_web_drawlist_layout_info(ptr) {
       const dv = new DataView(mem.buffer);
       const vals = [
-        2, 32, 168, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96,
+        3, 32, 288, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96,
         100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
         24, 20, 24, 32, 0, 4, 12, 20,
       ];

@@ -581,17 +581,17 @@ bool resolveBorderImageNineSlice(const dom::ComputedStyleCore& style,
 
     const float fw = (img_w > 0u) ? static_cast<float>(img_w) : 1.0f;
     const float fh = (img_h > 0u) ? static_cast<float>(img_h) : 1.0f;
-    auto toSliceFrac = [](float raw, float dim) noexcept -> float {
+    auto toSliceFrac = [](float raw, uint8_t is_pct, float dim) noexcept -> float {
         if (raw <= 0.0f) return 0.0f;
-        if (raw > 1.0f) return std::clamp(raw / dim, 0.0f, 0.5f);
-        return std::clamp(raw, 0.0f, 0.5f);
+        if (is_pct != 0u) return std::clamp(raw * 0.01f, 0.0f, 0.5f);
+        return std::clamp(raw / dim, 0.0f, 0.5f);
     };
 
     // Order in StyleRareData & DongNineSliceParamsV2: [0]=top, [1]=right, [2]=bottom, [3]=left.
-    out_params.slice_uv[0] = toSliceFrac(rare.border_image_slice[0], fh);
-    out_params.slice_uv[1] = toSliceFrac(rare.border_image_slice[1], fw);
-    out_params.slice_uv[2] = toSliceFrac(rare.border_image_slice[2], fh);
-    out_params.slice_uv[3] = toSliceFrac(rare.border_image_slice[3], fw);
+    out_params.slice_uv[0] = toSliceFrac(rare.border_image_slice[0], rare.border_image_slice_pct[0], fh);
+    out_params.slice_uv[1] = toSliceFrac(rare.border_image_slice[1], rare.border_image_slice_pct[1], fw);
+    out_params.slice_uv[2] = toSliceFrac(rare.border_image_slice[2], rare.border_image_slice_pct[2], fh);
+    out_params.slice_uv[3] = toSliceFrac(rare.border_image_slice[3], rare.border_image_slice_pct[3], fw);
     if (out_params.slice_uv[0] == 0.0f && out_params.slice_uv[1] == 0.0f &&
         out_params.slice_uv[2] == 0.0f && out_params.slice_uv[3] == 0.0f) {
         out_params.slice_uv[0] = out_params.slice_uv[1] =
@@ -599,12 +599,28 @@ bool resolveBorderImageNineSlice(const dom::ComputedStyleCore& style,
     }
 
     for (int i = 0; i < 4; ++i) {
-        if (rare.border_image_width[i] > 0.0f) {
-            out_params.border_px[i] = rare.border_image_width[i];
-        } else if (box.border[i] > 0.0f) {
-            out_params.border_px[i] = box.border[i];
-        } else {
-            out_params.border_px[i] = style.borderWidthPx(i);
+        const float bw = (box.border[i] > 0.0f) ? box.border[i] : style.borderWidthPx(i);
+        const float dim = (i == 0 || i == 2) ? box.border_box.h : box.border_box.w;
+        switch (rare.border_image_width_unit[i]) {
+            case 0u: // multiple of border-width
+                out_params.border_px[i] = (rare.border_image_width[i] > 0.0f)
+                                              ? (bw * rare.border_image_width[i])
+                                              : 0.0f;
+                break;
+            case 1u: // px
+                out_params.border_px[i] = std::max(0.0f, rare.border_image_width[i]);
+                break;
+            case 2u: // %
+                out_params.border_px[i] = std::max(0.0f, dim * rare.border_image_width[i] * 0.01f);
+                break;
+            case 3u: // auto -> intrinsic slice dimension
+                out_params.border_px[i] = (rare.border_image_slice_pct[i] != 0u)
+                                              ? (bw * rare.border_image_slice[i] * 0.01f)
+                                              : std::max(0.0f, rare.border_image_slice[i]);
+                break;
+            default:
+                out_params.border_px[i] = bw;
+                break;
         }
     }
     return true;

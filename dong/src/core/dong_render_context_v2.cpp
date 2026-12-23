@@ -2016,11 +2016,18 @@ void DongRenderContextV2Impl::emitTextExtrasCb(void* ctx,
             static_cast<uint32_t>(ed.font_handle), ed.glyph_id, static_cast<uint16_t>(ed.ppem)};
         render::EmojiAtlasEntry entry{};
         if (!pctx->self->emoji_atlas_.find(key, entry)) {
-            render::OwnedHbBlob png =
-                render::FontFaceRegistry::getColorGlyphPng(*face, ed.glyph_id, ed.ppem);
-            if (png.empty()) continue;
-            if (!pctx->self->emoji_atlas_.getOrInsertPng(key, png.data(), png.size(), entry)) {
-                continue;
+            if (ed.is_colr_paint) {
+                if (!pctx->self->emoji_atlas_.getOrInsertColrV1(
+                        key, face->hbFont(), ed.glyph_id, ed.ppem, ed.color_rgba8, 0u, entry)) {
+                    continue;
+                }
+            } else {
+                render::OwnedHbBlob png =
+                    render::FontFaceRegistry::getColorGlyphPng(*face, ed.glyph_id, ed.ppem);
+                if (png.empty()) continue;
+                if (!pctx->self->emoji_atlas_.getOrInsertPng(key, png.data(), png.size(), entry)) {
+                    continue;
+                }
             }
         }
         pctx->self->emoji_atlas_.pinEntry(key);
@@ -2454,6 +2461,7 @@ DongResult DongRenderContextV2Impl::renderView(DongView* view,
     const uint64_t frame_id = ++frame_counter_;
     emoji_atlas_.beginFrame(frame_id);
     image_atlas_.beginFrame(frame_id);
+    slug_text_.slugCache().beginFrame(frame_id);
 
     // Register any @font-face rules declared by this view's stylesheets before text shaping.
     syncViewFontFaces(view, vstate);

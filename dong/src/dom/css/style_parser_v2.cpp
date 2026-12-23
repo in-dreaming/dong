@@ -1542,7 +1542,7 @@ void parseTransformValue(std::string_view raw,
     const bool pure_linear_identity =
         std::fabs(a - 1.0) < 1e-6 && std::fabs(b) < 1e-6 &&
         std::fabs(c) < 1e-6 && std::fabs(d - 1.0) < 1e-6;
-    if (pure_linear_identity && std::fabs(e_h) < 1e-6 && std::fabs(f_w) < 1e-6) {
+    if (std::fabs(e_h) < 1e-6 && std::fabs(f_w) < 1e-6) {
         if (std::fabs(e_w) > 1e-6 && std::fabs(e_px) < 1e-6) {
             r.transform_tx = static_cast<float>(e_w * 100.0);
             r.transform_tx_pct = 1;
@@ -1557,13 +1557,15 @@ void parseTransformValue(std::string_view raw,
             r.transform_ty = static_cast<float>(f_px);
             r.transform_ty_pct = 0;
         }
+    } else {
+        r.transform_tx = static_cast<float>(e_px);
+        r.transform_ty = static_cast<float>(f_px);
+        r.transform_tx_pct = 0;
+        r.transform_ty_pct = 0;
+    }
+    if (pure_linear_identity && std::fabs(e_h) < 1e-6 && std::fabs(f_w) < 1e-6) {
         return;
     }
-
-    r.transform_tx = static_cast<float>(e_px);
-    r.transform_ty = static_cast<float>(f_px);
-    r.transform_tx_pct = 0;
-    r.transform_ty_pct = 0;
 
     const double sx = std::hypot(a, b);
     if (sx < 1e-7) {

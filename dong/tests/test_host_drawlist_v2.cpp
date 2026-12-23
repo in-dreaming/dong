@@ -513,7 +513,9 @@ void testBorderDashedDottedEllipticalAndNineSlice() {
         rare.border_image_source = sc.view->impl.atoms().intern("mem://frame.bmp");
         for (int i = 0; i < 4; ++i) {
             rare.border_image_slice[i] = 4.0f;
+            rare.border_image_slice_pct[i] = 0u;
             rare.border_image_width[i] = 8.0f;
+            rare.border_image_width_unit[i] = 1u;
         }
     }
     CHECK(sc.rebuild(dl));

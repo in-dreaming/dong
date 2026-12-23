@@ -71,7 +71,7 @@ export function createWebGL2Renderer(g, rt, H, o) {
       !o.overlayMode && o.clearColor !== null && (cm0(1), sm(255), g.clearColor(...(o.clearColor || [0, 0, 0, 0])), g.clearStencil(0), g.clear(17408));
       en(3042); bl(770);
       for (let i = 0; i < cn0; i++) {
-        let wu = V(), fv = F(), c = (cp0 + i * 168) >>> 2, tp = wu[c], f0 = wu[c + 1];
+        let wu = V(), fv = F(), c = (cp0 + i * 288) >>> 2, tp = wu[c], f0 = wu[c + 1];
         let [rx, ry, rw, rh0, cr, cg, cb, ca, r0, r1, r2, r3, sw, b0, spr, op] = fv.subarray(c + 2, c + 18), rd = [r0, r1, r2, r3], mx = Math.max(...rd);
         if (tp < 2) qs(rx, ry, rw, rh0, cr, cg, cb, ca, tp && (mx > .25 || sw > 0) ? 1 : 0, sw, 0, rd);
         else if (tp == 4) { let br = Math.max(.5, b0), pd = Math.max(br * 2 + Math.max(0, spr), 1); f0 & 1 ? qs(rx, ry, rw, rh0, cr, cg, cb, ca, 6, br, spr, rd) : qs(rx - pd, ry - pd, rw + pd * 2, rh0 + pd * 2, cr, cg, cb, ca, 2, br, pd - spr, rd); }

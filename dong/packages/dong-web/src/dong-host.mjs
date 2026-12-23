@@ -15,7 +15,7 @@ import {
 import { TextProvider, extractPrimaryFontFamily } from "./text-provider.mjs";
 
 export const DONG_WEB_ABI_VERSION = 2;
-export const DONG_DRAWLIST_ABI_VERSION = 2;
+export const DONG_DRAWLIST_ABI_VERSION = 3;
 
 export const DONG_DRAW_CMD = Object.freeze({
   RECT: 0,
@@ -49,7 +49,7 @@ export const DONG_DRAW_FLAG = Object.freeze({
 export const EXPECTED_DRAWLIST_LAYOUT = Object.freeze({
   abiVersion: DONG_DRAWLIST_ABI_VERSION,
   listSize: 32,
-  cmdSize: 168,
+  cmdSize: 288,
   cmdType: 0,
   cmdFlags: 4,
   cmdRect: 8,

@@ -2017,6 +2017,13 @@ void DongViewV2::syncElementAttrSideEffects(DongNodeHandle node,
         (void)arena_.setStateFlag(node, dom::kElemStateReadonly, !removed);
     } else if (builtin == dom::BuiltinAtom::Open) {
         (void)arena_.setStateFlag(node, dom::kElemStateOpen, !removed);
+        (void)arena_.markDirty(node, dom::kNodeFlagDirtyStyle | dom::kNodeFlagDirtyLayout);
+        if (e->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Details)) {
+            for (DongNodeHandle ch = arena_.firstChild(node);
+                 arena_.isAlive(ch); ch = arena_.nextSibling(ch)) {
+                (void)arena_.markDirty(ch, dom::kNodeFlagDirtyStyle | dom::kNodeFlagDirtyLayout);
+            }
+        }
     }
     if (e->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Link)) {
         collectStylesheetsFromDom();

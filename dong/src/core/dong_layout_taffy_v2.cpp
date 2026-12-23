@@ -1951,8 +1951,15 @@ DongTaffyNode DongViewV2::syncTaffySubtree(uint32_t slot,
     if (is_leaf_control) {
         // Replaced controls (<input>, <textarea>, <select>, <video>) render via dedicated painter paths.
     } else if (is_closed_details) {
-        if (closed_details_summary != 0u) {
-            (void)syncTaffySubtree(closed_details_summary, &child_nodes, false, force_sync);
+        for (uint32_t c = hdr->first_child; c != 0; ) {
+            const dom::NodeHeader* ch = arena_.headerBySlot(c);
+            const uint32_t next = ch ? ch->next_sibling : 0;
+            if (c == closed_details_summary) {
+                (void)syncTaffySubtree(c, &child_nodes, false, force_sync);
+            } else {
+                releaseSlotTaffyNodes(c);
+            }
+            c = next;
         }
     } else if (!is_block_container) {
         for (uint32_t c = hdr->first_child; c != 0; ) {
@@ -2386,7 +2393,7 @@ DongTaffyNode DongViewV2::syncTaffySubtree(uint32_t slot,
                 const auto& cs = styles_[c];
                 const bool oof = (cs.position == DONG_POSITION_ABSOLUTE || cs.position == DONG_POSITION_FIXED);
                 if (!oof && cs.display != DONG_DISPLAY_NONE &&
-                    (isInlineDisplay(cs.display) || isReplacedInlineImg(c))) {
+                    isInlineDisplay(cs.display)) {
                     is_atomic_inline = true;
                 }
             }

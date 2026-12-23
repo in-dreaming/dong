@@ -985,6 +985,7 @@ std::string formatInlineDeclValue(const dom::CSSDeclaration& d, std::string_view
         case dom::DeclValueKind::GlobalKeyword:
             if (d.v.enum_val == 0u) return "initial";
             if (d.v.enum_val == 1u) return "inherit";
+            if (d.v.enum_val == 3u) return "revert";
             return "unset";
         default:
             return {};
