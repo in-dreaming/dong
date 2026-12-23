@@ -82,8 +82,10 @@ def _wasm_core_prereq(dong_root: Path) -> str | None:
     blockers: list[str] = []
     for rel in ("src/render/image_atlas_v2.hpp", "src/render/slug/slug_cache_v2.hpp"):
         hdr = dong_root / rel
-        if hdr.is_file() and "std::shared_mutex" in hdr.read_text(encoding="utf-8", errors="replace"):
-            blockers.append(rel)
+        if hdr.is_file():
+            txt = hdr.read_text(encoding="utf-8", errors="replace")
+            if "SharedMutexCompat" not in txt and "std::shared_mutex" in txt:
+                blockers.append(rel)
     if not blockers:
         return None
     return (
