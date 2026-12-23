@@ -2,13 +2,14 @@
 #define DONG_VIDEO_PROVIDER_H
 
 /*
- * Dong Video Provider ABI (M7-1)
+ * Dong Video Provider ABI v2
  *
  * Pure C11 / C++20 interface for external texture injection, NV12/I420 YUV plane
- * transfer, and optional platform-native hardware decode plugins
- * (MediaFoundation, VideoToolbox, MediaCodec, pl_mpeg, or host game engine).
+ * transfer, interleaved f32 audio PCM extraction, and platform-native hardware
+ * decode plugins (MediaFoundation, AVFoundation, MediaCodec, GStreamer, or host).
  *
  * Strictly zero FFmpeg and zero SDL3 dependencies.
+ * Backward compatible with v1 DongVideoDecoderVTable prefixes (api_version == 1u).
  */
 
 #include <stddef.h>
@@ -24,8 +25,9 @@ extern "C" {
 #define DONG_VIDEO_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-#define DONG_VIDEO_PROVIDER_API_VERSION 1u
-#define DONG_VIDEO_MAX_PLANES 3u
+#define DONG_VIDEO_PROVIDER_API_VERSION_V1 1u
+#define DONG_VIDEO_PROVIDER_API_VERSION    2u
+#define DONG_VIDEO_MAX_PLANES              3u
 
 /* Opaque per-stream decoder instance returned by open/open_memory. */
 typedef struct DongVideoDecoder DongVideoDecoder;
@@ -68,6 +70,12 @@ enum {
     DONG_VIDEO_FRAME_FLAG_END_OF_STREAM = 1u << 4
 };
 
+typedef uint32_t DongVideoStreamFlags;
+enum {
+    DONG_VIDEO_STREAM_FLAG_NONE      = 0u,
+    DONG_VIDEO_STREAM_FLAG_HAS_AUDIO = 1u << 0
+};
+
 typedef uint32_t DongVideoCaps;
 enum {
     DONG_VIDEO_CAP_NONE             = 0u,
@@ -75,7 +83,8 @@ enum {
     DONG_VIDEO_CAP_EXTERNAL_TEXTURE = 1u << 1,
     DONG_VIDEO_CAP_YUV_PLANES       = 1u << 2,
     DONG_VIDEO_CAP_SEEK             = 1u << 3,
-    DONG_VIDEO_CAP_LOOP             = 1u << 4
+    DONG_VIDEO_CAP_LOOP             = 1u << 4,
+    DONG_VIDEO_CAP_AUDIO            = 1u << 5
 };
 
 typedef int32_t DongVideoResult;
@@ -136,8 +145,16 @@ typedef struct DongVideoStreamInfo {
     DongVideoPlaneFormat format;
     DongVideoColorSpace  color_space;
     DongVideoColorRange  color_range;
-    uint32_t             flags;       /* Reserved stream flags (0) */
+    uint32_t             flags;       /* Bitmask of DongVideoStreamFlags */
 } DongVideoStreamInfo;
+
+/* Additive v2 metadata describing the stream's decoded interleaved f32 audio track. */
+typedef struct DongVideoAudioInfo {
+    uint32_t has_audio;         /* 0 = no audio track, 1 = interleaved f32 PCM available */
+    uint32_t audio_sample_rate; /* Sample rate in Hz (e.g. 48000, 44100) */
+    uint32_t audio_channels;    /* Interleaved channel count (e.g. 1 = mono, 2 = stereo) */
+    uint32_t flags;             /* Reserved audio flags (0) */
+} DongVideoAudioInfo;
 
 typedef struct DongVideoStats {
     uint64_t decoded_frames;
@@ -149,12 +166,23 @@ typedef struct DongVideoStats {
 
 /*
  * Decoder plugin / host provider vtable.
- * All optional callbacks may be NULL (check before calling).
- * open/open_memory/close/acquire_frame/release_frame are required for pull-based playback.
+ *
+ * Versioning & compatibility:
+ *   - Hosts MUST accept both api_version == 1u (struct_size >= DONG_VIDEO_DECODER_VTABLE_V1_SIZE)
+ *     and api_version == 2u.
+ *   - All v1 fields (including reserved[4]) remain at their exact v1 offsets.
+ *   - v2 audio callbacks follow reserved[4] and MUST only be read when
+ *     api_version >= 2u and struct_size covers the callback field.
+ *   - open_memory ownership contract: the decoder MUST copy or retain any bytes
+ *     it requires before returning; callers may free `data` immediately once
+ *     open_memory() returns.
+ *   - All optional callbacks may be NULL (check before calling).
+ *     At least one of open/open_memory plus close/acquire_frame/release_frame
+ *     are required for pull-based playback.
  */
 typedef struct DongVideoDecoderVTable {
-    uint32_t api_version;            /* Must be DONG_VIDEO_PROVIDER_API_VERSION */
-    uint32_t struct_size;            /* Must be sizeof(DongVideoDecoderVTable) */
+    uint32_t api_version;            /* DONG_VIDEO_PROVIDER_API_VERSION_V1 (1) or v2 (2) */
+    uint32_t struct_size;            /* sizeof(DongVideoDecoderVTable) for caller ABI version */
     uint32_t supported_formats_mask; /* Bitmask of (1u << DongVideoPlaneFormat) */
     uint32_t capabilities;           /* Bitmask of DongVideoCaps */
     const char* name;                /* Static UTF-8 backend name, e.g. "mediafoundation" */
@@ -174,13 +202,43 @@ typedef struct DongVideoDecoderVTable {
     void            (*set_paused)(DongVideoDecoder* decoder, uint32_t paused);
     DongVideoResult (*get_stats)(const DongVideoDecoder* decoder, DongVideoStats* out_stats);
 
+    /* Preserved v1 trailing slots (zero-initialized). */
     void* reserved[4];
+
+    /* v2 additive audio extraction callbacks (only valid when api_version >= 2u). */
+    DongVideoResult (*get_audio_info)(const DongVideoDecoder* decoder,
+                                      DongVideoAudioInfo* out_audio);
+    DongVideoResult (*acquire_audio_frames)(DongVideoDecoder* decoder,
+                                            float* out_interleaved_pcm,
+                                            uint32_t max_frames,
+                                            uint32_t* out_frames_read,
+                                            uint64_t* out_pts_us);
+    void* reserved_v2[2];
 } DongVideoDecoderVTable;
+
+#define DONG_VIDEO_DECODER_VTABLE_V1_SIZE \
+    ((uint32_t)offsetof(DongVideoDecoderVTable, get_audio_info))
 
 typedef struct DongVideoProvider {
     const DongVideoDecoderVTable* vtable;
     void*                         ctx;
 } DongVideoProvider;
+
+static inline int dong_video_vtable_has_get_audio_info(const DongVideoDecoderVTable* vt) {
+    return vt != NULL &&
+           vt->api_version >= 2u &&
+           vt->struct_size >= (uint32_t)(offsetof(DongVideoDecoderVTable, get_audio_info) +
+                                         sizeof(vt->get_audio_info)) &&
+           vt->get_audio_info != NULL;
+}
+
+static inline int dong_video_vtable_has_acquire_audio(const DongVideoDecoderVTable* vt) {
+    return vt != NULL &&
+           vt->api_version >= 2u &&
+           vt->struct_size >= (uint32_t)(offsetof(DongVideoDecoderVTable, acquire_audio_frames) +
+                                         sizeof(vt->acquire_audio_frames)) &&
+           vt->acquire_audio_frames != NULL;
+}
 
 /* ABI layout assertions */
 DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoPlaneFormat) == 4, "DongVideoPlaneFormat must be 4 bytes");
@@ -188,6 +246,7 @@ DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoColorSpace) == 4, "DongVideoColorSpace 
 DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoColorRange) == 4, "DongVideoColorRange must be 4 bytes");
 DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoResult) == 4, "DongVideoResult must be 4 bytes");
 DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoStreamInfo) == 40, "DongVideoStreamInfo must be 40 bytes");
+DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoAudioInfo) == 16, "DongVideoAudioInfo must be 16 bytes");
 DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoStats) == 32, "DongVideoStats must be 32 bytes");
 DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoFrameDesc, width) == 0, "width offset");
 DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoFrameDesc, height) == 4, "height offset");
@@ -207,6 +266,15 @@ DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoPlane) == 32, "DongVideoPlane must be 3
 DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoFrameDesc) == 176, "DongVideoFrameDesc must be 176 bytes on 64-bit");
 DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoFrameDesc, frame_token) == 160, "frame_token offset on 64-bit");
 DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoProvider) == 16, "DongVideoProvider must be 16 bytes on 64-bit");
+DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoDecoderVTable, reserved) == 104, "v1 reserved offset on 64-bit");
+DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoDecoderVTable, get_audio_info) == 136, "v2 get_audio_info offset on 64-bit");
+DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoDecoderVTable, acquire_audio_frames) == 144, "v2 acquire_audio_frames offset on 64-bit");
+DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoDecoderVTable) == 168, "DongVideoDecoderVTable must be 168 bytes on 64-bit");
+#elif defined(UINTPTR_MAX) && UINTPTR_MAX == 0xFFFFFFFFU
+DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoDecoderVTable, reserved) == 60, "v1 reserved offset on 32-bit");
+DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoDecoderVTable, get_audio_info) == 76, "v2 get_audio_info offset on 32-bit");
+DONG_VIDEO_STATIC_ASSERT(offsetof(DongVideoDecoderVTable, acquire_audio_frames) == 80, "v2 acquire_audio_frames offset on 32-bit");
+DONG_VIDEO_STATIC_ASSERT(sizeof(DongVideoDecoderVTable) == 92, "DongVideoDecoderVTable must be 92 bytes on 32-bit");
 #endif
 
 #ifdef __cplusplus

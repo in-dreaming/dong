@@ -33,7 +33,7 @@
 namespace dong::media {
 namespace {
 
-// Local GUID constants (zero mfuuid.lib linker dependency).
+// Verified local GUID constants (zero mfuuid.lib / uuid.lib linker dependency).
 static constexpr GUID kGuidMajorType =
     {0x48eba18e, 0xf8c9, 0x4687, {0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}};
 static constexpr GUID kGuidSubtype =
@@ -54,14 +54,36 @@ static constexpr GUID kGuidMinDisplayAperture =
     {0xd7388766, 0x18fe, 0x48c6, {0xa1, 0x77, 0xee, 0x89, 0x48, 0x67, 0xc8, 0xc4}};
 static constexpr GUID kGuidMediaTypeVideo =
     {0x73646976, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static constexpr GUID kGuidMediaTypeAudio =
+    {0x73647561, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static constexpr GUID kGuidVideoFormatNV12 =
     {0x3231564e, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static constexpr GUID kGuidVideoFormatRGB32 =
     {0x00000016, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static constexpr GUID kGuidAudioFormatFloat =
+    {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static constexpr GUID kGuidAudioFormatPcm =
+    {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static constexpr GUID kGuidAudioNumChannels =
+    {0x37e48bf5, 0x645e, 0x4c5b, {0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a}};
+static constexpr GUID kGuidAudioSamplesPerSec =
+    {0x5faeeae7, 0x0290, 0x4c31, {0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba}};
+static constexpr GUID kGuidAudioBitsPerSample =
+    {0xf2deb57f, 0x40fa, 0x4764, {0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69}};
 static constexpr GUID kGuidEnableVideoProc =
     {0xfb394f3d, 0xccf1, 0x42ee, {0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d}};
+static constexpr GUID kGuidEnableHardwareTransforms =
+    {0xa634a91c, 0x822b, 0x41b9, {0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0}};
 static constexpr GUID kGuidPdDuration =
     {0x6c990d33, 0xbb8e, 0x477a, {0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a}};
+static constexpr GUID kGuidBytestreamContentType =
+    {0xfc358289, 0x3cb6, 0x460c, {0xa4, 0x24, 0xb6, 0x68, 0x12, 0x60, 0x37, 0x5a}};
+static constexpr GUID kGuidIidIUnknown =
+    {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static constexpr GUID kGuidIidIMFByteStream =
+    {0xad4c1b00, 0x4bf7, 0x422f, {0x91, 0x75, 0x75, 0x66, 0x93, 0xd9, 0x13, 0x0d}};
+static constexpr GUID kGuidIidIMFAttributes =
+    {0x2cd2d921, 0xc447, 0x44a7, {0xa1, 0x3c, 0x4a, 0xda, 0xbf, 0xc2, 0x47, 0xe3}};
 static constexpr GUID kGuidIidIMF2DBuffer =
     {0x7dc9d5f9, 0x9ed9, 0x44ec, {0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb}};
 static constexpr GUID kGuidIidIMF2DBuffer2 =
@@ -69,12 +91,21 @@ static constexpr GUID kGuidIidIMF2DBuffer2 =
 static constexpr GUID kGuidNull =
     {0x00000000, 0x0000, 0x0000, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
 
+bool guidEq(const GUID& a, const GUID& b) noexcept {
+    return std::memcmp(&a, &b, sizeof(GUID)) == 0;
+}
+
 using PFN_MFStartup = HRESULT(WINAPI*)(ULONG, DWORD);
 using PFN_MFShutdown = HRESULT(WINAPI*)(void);
 using PFN_MFCreateAttributes = HRESULT(WINAPI*)(IMFAttributes**, UINT32);
 using PFN_MFCreateMediaType = HRESULT(WINAPI*)(IMFMediaType**);
+using PFN_MFCreateAsyncResult = HRESULT(WINAPI*)(IUnknown*, IMFAsyncCallback*, IUnknown*, IMFAsyncResult**);
+using PFN_MFInvokeCallback = HRESULT(WINAPI*)(IMFAsyncResult*);
+using PFN_MFCreateDXGIDeviceManager = HRESULT(WINAPI*)(UINT*, IMFDXGIDeviceManager**);
 using PFN_MFCreateSourceReaderFromURL =
     HRESULT(WINAPI*)(LPCWSTR, IMFAttributes*, IMFSourceReader**);
+using PFN_MFCreateSourceReaderFromByteStream =
+    HRESULT(WINAPI*)(IMFByteStream*, IMFAttributes*, IMFSourceReader**);
 using PFN_CoInitializeEx = HRESULT(WINAPI*)(LPVOID, DWORD);
 using PFN_CoUninitialize = void(WINAPI*)(void);
 using PFN_PropVariantClear = HRESULT(WINAPI*)(PROPVARIANT*);
@@ -88,7 +119,11 @@ struct MfRuntime {
     PFN_MFShutdown fn_MFShutdown = nullptr;
     PFN_MFCreateAttributes fn_MFCreateAttributes = nullptr;
     PFN_MFCreateMediaType fn_MFCreateMediaType = nullptr;
+    PFN_MFCreateAsyncResult fn_MFCreateAsyncResult = nullptr;
+    PFN_MFInvokeCallback fn_MFInvokeCallback = nullptr;
+    PFN_MFCreateDXGIDeviceManager fn_MFCreateDXGIDeviceManager = nullptr;
     PFN_MFCreateSourceReaderFromURL fn_MFCreateSourceReaderFromURL = nullptr;
+    PFN_MFCreateSourceReaderFromByteStream fn_MFCreateSourceReaderFromByteStream = nullptr;
     PFN_CoInitializeEx fn_CoInitializeEx = nullptr;
     PFN_CoUninitialize fn_CoUninitialize = nullptr;
     PFN_PropVariantClear fn_PropVariantClear = nullptr;
@@ -116,8 +151,16 @@ struct MfRuntime {
             GetProcAddress(mod_mfplat, "MFCreateAttributes"));
         fn_MFCreateMediaType = reinterpret_cast<PFN_MFCreateMediaType>(
             GetProcAddress(mod_mfplat, "MFCreateMediaType"));
+        fn_MFCreateAsyncResult = reinterpret_cast<PFN_MFCreateAsyncResult>(
+            GetProcAddress(mod_mfplat, "MFCreateAsyncResult"));
+        fn_MFInvokeCallback = reinterpret_cast<PFN_MFInvokeCallback>(
+            GetProcAddress(mod_mfplat, "MFInvokeCallback"));
+        fn_MFCreateDXGIDeviceManager = reinterpret_cast<PFN_MFCreateDXGIDeviceManager>(
+            GetProcAddress(mod_mfplat, "MFCreateDXGIDeviceManager"));
         fn_MFCreateSourceReaderFromURL = reinterpret_cast<PFN_MFCreateSourceReaderFromURL>(
             GetProcAddress(mod_mfreadwrite, "MFCreateSourceReaderFromURL"));
+        fn_MFCreateSourceReaderFromByteStream = reinterpret_cast<PFN_MFCreateSourceReaderFromByteStream>(
+            GetProcAddress(mod_mfreadwrite, "MFCreateSourceReaderFromByteStream"));
 
         if (!fn_CoInitializeEx || !fn_CoUninitialize || !fn_MFStartup ||
             !fn_MFShutdown || !fn_MFCreateAttributes || !fn_MFCreateMediaType ||
@@ -154,6 +197,253 @@ std::wstring utf8ToWide(const char* utf8) {
     return out;
 }
 
+// ============================================================================
+// Custom IMFByteStream + IMFAttributes over an owned memory buffer (VFS MP4)
+// ============================================================================
+
+class AsyncReadToken final : public IUnknown {
+public:
+    explicit AsyncReadToken(ULONG bytes_read) : bytes_read_(bytes_read) {}
+    ULONG bytesRead() const noexcept { return bytes_read_; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (guidEq(riid, kGuidIidIUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(ref_.fetch_add(1u, std::memory_order_relaxed) + 1u);
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = static_cast<ULONG>(ref_.fetch_sub(1u, std::memory_order_acq_rel) - 1u);
+        if (r == 0u) delete this;
+        return r;
+    }
+
+private:
+    std::atomic<ULONG> ref_{1u};
+    ULONG bytes_read_ = 0u;
+};
+
+class MemoryByteStream final : public IMFByteStream, public IMFAttributes {
+public:
+    MemoryByteStream(const void* data, size_t size, const char* mime_hint) {
+        if (data && size > 0u) {
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            buffer_.assign(bytes, bytes + size);
+        }
+        auto& rt = mfRuntime();
+        if (rt.fn_MFCreateAttributes && SUCCEEDED(rt.fn_MFCreateAttributes(&attrs_, 2u)) && attrs_) {
+            const std::wstring mime_w = (mime_hint && mime_hint[0])
+                                            ? utf8ToWide(mime_hint)
+                                            : std::wstring(L"video/mp4");
+            if (!mime_w.empty()) {
+                (void)attrs_->SetString(kGuidBytestreamContentType, mime_w.c_str());
+            }
+        }
+    }
+
+    ~MemoryByteStream() {
+        if (attrs_) {
+            attrs_->Release();
+            attrs_ = nullptr;
+        }
+    }
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (guidEq(riid, kGuidIidIUnknown) || guidEq(riid, kGuidIidIMFByteStream)) {
+            *ppv = static_cast<IMFByteStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (guidEq(riid, kGuidIidIMFAttributes) && attrs_) {
+            *ppv = static_cast<IMFAttributes*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(ref_.fetch_add(1u, std::memory_order_relaxed) + 1u);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = static_cast<ULONG>(ref_.fetch_sub(1u, std::memory_order_acq_rel) - 1u);
+        if (r == 0u) delete this;
+        return r;
+    }
+
+    // IMFByteStream
+    HRESULT STDMETHODCALLTYPE GetCapabilities(DWORD* pdwCapabilities) override {
+        if (!pdwCapabilities) return E_POINTER;
+        *pdwCapabilities = MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetLength(QWORD* pqwLength) override {
+        if (!pqwLength) return E_POINTER;
+        *pqwLength = static_cast<QWORD>(buffer_.size());
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetLength(QWORD /*qwLength*/) override {
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetCurrentPosition(QWORD* pqwPosition) override {
+        if (!pqwPosition) return E_POINTER;
+        std::lock_guard<std::mutex> lock(mutex_);
+        *pqwPosition = static_cast<QWORD>(pos_);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetCurrentPosition(QWORD qwPosition) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pos_ = std::min<size_t>(static_cast<size_t>(qwPosition), buffer_.size());
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE IsEndOfStream(WINBOOL* pfEndOfStream) override {
+        if (!pfEndOfStream) return E_POINTER;
+        std::lock_guard<std::mutex> lock(mutex_);
+        *pfEndOfStream = (pos_ >= buffer_.size()) ? TRUE : FALSE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Read(BYTE* pb, ULONG cb, ULONG* pcbRead) override {
+        if (!pb || !pcbRead) return E_POINTER;
+        std::lock_guard<std::mutex> lock(mutex_);
+        const size_t rem = (pos_ < buffer_.size()) ? (buffer_.size() - pos_) : 0u;
+        const size_t n = std::min<size_t>(cb, rem);
+        if (n > 0u) {
+            std::memcpy(pb, buffer_.data() + pos_, n);
+            pos_ += n;
+        }
+        *pcbRead = static_cast<ULONG>(n);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE BeginRead(BYTE* pb,
+                                        ULONG cb,
+                                        IMFAsyncCallback* pCallback,
+                                        IUnknown* punkState) override {
+        if (!pb || !pCallback) return E_POINTER;
+        auto& rt = mfRuntime();
+        if (!rt.fn_MFCreateAsyncResult || !rt.fn_MFInvokeCallback) {
+            return E_NOTIMPL;
+        }
+        ULONG nread = 0u;
+        const HRESULT hr_read = Read(pb, cb, &nread);
+        auto* tok = new AsyncReadToken(nread);
+        IMFAsyncResult* res = nullptr;
+        const HRESULT hr = rt.fn_MFCreateAsyncResult(tok, pCallback, punkState, &res);
+        tok->Release();
+        if (FAILED(hr) || !res) {
+            return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        }
+        res->SetStatus(hr_read);
+        (void)rt.fn_MFInvokeCallback(res);
+        res->Release();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE EndRead(IMFAsyncResult* pResult, ULONG* pcbRead) override {
+        if (!pResult || !pcbRead) return E_POINTER;
+        *pcbRead = 0u;
+        IUnknown* obj = nullptr;
+        if (SUCCEEDED(pResult->GetObject(&obj)) && obj) {
+            *pcbRead = static_cast<AsyncReadToken*>(obj)->bytesRead();
+            obj->Release();
+        }
+        return pResult->GetStatus();
+    }
+
+    HRESULT STDMETHODCALLTYPE Write(const BYTE* /*pb*/, ULONG /*cb*/, ULONG* /*pcbWritten*/) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE BeginWrite(const BYTE* /*pb*/, ULONG /*cb*/,
+                                         IMFAsyncCallback* /*pCallback*/, IUnknown* /*punkState*/) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE EndWrite(IMFAsyncResult* /*pResult*/, ULONG* /*pcbWritten*/) override {
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE Seek(MFBYTESTREAM_SEEK_ORIGIN SeekOrigin,
+                                   LONGLONG llSeekOffset,
+                                   DWORD /*dwSeekFlags*/,
+                                   QWORD* pqwCurrentPosition) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int64_t next = 0;
+        if (SeekOrigin == msoBegin) {
+            next = llSeekOffset;
+        } else if (SeekOrigin == msoCurrent) {
+            next = static_cast<int64_t>(pos_) + llSeekOffset;
+        } else {
+            return E_INVALIDARG;
+        }
+        if (next < 0) next = 0;
+        if (static_cast<uint64_t>(next) > buffer_.size()) {
+            pos_ = buffer_.size();
+        } else {
+            pos_ = static_cast<size_t>(next);
+        }
+        if (pqwCurrentPosition) *pqwCurrentPosition = static_cast<QWORD>(pos_);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Flush() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Close() override { return S_OK; }
+
+    // IMFAttributes delegation (COM identity preserved)
+    HRESULT STDMETHODCALLTYPE GetItem(REFGUID k, PROPVARIANT* v) override { return attrs_ ? attrs_->GetItem(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetItemType(REFGUID k, MF_ATTRIBUTE_TYPE* t) override { return attrs_ ? attrs_->GetItemType(k, t) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE CompareItem(REFGUID k, REFPROPVARIANT v, WINBOOL* r) override { return attrs_ ? attrs_->CompareItem(k, v, r) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE Compare(IMFAttributes* o, MF_ATTRIBUTES_MATCH_TYPE m, WINBOOL* r) override { return attrs_ ? attrs_->Compare(o, m, r) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetUINT32(REFGUID k, UINT32* v) override { return attrs_ ? attrs_->GetUINT32(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetUINT64(REFGUID k, UINT64* v) override { return attrs_ ? attrs_->GetUINT64(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetDouble(REFGUID k, double* v) override { return attrs_ ? attrs_->GetDouble(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetGUID(REFGUID k, GUID* v) override { return attrs_ ? attrs_->GetGUID(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetStringLength(REFGUID k, UINT32* l) override { return attrs_ ? attrs_->GetStringLength(k, l) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetString(REFGUID k, LPWSTR s, UINT32 c, UINT32* l) override { return attrs_ ? attrs_->GetString(k, s, c, l) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetAllocatedString(REFGUID k, LPWSTR* s, UINT32* l) override { return attrs_ ? attrs_->GetAllocatedString(k, s, l) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetBlobSize(REFGUID k, UINT32* s) override { return attrs_ ? attrs_->GetBlobSize(k, s) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetBlob(REFGUID k, UINT8* b, UINT32 c, UINT32* s) override { return attrs_ ? attrs_->GetBlob(k, b, c, s) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetAllocatedBlob(REFGUID k, UINT8** b, UINT32* s) override { return attrs_ ? attrs_->GetAllocatedBlob(k, b, s) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetUnknown(REFGUID k, REFIID r, LPVOID* p) override { return attrs_ ? attrs_->GetUnknown(k, r, p) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetItem(REFGUID k, REFPROPVARIANT v) override { return attrs_ ? attrs_->SetItem(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE DeleteItem(REFGUID k) override { return attrs_ ? attrs_->DeleteItem(k) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE DeleteAllItems() override { return attrs_ ? attrs_->DeleteAllItems() : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetUINT32(REFGUID k, UINT32 v) override { return attrs_ ? attrs_->SetUINT32(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetUINT64(REFGUID k, UINT64 v) override { return attrs_ ? attrs_->SetUINT64(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetDouble(REFGUID k, double v) override { return attrs_ ? attrs_->SetDouble(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetGUID(REFGUID k, REFGUID v) override { return attrs_ ? attrs_->SetGUID(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetString(REFGUID k, LPCWSTR v) override { return attrs_ ? attrs_->SetString(k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetBlob(REFGUID k, const UINT8* b, UINT32 c) override { return attrs_ ? attrs_->SetBlob(k, b, c) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetUnknown(REFGUID k, IUnknown* u) override { return attrs_ ? attrs_->SetUnknown(k, u) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE LockStore() override { return attrs_ ? attrs_->LockStore() : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE UnlockStore() override { return attrs_ ? attrs_->UnlockStore() : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetCount(UINT32* c) override { return attrs_ ? attrs_->GetCount(c) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetItemByIndex(UINT32 i, GUID* k, PROPVARIANT* v) override { return attrs_ ? attrs_->GetItemByIndex(i, k, v) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE CopyAllItems(IMFAttributes* d) override { return attrs_ ? attrs_->CopyAllItems(d) : E_FAIL; }
+
+private:
+    std::atomic<ULONG> ref_{1u};
+    std::mutex mutex_;
+    std::vector<uint8_t> buffer_;
+    size_t pos_ = 0u;
+    IMFAttributes* attrs_ = nullptr;
+};
+
 struct DecodedFrameSlot {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -170,8 +460,88 @@ struct DecodedFrameSlot {
     std::vector<uint8_t> plane_buf[DONG_VIDEO_MAX_PLANES];
 };
 
+struct AudioPcmRing {
+    std::vector<float> buf;
+    uint32_t channels = 0;
+    uint32_t sample_rate = 0;
+    uint32_t capacity_frames = 0;
+    uint32_t read_idx = 0;
+    uint32_t write_idx = 0;
+    uint32_t count = 0;
+    uint64_t head_pts_us = 0;
+    bool head_pts_valid = false;
+
+    void init(uint32_t sr, uint32_t ch) {
+        sample_rate = sr;
+        channels = ch;
+        capacity_frames = std::max<uint32_t>(48000u, sr * 2u);
+        buf.assign(static_cast<size_t>(capacity_frames) * ch, 0.0f);
+        read_idx = 0;
+        write_idx = 0;
+        count = 0;
+        head_pts_us = 0;
+        head_pts_valid = false;
+    }
+
+    void clear(uint64_t new_pts_us) noexcept {
+        read_idx = 0;
+        write_idx = 0;
+        count = 0;
+        head_pts_us = new_pts_us;
+        head_pts_valid = false;
+    }
+
+    uint32_t queuedFrames() const noexcept { return count; }
+    uint32_t freeFrames() const noexcept { return capacity_frames - count; }
+
+    void push(const float* src, uint32_t frames, uint64_t pts_us) noexcept {
+        if (!src || frames == 0u || capacity_frames == 0u || channels == 0u) return;
+        const uint32_t n = std::min(frames, freeFrames());
+        if (n == 0u) return;
+        if (!head_pts_valid) {
+            head_pts_us = pts_us;
+            head_pts_valid = true;
+        }
+        const uint32_t first = std::min(n, capacity_frames - write_idx);
+        const uint32_t second = n - first;
+        std::memcpy(buf.data() + static_cast<size_t>(write_idx) * channels,
+                    src,
+                    static_cast<size_t>(first) * channels * sizeof(float));
+        if (second > 0u) {
+            std::memcpy(buf.data(),
+                        src + static_cast<size_t>(first) * channels,
+                        static_cast<size_t>(second) * channels * sizeof(float));
+        }
+        write_idx = (write_idx + n) % capacity_frames;
+        count += n;
+    }
+
+    uint32_t pop(float* dst, uint32_t max_frames, uint64_t* out_pts_us) noexcept {
+        if (out_pts_us) *out_pts_us = head_pts_us;
+        if (!dst || max_frames == 0u || count == 0u || channels == 0u) return 0u;
+        const uint32_t n = std::min(max_frames, count);
+        const uint32_t first = std::min(n, capacity_frames - read_idx);
+        const uint32_t second = n - first;
+        std::memcpy(dst,
+                    buf.data() + static_cast<size_t>(read_idx) * channels,
+                    static_cast<size_t>(first) * channels * sizeof(float));
+        if (second > 0u) {
+            std::memcpy(dst + static_cast<size_t>(first) * channels,
+                        buf.data(),
+                        static_cast<size_t>(second) * channels * sizeof(float));
+        }
+        read_idx = (read_idx + n) % capacity_frames;
+        count -= n;
+        if (sample_rate > 0u) {
+            head_pts_us += (static_cast<uint64_t>(n) * 1000000ULL) / sample_rate;
+        }
+        return n;
+    }
+};
+
 struct MfDecoder {
     std::wstring url_wide;
+    MemoryByteStream* mem_stream = nullptr; // AddRef'd for open_memory
     std::mutex mutex;
     std::condition_variable cv_worker;
     std::condition_variable cv_init;
@@ -182,16 +552,21 @@ struct MfDecoder {
     bool paused = false;
     bool looping = false;
     bool eof_reached = false;
+    bool audio_eof = false;
     bool has_pending_seek = false;
     uint64_t pending_seek_us = 0;
 
     DongVideoStreamInfo info{};
+    DongVideoAudioInfo audio_info{};
     DongVideoStats stats{};
 
     static constexpr size_t kMaxQueuedFrames = 12u;
     std::deque<std::unique_ptr<DecodedFrameSlot>> queue;
     std::vector<std::unique_ptr<DecodedFrameSlot>> free_slots;
     std::vector<std::unique_ptr<DecodedFrameSlot>> checked_out;
+    AudioPcmRing audio_ring;
+    std::vector<float> audio_s16_scratch;
+
     uint64_t last_delivered_pts_us = 0;
     uint64_t worker_epoch = 0;
     uint64_t consumer_epoch = 0;
@@ -199,6 +574,13 @@ struct MfDecoder {
     std::atomic<uint64_t> target_pts_hint_us{0};
 
     std::thread worker;
+
+    ~MfDecoder() {
+        if (mem_stream) {
+            mem_stream->Release();
+            mem_stream = nullptr;
+        }
+    }
 
     std::unique_ptr<DecodedFrameSlot> borrowSlotLocked() {
         if (!free_slots.empty()) {
@@ -232,6 +614,14 @@ struct MfDecoder {
         DongVideoColorSpace color_space = DONG_VIDEO_COLOR_SPACE_BT709;
         DongVideoColorRange color_range = DONG_VIDEO_COLOR_RANGE_LIMITED;
 
+        bool has_audio = false;
+        bool audio_is_float = true;
+        uint32_t audio_sr = 0;
+        uint32_t audio_ch = 0;
+        uint32_t audio_bits = 32;
+        bool hw_transforms_enabled = false;
+        const bool dxgi_mgr_available = (rt.fn_MFCreateDXGIDeviceManager != nullptr);
+
         auto cleanupCom = [&]() {
             if (cur_type) { cur_type->Release(); cur_type = nullptr; }
             if (req_type) { req_type->Release(); req_type = nullptr; }
@@ -250,25 +640,41 @@ struct MfDecoder {
             cleanupCom();
         };
 
-        if (FAILED(rt.fn_MFCreateAttributes(&attrs, 1u)) || !attrs) {
+        auto openReaderWithAttrs = [&](bool enable_hw) -> HRESULT {
+            if (attrs) { attrs->Release(); attrs = nullptr; }
+            HRESULT hr = rt.fn_MFCreateAttributes(&attrs, enable_hw ? 2u : 1u);
+            if (FAILED(hr) || !attrs) return FAILED(hr) ? hr : E_FAIL;
+            attrs->SetUINT32(kGuidEnableVideoProc, TRUE);
+            if (enable_hw) {
+                attrs->SetUINT32(kGuidEnableHardwareTransforms, TRUE);
+            }
+            if (mem_stream && rt.fn_MFCreateSourceReaderFromByteStream) {
+                hr = rt.fn_MFCreateSourceReaderFromByteStream(mem_stream, attrs, &reader);
+            } else {
+                hr = rt.fn_MFCreateSourceReaderFromURL(url_wide.c_str(), attrs, &reader);
+            }
+            attrs->Release();
+            attrs = nullptr;
+            return hr;
+        };
+
+        HRESULT hr_open = openReaderWithAttrs(true);
+        if (SUCCEEDED(hr_open) && reader) {
+            hw_transforms_enabled = true;
+        } else {
+            if (reader) { reader->Release(); reader = nullptr; }
+            hr_open = openReaderWithAttrs(false);
+        }
+        if (FAILED(hr_open) || !reader) {
             failInit();
             return;
         }
-        attrs->SetUINT32(kGuidEnableVideoProc, TRUE);
 
-        if (FAILED(rt.fn_MFCreateSourceReaderFromURL(url_wide.c_str(), attrs, &reader)) || !reader) {
-            failInit();
-            return;
-        }
-        attrs->Release();
-        attrs = nullptr;
-
-        // Deselect all streams except first video stream.
+        // Select first video stream; try enabling first audio stream too.
         reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
         reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
 
-        // Request NV12 planar output first (native H.264/HEVC output), fallback to RGB32 (BGRA8).
-        auto tryConfigureFormat = [&](const GUID& subtype, DongVideoPlaneFormat fmt) -> bool {
+        auto tryConfigureVideoFormat = [&](const GUID& subtype, DongVideoPlaneFormat fmt) -> bool {
             if (req_type) { req_type->Release(); req_type = nullptr; }
             if (FAILED(rt.fn_MFCreateMediaType(&req_type)) || !req_type) return false;
             req_type->SetGUID(kGuidMajorType, kGuidMediaTypeVideo);
@@ -283,10 +689,46 @@ struct MfDecoder {
             return false;
         };
 
-        if (!tryConfigureFormat(kGuidVideoFormatNV12, DONG_VIDEO_FORMAT_NV12) &&
-            !tryConfigureFormat(kGuidVideoFormatRGB32, DONG_VIDEO_FORMAT_BGRA8)) {
+        if (!tryConfigureVideoFormat(kGuidVideoFormatNV12, DONG_VIDEO_FORMAT_NV12) &&
+            !tryConfigureVideoFormat(kGuidVideoFormatRGB32, DONG_VIDEO_FORMAT_BGRA8)) {
             failInit();
             return;
+        }
+
+        auto tryConfigureAudioFormat = [&](const GUID& subtype, bool is_float) -> bool {
+            IMFMediaType* areq = nullptr;
+            if (FAILED(rt.fn_MFCreateMediaType(&areq)) || !areq) return false;
+            areq->SetGUID(kGuidMajorType, kGuidMediaTypeAudio);
+            areq->SetGUID(kGuidSubtype, subtype);
+            const HRESULT hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, areq);
+            areq->Release();
+            if (FAILED(hr)) return false;
+
+            IMFMediaType* acur = nullptr;
+            if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &acur)) || !acur) {
+                return false;
+            }
+            UINT32 sr = 0, ch = 0, bits = is_float ? 32u : 16u;
+            (void)acur->GetUINT32(kGuidAudioSamplesPerSec, &sr);
+            (void)acur->GetUINT32(kGuidAudioNumChannels, &ch);
+            (void)acur->GetUINT32(kGuidAudioBitsPerSample, &bits);
+            acur->Release();
+            if (sr == 0u || ch == 0u) return false;
+            if ((is_float && bits != 32u) || (!is_float && bits != 16u)) return false;
+            audio_is_float = is_float;
+            audio_sr = sr;
+            audio_ch = ch;
+            audio_bits = bits;
+            return true;
+        };
+
+        if (SUCCEEDED(reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE))) {
+            if (tryConfigureAudioFormat(kGuidAudioFormatFloat, true) ||
+                tryConfigureAudioFormat(kGuidAudioFormatPcm, false)) {
+                has_audio = true;
+            } else {
+                (void)reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, FALSE);
+            }
         }
 
         auto refreshMediaType = [&]() -> bool {
@@ -409,6 +851,9 @@ struct MfDecoder {
         }
         if (rt.fn_PropVariantClear) rt.fn_PropVariantClear(&dur_var);
 
+        const uint32_t audio_low_water = has_audio ? std::max<uint32_t>(8000u, audio_sr / 4u) : 0u;
+        const uint32_t audio_high_water = has_audio ? std::max<uint32_t>(24000u, (audio_sr * 3u) / 4u) : 0u;
+
         {
             std::lock_guard<std::mutex> lock(mutex);
             info.width = width;
@@ -419,24 +864,36 @@ struct MfDecoder {
             info.format = active_fmt;
             info.color_space = color_space;
             info.color_range = color_range;
-            info.flags = 0u;
+            info.flags = has_audio ? DONG_VIDEO_STREAM_FLAG_HAS_AUDIO : DONG_VIDEO_STREAM_FLAG_NONE;
+            audio_info.has_audio = has_audio ? 1u : 0u;
+            audio_info.audio_sample_rate = audio_sr;
+            audio_info.audio_channels = audio_ch;
+            audio_info.flags = 0u;
+            if (has_audio) {
+                audio_ring.init(audio_sr, audio_ch);
+            }
+            stats.is_hardware_accelerated =
+                (hw_transforms_enabled && dxgi_mgr_available && active_fmt == DONG_VIDEO_FORMAT_NV12)
+                    ? 1u
+                    : 0u;
             init_ok = true;
             init_done = true;
         }
         cv_init.notify_all();
 
-        // Decode loop: keep up to kMaxQueuedFrames ready so UI thread never blocks on decode.
         uint64_t cur_epoch = 0;
         while (true) {
             bool do_seek = false;
             uint64_t seek_us = 0;
             bool do_loop = false;
+            bool read_audio = false;
 
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_worker.wait(lock, [&]() {
-                    return stop || has_pending_seek ||
-                           (!eof_reached && queue.size() < kMaxQueuedFrames);
+                    const bool need_video = (!eof_reached && queue.size() < kMaxQueuedFrames);
+                    const bool need_audio = (has_audio && !audio_eof && audio_ring.queuedFrames() < audio_high_water);
+                    return stop || has_pending_seek || need_video || need_audio;
                 });
                 if (stop) break;
                 if (has_pending_seek) {
@@ -444,11 +901,26 @@ struct MfDecoder {
                     seek_us = pending_seek_us;
                     has_pending_seek = false;
                     eof_reached = false;
+                    audio_eof = false;
                     while (!queue.empty()) {
                         free_slots.push_back(std::move(queue.front()));
                         queue.pop_front();
                     }
+                    if (has_audio) {
+                        audio_ring.clear(seek_us);
+                    }
                     cur_epoch = ++worker_epoch;
+                } else {
+                    const bool need_video = (!eof_reached && queue.size() < kMaxQueuedFrames);
+                    const bool audio_urgent = (has_audio && !audio_eof && audio_ring.queuedFrames() < audio_low_water);
+                    const bool need_audio = (has_audio && !audio_eof && audio_ring.queuedFrames() < audio_high_water);
+                    if (audio_urgent) {
+                        read_audio = true;
+                    } else if (need_video) {
+                        read_audio = false;
+                    } else if (need_audio) {
+                        read_audio = true;
+                    }
                 }
                 do_loop = looping;
             }
@@ -463,23 +935,43 @@ struct MfDecoder {
                 continue;
             }
 
+            const DWORD req_stream = read_audio
+                                         ? static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM)
+                                         : static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
             DWORD stream_idx = 0;
             DWORD flags = 0;
             LONGLONG ts_100ns = 0;
             IMFSample* sample = nullptr;
-            const HRESULT hr = reader->ReadSample(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0u,
-                &stream_idx, &flags, &ts_100ns, &sample);
+            const HRESULT hr = reader->ReadSample(req_stream, 0u, &stream_idx, &flags, &ts_100ns, &sample);
 
             if (FAILED(hr)) {
                 if (sample) sample->Release();
                 std::lock_guard<std::mutex> lock(mutex);
-                eof_reached = true;
+                if (read_audio) audio_eof = true;
+                else eof_reached = true;
                 continue;
             }
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                if (refreshMediaType()) {
+                if (read_audio) {
+                    IMFMediaType* acur = nullptr;
+                    if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &acur)) && acur) {
+                        UINT32 sr = 0, ch = 0, bits = audio_bits;
+                        (void)acur->GetUINT32(kGuidAudioSamplesPerSec, &sr);
+                        (void)acur->GetUINT32(kGuidAudioNumChannels, &ch);
+                        (void)acur->GetUINT32(kGuidAudioBitsPerSample, &bits);
+                        acur->Release();
+                        if (sr > 0u && ch > 0u && (sr != audio_sr || ch != audio_ch)) {
+                            audio_sr = sr;
+                            audio_ch = ch;
+                            audio_bits = bits;
+                            std::lock_guard<std::mutex> lock(mutex);
+                            audio_info.audio_sample_rate = sr;
+                            audio_info.audio_channels = ch;
+                            audio_ring.init(sr, ch);
+                        }
+                    }
+                } else if (refreshMediaType()) {
                     std::lock_guard<std::mutex> lock(mutex);
                     info.width = width;
                     info.height = height;
@@ -493,23 +985,39 @@ struct MfDecoder {
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
                 if (sample) sample->Release();
                 bool loop_now = false;
+                bool both_eof = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    loop_now = looping;
-                    if (!loop_now) {
+                    if (read_audio) {
+                        audio_eof = true;
+                    } else {
                         eof_reached = true;
                     }
+                    loop_now = looping;
+                    both_eof = eof_reached && (!has_audio || audio_eof);
                 }
-                if (loop_now || do_loop) {
+                if ((loop_now || do_loop) && !read_audio) {
+                    // Restart reader from 0 when video hits EOS while looping (keeping audio aligned).
                     PROPVARIANT pos;
                     PropVariantInit(&pos);
                     pos.vt = VT_I8;
                     pos.hVal.QuadPart = 0;
-                    if (FAILED(reader->SetCurrentPosition(kGuidNull, pos))) {
+                    if (SUCCEEDED(reader->SetCurrentPosition(kGuidNull, pos))) {
                         std::lock_guard<std::mutex> lock(mutex);
-                        eof_reached = true;
-                    } else {
+                        eof_reached = false;
+                        audio_eof = false;
+                        cur_epoch = ++worker_epoch;
+                    }
+                    if (rt.fn_PropVariantClear) rt.fn_PropVariantClear(&pos);
+                } else if ((loop_now || do_loop) && both_eof) {
+                    PROPVARIANT pos;
+                    PropVariantInit(&pos);
+                    pos.vt = VT_I8;
+                    pos.hVal.QuadPart = 0;
+                    if (SUCCEEDED(reader->SetCurrentPosition(kGuidNull, pos))) {
                         std::lock_guard<std::mutex> lock(mutex);
+                        eof_reached = false;
+                        audio_eof = false;
                         cur_epoch = ++worker_epoch;
                     }
                     if (rt.fn_PropVariantClear) rt.fn_PropVariantClear(&pos);
@@ -521,8 +1029,43 @@ struct MfDecoder {
                 continue;
             }
 
-            // Fast-skip NV12 buffer copy for frames already strictly behind the active playback clock,
-            // keeping CPU/memory bandwidth lean under low-FPS rendering while never dropping frame 0 or tail frames.
+            if (read_audio) {
+                IMFMediaBuffer* abuf = nullptr;
+                if (SUCCEEDED(sample->ConvertToContiguousBuffer(&abuf)) && abuf) {
+                    BYTE* ptr = nullptr;
+                    DWORD max_len = 0, cur_len = 0;
+                    if (SUCCEEDED(abuf->Lock(&ptr, &max_len, &cur_len)) && ptr && cur_len > 0u) {
+                        const uint64_t pts_us = (ts_100ns > 0) ? static_cast<uint64_t>(ts_100ns) / 10ULL : 0ULL;
+                        const size_t bytes_per_frame =
+                            static_cast<size_t>(audio_ch) * (audio_is_float ? sizeof(float) : sizeof(int16_t));
+                        const uint32_t frames = (bytes_per_frame > 0u)
+                                                    ? static_cast<uint32_t>(cur_len / bytes_per_frame)
+                                                    : 0u;
+                        if (frames > 0u) {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            if (!has_pending_seek) {
+                                if (audio_is_float) {
+                                    audio_ring.push(reinterpret_cast<const float*>(ptr), frames, pts_us);
+                                } else {
+                                    const auto* s16 = reinterpret_cast<const int16_t*>(ptr);
+                                    const size_t samples = static_cast<size_t>(frames) * audio_ch;
+                                    audio_s16_scratch.resize(samples);
+                                    for (size_t i = 0; i < samples; ++i) {
+                                        audio_s16_scratch[i] = static_cast<float>(s16[i]) * (1.0f / 32768.0f);
+                                    }
+                                    audio_ring.push(audio_s16_scratch.data(), frames, pts_us);
+                                }
+                            }
+                        }
+                        abuf->Unlock();
+                    }
+                    abuf->Release();
+                }
+                sample->Release();
+                continue;
+            }
+
+            // Video sample decode path.
             const uint64_t sample_pts_us = (ts_100ns > 0) ? static_cast<uint64_t>(ts_100ns) / 10ULL : 0ULL;
             const uint64_t hint_pts_us = target_pts_hint_us.load(std::memory_order_relaxed);
             if (hint_pts_us > 0ULL && sample_pts_us + 70000ULL < hint_pts_us &&
@@ -602,7 +1145,7 @@ struct MfDecoder {
                 slot->format = active_fmt;
                 slot->color_space = color_space;
                 slot->color_range = color_range;
-                slot->pts_us = (ts_100ns > 0) ? static_cast<uint64_t>(ts_100ns) / 10ULL : 0ULL;
+                slot->pts_us = sample_pts_us;
                 slot->duration_us = (sample_dur_100ns > 0)
                                         ? static_cast<uint64_t>(sample_dur_100ns) / 10ULL
                                         : (fps_num > 0u ? (1000000ULL * fps_den / fps_num) : 33333ULL);
@@ -635,8 +1178,6 @@ struct MfDecoder {
                                     y_stride);
                     }
 
-                    // In MF NV12 buffers, UV plane follows the full coded luma surface (coded_height rows,
-                    // or 16-row macroblock-aligned height when buffer length explicitly reflects padding).
                     size_t plane_rows = static_cast<size_t>(coded_height > 0u ? coded_height : height);
                     if (cur_len > 0u && abs_pitch > 0) {
                         const size_t total_rows = static_cast<size_t>(cur_len) / static_cast<size_t>(abs_pitch);
@@ -658,7 +1199,6 @@ struct MfDecoder {
                                     uv_row_bytes);
                     }
                 } else {
-                    // RGB32 (BGRA8, alpha forced to 255 since MF RGB32 leaves alpha undefined/0).
                     const uint32_t dst_stride = width * 4u;
                     slot->plane_count = 1u;
                     slot->plane_w[0] = width;
@@ -715,20 +1255,8 @@ struct MfDecoder {
     }
 };
 
-DongVideoResult mfOpen(void* /*ctx*/, const char* uri, DongVideoDecoder** out_decoder) {
-    if (!uri || !uri[0] || !out_decoder) return DONG_VIDEO_ERR_INVALID_ARG;
-    *out_decoder = nullptr;
-    if (!mfRuntime().available) return DONG_VIDEO_ERR_UNSUPPORTED;
-
-    auto* dec = new MfDecoder();
-    dec->url_wide = utf8ToWide(uri);
-    if (dec->url_wide.empty()) {
-        delete dec;
-        return DONG_VIDEO_ERR_INVALID_ARG;
-    }
-
-    dec->worker = std::thread(&MfDecoder::workerMain, dec);
-
+DongVideoResult startMfDecoder(std::unique_ptr<MfDecoder> dec, DongVideoDecoder** out_decoder) {
+    dec->worker = std::thread(&MfDecoder::workerMain, dec.get());
     {
         std::unique_lock<std::mutex> lock(dec->mutex);
         dec->cv_init.wait(lock, [&]() { return dec->init_done; });
@@ -737,13 +1265,39 @@ DongVideoResult mfOpen(void* /*ctx*/, const char* uri, DongVideoDecoder** out_de
             lock.unlock();
             dec->cv_worker.notify_all();
             if (dec->worker.joinable()) dec->worker.join();
-            delete dec;
             return DONG_VIDEO_ERR_IO;
         }
     }
-
-    *out_decoder = reinterpret_cast<DongVideoDecoder*>(dec);
+    *out_decoder = reinterpret_cast<DongVideoDecoder*>(dec.release());
     return DONG_VIDEO_OK;
+}
+
+DongVideoResult mfOpen(void* /*ctx*/, const char* uri, DongVideoDecoder** out_decoder) {
+    if (!uri || !uri[0] || !out_decoder) return DONG_VIDEO_ERR_INVALID_ARG;
+    *out_decoder = nullptr;
+    if (!mfRuntime().available) return DONG_VIDEO_ERR_UNSUPPORTED;
+
+    auto dec = std::make_unique<MfDecoder>();
+    dec->url_wide = utf8ToWide(uri);
+    if (dec->url_wide.empty()) return DONG_VIDEO_ERR_INVALID_ARG;
+    return startMfDecoder(std::move(dec), out_decoder);
+}
+
+DongVideoResult mfOpenMemory(void* /*ctx*/,
+                             const void* data,
+                             size_t size,
+                             const char* mime_hint,
+                             DongVideoDecoder** out_decoder) {
+    if (!data || size == 0u || !out_decoder) return DONG_VIDEO_ERR_INVALID_ARG;
+    *out_decoder = nullptr;
+    auto& rt = mfRuntime();
+    if (!rt.available || !rt.fn_MFCreateSourceReaderFromByteStream) {
+        return DONG_VIDEO_ERR_UNSUPPORTED;
+    }
+
+    auto dec = std::make_unique<MfDecoder>();
+    dec->mem_stream = new MemoryByteStream(data, size, mime_hint);
+    return startMfDecoder(std::move(dec), out_decoder);
 }
 
 void mfClose(DongVideoDecoder* decoder) {
@@ -809,7 +1363,6 @@ DongVideoResult mfAcquireFrame(DongVideoDecoder* decoder,
         }
         dec->delivered_any = (chosen != nullptr);
     } else {
-        // Detect playback clock wrapping back to loop start.
         const bool clock_wrapped =
             dec->looping && (target_pts_us + 250000ULL < dec->last_delivered_pts_us);
 
@@ -819,14 +1372,13 @@ DongVideoResult mfAcquireFrame(DongVideoDecoder* decoder,
                 dec->queue.pop_front();
             }
             if (!dec->queue.empty()) {
-                // Worker already reached EOF and queued the wrapped loop's frames: switch epochs seamlessly.
                 dec->consumer_epoch = dec->queue.front()->epoch;
                 dec->last_delivered_pts_us = 0ULL;
             } else {
-                // Playback clock wrapped ahead of decoder EOF: seek decoder directly to the new loop start.
                 dec->has_pending_seek = true;
                 dec->pending_seek_us = (target_pts_us < 100000ULL) ? 0ULL : target_pts_us;
                 dec->eof_reached = false;
+                dec->audio_eof = false;
                 dec->delivered_any = false;
                 dec->last_delivered_pts_us = dec->pending_seek_us;
                 lock.unlock();
@@ -835,7 +1387,6 @@ DongVideoResult mfAcquireFrame(DongVideoDecoder* decoder,
             }
         }
 
-        // Discard any stale pre-epoch frames.
         while (!dec->queue.empty() && dec->queue.front()->epoch < dec->consumer_epoch) {
             dec->free_slots.push_back(std::move(dec->queue.front()));
             dec->queue.pop_front();
@@ -850,14 +1401,12 @@ DongVideoResult mfAcquireFrame(DongVideoDecoder* decoder,
         const uint64_t front_pts = dec->queue.front()->pts_us;
 
         if (front_epoch > dec->consumer_epoch) {
-            // Worker wrapped ahead of playback clock (e.g., video track ended slightly before container duration).
             if (target_pts_us > front_pts + 250000ULL) {
                 return DONG_VIDEO_WOULD_BLOCK;
             }
             dec->consumer_epoch = front_epoch;
             dec->last_delivered_pts_us = 0ULL;
         } else if (front_pts > target_pts_us + 500000ULL && dec->looping) {
-            // Defensive recovery if decoder ever gets far ahead of a looping clock.
             while (!dec->queue.empty()) {
                 dec->free_slots.push_back(std::move(dec->queue.front()));
                 dec->queue.pop_front();
@@ -865,6 +1414,7 @@ DongVideoResult mfAcquireFrame(DongVideoDecoder* decoder,
             dec->has_pending_seek = true;
             dec->pending_seek_us = (target_pts_us < 100000ULL) ? 0ULL : target_pts_us;
             dec->eof_reached = false;
+            dec->audio_eof = false;
             dec->delivered_any = false;
             dec->last_delivered_pts_us = dec->pending_seek_us;
             lock.unlock();
@@ -940,9 +1490,13 @@ DongVideoResult mfSeek(DongVideoDecoder* decoder, uint64_t pts_us) {
             dec->free_slots.push_back(std::move(dec->queue.front()));
             dec->queue.pop_front();
         }
+        if (dec->audio_info.has_audio) {
+            dec->audio_ring.clear(pts_us);
+        }
         dec->has_pending_seek = true;
         dec->pending_seek_us = pts_us;
         dec->eof_reached = false;
+        dec->audio_eof = false;
         dec->delivered_any = false;
         dec->last_delivered_pts_us = pts_us;
     }
@@ -976,15 +1530,57 @@ DongVideoResult mfGetStats(const DongVideoDecoder* decoder, DongVideoStats* out_
     return DONG_VIDEO_OK;
 }
 
+DongVideoResult mfGetAudioInfo(const DongVideoDecoder* decoder, DongVideoAudioInfo* out_audio) {
+    if (!decoder || !out_audio) return DONG_VIDEO_ERR_INVALID_ARG;
+    auto* dec = const_cast<MfDecoder*>(reinterpret_cast<const MfDecoder*>(decoder));
+    std::lock_guard<std::mutex> lock(dec->mutex);
+    *out_audio = dec->audio_info;
+    return DONG_VIDEO_OK;
+}
+
+DongVideoResult mfAcquireAudioFrames(DongVideoDecoder* decoder,
+                                     float* out_interleaved_pcm,
+                                     uint32_t max_frames,
+                                     uint32_t* out_frames_read,
+                                     uint64_t* out_pts_us) {
+    if (!decoder || (max_frames > 0u && !out_interleaved_pcm)) return DONG_VIDEO_ERR_INVALID_ARG;
+    if (out_frames_read) *out_frames_read = 0u;
+    if (out_pts_us) *out_pts_us = 0ULL;
+
+    auto* dec = reinterpret_cast<MfDecoder*>(decoder);
+    std::unique_lock<std::mutex> lock(dec->mutex);
+    if (!dec->audio_info.has_audio) {
+        return DONG_VIDEO_EOF;
+    }
+    if (dec->has_pending_seek) {
+        lock.unlock();
+        dec->cv_worker.notify_one();
+        return DONG_VIDEO_WOULD_BLOCK;
+    }
+    if (dec->audio_ring.queuedFrames() == 0u) {
+        if (dec->audio_eof && !dec->looping) {
+            return DONG_VIDEO_EOF;
+        }
+        lock.unlock();
+        dec->cv_worker.notify_one();
+        return DONG_VIDEO_WOULD_BLOCK;
+    }
+    const uint32_t got = dec->audio_ring.pop(out_interleaved_pcm, max_frames, out_pts_us);
+    if (out_frames_read) *out_frames_read = got;
+    lock.unlock();
+    dec->cv_worker.notify_one();
+    return (got > 0u) ? DONG_VIDEO_OK : DONG_VIDEO_WOULD_BLOCK;
+}
+
 const DongVideoDecoderVTable kMfVTable = {
     DONG_VIDEO_PROVIDER_API_VERSION,
     static_cast<uint32_t>(sizeof(DongVideoDecoderVTable)),
     (1u << DONG_VIDEO_FORMAT_NV12) | (1u << DONG_VIDEO_FORMAT_BGRA8),
     DONG_VIDEO_CAP_HARDWARE | DONG_VIDEO_CAP_YUV_PLANES |
-        DONG_VIDEO_CAP_SEEK | DONG_VIDEO_CAP_LOOP,
+        DONG_VIDEO_CAP_SEEK | DONG_VIDEO_CAP_LOOP | DONG_VIDEO_CAP_AUDIO,
     "mediafoundation",
     &mfOpen,
-    nullptr,
+    &mfOpenMemory,
     &mfClose,
     &mfGetInfo,
     &mfAcquireFrame,
@@ -994,6 +1590,9 @@ const DongVideoDecoderVTable kMfVTable = {
     &mfSetPaused,
     &mfGetStats,
     {nullptr, nullptr, nullptr, nullptr},
+    &mfGetAudioInfo,
+    &mfAcquireAudioFrames,
+    {nullptr, nullptr},
 };
 
 } // namespace
@@ -1007,7 +1606,7 @@ DongVideoProvider defaultPlatformVideoProvider() noexcept {
 
 } // namespace dong::media
 
-#else
+#elif defined(__wasm__) || (!defined(__APPLE__) && !defined(__ANDROID__) && !defined(__linux__))
 
 namespace dong::media {
 
