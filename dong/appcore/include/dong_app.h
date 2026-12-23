@@ -214,10 +214,20 @@ DONG_APPCORE_API int dong_app_dump_frame(dong_app_t* app, const char* path);
 // Window Information
 // =============================================================================
 
-// Get current window dimensions.
+// Get current window dimensions in logical CSS pixels.
 DONG_APPCORE_API void dong_app_get_size(dong_app_t* app, uint32_t* out_width, uint32_t* out_height);
 
-// Get current mouse position.
+// Get the active display/backing DPI scale factor (1.0 at 96 DPI / standard density).
+DONG_APPCORE_API float dong_app_get_dpi_scale(dong_app_t* app);
+
+// Toggle fullscreen mode (borderless monitor rect on Win32, _NET_WM_STATE_FULLSCREEN on X11, Cocoa fullscreen on macOS).
+// Returns non-zero on success, 0 on failure or headless mode.
+DONG_APPCORE_API int dong_app_set_fullscreen(dong_app_t* app, int fullscreen);
+
+// Returns non-zero when fullscreen mode is active.
+DONG_APPCORE_API int dong_app_is_fullscreen(dong_app_t* app);
+
+// Get current mouse position in logical CSS pixels.
 DONG_APPCORE_API void dong_app_get_mouse_position(dong_app_t* app, int32_t* out_x, int32_t* out_y);
 
 // =============================================================================

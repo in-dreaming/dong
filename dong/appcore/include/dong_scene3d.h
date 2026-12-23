@@ -90,7 +90,9 @@ DONG_APPCORE_API void dong_screen3d_set_yaw(dong_screen3d_t* screen, float yaw);
 // Set screen pitch (rotation around X axis, radians).
 DONG_APPCORE_API void dong_screen3d_set_pitch(dong_screen3d_t* screen, float pitch);
 
-// Execute JavaScript on a screen.
+// Legacy JavaScript hook (unsupported no-op in Dong v2 — zero QuickJS runtime).
+// Always returns 0 without crashing; use dong_screen3d_get_view() with dong_dom_* /
+// dong_style_* C ABI or attached tsfg scripts instead.
 DONG_APPCORE_API int dong_screen3d_eval_script(dong_screen3d_t* screen, const char* script);
 
 // Get the dong_engine pointer for a screen (for advanced use).

@@ -1,6 +1,7 @@
-// DongApp v2 Implementation - Native X11/Win32 window + headless fallback + VulkanOpsV2.
+// DongApp v2 Implementation - Native Win32 / X11 / macOS window + headless fallback + VulkanOpsV2.
 // Zero SDL3, zero QuickJS, zero exceptions, zero RTTI.
 
+#include "appcore_internal.h"
 #include "dong_app.h"
 #include "dong_platform.h"
 #include "dong_render_v2.h"
@@ -17,18 +18,28 @@
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <windowsx.h>
-#elif !defined(__APPLE__)
+#include <imm.h>
+#elif DONG_APPCORE_HAS_X11
+#include <locale.h>
 #include <sys/select.h>
 #include <time.h>
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/Xresource.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#if defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/joystick.h>
+#include <unistd.h>
+#endif
 #else
 #include <time.h>
 #endif
@@ -54,43 +65,8 @@ bool endsWithPng(const char* path) noexcept {
            (ext[3] == 'g' || ext[3] == 'G');
 }
 
-void extractDirFromPath(const char* path, std::string& out_dir) {
-    out_dir.clear();
-    if (!path || !path[0]) return;
-    const char* slash = std::strrchr(path, '/');
-    const char* bslash = std::strrchr(path, '\\');
-    const char* sep = slash;
-    if (!sep || (bslash && bslash > sep)) sep = bslash;
-    if (!sep) return;
-    out_dir.assign(path, static_cast<size_t>(sep - path));
-}
-
-bool readWholeFile(const char* path, std::string& out) {
-    out.clear();
-    if (!path || !path[0]) return false;
-    FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
-    if (std::fseek(f, 0, SEEK_END) != 0) {
-        std::fclose(f);
-        return false;
-    }
-    const long sz = std::ftell(f);
-    if (sz < 0) {
-        std::fclose(f);
-        return false;
-    }
-    std::fseek(f, 0, SEEK_SET);
-    out.resize(static_cast<size_t>(sz));
-    if (sz > 0) {
-        const size_t n = std::fread(out.data(), 1u, static_cast<size_t>(sz), f);
-        out.resize(n);
-    }
-    std::fclose(f);
-    return true;
-}
-
 uint64_t monotonicNowNs() noexcept {
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
     static LARGE_INTEGER freq{};
     if (freq.QuadPart == 0) {
         QueryPerformanceFrequency(&freq);
@@ -106,41 +82,136 @@ uint64_t monotonicNowNs() noexcept {
 #endif
 }
 
-#if !defined(_WIN32) && !defined(__APPLE__)
-uint32_t translateX11KeySym(KeySym ks) noexcept {
-    switch (ks) {
-        case XK_Escape:    return DONG_APP_KEY_ESCAPE;
-        case XK_F1:        return DONG_APP_KEY_F1;
-        case XK_Shift_L:
-        case XK_Shift_R:   return DONG_APP_KEY_SHIFT;
-        case XK_Control_L:
-        case XK_Control_R: return DONG_APP_KEY_CTRL;
-        case XK_Home:      return DONG_APP_KEY_HOME;
-        case XK_End:       return DONG_APP_KEY_END;
-        case XK_Left:      return DONG_APP_KEY_LEFT;
-        case XK_Up:        return DONG_APP_KEY_UP;
-        case XK_Right:     return DONG_APP_KEY_RIGHT;
-        case XK_Down:      return DONG_APP_KEY_DOWN;
-        case XK_BackSpace: return DONG_APP_KEY_BACKSPACE;
-        case XK_Tab:       return DONG_APP_KEY_TAB;
-        case XK_Return:
-        case XK_KP_Enter:  return DONG_APP_KEY_ENTER;
-        case XK_space:     return DONG_APP_KEY_SPACE;
-        case XK_Delete:    return DONG_APP_KEY_DELETE;
-        default:
-            break;
+#if !DONG_APPCORE_HAS_WIN32 && !DONG_APPCORE_HAS_MACOS
+std::string& fallbackClipboardBuf() {
+    static std::string s_buf;
+    return s_buf;
+}
+
+char* fallbackClipboardGetText(DongClipboard* /*cb*/) {
+    const std::string& b = fallbackClipboardBuf();
+    if (b.empty()) return nullptr;
+    char* out = static_cast<char*>(std::malloc(b.size() + 1u));
+    if (out) {
+        std::memcpy(out, b.data(), b.size());
+        out[b.size()] = '\0';
     }
-    if (ks >= 'A' && ks <= 'Z') {
-        return static_cast<uint32_t>(ks + ('a' - 'A'));
-    }
-    if (ks >= 0x20u && ks <= 0x7Eu) {
-        return static_cast<uint32_t>(ks);
-    }
-    return static_cast<uint32_t>(ks & 0xFFFFu);
+    return out;
+}
+
+int fallbackClipboardSetText(DongClipboard* /*cb*/, const char* text) {
+    fallbackClipboardBuf().assign(text ? text : "");
+    return 1;
+}
+
+int fallbackClipboardHasText(DongClipboard* /*cb*/) {
+    return fallbackClipboardBuf().empty() ? 0 : 1;
+}
+
+DongClipboard* fallbackClipboard() noexcept {
+    static const DongClipboardVTable kVtable = {
+        &fallbackClipboardGetText,
+        &fallbackClipboardSetText,
+        &fallbackClipboardHasText,
+    };
+    static DongClipboard s_cb = {&kVtable, nullptr};
+    return &s_cb;
 }
 #endif
 
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
+constexpr UINT_PTR kLiveResizeTimerId = 1u;
+constexpr uint64_t kXInputProbeIntervalNs = 1000000000ULL;
+
+struct DongXInputGamepad {
+    WORD wButtons;
+    BYTE bLeftTrigger;
+    BYTE bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+};
+
+struct DongXInputState {
+    DWORD dwPacketNumber;
+    DongXInputGamepad Gamepad;
+};
+
+struct Win32ImmApi {
+    using GetContextFn = HIMC(WINAPI*)(HWND);
+    using ReleaseContextFn = BOOL(WINAPI*)(HWND, HIMC);
+    using GetCompStrWFn = LONG(WINAPI*)(HIMC, DWORD, LPVOID, DWORD);
+    using SetCompWinFn = BOOL(WINAPI*)(HIMC, LPCOMPOSITIONFORM);
+    using SetCandWinFn = BOOL(WINAPI*)(HIMC, LPCANDIDATEFORM);
+
+    bool attempted = false;
+    HMODULE dll = nullptr;
+    GetContextFn get_context = nullptr;
+    ReleaseContextFn release_context = nullptr;
+    GetCompStrWFn get_comp_str_w = nullptr;
+    SetCompWinFn set_comp_win = nullptr;
+    SetCandWinFn set_cand_win = nullptr;
+
+    void ensureLoaded() noexcept {
+        if (attempted) return;
+        attempted = true;
+        dll = LoadLibraryW(L"imm32.dll");
+        if (!dll) return;
+        get_context = reinterpret_cast<GetContextFn>(
+            reinterpret_cast<void*>(GetProcAddress(dll, "ImmGetContext")));
+        release_context = reinterpret_cast<ReleaseContextFn>(
+            reinterpret_cast<void*>(GetProcAddress(dll, "ImmReleaseContext")));
+        get_comp_str_w = reinterpret_cast<GetCompStrWFn>(
+            reinterpret_cast<void*>(GetProcAddress(dll, "ImmGetCompositionStringW")));
+        set_comp_win = reinterpret_cast<SetCompWinFn>(
+            reinterpret_cast<void*>(GetProcAddress(dll, "ImmSetCompositionWindow")));
+        set_cand_win = reinterpret_cast<SetCandWinFn>(
+            reinterpret_cast<void*>(GetProcAddress(dll, "ImmSetCandidateWindow")));
+    }
+
+    bool ready() const noexcept {
+        return get_context && release_context && get_comp_str_w;
+    }
+};
+
+Win32ImmApi& getImmApi() noexcept {
+    static Win32ImmApi s_imm;
+    s_imm.ensureLoaded();
+    return s_imm;
+}
+
+struct Win32XInputApi {
+    using GetStateFn = DWORD(WINAPI*)(DWORD, DongXInputState*);
+
+    bool attempted = false;
+    HMODULE dll = nullptr;
+    GetStateFn get_state = nullptr;
+
+    void ensureLoaded() noexcept {
+        if (attempted) return;
+        attempted = true;
+        static const wchar_t* const kDlls[] = {
+            L"xinput1_4.dll",
+            L"xinput9_1_0.dll",
+            L"xinput1_3.dll",
+        };
+        for (const wchar_t* name : kDlls) {
+            dll = LoadLibraryW(name);
+            if (!dll) continue;
+            get_state = reinterpret_cast<GetStateFn>(
+                reinterpret_cast<void*>(GetProcAddress(dll, "XInputGetState")));
+            if (get_state) return;
+        }
+    }
+};
+
+Win32XInputApi& getXInputApi() noexcept {
+    static Win32XInputApi s_xi;
+    s_xi.ensureLoaded();
+    return s_xi;
+}
+
 void enablePerMonitorDpiAwareness() noexcept {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (!user32) return;
@@ -153,6 +224,47 @@ void enablePerMonitorDpiAwareness() noexcept {
     }
 }
 
+UINT queryWin32DpiForWindow(HWND hwnd) noexcept {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 && hwnd) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        auto fn = reinterpret_cast<GetDpiForWindowFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "GetDpiForWindow")));
+        if (fn) {
+            const UINT dpi = fn(hwnd);
+            if (dpi > 0u) return dpi;
+        }
+    }
+    return 96u;
+}
+
+UINT queryWin32SystemDpi() noexcept {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        using GetDpiForSystemFn = UINT(WINAPI*)();
+        auto fn = reinterpret_cast<GetDpiForSystemFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "GetDpiForSystem")));
+        if (fn) {
+            const UINT dpi = fn();
+            if (dpi > 0u) return dpi;
+        }
+    }
+    return 96u;
+}
+
+void adjustWin32WindowRectForDpi(RECT* rc, DWORD style, UINT dpi) noexcept {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        auto fn = reinterpret_cast<AdjustFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "AdjustWindowRectExForDpi")));
+        if (fn && fn(rc, style, FALSE, 0u, dpi)) {
+            return;
+        }
+    }
+    AdjustWindowRect(rc, style, FALSE);
+}
+
 std::wstring utf8ToWide(const std::string& utf8) {
     if (utf8.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
@@ -160,6 +272,32 @@ std::wstring utf8ToWide(const std::string& utf8) {
     std::wstring out(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), n);
     return out;
+}
+
+std::string wideToUtf8(const wchar_t* wstr, int wlen) {
+    if (!wstr || wlen <= 0) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, wlen, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+int32_t utf16OffsetToCodepointOffset(const wchar_t* wstr, int wlen, int utf16_pos) noexcept {
+    if (!wstr || wlen <= 0 || utf16_pos <= 0) return 0;
+    const int clamped = std::min(utf16_pos, wlen);
+    int32_t cps = 0;
+    for (int i = 0; i < clamped; ++i) {
+        const uint16_t u = static_cast<uint16_t>(wstr[i]);
+        if (u >= 0xDC00u && u <= 0xDFFFu && i > 0) {
+            const uint16_t prev = static_cast<uint16_t>(wstr[i - 1]);
+            if (prev >= 0xD800u && prev <= 0xDBFFu) {
+                continue;
+            }
+        }
+        ++cps;
+    }
+    return cps;
 }
 
 size_t encodeCodepointUtf8(uint32_t cp, char out[5]) noexcept {
@@ -225,9 +363,7 @@ uint32_t translateWin32VKey(WPARAM vk) noexcept {
     }
     return static_cast<uint32_t>(vk);
 }
-#endif
 
-#if defined(_WIN32)
 char* win32ClipboardGetText(DongClipboard* /*cb*/) {
     if (!OpenClipboard(nullptr)) return nullptr;
     char* result = nullptr;
@@ -290,47 +426,127 @@ DongClipboard* defaultNativeClipboard() noexcept {
     static DongClipboard s_cb = {&kVtable, nullptr};
     return &s_cb;
 }
-#else
-std::string& fallbackClipboardBuf() {
-    static std::string s_buf;
-    return s_buf;
-}
-char* fallbackClipboardGetText(DongClipboard* /*cb*/) {
-    const std::string& b = fallbackClipboardBuf();
-    if (b.empty()) return nullptr;
-    char* out = static_cast<char*>(std::malloc(b.size() + 1u));
-    if (out) {
-        std::memcpy(out, b.data(), b.size());
-        out[b.size()] = '\0';
-    }
+
+std::wstring readImmCompStringW(HIMC himc, DWORD index) {
+    Win32ImmApi& imm = getImmApi();
+    if (!imm.ready() || !himc) return {};
+    const LONG bytes = imm.get_comp_str_w(himc, index, nullptr, 0u);
+    if (bytes <= 0) return {};
+    std::wstring out(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+    const LONG got = imm.get_comp_str_w(himc, index, out.data(), static_cast<DWORD>(bytes));
+    if (got <= 0) return {};
+    out.resize(static_cast<size_t>(got) / sizeof(wchar_t));
     return out;
 }
-int fallbackClipboardSetText(DongClipboard* /*cb*/, const char* text) {
-    fallbackClipboardBuf().assign(text ? text : "");
-    return 1;
+
+void readImmTargetClause(HIMC himc, const std::wstring& comp, int32_t& out_cursor_cp, int32_t& out_sel_cp) noexcept {
+    Win32ImmApi& imm = getImmApi();
+    LONG cursor_u16 = 0;
+    if (imm.ready() && himc) {
+        const LONG raw_cur = imm.get_comp_str_w(himc, GCS_CURSORPOS, nullptr, 0u);
+        if (raw_cur > 0) cursor_u16 = raw_cur;
+    }
+    const int wlen = static_cast<int>(comp.size());
+    out_cursor_cp = utf16OffsetToCodepointOffset(comp.data(), wlen, static_cast<int>(cursor_u16));
+    out_sel_cp = 0;
+
+    if (!imm.ready() || !himc || comp.empty()) return;
+    const LONG attr_bytes = imm.get_comp_str_w(himc, GCS_COMPATTR, nullptr, 0u);
+    if (attr_bytes <= 0) return;
+    std::vector<uint8_t> attrs(static_cast<size_t>(attr_bytes));
+    const LONG got = imm.get_comp_str_w(himc, GCS_COMPATTR, attrs.data(), static_cast<DWORD>(attr_bytes));
+    if (got <= 0) return;
+    const int n = std::min(static_cast<int>(got), wlen);
+    int start = -1;
+    int end = -1;
+    for (int i = 0; i < n; ++i) {
+        if (attrs[static_cast<size_t>(i)] == ATTR_TARGET_CONVERTED ||
+            attrs[static_cast<size_t>(i)] == ATTR_TARGET_NOTCONVERTED) {
+            if (start < 0) start = i;
+            end = i + 1;
+        } else if (start >= 0) {
+            break;
+        }
+    }
+    if (start >= 0 && end > start) {
+        out_cursor_cp = utf16OffsetToCodepointOffset(comp.data(), wlen, start);
+        const int32_t end_cp = utf16OffsetToCodepointOffset(comp.data(), wlen, end);
+        out_sel_cp = std::max<int32_t>(0, end_cp - out_cursor_cp);
+    }
 }
-int fallbackClipboardHasText(DongClipboard* /*cb*/) {
-    return fallbackClipboardBuf().empty() ? 0 : 1;
+#elif DONG_APPCORE_HAS_X11
+float queryX11DpiScale(Display* dpy) noexcept {
+    if (!dpy) return 1.0f;
+    char* rms = XResourceManagerString(dpy);
+    if (!rms) return 1.0f;
+    XrmInitialize();
+    XrmDatabase db = XrmGetStringDatabase(rms);
+    if (!db) return 1.0f;
+    char* type = nullptr;
+    XrmValue val{};
+    float dpi = 96.0f;
+    if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &type, &val) && val.addr) {
+        char* end = nullptr;
+        const double parsed = std::strtod(val.addr, &end);
+        if (end && end != val.addr && parsed >= 48.0 && parsed <= 768.0) {
+            dpi = static_cast<float>(parsed);
+        }
+    }
+    XrmDestroyDatabase(db);
+    return dong::appcore_v2::clampDpiScale(dpi / 96.0f);
 }
-DongClipboard* defaultNativeClipboard() noexcept {
-    static const DongClipboardVTable kVtable = {
-        &fallbackClipboardGetText,
-        &fallbackClipboardSetText,
-        &fallbackClipboardHasText,
-    };
-    static DongClipboard s_cb = {&kVtable, nullptr};
-    return &s_cb;
+
+uint32_t translateX11KeySym(KeySym ks) noexcept {
+    switch (ks) {
+        case XK_Escape:    return DONG_APP_KEY_ESCAPE;
+        case XK_F1:        return DONG_APP_KEY_F1;
+        case XK_Shift_L:
+        case XK_Shift_R:   return DONG_APP_KEY_SHIFT;
+        case XK_Control_L:
+        case XK_Control_R: return DONG_APP_KEY_CTRL;
+        case XK_Home:      return DONG_APP_KEY_HOME;
+        case XK_End:       return DONG_APP_KEY_END;
+        case XK_Left:      return DONG_APP_KEY_LEFT;
+        case XK_Up:        return DONG_APP_KEY_UP;
+        case XK_Right:     return DONG_APP_KEY_RIGHT;
+        case XK_Down:      return DONG_APP_KEY_DOWN;
+        case XK_BackSpace: return DONG_APP_KEY_BACKSPACE;
+        case XK_Tab:       return DONG_APP_KEY_TAB;
+        case XK_Return:
+        case XK_KP_Enter:  return DONG_APP_KEY_ENTER;
+        case XK_space:     return DONG_APP_KEY_SPACE;
+        case XK_Delete:    return DONG_APP_KEY_DELETE;
+        default:
+            break;
+    }
+    if (ks >= 'A' && ks <= 'Z') {
+        return static_cast<uint32_t>(ks + ('a' - 'A'));
+    }
+    if (ks >= 0x20u && ks <= 0x7Eu) {
+        return static_cast<uint32_t>(ks);
+    }
+    return static_cast<uint32_t>(ks & 0xFFFFu);
+}
+
+bool isValidUtf8TextInput(const char* buf, int len) noexcept {
+    if (!buf || len <= 0) return false;
+    const unsigned char c0 = static_cast<unsigned char>(buf[0]);
+    return c0 >= 0x20u && c0 != 0x7Fu;
 }
 #endif
 
 } // namespace
 
 struct dong_app_t {
-    uint32_t width = 800u;
-    uint32_t height = 600u;
+    uint32_t width = 800u;          // logical CSS pixels
+    uint32_t height = 600u;         // logical CSS pixels
+    uint32_t physical_width = 800u; // physical framebuffer/swapchain pixels
+    uint32_t physical_height = 600u;
+    float dpi_scale = 1.0f;
     int enable_dong = 0;
     int vsync = 0;
     int resizable = 1;
+    int fullscreen = 0;
     int headless = 0;
     int running = 1;
     int text_input_enabled = 1;
@@ -353,6 +569,11 @@ struct dong_app_t {
 
     dong_app_event_callback_t event_callback = nullptr;
     void* event_callback_user_data = nullptr;
+    dong::appcore_v2::ImeCaretProviderFn ime_caret_provider = nullptr;
+    void* ime_caret_user_data = nullptr;
+
+    dong_app_tick_fn active_tick = nullptr;
+    void* active_tick_user_data = nullptr;
 
     int32_t mouse_x = 0;
     int32_t mouse_y = 0;
@@ -369,23 +590,50 @@ struct dong_app_t {
     bool force_redraw = false;
     bool presented_this_frame = false;
     bool presented_last_frame = false;
+    bool pending_resize = false;
+    uint32_t pending_phys_w = 0u;
+    uint32_t pending_phys_h = 0u;
     uint8_t held_mouse_mask = 0u;
     std::vector<uint32_t> held_keys;
 
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
     HINSTANCE hinstance = nullptr;
     HWND hwnd = nullptr;
     uint16_t high_surrogate = 0u;
-#elif !defined(__APPLE__)
+    bool in_sizemove = false;
+    bool in_modal_timer_tick = false;
+    bool ime_composing = false;
+    DWORD saved_style = 0u;
+    WINDOWPLACEMENT saved_placement{};
+    uint16_t xinput_prev_buttons[4]{};
+    bool xinput_connected[4]{};
+    uint64_t xinput_next_probe_ns[4]{};
+#elif DONG_APPCORE_HAS_X11
     Display* x_display = nullptr;
     Window x_window = 0ul;
+    XIM x_im = nullptr;
+    XIC x_ic = nullptr;
     Atom wm_delete_window = 0ul;
+    Atom atom_net_wm_state = 0ul;
+    Atom atom_net_wm_state_fullscreen = 0ul;
+    Atom atom_clipboard = 0ul;
+    Atom atom_targets = 0ul;
+    Atom atom_utf8_string = 0ul;
+    Atom atom_text = 0ul;
+    Atom atom_dong_clip_prop = 0ul;
+    std::string clip_owned_text;
+    DongClipboard x11_clipboard{};
+#if defined(__linux__)
+    int js_fds[4]{-1, -1, -1, -1};
+    uint8_t js_dpad_mask[4]{};
+    uint64_t js_next_probe_ns = 0u;
+#endif
+#elif DONG_APPCORE_HAS_MACOS
+    dong::appcore_v2::MacOsWindowState* macos = nullptr;
 #endif
 };
 
 namespace dong::appcore_v2 {
-
-constexpr float kWheelPxPerNotch = 48.0f;
 
 uint32_t translateAppKeyToHid(uint32_t app_key) noexcept {
     if (app_key >= 'a' && app_key <= 'z') {
@@ -459,6 +707,30 @@ bool consumeForceRedraw(dong_app_t* app) noexcept {
     return true;
 }
 
+void getPhysicalSize(const dong_app_t* app, uint32_t* out_w, uint32_t* out_h) noexcept {
+    if (out_w) *out_w = app ? app->physical_width : 0u;
+    if (out_h) *out_h = app ? app->physical_height : 0u;
+}
+
+void setImeCaretProvider(dong_app_t* app, ImeCaretProviderFn fn, void* user_data) noexcept {
+    if (!app) return;
+    app->ime_caret_provider = fn;
+    app->ime_caret_user_data = user_data;
+}
+
+bool queryImeCaretRect(dong_app_t* app, float* out_x, float* out_y, float* out_w, float* out_h) noexcept {
+    if (!app) return false;
+    if (app->ime_caret_provider &&
+        app->ime_caret_provider(app->ime_caret_user_data, out_x, out_y, out_w, out_h)) {
+        return true;
+    }
+    if (app->main_view &&
+        dong_view_v2_get_ime_caret_rect(app->main_view, out_x, out_y, out_w, out_h) == DONG_RESULT_OK) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace dong::appcore_v2
 
 namespace {
@@ -468,12 +740,38 @@ void closeNativeWindow(dong_app_t* app) {
     if (app->vk_ops) {
         app->vk_ops->detachSwapchain();
     }
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
     if (app->hwnd) {
+        if (app->in_sizemove) {
+            KillTimer(app->hwnd, kLiveResizeTimerId);
+            app->in_sizemove = false;
+        }
         DestroyWindow(app->hwnd);
         app->hwnd = nullptr;
     }
-#elif !defined(__APPLE__)
+#elif DONG_APPCORE_HAS_X11
+#if defined(__linux__)
+    for (int& fd : app->js_fds) {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+#endif
+    if (DongPlatform* plat = dong_platform_get()) {
+        if (dong_platform_get_clipboard(plat) == &app->x11_clipboard) {
+            dong_platform_set_clipboard(plat, nullptr);
+        }
+    }
+    app->x11_clipboard.user_data = nullptr;
+    if (app->x_ic) {
+        XDestroyIC(app->x_ic);
+        app->x_ic = nullptr;
+    }
+    if (app->x_im) {
+        XCloseIM(app->x_im);
+        app->x_im = nullptr;
+    }
     if (app->x_display) {
         if (app->x_window) {
             XDestroyWindow(app->x_display, app->x_window);
@@ -481,6 +779,11 @@ void closeNativeWindow(dong_app_t* app) {
         }
         XCloseDisplay(app->x_display);
         app->x_display = nullptr;
+    }
+#elif DONG_APPCORE_HAS_MACOS
+    if (app->macos) {
+        dong::appcore_v2::macosDestroyWindow(app->macos);
+        app->macos = nullptr;
     }
 #endif
 }
@@ -546,6 +849,15 @@ void forwardEventToMainView(dong_app_t* app, const dong_app_event_t& ev) {
                 (void)dong_view_v2_send_text(app->main_view, sv);
             }
             break;
+        case DONG_APP_EVENT_TEXT_EDITING:
+            if (ev.text_editing.text && ev.text_editing.text[0]) {
+                DongStringView sv{ev.text_editing.text, std::strlen(ev.text_editing.text)};
+                (void)dong_view_v2_set_text_composition(
+                    app->main_view, sv, ev.text_editing.cursor, ev.text_editing.selection_length);
+            } else {
+                (void)dong_view_v2_clear_text_composition(app->main_view);
+            }
+            break;
         default:
             break;
     }
@@ -559,9 +871,6 @@ void dispatchAppEvent(dong_app_t* app, const dong_app_event_t& ev) {
         if (ev.window_resized.width > 0u && ev.window_resized.height > 0u) {
             app->width = ev.window_resized.width;
             app->height = ev.window_resized.height;
-            if (app->vk_ops && app->vk_ops->hasSwapchain()) {
-                (void)app->vk_ops->resizeSwapchain(app->width, app->height);
-            }
             if (app->main_view) {
                 (void)dong_view_v2_resize(app->main_view, app->width, app->height);
                 app->main_rendered_once = false;
@@ -580,6 +889,12 @@ void dispatchAppEvent(dong_app_t* app, const dong_app_event_t& ev) {
 
     if (app->event_callback) {
         app->event_callback(app->event_callback_user_data, &ev);
+        if (ev.type == DONG_APP_EVENT_TEXT_EDITING) {
+            // Also mirror into main_view if caller didn't create a Scene3D caret provider.
+            if (app->main_view && !app->ime_caret_provider) {
+                forwardEventToMainView(app, ev);
+            }
+        }
     } else {
         if (ev.type == DONG_APP_EVENT_KEY && ev.key.pressed && ev.key.key_code == DONG_APP_KEY_ESCAPE) {
             app->running = 0;
@@ -588,6 +903,67 @@ void dispatchAppEvent(dong_app_t* app, const dong_app_event_t& ev) {
         forwardEventToMainView(app, ev);
     }
 }
+
+void emitEmptyTextEditing(dong_app_t* app) {
+    if (!app) return;
+    dong_app_event_t ev{};
+    ev.type = DONG_APP_EVENT_TEXT_EDITING;
+    ev.text_editing.text = "";
+    ev.text_editing.cursor = 0;
+    ev.text_editing.selection_length = 0;
+    dispatchAppEvent(app, ev);
+}
+
+#if DONG_APPCORE_HAS_WIN32 || (DONG_APPCORE_HAS_X11 && defined(__linux__))
+void emitGamepadButtonAndDpad(dong_app_t* app, int32_t pad_id, int button, bool pressed, uint32_t dpad_key) {
+    dong_app_event_t gev{};
+    gev.type = DONG_APP_EVENT_GAMEPAD_BUTTON;
+    gev.gamepad_button.gamepad_id = pad_id;
+    gev.gamepad_button.button = button;
+    gev.gamepad_button.pressed = pressed ? 1 : 0;
+    dispatchAppEvent(app, gev);
+
+    if (dpad_key != 0u) {
+        dong_app_event_t kev{};
+        kev.type = DONG_APP_EVENT_KEY;
+        kev.key.key_code = dpad_key;
+        kev.key.pressed = pressed ? 1 : 0;
+        kev.key.repeat = 0;
+        dispatchAppEvent(app, kev);
+    }
+}
+#endif
+
+#if DONG_APPCORE_HAS_WIN32 || DONG_APPCORE_HAS_X11
+void flushPendingResize(dong_app_t* app) {
+    if (!app || !app->pending_resize) return;
+    app->pending_resize = false;
+    const uint32_t pw = app->pending_phys_w;
+    const uint32_t ph = app->pending_phys_h;
+    if (pw == 0u || ph == 0u) return;
+
+    const bool phys_changed = (pw != app->physical_width || ph != app->physical_height);
+    app->physical_width = pw;
+    app->physical_height = ph;
+
+    if (phys_changed && app->vk_ops && app->vk_ops->hasSwapchain()) {
+        (void)app->vk_ops->resizeSwapchain(pw, ph);
+    }
+
+    const uint32_t lw = dong::appcore_v2::toLogicalDim(pw, app->dpi_scale);
+    const uint32_t lh = dong::appcore_v2::toLogicalDim(ph, app->dpi_scale);
+    const bool logical_changed = (lw != app->width || lh != app->height);
+
+    if (phys_changed || logical_changed) {
+        app->force_redraw = true;
+        dong_app_event_t ev{};
+        ev.type = DONG_APP_EVENT_WINDOW_RESIZED;
+        ev.window_resized.width = lw;
+        ev.window_resized.height = lh;
+        dispatchAppEvent(app, ev);
+    }
+}
+#endif
 
 bool renderMainViewIfNeeded(dong_app_t* app) {
     if (!app || !app->ctx || !app->main_view) return false;
@@ -604,6 +980,7 @@ bool renderMainViewIfNeeded(dong_app_t* app) {
     return true;
 }
 
+#if DONG_APPCORE_HAS_WIN32 || DONG_APPCORE_HAS_X11 || DONG_APPCORE_HAS_MACOS
 void trackKeyState(dong_app_t* app, uint32_t key_code, bool pressed) {
     if (!app) return;
     if (pressed) {
@@ -646,8 +1023,139 @@ void releaseAllHeldInputs(dong_app_t* app) {
         }
     }
 }
+#endif
 
-#if defined(_WIN32)
+void pollGamepads(dong_app_t* app) {
+    if (!app || app->headless) return;
+#if DONG_APPCORE_HAS_WIN32
+    Win32XInputApi& xi = getXInputApi();
+    if (!xi.get_state) return;
+    const uint64_t now = monotonicNowNs();
+    for (DWORD user = 0u; user < 4u; ++user) {
+        if (!app->xinput_connected[user] && now < app->xinput_next_probe_ns[user]) {
+            continue;
+        }
+        DongXInputState st{};
+        if (xi.get_state(user, &st) != ERROR_SUCCESS) {
+            if (app->xinput_connected[user]) {
+                app->xinput_connected[user] = false;
+                app->xinput_prev_buttons[user] = 0u;
+            }
+            app->xinput_next_probe_ns[user] = now + kXInputProbeIntervalNs;
+            continue;
+        }
+        app->xinput_connected[user] = true;
+        const uint16_t cur = st.Gamepad.wButtons;
+        const uint16_t prev = app->xinput_prev_buttons[user];
+        const uint16_t diff = static_cast<uint16_t>(cur ^ prev);
+        if (diff == 0u) continue;
+        app->xinput_prev_buttons[user] = cur;
+        for (int bit = 0; bit < 16; ++bit) {
+            const uint16_t mask = static_cast<uint16_t>(1u << bit);
+            if (!(diff & mask)) continue;
+            uint32_t dpad_key = 0u;
+            if (bit == 0) dpad_key = DONG_APP_KEY_UP;
+            else if (bit == 1) dpad_key = DONG_APP_KEY_DOWN;
+            else if (bit == 2) dpad_key = DONG_APP_KEY_LEFT;
+            else if (bit == 3) dpad_key = DONG_APP_KEY_RIGHT;
+            emitGamepadButtonAndDpad(app, static_cast<int32_t>(user), bit, (cur & mask) != 0u, dpad_key);
+        }
+    }
+#elif DONG_APPCORE_HAS_X11 && defined(__linux__)
+    const uint64_t now = monotonicNowNs();
+    if (now >= app->js_next_probe_ns) {
+        app->js_next_probe_ns = now + 2000000000ULL;
+        char path[32];
+        for (int i = 0; i < 4; ++i) {
+            if (app->js_fds[i] >= 0) continue;
+            std::snprintf(path, sizeof(path), "/dev/input/js%d", i);
+            const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd >= 0) {
+                app->js_fds[i] = fd;
+                app->js_dpad_mask[i] = 0u;
+            }
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int fd = app->js_fds[i];
+        if (fd < 0) continue;
+        struct js_event ev{};
+        for (;;) {
+            const ssize_t n = read(fd, &ev, sizeof(ev));
+            if (n == static_cast<ssize_t>(sizeof(ev))) {
+                const bool is_init = (ev.type & JS_EVENT_INIT) != 0;
+                const uint8_t kind = static_cast<uint8_t>(ev.type & ~JS_EVENT_INIT);
+                if (kind == JS_EVENT_BUTTON && !is_init) {
+                    emitGamepadButtonAndDpad(app, i, static_cast<int>(ev.number), ev.value != 0, 0u);
+                } else if (kind == JS_EVENT_AXIS && (ev.number == 6 || ev.number == 7)) {
+                    const uint8_t prev = app->js_dpad_mask[i];
+                    uint8_t next = prev;
+                    constexpr int16_t kDeadzone = 16000;
+                    if (ev.number == 6) {
+                        next = static_cast<uint8_t>(next & ~(0x04u | 0x08u));
+                        if (ev.value < -kDeadzone) next |= 0x04u;
+                        else if (ev.value > kDeadzone) next |= 0x08u;
+                    } else {
+                        next = static_cast<uint8_t>(next & ~(0x01u | 0x02u));
+                        if (ev.value < -kDeadzone) next |= 0x01u;
+                        else if (ev.value > kDeadzone) next |= 0x02u;
+                    }
+                    app->js_dpad_mask[i] = next;
+                    if (!is_init && next != prev) {
+                        const uint8_t diff = static_cast<uint8_t>(next ^ prev);
+                        if (diff & 0x01u) emitGamepadButtonAndDpad(app, i, 0, (next & 0x01u) != 0u, DONG_APP_KEY_UP);
+                        if (diff & 0x02u) emitGamepadButtonAndDpad(app, i, 1, (next & 0x02u) != 0u, DONG_APP_KEY_DOWN);
+                        if (diff & 0x04u) emitGamepadButtonAndDpad(app, i, 2, (next & 0x04u) != 0u, DONG_APP_KEY_LEFT);
+                        if (diff & 0x08u) emitGamepadButtonAndDpad(app, i, 3, (next & 0x08u) != 0u, DONG_APP_KEY_RIGHT);
+                    }
+                }
+            } else {
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    close(fd);
+                    app->js_fds[i] = -1;
+                    app->js_dpad_mask[i] = 0u;
+                }
+                break;
+            }
+        }
+    }
+#endif
+}
+
+#if DONG_APPCORE_HAS_WIN32
+void positionWin32ImeWindows(dong_app_t* app, HWND hwnd) noexcept {
+    Win32ImmApi& imm = getImmApi();
+    if (!app || !hwnd || !imm.ready()) return;
+    float cx = 0.0f, cy = 0.0f, cw = 2.0f, ch = 16.0f;
+    if (!dong::appcore_v2::queryImeCaretRect(app, &cx, &cy, &cw, &ch)) return;
+    HIMC himc = imm.get_context(hwnd);
+    if (!himc) return;
+
+    const int32_t px = dong::appcore_v2::toPhysicalCoord(static_cast<int32_t>(std::lround(cx)), app->dpi_scale);
+    const int32_t py = dong::appcore_v2::toPhysicalCoord(static_cast<int32_t>(std::lround(cy)), app->dpi_scale);
+    const int32_t pw = std::max<int32_t>(1, dong::appcore_v2::toPhysicalCoord(static_cast<int32_t>(std::lround(cw)), app->dpi_scale));
+    const int32_t ph = std::max<int32_t>(1, dong::appcore_v2::toPhysicalCoord(static_cast<int32_t>(std::lround(ch)), app->dpi_scale));
+
+    if (imm.set_comp_win) {
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = {px, py};
+        (void)imm.set_comp_win(himc, &cf);
+    }
+    if (imm.set_cand_win) {
+        CANDIDATEFORM cand{};
+        cand.dwIndex = 0u;
+        cand.dwStyle = CFS_EXCLUDE;
+        cand.ptCurrentPos = {px, py + ph};
+        cand.rcArea = {px, py, px + pw, py + ph};
+        if (!imm.set_cand_win(himc, &cand)) {
+            cand.dwStyle = CFS_CANDIDATEPOS;
+            (void)imm.set_cand_win(himc, &cand);
+        }
+    }
+    (void)imm.release_context(hwnd, himc);
+}
+
 LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* app = reinterpret_cast<dong_app_t*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!app) {
@@ -664,6 +1172,55 @@ LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ValidateRect(hwnd, nullptr);
             app->force_redraw = true;
             return 0;
+        case WM_ENTERSIZEMOVE:
+            app->in_sizemove = true;
+            SetTimer(hwnd, kLiveResizeTimerId, 16u, nullptr);
+            return 0;
+        case WM_EXITSIZEMOVE:
+            app->in_sizemove = false;
+            KillTimer(hwnd, kLiveResizeTimerId);
+            flushPendingResize(app);
+            return 0;
+        case WM_TIMER:
+            if (wp == kLiveResizeTimerId && app->in_sizemove && !app->in_modal_timer_tick) {
+                app->in_modal_timer_tick = true;
+                flushPendingResize(app);
+                const uint64_t now_ns = monotonicNowNs();
+                if (app->last_frame_ns > 0u && now_ns >= app->last_frame_ns) {
+                    const double sec = static_cast<double>(now_ns - app->last_frame_ns) * 1e-9;
+                    app->delta_time = static_cast<float>(std::clamp(sec, 0.0, 0.25));
+                }
+                app->last_frame_ns = now_ns;
+                if (app->active_tick) {
+                    app->active_tick(app, app->delta_time, app->active_tick_user_data);
+                    dong_app_present(app);
+                } else if (app->main_view) {
+                    app->force_redraw = true;
+                    dong_app_present(app);
+                }
+                app->in_modal_timer_tick = false;
+            }
+            return 0;
+        case WM_DPICHANGED: {
+            const UINT new_dpi = (HIWORD(wp) > 0u) ? HIWORD(wp) : LOWORD(wp);
+            app->dpi_scale = dong::appcore_v2::clampDpiScale(static_cast<float>(new_dpi) / 96.0f);
+            if (lp != 0) {
+                const auto* suggested = reinterpret_cast<const RECT*>(lp);
+                SetWindowPos(hwnd, nullptr,
+                             suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            RECT rc{};
+            if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+                app->pending_phys_w = static_cast<uint32_t>(rc.right - rc.left);
+                app->pending_phys_h = static_cast<uint32_t>(rc.bottom - rc.top);
+                app->pending_resize = true;
+                app->force_redraw = true;
+            }
+            return 0;
+        }
         case WM_SIZE: {
             const uint32_t nw = LOWORD(lp);
             const uint32_t nh = HIWORD(lp);
@@ -676,17 +1233,20 @@ LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (was_minimized) {
                 app->force_redraw = true;
             }
-            if (nw != app->width || nh != app->height) {
-                ev.type = DONG_APP_EVENT_WINDOW_RESIZED;
-                ev.window_resized.width = nw;
-                ev.window_resized.height = nh;
+            if (nw != app->physical_width || nh != app->physical_height || app->pending_resize) {
+                app->pending_phys_w = nw;
+                app->pending_phys_h = nh;
+                app->pending_resize = true;
                 app->force_redraw = true;
-                dispatchAppEvent(app, ev);
             }
             return 0;
         }
         case WM_KILLFOCUS:
             app->high_surrogate = 0u;
+            if (app->ime_composing) {
+                app->ime_composing = false;
+                emitEmptyTextEditing(app);
+            }
             if (GetCapture() == hwnd) {
                 ReleaseCapture();
             }
@@ -699,8 +1259,8 @@ LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_MOUSEMOVE:
             ev.type = DONG_APP_EVENT_MOUSE_MOVE;
-            ev.mouse_move.x = GET_X_LPARAM(lp);
-            ev.mouse_move.y = GET_Y_LPARAM(lp);
+            ev.mouse_move.x = dong::appcore_v2::toLogicalCoord(GET_X_LPARAM(lp), app->dpi_scale);
+            ev.mouse_move.y = dong::appcore_v2::toLogicalCoord(GET_Y_LPARAM(lp), app->dpi_scale);
             dispatchAppEvent(app, ev);
             return 0;
         case WM_LBUTTONDOWN:
@@ -710,8 +1270,8 @@ LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN:
         case WM_RBUTTONUP: {
             ev.type = DONG_APP_EVENT_MOUSE_BUTTON;
-            ev.mouse_button.x = GET_X_LPARAM(lp);
-            ev.mouse_button.y = GET_Y_LPARAM(lp);
+            ev.mouse_button.x = dong::appcore_v2::toLogicalCoord(GET_X_LPARAM(lp), app->dpi_scale);
+            ev.mouse_button.y = dong::appcore_v2::toLogicalCoord(GET_Y_LPARAM(lp), app->dpi_scale);
             int32_t btn = 3;
             if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) btn = 1;
             else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) btn = 2;
@@ -734,8 +1294,8 @@ LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &pt);
             ev.type = DONG_APP_EVENT_MOUSE_WHEEL;
-            ev.mouse_wheel.x = pt.x;
-            ev.mouse_wheel.y = pt.y;
+            ev.mouse_wheel.x = dong::appcore_v2::toLogicalCoord(pt.x, app->dpi_scale);
+            ev.mouse_wheel.y = dong::appcore_v2::toLogicalCoord(pt.y, app->dpi_scale);
             ev.mouse_wheel.delta_x = 0.0f;
             ev.mouse_wheel.delta_y = -static_cast<float>(delta) / 120.0f;
             dispatchAppEvent(app, ev);
@@ -766,6 +1326,76 @@ LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             trackKeyState(app, ev.key.key_code, ev.key.pressed != 0);
             dispatchAppEvent(app, ev);
             return 0;
+        case WM_IME_SETCONTEXT:
+            // Dong renders inline composition text itself; suppress duplicate OS composition UI.
+            lp &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_IME_STARTCOMPOSITION:
+            if (app->text_input_enabled) {
+                app->ime_composing = true;
+                positionWin32ImeWindows(app, hwnd);
+            }
+            return 0;
+        case WM_IME_COMPOSITION: {
+            if (!app->text_input_enabled) {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            Win32ImmApi& imm = getImmApi();
+            if (!imm.ready()) {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            HIMC himc = imm.get_context(hwnd);
+            if (!himc) {
+                return 0;
+            }
+            bool handled_result = false;
+            if ((lp & GCS_RESULTSTR) != 0) {
+                const std::wstring res_w = readImmCompStringW(himc, GCS_RESULTSTR);
+                const std::string res_utf8 = wideToUtf8(res_w.data(), static_cast<int>(res_w.size()));
+                app->ime_composing = false;
+                emitEmptyTextEditing(app);
+                if (!res_utf8.empty()) {
+                    dong_app_event_t tev{};
+                    tev.type = DONG_APP_EVENT_TEXT;
+                    tev.text.text = res_utf8.c_str();
+                    dispatchAppEvent(app, tev);
+                }
+                handled_result = true;
+            }
+            if ((lp & GCS_COMPSTR) != 0) {
+                const std::wstring comp_w = readImmCompStringW(himc, GCS_COMPSTR);
+                const std::string comp_utf8 = wideToUtf8(comp_w.data(), static_cast<int>(comp_w.size()));
+                if (!comp_utf8.empty()) {
+                    int32_t cursor_cp = 0;
+                    int32_t sel_cp = 0;
+                    readImmTargetClause(himc, comp_w, cursor_cp, sel_cp);
+                    app->ime_composing = true;
+                    dong_app_event_t eev{};
+                    eev.type = DONG_APP_EVENT_TEXT_EDITING;
+                    eev.text_editing.text = comp_utf8.c_str();
+                    eev.text_editing.cursor = cursor_cp;
+                    eev.text_editing.selection_length = sel_cp;
+                    dispatchAppEvent(app, eev);
+                    positionWin32ImeWindows(app, hwnd);
+                } else if (app->ime_composing) {
+                    app->ime_composing = false;
+                    emitEmptyTextEditing(app);
+                }
+            }
+            (void)imm.release_context(hwnd, himc);
+            return handled_result ? 0 : DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        case WM_IME_ENDCOMPOSITION:
+            if (app->ime_composing) {
+                app->ime_composing = false;
+                emitEmptyTextEditing(app);
+            }
+            return 0;
+        case WM_IME_CHAR:
+            if (app->text_input_enabled) {
+                return 0;
+            }
+            break;
         case WM_CHAR:
             if (app->text_input_enabled) {
                 const uint16_t u16 = static_cast<uint16_t>(wp & 0xFFFFu);
@@ -801,6 +1431,181 @@ LRESULT CALLBACK dongWin32WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 #endif
 
+#if DONG_APPCORE_HAS_X11
+void handleX11SelectionRequest(dong_app_t* app, const XSelectionRequestEvent* req) {
+    if (!app || !app->x_display || !req) return;
+    XEvent reply{};
+    reply.xselection.type = SelectionNotify;
+    reply.xselection.serial = req->serial;
+    reply.xselection.send_event = True;
+    reply.xselection.display = req->display;
+    reply.xselection.requestor = req->requestor;
+    reply.xselection.selection = req->selection;
+    reply.xselection.target = req->target;
+    reply.xselection.property = None;
+    reply.xselection.time = req->time;
+
+    const Atom prop = (req->property != None) ? req->property : req->target;
+    if (req->selection == app->atom_clipboard) {
+        if (req->target == app->atom_targets) {
+            const Atom targets[4] = {
+                app->atom_targets,
+                app->atom_utf8_string,
+                app->atom_text,
+                XA_STRING,
+            };
+            XChangeProperty(req->display, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(targets), 4);
+            reply.xselection.property = prop;
+        } else if (req->target == app->atom_utf8_string ||
+                   req->target == app->atom_text ||
+                   req->target == XA_STRING) {
+            XChangeProperty(req->display, req->requestor, prop, req->target, 8, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(app->clip_owned_text.data()),
+                            static_cast<int>(app->clip_owned_text.size()));
+            reply.xselection.property = prop;
+        }
+    }
+    XSendEvent(req->display, req->requestor, False, 0L, &reply);
+    XFlush(req->display);
+}
+
+char* x11ClipboardRequestTarget(dong_app_t* app, Atom target) {
+    if (!app || !app->x_display || !app->x_window) return nullptr;
+    XDeleteProperty(app->x_display, app->x_window, app->atom_dong_clip_prop);
+    XConvertSelection(app->x_display, app->atom_clipboard, target,
+                      app->atom_dong_clip_prop, app->x_window, CurrentTime);
+    XFlush(app->x_display);
+
+    const uint64_t deadline = monotonicNowNs() + 150000000ULL;
+    const int xfd = ConnectionNumber(app->x_display);
+    while (monotonicNowNs() < deadline) {
+        XEvent ev{};
+        while (XCheckTypedWindowEvent(app->x_display, app->x_window, SelectionRequest, &ev)) {
+            handleX11SelectionRequest(app, &ev.xselectionrequest);
+        }
+        if (XCheckTypedWindowEvent(app->x_display, app->x_window, SelectionNotify, &ev)) {
+            if (ev.xselection.selection != app->atom_clipboard) continue;
+            if (ev.xselection.property == None) return nullptr;
+            Atom actual_type = None;
+            int actual_fmt = 0;
+            unsigned long nitems = 0ul;
+            unsigned long bytes_after = 0ul;
+            unsigned char* data = nullptr;
+            const int rc = XGetWindowProperty(
+                app->x_display, app->x_window, app->atom_dong_clip_prop,
+                0L, 1024L * 1024L, True, AnyPropertyType,
+                &actual_type, &actual_fmt, &nitems, &bytes_after, &data);
+            char* out = nullptr;
+            if (rc == Success && data && actual_fmt == 8) {
+                out = static_cast<char*>(std::malloc(nitems + 1u));
+                if (out) {
+                    if (nitems > 0ul) std::memcpy(out, data, nitems);
+                    out[nitems] = '\0';
+                }
+            }
+            if (data) XFree(data);
+            return out;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(xfd, &rfds);
+        struct timeval tv{};
+        tv.tv_usec = 10000L;
+        (void)select(xfd + 1, &rfds, nullptr, nullptr, &tv);
+    }
+    return nullptr;
+}
+
+char* x11ClipboardGetText(DongClipboard* cb) {
+    auto* app = cb ? static_cast<dong_app_t*>(cb->user_data) : nullptr;
+    if (!app || !app->x_display || !app->x_window) return fallbackClipboardGetText(cb);
+    const Window owner = XGetSelectionOwner(app->x_display, app->atom_clipboard);
+    if (owner == None) return nullptr;
+    if (owner == app->x_window) {
+        if (app->clip_owned_text.empty()) return nullptr;
+        char* out = static_cast<char*>(std::malloc(app->clip_owned_text.size() + 1u));
+        if (out) {
+            std::memcpy(out, app->clip_owned_text.data(), app->clip_owned_text.size());
+            out[app->clip_owned_text.size()] = '\0';
+        }
+        return out;
+    }
+    char* text = x11ClipboardRequestTarget(app, app->atom_utf8_string);
+    if (!text) {
+        text = x11ClipboardRequestTarget(app, XA_STRING);
+    }
+    return text;
+}
+
+int x11ClipboardSetText(DongClipboard* cb, const char* text) {
+    auto* app = cb ? static_cast<dong_app_t*>(cb->user_data) : nullptr;
+    if (!app || !app->x_display || !app->x_window) return fallbackClipboardSetText(cb, text);
+    app->clip_owned_text.assign(text ? text : "");
+    XSetSelectionOwner(app->x_display, app->atom_clipboard, app->x_window, CurrentTime);
+    XFlush(app->x_display);
+    return (XGetSelectionOwner(app->x_display, app->atom_clipboard) == app->x_window) ? 1 : 0;
+}
+
+int x11ClipboardHasText(DongClipboard* cb) {
+    auto* app = cb ? static_cast<dong_app_t*>(cb->user_data) : nullptr;
+    if (!app || !app->x_display || !app->x_window) return fallbackClipboardHasText(cb);
+    const Window owner = XGetSelectionOwner(app->x_display, app->atom_clipboard);
+    if (owner == None) return 0;
+    if (owner == app->x_window) return app->clip_owned_text.empty() ? 0 : 1;
+    return 1;
+}
+
+void initX11Clipboard(dong_app_t* app) noexcept {
+    static const DongClipboardVTable kVtable = {
+        &x11ClipboardGetText,
+        &x11ClipboardSetText,
+        &x11ClipboardHasText,
+    };
+    app->x11_clipboard.vtable = &kVtable;
+    app->x11_clipboard.user_data = app;
+}
+#endif
+
+#if DONG_APPCORE_HAS_MACOS
+void macosDispatchEventCb(dong_app_t* app, const dong_app_event_t& ev) {
+    dispatchAppEvent(app, ev);
+}
+void macosReleaseInputsCb(dong_app_t* app) {
+    releaseAllHeldInputs(app);
+}
+void macosTrackKeyCb(dong_app_t* app, uint32_t key_code, bool pressed) {
+    trackKeyState(app, key_code, pressed);
+}
+bool macosIsTextInputEnabledCb(const dong_app_t* app) {
+    return app && app->text_input_enabled != 0;
+}
+void macosOnDpiChangedCb(dong_app_t* app, float dpi_scale, uint32_t phys_w, uint32_t phys_h,
+                         uint32_t logical_w, uint32_t logical_h) {
+    if (!app) return;
+    app->dpi_scale = dong::appcore_v2::clampDpiScale(dpi_scale);
+    const bool phys_changed = (phys_w != app->physical_width || phys_h != app->physical_height);
+    if (phys_w > 0u && phys_h > 0u) {
+        app->physical_width = phys_w;
+        app->physical_height = phys_h;
+        if (phys_changed && app->vk_ops && app->vk_ops->hasSwapchain()) {
+            (void)app->vk_ops->resizeSwapchain(phys_w, phys_h);
+        }
+    }
+    if (logical_w > 0u && logical_h > 0u) {
+        app->force_redraw = true;
+        dong_app_event_t ev{};
+        ev.type = DONG_APP_EVENT_WINDOW_RESIZED;
+        ev.window_resized.width = logical_w;
+        ev.window_resized.height = logical_h;
+        dispatchAppEvent(app, ev);
+    }
+}
+void macosOnFullscreenChangedCb(dong_app_t* app, bool fullscreen) {
+    if (app) app->fullscreen = fullscreen ? 1 : 0;
+}
+#endif
+
 } // namespace
 
 extern "C" {
@@ -811,9 +1616,13 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
     auto* app = new dong_app_t();
     app->width = (config->width > 0u) ? config->width : 800u;
     app->height = (config->height > 0u) ? config->height : 600u;
+    app->physical_width = app->width;
+    app->physical_height = app->height;
+    app->dpi_scale = 1.0f;
     app->enable_dong = config->enable_dong;
     app->vsync = config->vsync;
     app->resizable = config->resizable;
+    app->fullscreen = config->fullscreen ? 1 : 0;
     app->base_title = (config->title && config->title[0]) ? config->title : "Dong Application";
     app->headless = (config->headless || envFlagTrue("DONG_HEADLESS")) ? 1 : 0;
 
@@ -824,7 +1633,7 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
 
     // Attempt to open a native OS window when not explicitly headless.
     if (!app->headless) {
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
         enablePerMonitorDpiAwareness();
         app->hinstance = GetModuleHandleW(nullptr);
         WNDCLASSW wc{};
@@ -838,8 +1647,12 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
         if (!app->resizable) {
             style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
         }
-        RECT rc{0, 0, static_cast<LONG>(app->width), static_cast<LONG>(app->height)};
-        AdjustWindowRect(&rc, style, FALSE);
+        const UINT init_dpi = queryWin32SystemDpi();
+        const float init_scale = dong::appcore_v2::clampDpiScale(static_cast<float>(init_dpi) / 96.0f);
+        const uint32_t init_pw = dong::appcore_v2::toPhysicalDim(app->width, init_scale);
+        const uint32_t init_ph = dong::appcore_v2::toPhysicalDim(app->height, init_scale);
+        RECT rc{0, 0, static_cast<LONG>(init_pw), static_cast<LONG>(init_ph)};
+        adjustWin32WindowRectForDpi(&rc, style, init_dpi);
         const std::wstring wtitle = utf8ToWide(app->base_title);
         app->hwnd = CreateWindowExW(
             0, wc.lpszClassName, wtitle.empty() ? L"Dong Application" : wtitle.c_str(), style,
@@ -849,42 +1662,104 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
             app->headless = 1;
         } else {
             SetWindowLongPtrW(app->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+            app->dpi_scale = dong::appcore_v2::clampDpiScale(
+                static_cast<float>(queryWin32DpiForWindow(app->hwnd)) / 96.0f);
+            app->saved_style = static_cast<DWORD>(GetWindowLongW(app->hwnd, GWL_STYLE));
+            app->saved_placement.length = sizeof(WINDOWPLACEMENT);
+            GetWindowPlacement(app->hwnd, &app->saved_placement);
             ShowWindow(app->hwnd, SW_SHOW);
+            if (app->fullscreen) {
+                app->fullscreen = 0; // reset so dong_app_set_fullscreen performs transition
+                (void)dong_app_set_fullscreen(app, 1);
+            }
+            RECT crc{};
+            if (GetClientRect(app->hwnd, &crc) && crc.right > crc.left && crc.bottom > crc.top) {
+                app->physical_width = static_cast<uint32_t>(crc.right - crc.left);
+                app->physical_height = static_cast<uint32_t>(crc.bottom - crc.top);
+                app->width = dong::appcore_v2::toLogicalDim(app->physical_width, app->dpi_scale);
+                app->height = dong::appcore_v2::toLogicalDim(app->physical_height, app->dpi_scale);
+            }
+            app->pending_resize = false;
         }
-#elif !defined(__APPLE__)
+#elif DONG_APPCORE_HAS_X11
+        setlocale(LC_CTYPE, "");
         app->x_display = XOpenDisplay(nullptr);
         if (!app->x_display) {
             std::fprintf(stderr, "[DongApp/v2] No X11 DISPLAY available; falling back to headless mode\n");
             app->headless = 1;
         } else {
+            app->dpi_scale = queryX11DpiScale(app->x_display);
+            const uint32_t init_pw = dong::appcore_v2::toPhysicalDim(app->width, app->dpi_scale);
+            const uint32_t init_ph = dong::appcore_v2::toPhysicalDim(app->height, app->dpi_scale);
             const int screen = DefaultScreen(app->x_display);
             Window root = RootWindow(app->x_display, screen);
             app->x_window = XCreateSimpleWindow(
-                app->x_display, root, 0, 0, app->width, app->height, 0,
+                app->x_display, root, 0, 0, init_pw, init_ph, 0,
                 BlackPixel(app->x_display, screen), BlackPixel(app->x_display, screen));
             if (!app->x_window) {
                 XCloseDisplay(app->x_display);
                 app->x_display = nullptr;
                 app->headless = 1;
             } else {
+                app->physical_width = init_pw;
+                app->physical_height = init_ph;
                 XStoreName(app->x_display, app->x_window, app->base_title.c_str());
                 if (!app->resizable) {
                     XSizeHints hints{};
                     hints.flags = PMinSize | PMaxSize;
-                    hints.min_width = hints.max_width = static_cast<int>(app->width);
-                    hints.min_height = hints.max_height = static_cast<int>(app->height);
+                    hints.min_width = hints.max_width = static_cast<int>(init_pw);
+                    hints.min_height = hints.max_height = static_cast<int>(init_ph);
                     XSetWMNormalHints(app->x_display, app->x_window, &hints);
                 }
                 app->wm_delete_window = XInternAtom(app->x_display, "WM_DELETE_WINDOW", False);
+                app->atom_net_wm_state = XInternAtom(app->x_display, "_NET_WM_STATE", False);
+                app->atom_net_wm_state_fullscreen = XInternAtom(app->x_display, "_NET_WM_STATE_FULLSCREEN", False);
+                app->atom_clipboard = XInternAtom(app->x_display, "CLIPBOARD", False);
+                app->atom_targets = XInternAtom(app->x_display, "TARGETS", False);
+                app->atom_utf8_string = XInternAtom(app->x_display, "UTF8_STRING", False);
+                app->atom_text = XInternAtom(app->x_display, "TEXT", False);
+                app->atom_dong_clip_prop = XInternAtom(app->x_display, "DONG_CLIPBOARD", False);
                 XSetWMProtocols(app->x_display, app->x_window, &app->wm_delete_window, 1);
                 XSelectInput(app->x_display, app->x_window,
                              ExposureMask | StructureNotifyMask | FocusChangeMask |
                              KeyPressMask | KeyReleaseMask |
                              ButtonPressMask | ButtonReleaseMask |
                              PointerMotionMask);
+                if (XSupportsLocale()) {
+                    XSetLocaleModifiers("");
+                    app->x_im = XOpenIM(app->x_display, nullptr, nullptr, nullptr);
+                    if (app->x_im) {
+                        app->x_ic = XCreateIC(
+                            app->x_im,
+                            XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                            XNClientWindow, app->x_window,
+                            XNFocusWindow, app->x_window,
+                            nullptr);
+                    }
+                }
                 XMapWindow(app->x_display, app->x_window);
+                if (app->fullscreen) {
+                    app->fullscreen = 0;
+                    (void)dong_app_set_fullscreen(app, 1);
+                }
                 XFlush(app->x_display);
+                initX11Clipboard(app);
             }
+        }
+#elif DONG_APPCORE_HAS_MACOS
+        dong::appcore_v2::MacOsCallbacks cbs{};
+        cbs.dispatch_event = &macosDispatchEventCb;
+        cbs.release_inputs = &macosReleaseInputsCb;
+        cbs.track_key = &macosTrackKeyCb;
+        cbs.is_text_input_enabled = &macosIsTextInputEnabledCb;
+        cbs.on_dpi_changed = &macosOnDpiChangedCb;
+        cbs.on_fullscreen_changed = &macosOnFullscreenChangedCb;
+        app->macos = dong::appcore_v2::macosCreateWindow(
+            app, app->base_title.c_str(), app->width, app->height,
+            app->resizable != 0, app->fullscreen != 0, cbs,
+            &app->dpi_scale, &app->physical_width, &app->physical_height);
+        if (!app->macos) {
+            app->headless = 1;
         }
 #else
         app->headless = 1;
@@ -906,26 +1781,43 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
     if (!app->headless && app->vk_ops) {
         app->vk_ops->setVsync(app->vsync != 0);
         bool attached = false;
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
         if (app->hwnd) {
-            attached = app->vk_ops->attachWin32Window(app->hinstance, app->hwnd, app->width, app->height);
+            attached = app->vk_ops->attachWin32Window(
+                app->hinstance, app->hwnd, app->physical_width, app->physical_height);
         }
-#elif !defined(__APPLE__)
+#elif DONG_APPCORE_HAS_X11
         if (app->x_display && app->x_window) {
             attached = app->vk_ops->attachXlibWindow(
-                app->x_display, static_cast<unsigned long>(app->x_window), app->width, app->height);
+                app->x_display, static_cast<unsigned long>(app->x_window),
+                app->physical_width, app->physical_height);
         }
 #endif
         if (!attached) {
             std::fprintf(stderr, "[DongApp/v2] Vulkan swapchain attach unavailable; continuing headless\n");
             closeNativeWindow(app);
             app->headless = 1;
+            app->dpi_scale = 1.0f;
+            app->physical_width = app->width;
+            app->physical_height = app->height;
         }
     }
 
     if (DongPlatform* plat = dong_platform_get()) {
         if (!dong_platform_get_clipboard(plat)) {
+#if DONG_APPCORE_HAS_WIN32
             dong_platform_set_clipboard(plat, defaultNativeClipboard());
+#elif DONG_APPCORE_HAS_X11
+            if (!app->headless && app->x_display && app->x_window) {
+                dong_platform_set_clipboard(plat, &app->x11_clipboard);
+            } else {
+                dong_platform_set_clipboard(plat, fallbackClipboard());
+            }
+#elif DONG_APPCORE_HAS_MACOS
+            dong_platform_set_clipboard(plat, dong::appcore_v2::macosDefaultClipboard());
+#else
+            dong_platform_set_clipboard(plat, fallbackClipboard());
+#endif
         }
     }
 
@@ -934,8 +1826,9 @@ DONG_APPCORE_API dong_app_t* dong_app_create(const dong_app_config_t* config) {
     app->delta_time = 0.016f;
     app->running = 1;
 
-    std::printf("[DongApp/v2] Created %ux%u (device=%s, mode=%s)\n",
-                app->width, app->height,
+    std::printf("[DongApp/v2] Created %ux%u logical / %ux%u phys @ %.2fx (device=%s, mode=%s)\n",
+                app->width, app->height, app->physical_width, app->physical_height,
+                static_cast<double>(app->dpi_scale),
                 dong_render_ctx_v2_device_name(app->ctx),
                 app->headless ? "headless" : "windowed");
     return app;
@@ -958,7 +1851,7 @@ DONG_APPCORE_API void dong_app_destroy(dong_app_t* app) {
             app->main_view = nullptr;
         }
     }
-    // Detach swapchain BEFORE destroying X11/Win32 window and BEFORE destroying Vulkan instance!
+    // Detach swapchain BEFORE destroying X11/Win32/macOS window and BEFORE destroying Vulkan instance.
     closeNativeWindow(app);
     if (app->ctx) {
         dong_render_ctx_v2_destroy(app->ctx);
@@ -982,6 +1875,8 @@ DONG_APPCORE_API int dong_app_is_headless(dong_app_t* app) {
 
 DONG_APPCORE_API void dong_app_run(dong_app_t* app, dong_app_tick_fn tick, void* user_data) {
     if (!app) return;
+    app->active_tick = tick;
+    app->active_tick_user_data = user_data;
     while (app->running) {
         if (!dong_app_poll_events(app)) {
             break;
@@ -992,6 +1887,8 @@ DONG_APPCORE_API void dong_app_run(dong_app_t* app, dong_app_tick_fn tick, void*
         }
         dong_app_present(app);
     }
+    app->active_tick = nullptr;
+    app->active_tick_user_data = nullptr;
 }
 
 DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
@@ -1000,14 +1897,16 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
     app->presented_last_frame = app->presented_this_frame;
     app->presented_this_frame = false;
 
+#if DONG_APPCORE_HAS_WIN32 || DONG_APPCORE_HAS_X11 || DONG_APPCORE_HAS_MACOS
     // When idle (previous frame had nothing to present and not benchmarking auto-quit), wait briefly
-    // for OS window input so idle CPU drops from 100% spin (~570k FPS) to <0.5% with 0ms wakeup latency.
+    // for OS window input so idle CPU drops to <0.5% with 0ms wakeup latency.
     const bool allow_idle_wait = !app->headless && app->auto_quit_frames == 0u &&
                                  !app->presented_last_frame && !app->force_redraw &&
                                  (app->total_frames > 0u || app->minimized);
     const uint32_t idle_wait_ms = app->minimized ? 33u : 16u;
+#endif
 
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
     if (!app->headless && app->hwnd) {
         if (allow_idle_wait) {
             (void)MsgWaitForMultipleObjects(0u, nullptr, FALSE, idle_wait_ms, QS_ALLINPUT);
@@ -1021,8 +1920,9 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        flushPendingResize(app);
     }
-#elif !defined(__APPLE__)
+#elif DONG_APPCORE_HAS_X11
     if (!app->headless && app->x_display) {
         if (allow_idle_wait && XPending(app->x_display) == 0) {
             const int xfd = ConnectionNumber(app->x_display);
@@ -1033,9 +1933,21 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
             tv.tv_usec = static_cast<long>(idle_wait_ms) * 1000L;
             (void)select(xfd + 1, &rfds, nullptr, nullptr, &tv);
         }
+        std::vector<char> utf8_overflow;
         while (XPending(app->x_display) > 0) {
             XEvent xev{};
             XNextEvent(app->x_display, &xev);
+            if (xev.type == SelectionRequest) {
+                handleX11SelectionRequest(app, &xev.xselectionrequest);
+                continue;
+            }
+            if (xev.type == SelectionClear) {
+                app->clip_owned_text.clear();
+                continue;
+            }
+            if (XFilterEvent(&xev, None)) {
+                continue;
+            }
             dong_app_event_t ev{};
             switch (xev.type) {
                 case ClientMessage:
@@ -1050,25 +1962,29 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
                         app->force_redraw = true;
                     }
                     break;
+                case FocusIn:
+                    if (app->x_ic) XSetICFocus(app->x_ic);
+                    break;
                 case FocusOut:
+                    if (app->x_ic) XUnsetICFocus(app->x_ic);
+                    emitEmptyTextEditing(app);
                     releaseAllHeldInputs(app);
                     break;
                 case ConfigureNotify: {
                     const uint32_t nw = static_cast<uint32_t>(std::max(xev.xconfigure.width, 0));
                     const uint32_t nh = static_cast<uint32_t>(std::max(xev.xconfigure.height, 0));
-                    if (nw > 0u && nh > 0u && (nw != app->width || nh != app->height)) {
-                        ev.type = DONG_APP_EVENT_WINDOW_RESIZED;
-                        ev.window_resized.width = nw;
-                        ev.window_resized.height = nh;
+                    if (nw > 0u && nh > 0u && (nw != app->physical_width || nh != app->physical_height || app->pending_resize)) {
+                        app->pending_phys_w = nw;
+                        app->pending_phys_h = nh;
+                        app->pending_resize = true;
                         app->force_redraw = true;
-                        dispatchAppEvent(app, ev);
                     }
                     break;
                 }
                 case MotionNotify:
                     ev.type = DONG_APP_EVENT_MOUSE_MOVE;
-                    ev.mouse_move.x = xev.xmotion.x;
-                    ev.mouse_move.y = xev.xmotion.y;
+                    ev.mouse_move.x = dong::appcore_v2::toLogicalCoord(xev.xmotion.x, app->dpi_scale);
+                    ev.mouse_move.y = dong::appcore_v2::toLogicalCoord(xev.xmotion.y, app->dpi_scale);
                     dispatchAppEvent(app, ev);
                     break;
                 case ButtonPress:
@@ -1077,8 +1993,8 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
                     if (btn >= 4u && btn <= 7u) {
                         if (xev.type == ButtonPress) {
                             ev.type = DONG_APP_EVENT_MOUSE_WHEEL;
-                            ev.mouse_wheel.x = xev.xbutton.x;
-                            ev.mouse_wheel.y = xev.xbutton.y;
+                            ev.mouse_wheel.x = dong::appcore_v2::toLogicalCoord(xev.xbutton.x, app->dpi_scale);
+                            ev.mouse_wheel.y = dong::appcore_v2::toLogicalCoord(xev.xbutton.y, app->dpi_scale);
                             // Convention: positive delta_y = scroll down (content moves up).
                             if (btn == 4u) ev.mouse_wheel.delta_y = -1.0f;
                             else if (btn == 5u) ev.mouse_wheel.delta_y = 1.0f;
@@ -1093,16 +2009,60 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
                         ev.type = DONG_APP_EVENT_MOUSE_BUTTON;
                         ev.mouse_button.button = static_cast<int32_t>(btn);
                         ev.mouse_button.pressed = (xev.type == ButtonPress) ? 1 : 0;
-                        ev.mouse_button.x = xev.xbutton.x;
-                        ev.mouse_button.y = xev.xbutton.y;
+                        ev.mouse_button.x = dong::appcore_v2::toLogicalCoord(xev.xbutton.x, app->dpi_scale);
+                        ev.mouse_button.y = dong::appcore_v2::toLogicalCoord(xev.xbutton.y, app->dpi_scale);
                         dispatchAppEvent(app, ev);
                     }
                     break;
                 }
-                case KeyPress:
+                case KeyPress: {
+                    char stack_buf[64]{};
+                    char* text_ptr = stack_buf;
+                    int nchars = 0;
+                    KeySym ks = NoSymbol;
+                    Status status = 0;
+                    if (app->x_ic) {
+                        nchars = Xutf8LookupString(app->x_ic, &xev.xkey, stack_buf,
+                                                   static_cast<int>(sizeof(stack_buf) - 1u),
+                                                   &ks, &status);
+                        if (status == XBufferOverflow && nchars > 0) {
+                            utf8_overflow.resize(static_cast<size_t>(nchars) + 1u);
+                            nchars = Xutf8LookupString(app->x_ic, &xev.xkey, utf8_overflow.data(),
+                                                       nchars, &ks, &status);
+                            text_ptr = utf8_overflow.data();
+                        }
+                    } else {
+                        nchars = XLookupString(&xev.xkey, stack_buf,
+                                               static_cast<int>(sizeof(stack_buf) - 1u),
+                                               &ks, nullptr);
+                        status = (ks != NoSymbol && nchars > 0) ? XLookupBoth
+                                 : (ks != NoSymbol)             ? XLookupKeySym
+                                                                : XLookupChars;
+                    }
+                    if (status == XLookupKeySym || status == XLookupBoth) {
+                        ev.type = DONG_APP_EVENT_KEY;
+                        ev.key.key_code = translateX11KeySym(ks);
+                        ev.key.scancode = static_cast<uint32_t>(xev.xkey.keycode);
+                        ev.key.pressed = 1;
+                        ev.key.repeat = 0;
+                        trackKeyState(app, ev.key.key_code, true);
+                        dispatchAppEvent(app, ev);
+                    }
+                    if (app->text_input_enabled && nchars > 0 &&
+                        (status == XLookupChars || status == XLookupBoth)) {
+                        text_ptr[nchars] = '\0';
+                        if (isValidUtf8TextInput(text_ptr, nchars)) {
+                            dong_app_event_t tev{};
+                            tev.type = DONG_APP_EVENT_TEXT;
+                            tev.text.text = text_ptr;
+                            dispatchAppEvent(app, tev);
+                        }
+                    }
+                    break;
+                }
                 case KeyRelease: {
                     // Filter X11 auto-repeat synthetic KeyRelease paired with an immediate KeyPress.
-                    if (xev.type == KeyRelease && XEventsQueued(app->x_display, QueuedAfterReading) > 0) {
+                    if (XEventsQueued(app->x_display, QueuedAfterReading) > 0) {
                         XEvent next_ev{};
                         XPeekEvent(app->x_display, &next_ev);
                         if (next_ev.type == KeyPress &&
@@ -1111,37 +2071,29 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
                             break;
                         }
                     }
-                    char text_buf[32]{};
-                    KeySym ks = NoSymbol;
-                    const int nchars = XLookupString(&xev.xkey, text_buf,
-                                                     static_cast<int>(sizeof(text_buf) - 1u),
-                                                     &ks, nullptr);
+                    const KeySym ks = XLookupKeysym(&xev.xkey, 0);
                     ev.type = DONG_APP_EVENT_KEY;
                     ev.key.key_code = translateX11KeySym(ks);
                     ev.key.scancode = static_cast<uint32_t>(xev.xkey.keycode);
-                    ev.key.pressed = (xev.type == KeyPress) ? 1 : 0;
+                    ev.key.pressed = 0;
                     ev.key.repeat = 0;
-                    trackKeyState(app, ev.key.key_code, ev.key.pressed != 0);
+                    trackKeyState(app, ev.key.key_code, false);
                     dispatchAppEvent(app, ev);
-
-                    if (xev.type == KeyPress && app->text_input_enabled && nchars > 0) {
-                        text_buf[nchars] = '\0';
-                        const unsigned char c0 = static_cast<unsigned char>(text_buf[0]);
-                        if (c0 >= 0x20u && c0 != 0x7Fu) {
-                            dong_app_event_t tev{};
-                            tev.type = DONG_APP_EVENT_TEXT;
-                            tev.text.text = text_buf;
-                            dispatchAppEvent(app, tev);
-                        }
-                    }
                     break;
                 }
                 default:
                     break;
             }
         }
+        flushPendingResize(app);
+    }
+#elif DONG_APPCORE_HAS_MACOS
+    if (!app->headless && app->macos) {
+        dong::appcore_v2::macosPollEvents(app->macos, allow_idle_wait, idle_wait_ms);
     }
 #endif
+
+    pollGamepads(app);
 
     const uint64_t now_ns = monotonicNowNs();
     if (app->last_frame_ns > 0u && now_ns >= app->last_frame_ns) {
@@ -1158,11 +2110,17 @@ DONG_APPCORE_API int dong_app_poll_events(dong_app_t* app) {
         const double fps = static_cast<double>(app->fps_frames) / elapsed;
         app->fps_frames = 0u;
         app->fps_last_ns = now_ns;
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if DONG_APPCORE_HAS_X11
         if (!app->headless && app->x_display && app->x_window) {
             char title_buf[320];
             std::snprintf(title_buf, sizeof(title_buf), "%s  |  %.1f fps", app->base_title.c_str(), fps);
             XStoreName(app->x_display, app->x_window, title_buf);
+        }
+#elif DONG_APPCORE_HAS_MACOS
+        if (!app->headless && app->macos) {
+            char title_buf[320];
+            std::snprintf(title_buf, sizeof(title_buf), "%s  |  %.1f fps", app->base_title.c_str(), fps);
+            dong::appcore_v2::macosSetTitle(app->macos, title_buf);
         }
 #else
         (void)fps;
@@ -1249,6 +2207,74 @@ DONG_APPCORE_API void dong_app_get_size(dong_app_t* app, uint32_t* out_width, ui
     if (out_height) *out_height = app ? app->height : 0u;
 }
 
+DONG_APPCORE_API float dong_app_get_dpi_scale(dong_app_t* app) {
+    return app ? dong::appcore_v2::clampDpiScale(app->dpi_scale) : 1.0f;
+}
+
+DONG_APPCORE_API int dong_app_set_fullscreen(dong_app_t* app, int fullscreen) {
+    if (!app || app->headless) return 0;
+    const int want = fullscreen ? 1 : 0;
+    if (app->fullscreen == want) return 1;
+#if DONG_APPCORE_HAS_WIN32
+    if (!app->hwnd) return 0;
+    if (want) {
+        app->saved_style = static_cast<DWORD>(GetWindowLongW(app->hwnd, GWL_STYLE));
+        app->saved_placement.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(app->hwnd, &app->saved_placement);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(MonitorFromWindow(app->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            return 0;
+        }
+        SetWindowLongW(app->hwnd, GWL_STYLE,
+                       static_cast<LONG>((app->saved_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE));
+        SetWindowPos(app->hwnd, HWND_TOP,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    } else {
+        SetWindowLongW(app->hwnd, GWL_STYLE, static_cast<LONG>(app->saved_style));
+        SetWindowPlacement(app->hwnd, &app->saved_placement);
+        SetWindowPos(app->hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+    app->fullscreen = want;
+    app->force_redraw = true;
+    return 1;
+#elif DONG_APPCORE_HAS_X11
+    if (!app->x_display || !app->x_window) return 0;
+    XEvent xev{};
+    xev.xclient.type = ClientMessage;
+    xev.xclient.window = app->x_window;
+    xev.xclient.message_type = app->atom_net_wm_state;
+    xev.xclient.format = 32;
+    xev.xclient.data.l[0] = want ? 1L : 0L; // _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
+    xev.xclient.data.l[1] = static_cast<long>(app->atom_net_wm_state_fullscreen);
+    xev.xclient.data.l[2] = 0L;
+    xev.xclient.data.l[3] = 1L;
+    const Window root = RootWindow(app->x_display, DefaultScreen(app->x_display));
+    XSendEvent(app->x_display, root, False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &xev);
+    XFlush(app->x_display);
+    app->fullscreen = want;
+    app->force_redraw = true;
+    return 1;
+#elif DONG_APPCORE_HAS_MACOS
+    if (!app->macos) return 0;
+    dong::appcore_v2::macosSetFullscreen(app->macos, want != 0);
+    app->fullscreen = want;
+    app->force_redraw = true;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+DONG_APPCORE_API int dong_app_is_fullscreen(dong_app_t* app) {
+    return app ? app->fullscreen : 0;
+}
+
 DONG_APPCORE_API void dong_app_get_mouse_position(dong_app_t* app, int32_t* out_x, int32_t* out_y) {
     if (out_x) *out_x = app ? app->mouse_x : 0;
     if (out_y) *out_y = app ? app->mouse_y : 0;
@@ -1281,17 +2307,25 @@ DONG_APPCORE_API void* dong_app_get_gpu_device(dong_app_t* app) {
 
 DONG_APPCORE_API void* dong_app_get_window(dong_app_t* app) {
     if (!app || app->headless) return nullptr;
-#if defined(_WIN32)
+#if DONG_APPCORE_HAS_WIN32
     return static_cast<void*>(app->hwnd);
-#elif !defined(__APPLE__)
+#elif DONG_APPCORE_HAS_X11
     return reinterpret_cast<void*>(static_cast<uintptr_t>(app->x_window));
+#elif DONG_APPCORE_HAS_MACOS
+    return dong::appcore_v2::macosGetNativeWindow(app->macos);
 #else
     return nullptr;
 #endif
 }
 
 DONG_APPCORE_API void* dong_app_get_gpu_surface(dong_app_t* app) {
+#if DONG_APPCORE_HAS_MACOS
+    if (app && !app->headless && app->macos) {
+        return dong::appcore_v2::macosGetMetalLayer(app->macos);
+    }
+#else
     (void)app;
+#endif
     return nullptr;
 }
 
@@ -1343,14 +2377,14 @@ DONG_APPCORE_API int dong_app_load_html_file(dong_app_t* app, const char* path) 
     if (!ensureMainView(app)) return 0;
 
     std::string dir;
-    extractDirFromPath(path, dir);
+    dong::appcore_v2::extractDirFromPath(path, dir);
     if (!dir.empty()) {
         DongStringView root_sv{dir.c_str(), dir.size()};
         (void)dong_view_v2_set_resource_root(app->main_view, root_sv);
     }
 
     std::string html;
-    if (!readWholeFile(path, html)) {
+    if (!dong::appcore_v2::readWholeFileVfs(path, html)) {
         std::fprintf(stderr, "[DongApp/v2] Failed to open HTML file: %s\n", path);
         return 0;
     }
@@ -1365,7 +2399,24 @@ DONG_APPCORE_API int dong_app_load_html_file(dong_app_t* app, const char* path) 
 }
 
 DONG_APPCORE_API void dong_app_enable_text_input(dong_app_t* app, int enable) {
-    if (app) app->text_input_enabled = enable ? 1 : 0;
+    if (!app) return;
+    const int next = enable ? 1 : 0;
+    if (app->text_input_enabled && !next) {
+#if DONG_APPCORE_HAS_WIN32
+        if (app->ime_composing) {
+            app->ime_composing = false;
+            emitEmptyTextEditing(app);
+        }
+#elif DONG_APPCORE_HAS_MACOS
+        if (app->macos) {
+            dong::appcore_v2::macosClearMarkedText(app->macos);
+        }
+        emitEmptyTextEditing(app);
+#else
+        emitEmptyTextEditing(app);
+#endif
+    }
+    app->text_input_enabled = next;
 }
 
 DONG_APPCORE_API void dong_app_set_event_callback(dong_app_t* app,

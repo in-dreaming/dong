@@ -1,6 +1,7 @@
 // DongOverlay v2 Implementation - Transparent HTML HUD overlay sharing DongRenderContextV2.
 // Zero SDL3, zero QuickJS, zero exceptions, zero RTTI.
 
+#include "appcore_internal.h"
 #include "dong_overlay.h"
 #include "dong_render_v2.h"
 #include "dong_script_v2.h"
@@ -10,45 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-
-namespace {
-
-void extractDirFromPath(const char* path, std::string& out_dir) {
-    out_dir.clear();
-    if (!path || !path[0]) return;
-    const char* slash = std::strrchr(path, '/');
-    const char* bslash = std::strrchr(path, '\\');
-    const char* sep = slash;
-    if (!sep || (bslash && bslash > sep)) sep = bslash;
-    if (!sep) return;
-    out_dir.assign(path, static_cast<size_t>(sep - path));
-}
-
-bool readWholeFile(const char* path, std::string& out) {
-    out.clear();
-    if (!path || !path[0]) return false;
-    FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
-    if (std::fseek(f, 0, SEEK_END) != 0) {
-        std::fclose(f);
-        return false;
-    }
-    const long sz = std::ftell(f);
-    if (sz < 0) {
-        std::fclose(f);
-        return false;
-    }
-    std::fseek(f, 0, SEEK_SET);
-    out.resize(static_cast<size_t>(sz));
-    if (sz > 0) {
-        const size_t n = std::fread(out.data(), 1u, static_cast<size_t>(sz), f);
-        out.resize(n);
-    }
-    std::fclose(f);
-    return true;
-}
-
-} // namespace
 
 struct dong_overlay_t {
     dong_app_t* app = nullptr;
@@ -76,9 +38,6 @@ struct dong_overlay_t {
 
 namespace dong::appcore_v2 {
 
-uint32_t translateAppKeyToHid(uint32_t app_key) noexcept;
-int32_t translateAppMouseButtonToW3c(int32_t app_btn) noexcept;
-
 void clearOverlayHover(dong_overlay_t* ov) noexcept {
     if (!ov || !ov->view) return;
     (void)dong_view_v2_send_mouse_move(ov->view, -1, -1);
@@ -100,6 +59,13 @@ bool getOverlayDrawInfo(dong_overlay_t* ov,
     out_h = static_cast<float>(ov->height);
     out_opacity = ov->opacity;
     out_enabled = (ov->enabled != 0) && (ov->target != DONG_INVALID_RENDER_TARGET_V2);
+    return true;
+}
+
+bool getOverlayPosition(const dong_overlay_t* ov, int32_t& out_x, int32_t& out_y) noexcept {
+    if (!ov) return false;
+    out_x = ov->pos_x;
+    out_y = ov->pos_y;
     return true;
 }
 
@@ -238,13 +204,13 @@ DONG_APPCORE_API int dong_overlay_load_file(dong_overlay_t* overlay, const char*
     if (!overlay || !overlay->view || !file_path || !file_path[0]) return 0;
 
     std::string dir;
-    extractDirFromPath(file_path, dir);
+    dong::appcore_v2::extractDirFromPath(file_path, dir);
     if (!dir.empty()) {
         dong_overlay_set_resource_root(overlay, dir.c_str());
     }
 
     std::string html;
-    if (!readWholeFile(file_path, html)) {
+    if (!dong::appcore_v2::readWholeFileVfs(file_path, html)) {
         std::fprintf(stderr, "[Overlay/v2] Failed to open %s\n", file_path);
         return 0;
     }
@@ -261,7 +227,8 @@ DONG_APPCORE_API void dong_overlay_set_resource_root(dong_overlay_t* overlay, co
 DONG_APPCORE_API int dong_overlay_eval_script(dong_overlay_t* overlay, const char* script) {
     (void)overlay;
     (void)script;
-    // Dong v2 is zero-QuickJS; use dong_overlay_get_view() + dong_dom_* C ABI instead.
+    // Legacy no-op: Dong v2 has no QuickJS runtime.
+    // Use dong_overlay_get_view() with dong_dom_* / dong_style_* C ABI or attached tsfg scripts.
     return 0;
 }
 
@@ -328,10 +295,13 @@ DONG_APPCORE_API void dong_overlay_send_text_editing(dong_overlay_t* overlay,
                                                      const char* text,
                                                      int32_t cursor,
                                                      int32_t selection_length) {
-    (void)overlay;
-    (void)text;
-    (void)cursor;
-    (void)selection_length;
+    if (!overlay || !overlay->view) return;
+    if (text && text[0]) {
+        DongStringView sv{text, std::strlen(text)};
+        (void)dong_view_v2_set_text_composition(overlay->view, sv, cursor, selection_length);
+    } else {
+        (void)dong_view_v2_clear_text_composition(overlay->view);
+    }
 }
 
 DONG_APPCORE_API void dong_overlay_set_position(dong_overlay_t* overlay, int32_t x, int32_t y) {
