@@ -14,10 +14,11 @@
 #include "live_reloader_v2.hpp"
 
 #include <cstdint>
-#include <deque>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef __cplusplus
@@ -36,6 +37,7 @@ struct SceneNodeV2 {
     float width = 0.0f;
     float height = 0.0f;
     float z_order = 0.0f;
+    float rotation = 0.0f;
     float border_width = 0.0f;
     float border_top_width = -1.0f;
     float border_right_width = -1.0f;
@@ -100,6 +102,9 @@ struct GridStyleExtra {
     DongTaffyGridLine grid_row{};
     uint8_t auto_flow = DONG_TAFFY_GRID_FLOW_ROW;
     bool has_grid = false;
+
+    bool operator==(const GridStyleExtra& o) const noexcept;
+    bool operator!=(const GridStyleExtra& o) const noexcept { return !(*this == o); }
 };
 
 struct EventListenerV2 {
@@ -108,6 +113,30 @@ struct EventListenerV2 {
     DongUiEventKind kind = DONG_EVT_NONE;
     uint8_t phase_mask = DONG_EVT_MASK_ALL;
     uint8_t pad = 0;
+};
+
+struct InlineSpanRunItemV2 {
+    DongNodeHandle node = DONG_NODE_HANDLE_INVALID;
+    DongNodeHandle style_node = DONG_NODE_HANDLE_INVALID;
+    uint32_t text_byte_offset = 0;
+    uint32_t text_byte_len = 0;
+    float rel_x = 0.0f;
+    float rel_y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+    uint8_t is_inline_box = 0;
+    uint8_t is_line_break = 0;
+};
+
+struct InlineRunV2 {
+    uint32_t run_id = 0;
+    uint32_t container_slot = 0;
+    DongNodeHandle anchor_node = DONG_NODE_HANDLE_INVALID;
+    std::string combined_text;
+    std::vector<InlineSpanRunItemV2> items;
+    float measured_width = 0.0f;
+    float measured_height = 0.0f;
+    float first_baseline = -1.0f;
 };
 
 // Self-contained per-View runtime (ZERO process-global mutable state).
@@ -133,12 +162,23 @@ public:
         float content_w = 0.0f;
         float content_h = 0.0f;
         uint8_t valid = 0;
+        uint8_t is_fixed = 0;
     };
 
     struct SelectOptionItem {
         DongNodeHandle node = DONG_NODE_HANDLE_INVALID;
         std::string value;
         std::string label;
+        std::string group_label;
+        bool disabled = false;
+    };
+
+    struct SelectPopupRow {
+        DongNodeHandle node = DONG_NODE_HANDLE_INVALID;
+        std::string label;
+        int32_t option_index = -1; // >= 0 for selectable <option>, -1 for <optgroup> header
+        uint8_t indent_level = 0;
+        bool is_group_header = false;
         bool disabled = false;
     };
 
@@ -175,18 +215,51 @@ public:
     DongResult enableLiveReload(std::string_view html_file_path);
     bool pollLiveReload();
 
-    // Interactive form / modal / selection read-only accessors for PainterV2 / DongRenderContextV2
+    // Interactive form / modal / selection / IME read-only accessors
     DongNodeHandle openSelect() const noexcept { return open_select_; }
     int32_t selectHighlightIndex() const noexcept { return select_highlight_idx_; }
+    float selectPopupScrollY() const noexcept { return select_popup_scroll_y_; }
     void collectSelectOptions(DongNodeHandle select_node, std::vector<SelectOptionItem>& out) const;
+    void collectSelectPopupRows(DongNodeHandle select_node, std::vector<SelectPopupRow>& out) const;
     int32_t selectSelectedIndex(DongNodeHandle select_node) const;
     bool selectPopupRect(DongNodeHandle select_node, SelectPopupRect& out) const noexcept;
     bool focusedTextSelection(DongNodeHandle node, size_t& out_caret, size_t& out_anchor) const noexcept;
+    float focusedInputScrollX(DongNodeHandle node) const noexcept;
+    bool focusedTextComposition(DongNodeHandle node,
+                                std::string_view& out_text,
+                                int32_t& out_cursor_chars,
+                                int32_t& out_sel_len_chars) const noexcept;
+    DongResult setTextComposition(std::string_view text_utf8,
+                                  int32_t cursor_chars,
+                                  int32_t sel_len_chars);
+    DongResult clearTextComposition();
+    DongResult getImeCaretRect(float* out_x, float* out_y, float* out_w, float* out_h) const;
+    DongResult setColorScheme(bool is_dark);
+    bool preferDarkColorScheme() const noexcept { return prefer_dark_; }
+
     uint32_t modalBackdropRgba8() const;
+    bool resolvePseudoElementStyle(DongNodeHandle host,
+                                   uint8_t pseudo_kind,
+                                   dom::ComputedStyleCore& out_style) const;
+
+    // Multi-span Inline Formatting Context (IFC) read-only accessors
+    const InlineRunV2* inlineRunFor(DongNodeHandle node) const noexcept;
+    const std::vector<InlineRunV2>& inlineRuns() const noexcept { return inline_runs_; }
+    bool isInlineRunSecondaryMember(DongNodeHandle node) const noexcept;
+    void setMeasureHandlesInlineRuns(bool enabled) noexcept {
+        if (measure_handles_inline_runs_ != enabled) {
+            measure_handles_inline_runs_ = enabled;
+            force_full_taffy_sync_ = true;
+            layout_dirty_ = true;
+            dirty_ = true;
+        }
+    }
+
     using BaselineCallback = float (*)(void* user_data, DongView* view, DongNodeHandle node, float w, float h);
     void setMeasureCallback(DongMeasureTextCallback cb, void* user_data);
     void setBaselineCallback(BaselineCallback cb, void* user_data);
-    void markStylesDirty() noexcept { styles_dirty_ = true; layout_dirty_ = true; dirty_ = true; }
+    void markStylesDirty() noexcept { styles_dirty_ = true; dirty_ = true; }
+    void markFullStylesDirty() noexcept { full_styles_dirty_ = true; styles_dirty_ = true; dirty_ = true; }
     void markLayoutDirty() noexcept { layout_dirty_ = true; dirty_ = true; }
     void clearNodeCaches(uint32_t slot) noexcept;
 
@@ -199,12 +272,15 @@ public:
     bool isStylesDirty() const noexcept { return styles_dirty_; }
     bool isLayoutDirty() const noexcept { return layout_dirty_; }
 
-    // Zero-copy style & absolute box accessors (used by DongRenderContextV2 & hitTest)
+    // Zero-copy style, layout & absolute box accessors (used by DongRenderContextV2 & hitTest)
     const dom::ComputedStyleCore* stylesData() const noexcept { return styles_.data(); }
     size_t stylesCount() const noexcept { return styles_.size(); }
     const dom::StyleSheetV2& stylesheet() const noexcept { return stylesheet_; }
     const AbsBox* absBoxFor(DongNodeHandle node) const noexcept;
     const AbsBox* absBoxBySlot(uint32_t slot) const noexcept;
+    DongTaffyNode taffyNodeFor(DongNodeHandle node) const noexcept;
+    uint32_t lastStyleRecalcCount() const noexcept { return last_style_recalc_count_; }
+    uint32_t layoutPassCount() const noexcept { return layout_pass_count_; }
     void setScrollOffset(uint32_t slot, float sx, float sy);
     std::pair<float, float> scrollOffset(uint32_t slot) const noexcept;
     float rootFontSize() const noexcept { return root_font_size_; }
@@ -317,11 +393,30 @@ private:
     struct TaffyMeasureCtx {
         DongViewV2* view = nullptr;
         DongNodeHandle node = DONG_NODE_HANDLE_INVALID;
+        uint32_t ifc_run_id = 0; // > 0 when this leaf represents a unified multi-span InlineRunV2
     };
 
     struct AnonRowBinding {
         DongTaffyNode anon_tn = DONG_TAFFY_INVALID_NODE;
         std::vector<uint32_t> child_slots;
+        std::vector<uint32_t> ifc_run_ids;
+    };
+
+    struct PersistentAnonRow {
+        DongTaffyNode tn = DONG_TAFFY_INVALID_NODE;
+        std::vector<DongTaffyNode> children;
+        uint8_t align_items = 0xFFu;
+        uint8_t justify_content = 0xFFu;
+    };
+
+    struct PersistentIfcLeaf {
+        DongTaffyNode tn = DONG_TAFFY_INVALID_NODE;
+        std::unique_ptr<TaffyMeasureCtx> ctx;
+        uint64_t content_hash = 0;
+        uint32_t run_id = 0;
+        float cached_width = -1.0f;
+        bool dirty_this_pass = true;
+        InlineRunV2 cached_run;
     };
 
     static void taffyMeasureTrampoline(void* node_context,
@@ -356,43 +451,82 @@ private:
                                     DongNodeHandle target,
                                     DongUiEventKind kind);
 
-    DongTaffyNode syncTableSubtree(uint32_t slot,
-                                   DongTaffyStyle& ts,
-                                   std::vector<DongTaffyNode>* splice_into);
-    void shiftSubtreeAbsBoxes(uint32_t slot, float dx, float dy) noexcept;
-    void closeSelectPopup() noexcept;
-    bool commitSelectOption(DongNodeHandle select_node, int32_t index);
-
+    // Memory closure & cache purging (dong_runtime_v2.cpp)
     void resetDocumentAndStyles();
+    void refreshRootHandle();
     void collectStylesheetsFromDom();
     void collectStylesheetsRecursive(DongNodeHandle node);
     void ensureStyleSlots(uint32_t slot);
     void ensureLayoutSlots(uint32_t slot);
+    void releaseSlotTaffyNodes(uint32_t slot) noexcept;
+    void purgeSlotCacheSingle(uint32_t slot) noexcept;
+    void purgeDeadSlotCaches();
+    void purgeSubtreeCaches(DongNodeHandle root_node);
+    bool subtreeContainsStyleOrLink(DongNodeHandle root_node) const noexcept;
+    void applyInitialAutofocus();
+
+    // Incremental style cascade (dong_runtime_v2.cpp)
+    bool computeSingleElementStyle(uint32_t slot,
+                                   uint32_t parent_style_slot,
+                                   dom::AncestorBloomFilter ancestor_bloom,
+                                   const std::unordered_map<std::string, std::string>* inherited_vars,
+                                   const std::unordered_map<std::string, std::string>*& out_child_vars,
+                                   std::unordered_map<std::string, std::string>& local_vars_storage,
+                                   float override_basis_w = -1.0f,
+                                   float override_basis_h = -1.0f);
     void recomputeSubtreeStyles(uint32_t slot,
                                 uint32_t parent_style_slot,
                                 dom::AncestorBloomFilter ancestor_bloom,
-                                const std::unordered_map<std::string, std::string>* inherited_vars);
-    void syncPseudoElement(DongNodeHandle host,
+                                const std::unordered_map<std::string, std::string>* inherited_vars,
+                                bool force_subtree,
+                                std::vector<uint32_t>& dirty_styled_slots);
+    bool syncPseudoElement(DongNodeHandle host,
                            uint32_t host_slot,
                            uint8_t pseudo_kind,
                            dom::AncestorBloomFilter ancestor_bloom,
                            const dom::StyleResolveContext& rctx);
     void applyGridRawDecl(uint32_t slot,
                           DongPropertyId prop_id,
-                          std::string_view raw_value);
+                          std::string_view raw_value,
+                          const dom::StyleResolveContext& rctx,
+                          float elem_font_size);
+
+    // Persistent Taffy layout, IFC, fixed viewport & table Grid (dong_layout_taffy_v2.cpp)
     void fillTaffyStyle(uint32_t slot, DongTaffyStyle& out);
+    DongTaffyNode ensureSlotTaffyNode(uint32_t slot,
+                                      const DongTaffyStyle& ts,
+                                      bool needs_measure_ctx,
+                                      const std::vector<DongTaffyNode>& children,
+                                      bool force_style);
+    DongTaffyNode syncTableSubtree(uint32_t slot,
+                                   DongTaffyStyle& ts,
+                                   std::vector<DongTaffyNode>* splice_into,
+                                   bool force_sync);
     DongTaffyNode syncTaffySubtree(uint32_t slot,
-                                   std::vector<DongTaffyNode>* splice_into = nullptr,
-                                   bool parent_is_flex = false);
+                                   std::vector<DongTaffyNode>* splice_into,
+                                   bool parent_is_flex,
+                                   bool force_sync);
+    void measureMultiSpanIfcRun(InlineRunV2& run,
+                                float known_w,
+                                float known_h,
+                                float avail_w,
+                                DongTaffyAvailableSpaceKind w_kind,
+                                DongTaffySize* out_size,
+                                bool populate_span_offsets);
+    void reconcilePercentCalcStyles(bool& out_any_updated);
     void readbackTaffyLayouts(uint32_t slot);
-    void buildAbsoluteBoxesRecursive(uint32_t slot, float parent_x, float parent_y);
+    void buildAbsoluteBoxesRecursive(uint32_t slot,
+                                     float parent_x,
+                                     float parent_y,
+                                     bool in_fixed_subtree = false);
     void computeSubtreeScrollExtents(uint32_t slot,
                                      float origin_x,
                                      float origin_y,
                                      float& max_right,
                                      float& max_bottom) const noexcept;
-    void refreshRootHandle();
+    void shiftSubtreeAbsBoxes(uint32_t slot, float dx, float dy) noexcept;
 
+    // Hit-testing (dong_hit_test_v2.cpp)
     struct HitRect {
         float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     };
@@ -402,33 +536,54 @@ private:
         float scroll_y = 0.0f;
     };
     bool isRootAxisScrollable(bool vertical) const noexcept;
+    bool isNodeInert(uint32_t slot) const noexcept;
+    bool isSubtreeInertOrHidden(DongNodeHandle node) const noexcept;
     DongNodeHandle hitTestStackingContext(uint32_t slot,
                                           float test_x,
                                           float test_y,
+                                          float raw_vp_x,
+                                          float raw_vp_y,
                                           float inherited_tx,
                                           float inherited_ty,
                                           const HitRect& cb,
                                           const HitScrollFrame& sf,
                                           bool is_root_sc,
                                           bool is_real_sc,
+                                          bool has_transformed_ancestor,
                                           bool ignore_transparent_root) const noexcept;
     DongNodeHandle hitTestInFlowChildren(uint32_t parent_slot,
                                          float test_x,
                                          float test_y,
+                                         float raw_vp_x,
+                                         float raw_vp_y,
                                          float inherited_tx,
                                          float inherited_ty,
                                          const HitRect& cb,
                                          const HitScrollFrame& sf,
                                          bool ignore_transparent_root) const noexcept;
-    DongNodeHandle hitTestRecursive(uint32_t slot,
-                                    float test_x,
-                                    float test_y,
-                                    float inherited_tx,
-                                    float inherited_ty,
-                                    const HitRect& cb,
-                                    const HitScrollFrame& sf,
-                                    bool ignore_transparent_root) const noexcept;
+
+    // Forms, focus/spatial nav, IME & UI events (dong_forms_events_v2.cpp)
+    DongResult setFocusInternal(DongNodeHandle node, bool focus_visible);
     void setChainStateFlag(DongNodeHandle leaf, dom::ElementStateFlags flag, bool enabled);
+    void updateHoverChainLca(DongNodeHandle prev_hover, DongNodeHandle next_hover, int32_t x, int32_t y);
+    bool hasMatchingListenerOnChain(DongNodeHandle target, DongUiEventKind kind) const noexcept;
+    void closeSelectPopup() noexcept;
+    bool commitSelectOption(DongNodeHandle select_node, int32_t index);
+    void ensureSelectHighlightVisible(DongNodeHandle select_node, int32_t option_index) noexcept;
+    bool getTabStopInfo(DongNodeHandle node, int32_t& out_tabindex, bool& out_focusable) const noexcept;
+    bool advanceTabFocus(bool reverse);
+    bool navigateSpatialFocus(uint32_t arrow_key_code);
+    void checkRadioExclusive(DongNodeHandle radio_node);
+    DongNodeHandle resolveLabelControl(DongNodeHandle hit_node) const noexcept;
+    bool activateControlDefault(DongNodeHandle ctrl, int32_t click_x, int32_t click_y, bool from_keyboard);
+    size_t hitTestTextControlByteOffset(DongNodeHandle ctrl, float screen_x, float screen_y) const;
+    void computeTextControlCaretPos(DongNodeHandle ctrl,
+                                    size_t byte_offset,
+                                    int32_t extra_comp_chars,
+                                    float& out_local_x,
+                                    float& out_local_y,
+                                    float& out_line_h) const;
+    void ensureFocusedInputCaretVisible();
 
     bool isSceneHandleValid(DongSceneNodeHandle h) const noexcept;
     void destroySceneSlotRecursive(uint32_t slot);
@@ -441,6 +596,7 @@ private:
     uint64_t font_faces_epoch_ = 0;
     bool has_link_stylesheets_ = false;
     bool loaded_link_stylesheets_ = false;
+    bool prefer_dark_ = false;
 
     dom::DOMArena arena_;
     DongNodeHandle document_ = DONG_NODE_HANDLE_INVALID;
@@ -453,14 +609,41 @@ private:
     std::vector<dom::ComputedStyleCore> base_styles_;
     std::vector<GridStyleExtra> grid_extras_;
     std::vector<uint8_t> has_style_;
+    std::vector<uint32_t> slot_generation_;
+    std::vector<uint32_t> slot_inline_range_;
+    std::vector<uint8_t> slot_is_stylesheet_;
+    std::vector<uint8_t> slot_has_pct_calc_;
+    std::vector<float> slot_calc_basis_w_;
+    std::vector<float> slot_calc_basis_h_;
+
+    // Persistent Taffy state indexed by DOM slot.
     std::vector<DongTaffyNode> taffy_nodes_;
+    std::vector<std::unique_ptr<TaffyMeasureCtx>> slot_measure_ctx_;
+    std::vector<std::vector<DongTaffyNode>> taffy_children_cache_;
+    std::vector<uint8_t> taffy_has_context_;
+    std::vector<uint8_t> taffy_style_dirty_;
+    std::vector<uint8_t> taffy_was_flex_item_;
+    std::vector<uint8_t> taffy_was_fixed_;
+    std::vector<std::vector<PersistentAnonRow>> slot_anon_rows_;
+    std::vector<std::vector<PersistentIfcLeaf>> slot_ifc_leaves_;
+    DongTaffyNode fixed_viewport_root_tn_ = DONG_TAFFY_INVALID_NODE;
+    std::vector<DongTaffyNode> fixed_viewport_children_cache_;
+    std::vector<uint32_t> fixed_root_slots_;
+    uint32_t fixed_vp_last_w_ = 0;
+    uint32_t fixed_vp_last_h_ = 0;
+
     std::vector<DongTaffyLayout> cached_layouts_;
     std::vector<uint8_t> has_layout_;
     std::vector<AbsBox> abs_boxes_;
     std::unordered_map<uint32_t, std::pair<float, float>> scroll_offsets_;
     std::vector<AnonRowBinding> anon_row_bindings_;
     std::vector<TableLayoutBinding> table_bindings_;
-    std::deque<TaffyMeasureCtx> measure_contexts_;
+
+    // Multi-span Inline Formatting Context runs
+    std::vector<InlineRunV2> inline_runs_;
+    std::vector<uint32_t> inline_run_by_slot_;       // slot -> 1-based index in inline_runs_ (0 = none)
+    std::vector<uint8_t> inline_secondary_member_;   // 1 if slot is a non-anchor member of an InlineRunV2
+    bool measure_handles_inline_runs_ = false;
 
     media::VideoControllerV2 video_ctrl_;
     dom::AnimationControllerV2 anim_ctrl_;
@@ -468,6 +651,11 @@ private:
     std::vector<std::string> watched_css_paths_;
     bool video_dom_dirty_ = true;
     bool had_initial_cascade_ = false;
+    bool had_initial_layout_ = false;
+    bool full_styles_dirty_ = true;
+    bool force_full_taffy_sync_ = true;
+    uint32_t last_style_recalc_count_ = 0;
+    uint32_t layout_pass_count_ = 0;
 
     DongTaffyTree* taffy_ = nullptr;
     DongMeasureTextCallback measure_cb_ = nullptr;
@@ -475,15 +663,23 @@ private:
     BaselineCallback baseline_cb_ = nullptr;
     void* baseline_user_data_ = nullptr;
 
-    // Per-View focus / modal / pointer / selection / dropdown state
+    // Per-View focus / modal / pointer / selection / dropdown / IME state
     DongNodeHandle focused_node_ = DONG_NODE_HANDLE_INVALID;
     DongNodeHandle modal_dialog_ = DONG_NODE_HANDLE_INVALID;
     DongNodeHandle hovered_node_ = DONG_NODE_HANDLE_INVALID;
     DongNodeHandle active_node_ = DONG_NODE_HANDLE_INVALID;
     DongNodeHandle open_select_ = DONG_NODE_HANDLE_INVALID;
+    DongNodeHandle drag_selection_node_ = DONG_NODE_HANDLE_INVALID;
     int32_t select_highlight_idx_ = -1;
+    float select_popup_scroll_y_ = 0.0f;
     size_t caret_pos_ = 0;
     size_t sel_anchor_ = 0;
+    float input_scroll_x_ = 0.0f;
+    bool dragging_text_selection_ = false;
+    std::string ime_comp_text_;
+    int32_t ime_comp_cursor_chars_ = 0;
+    int32_t ime_comp_sel_len_chars_ = 0;
+    bool ime_has_composition_ = false;
     uint8_t key_mods_ = 0;
     int32_t last_mouse_x_ = 0;
     int32_t last_mouse_y_ = 0;

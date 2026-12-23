@@ -77,10 +77,15 @@ inline bool stylePropChanged(DongPropertyId prop,
         case DONG_PROP_HEIGHT: return !(a.height == b.height);
         case DONG_PROP_FONT_SIZE: return std::fabs(a.font_size - b.font_size) > 0.01f;
         case DONG_PROP_BORDER_RADIUS:
-            return a.border_radius_16[0] != b.border_radius_16[0] ||
-                   a.border_radius_16[1] != b.border_radius_16[1] ||
-                   a.border_radius_16[2] != b.border_radius_16[2] ||
-                   a.border_radius_16[3] != b.border_radius_16[3];
+            for (int c = 0; c < 4; ++c) {
+                if (a.isBorderRadiusPercent(c) != b.isBorderRadiusPercent(c)) return true;
+                if (a.isBorderRadiusPercent(c)) {
+                    if (std::fabs(a.borderRadiusPercent(c) - b.borderRadiusPercent(c)) > 0.01f) return true;
+                } else {
+                    if (std::fabs(a.borderRadiusPx(c) - b.borderRadiusPx(c)) > 0.01f) return true;
+                }
+            }
+            return false;
         case DONG_PROP_TRANSFORM: {
             const auto& ra = a.rare();
             const auto& rb = b.rare();
@@ -241,6 +246,7 @@ void AnimationControllerV2::applyInterpolatedProp(DongPropertyId prop,
             ro.transform_rotate = lerpf(ra.transform_rotate, rb.transform_rotate, t);
             ro.transform_skew_x = lerpf(ra.transform_skew_x, rb.transform_skew_x, t);
             ro.transform_skew_y = lerpf(ra.transform_skew_y, rb.transform_skew_y, t);
+            css_detail::syncTransformMatrixFromScalars(ro);
             break;
         }
         case DONG_PROP_TOP: out.rareMut().inset[0] = lerpLength(a.rare().inset[0], b.rare().inset[0], t); break;
@@ -460,6 +466,149 @@ void AnimationControllerV2::syncAfterCascade(const DOMArena& arena,
     if (hasActiveAnimations()) {
         const std::vector<ComputedStyleCore> base_copy = target_styles;
         (void)tick(0.0, arena, base_copy, target_styles, sheet, atoms, resolve_ctx, emit_fn, emit_user);
+    }
+}
+
+void AnimationControllerV2::syncDirtySlotsAfterCascade(
+    const DOMArena& arena,
+    const std::vector<DirtySlotPrevStyle>& dirty_slots,
+    const std::vector<ComputedStyleCore>& base_styles,
+    std::vector<ComputedStyleCore>& target_styles,
+    const StyleSheetV2& sheet,
+    AtomTable& atoms,
+    const StyleResolveContext& resolve_ctx,
+    AnimEventEmitFn emit_fn,
+    void* emit_user) {
+    // 1. Prune dead slots from active maps (O(active_animations)).
+    for (auto it = transitions_.begin(); it != transitions_.end();) {
+        const uint32_t slot = it->first;
+        const bool alive = (slot < target_styles.size() && !it->second.empty() &&
+                            arena.isAlive(it->second.front().node));
+        if (!alive) it = transitions_.erase(it);
+        else ++it;
+    }
+    for (auto it = animations_.begin(); it != animations_.end();) {
+        const uint32_t slot = it->first;
+        const bool alive = (slot < target_styles.size() && !it->second.empty() &&
+                            arena.isAlive(it->second.front().node));
+        if (!alive) it = animations_.erase(it);
+        else ++it;
+    }
+
+    bool started_any = false;
+    for (const DirtySlotPrevStyle& ds : dirty_slots) {
+        const uint32_t slot = ds.slot;
+        if (slot == 0u || slot >= target_styles.size()) continue;
+        const NodeHeader* hdr = arena.headerBySlot(slot);
+        if (!hdr || hdr->kind != DONG_NODE_ELEMENT || hdr->generation == 0u) {
+            transitions_.erase(slot);
+            animations_.erase(slot);
+            continue;
+        }
+        const DongNodeHandle handle{slot, hdr->generation};
+        if (!arena.isAlive(handle)) continue;
+
+        const ComputedStyleCore& target = target_styles[slot];
+
+        // 2. Sync CSS transitions for this dirty slot.
+        if (!target.hasDefaultRare() && !target.rare().transitions.empty() && ds.had_prev) {
+            const ComputedStyleCore& prev = ds.prev_style;
+            const auto& specs = target.rare().transitions;
+            auto& active_vec = transitions_[slot];
+
+            auto findSpecForProp = [&](DongPropertyId pid) -> const TransitionSpecV2* {
+                const TransitionSpecV2* match = nullptr;
+                for (const auto& s : specs) {
+                    if (s.none) continue;
+                    if (s.all_props || s.prop_id == pid) match = &s;
+                }
+                return match;
+            };
+
+            for (DongPropertyId pid : kTransitionableProps) {
+                const TransitionSpecV2* sp = findSpecForProp(pid);
+                if (!sp || sp->duration_sec <= 0.0f) continue;
+
+                ActiveTransition* existing = nullptr;
+                for (auto& at : active_vec) {
+                    if (at.prop_id == pid) { existing = &at; break; }
+                }
+
+                if (existing) {
+                    if (stylePropChanged(pid, existing->to_style, target)) {
+                        const float raw_p = (existing->elapsed_sec <= existing->delay_sec)
+                                                ? 0.0f
+                                                : std::clamp((existing->elapsed_sec - existing->delay_sec) /
+                                                                 std::max(existing->duration_sec, 1e-4f),
+                                                             0.0f, 1.0f);
+                        const float eased = evaluateTiming(existing->timing, raw_p);
+                        ComputedStyleCore cur = existing->from_style;
+                        applyInterpolatedProp(pid, existing->from_style, existing->to_style, eased, cur);
+                        existing->from_style = cur;
+                        existing->to_style = target;
+                        existing->elapsed_sec = 0.0f;
+                        existing->duration_sec = sp->duration_sec;
+                        existing->delay_sec = sp->delay_sec;
+                        existing->timing = sp->timing;
+                        started_any = true;
+                    }
+                } else if (stylePropChanged(pid, prev, target)) {
+                    ActiveTransition at{};
+                    at.node = handle;
+                    at.prop_id = pid;
+                    at.from_style = prev;
+                    at.to_style = target;
+                    at.elapsed_sec = 0.0f;
+                    at.duration_sec = sp->duration_sec;
+                    at.delay_sec = sp->delay_sec;
+                    at.timing = sp->timing;
+                    at.started_event_sent = true;
+                    active_vec.push_back(std::move(at));
+                    if (emit_fn) emit_fn(emit_user, handle, DONG_EVT_TRANSITION_RUN);
+                    started_any = true;
+                }
+            }
+            if (active_vec.empty()) transitions_.erase(slot);
+        } else if (target.hasDefaultRare() || target.rare().transitions.empty()) {
+            transitions_.erase(slot);
+        }
+
+        // 3. Sync @keyframes animations for this dirty slot.
+        if (!target.hasDefaultRare() && !target.rare().animations.empty()) {
+            const auto& specs = target.rare().animations;
+            auto& existing = animations_[slot];
+            std::vector<ActiveAnimation> next_anims;
+            next_anims.reserve(specs.size());
+
+            for (const auto& sp : specs) {
+                if (sp.name.empty() || !sheet.findKeyframes(sp.name)) continue;
+                bool reused = false;
+                for (auto& old : existing) {
+                    if (old.spec.name == sp.name && old.node.generation == handle.generation) {
+                        old.spec = sp;
+                        next_anims.push_back(std::move(old));
+                        reused = true;
+                        break;
+                    }
+                }
+                if (!reused) {
+                    ActiveAnimation aa{};
+                    aa.node = handle;
+                    aa.spec = sp;
+                    aa.elapsed_sec = 0.0f;
+                    next_anims.push_back(std::move(aa));
+                    started_any = true;
+                }
+            }
+            if (next_anims.empty()) animations_.erase(slot);
+            else existing = std::move(next_anims);
+        } else {
+            animations_.erase(slot);
+        }
+    }
+
+    if (started_any || hasActiveAnimations()) {
+        (void)tick(0.0, arena, base_styles, target_styles, sheet, atoms, resolve_ctx, emit_fn, emit_user);
     }
 }
 

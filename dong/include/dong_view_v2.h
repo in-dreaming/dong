@@ -78,6 +78,21 @@ DONG_API DongBool dong_view_v2_wants_transparent_canvas(const DongView* view);
 /** Returns DONG_TRUE when the currently focused node is an editable <input> or <textarea>. */
 DONG_API DongBool dong_view_v2_has_focused_text_input(const DongView* view);
 
+/** Pre-edit IME text composition & candidate window anchor geometry. */
+DONG_API DongResult dong_view_v2_set_text_composition(DongView* view,
+                                                      DongStringView text,
+                                                      int32_t cursor_chars,
+                                                      int32_t sel_len_chars);
+DONG_API DongResult dong_view_v2_clear_text_composition(DongView* view);
+DONG_API DongResult dong_view_v2_get_ime_caret_rect(const DongView* view,
+                                                    float* out_x,
+                                                    float* out_y,
+                                                    float* out_w,
+                                                    float* out_h);
+
+/** Configure `@media (prefers-color-scheme: dark|light)` evaluation for this view. */
+DONG_API DongResult dong_view_v2_set_color_scheme(DongView* view, uint32_t is_dark);
+
 /**
  * Advance per-view time-based subsystems (video playback, CSS animations/transitions).
  * Returns DONG_TRUE when visual or layout state changed and requires re-rendering.

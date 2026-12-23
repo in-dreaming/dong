@@ -805,6 +805,235 @@ static int test_profiler_multithreaded_stress() {
     return 0;
 }
 
+static int test_w2_css_keywords_border_image_radius_transforms_selectors() {
+    DOMArena arena;
+    AtomTable& atoms = arena.atoms();
+    const DongNodeHandle doc = arena.createDocument();
+
+    // 1. Global keywords: initial, inherit, unset, revert
+    ComputedStyleCore parent_st{};
+    parent_st.color = StyleColor::fromRgba(0x11, 0xAA, 0x55, 0xFF);
+    parent_st.font_size = 24.0f;
+    parent_st.display = DONG_DISPLAY_FLEX;
+    parent_st.background_color = StyleColor::fromRgba(0x33, 0x44, 0x55, 0xFF);
+    parent_st.padding[0] = CompactLength::px(18.0f);
+
+    ComputedStyleCore ua_h1{};
+    ua_h1.display = DONG_DISPLAY_BLOCK;
+    ua_h1.font_size = 32.0f;
+    ua_h1.font_weight = DONG_FONT_WEIGHT_700;
+
+    StyleResolveContext rctx{};
+    rctx.parent_font_size = parent_st.font_size;
+    rctx.root_font_size = 16.0f;
+    rctx.viewport_w = 1280.0f;
+    rctx.viewport_h = 720.0f;
+    rctx.percent_basis_w = 400.0f;
+    rctx.percent_basis_h = 200.0f;
+    rctx.parent_style = &parent_st;
+    rctx.ua_style = &ua_h1;
+
+    auto applyCssBlock = [&](std::string_view css_block, ComputedStyleCore& target) {
+        std::vector<CSSDeclaration> decls;
+        std::string str_arena;
+        compileDeclarations(css_block, atoms, str_arena, decls);
+        for (const auto& d : decls) {
+            applyDeclaration(d, str_arena, atoms, target, &rctx);
+        }
+    };
+
+    ComputedStyleCore kw_st = ua_h1;
+    kw_st.color = StyleColor::fromRgba(0xFF, 0, 0, 0xFF);
+    kw_st.background_color = StyleColor::fromRgba(0xAA, 0xBB, 0xCC, 0xFF);
+    kw_st.display = DONG_DISPLAY_INLINE;
+    kw_st.padding[0] = CompactLength::px(10.0f);
+
+    // unset on inherited (color) -> parent_st.color; unset on non-inherited (background-color) -> initial transparent
+    // inherit on non-inherited (padding-top) -> parent_st.padding[0] (18px)
+    // revert on font-size & display -> ua_h1 (32px, block); initial on font-weight -> normal (400)
+    applyCssBlock("color: unset; background-color: unset; padding-top: inherit; "
+                  "font-size: revert; display: revert; font-weight: initial;",
+                  kw_st);
+    CHECK(kw_st.color.rgba8 == parent_st.color.rgba8);
+    CHECK(kw_st.background_color.isTransparent());
+    CHECK(kw_st.padding[0].isPx() && std::fabs(kw_st.padding[0].value() - 18.0f) < 0.05f);
+    CHECK(std::fabs(kw_st.font_size - 32.0f) < 0.05f);
+    CHECK(kw_st.display == DONG_DISPLAY_BLOCK);
+    CHECK(kw_st.font_weight == DONG_FONT_WEIGHT_NORMAL);
+
+    // 2. Pill border-radius: 9999px (> 4095.9px uint16_t 1/16px cap) + calc() in shorthands
+    ComputedStyleCore pill_st{};
+    CHECK(pill_st.hasDefaultRare());
+    applyCssBlock("border-radius: 9999px; padding: calc(10% + 4px) calc(2rem - 6px);", pill_st);
+    for (int c = 0; c < 4; ++c) {
+        CHECK(!pill_st.isBorderRadiusPercent(c));
+        CHECK(std::fabs(pill_st.borderRadiusPx(c) - 9999.0f) < 0.5f);
+    }
+    // 10% of 400 + 4 = 44px; 2 * 16 - 6 = 26px
+    CHECK(pill_st.padding[0].isPx() && std::fabs(pill_st.padding[0].value() - 44.0f) < 0.1f);
+    CHECK(pill_st.padding[1].isPx() && std::fabs(pill_st.padding[1].value() - 26.0f) < 0.1f);
+
+    // 3. 9-slice border-image shorthand & longhands
+    ComputedStyleCore bi_st{};
+    applyCssBlock("border-image: url(panel_9slice.png) 12 16 20 24 fill / 8px 12px / 0 round space;", bi_st);
+    CHECK(!bi_st.hasDefaultRare());
+    CHECK(atoms.resolve(bi_st.rare().border_image_source) == "url(panel_9slice.png)");
+    CHECK(std::fabs(bi_st.rare().border_image_slice[0] - 12.0f) < 0.01f && bi_st.rare().border_image_slice_pct[0] == 0);
+    CHECK(std::fabs(bi_st.rare().border_image_slice[1] - 16.0f) < 0.01f);
+    CHECK(std::fabs(bi_st.rare().border_image_slice[2] - 20.0f) < 0.01f);
+    CHECK(std::fabs(bi_st.rare().border_image_slice[3] - 24.0f) < 0.01f);
+    CHECK(bi_st.rare().border_image_fill == 1);
+    CHECK(std::fabs(bi_st.rare().border_image_width[0] - 8.0f) < 0.01f && bi_st.rare().border_image_width_unit[0] == 1);
+    CHECK(std::fabs(bi_st.rare().border_image_width[1] - 12.0f) < 0.01f && bi_st.rare().border_image_width_unit[1] == 1);
+    CHECK(bi_st.rare().border_image_repeat_h == DONG_BORDER_IMAGE_REPEAT_ROUND);
+    CHECK(bi_st.rare().border_image_repeat_v == DONG_BORDER_IMAGE_REPEAT_SPACE);
+
+    // 4. True 2D 3x2 affine transform order & repeated transforms + matrix()
+    ComputedStyleCore tr_rot_then_trans{};
+    applyCssBlock("transform: rotate(90deg) translate(100px, 0px);", tr_rot_then_trans);
+    float m1[6]{};
+    tr_rot_then_trans.rare().evalTransformMatrix(200.0f, 100.0f, m1);
+    // R(90deg) * T(100, 0): local +X maps to +Y -> translation becomes (0, +100)!
+    CHECK(std::fabs(m1[4] - 0.0f) < 0.05f && std::fabs(m1[5] - 100.0f) < 0.05f);
+
+    ComputedStyleCore tr_trans_then_rot{};
+    applyCssBlock("transform: translate(100px, 0px) rotate(90deg);", tr_trans_then_rot);
+    float m2[6]{};
+    tr_trans_then_rot.rare().evalTransformMatrix(200.0f, 100.0f, m2);
+    // T(100, 0) * R(90deg): translation stays (100, 0)!
+    CHECK(std::fabs(m2[4] - 100.0f) < 0.05f && std::fabs(m2[5] - 0.0f) < 0.05f);
+
+    ComputedStyleCore tr_repeat{};
+    applyCssBlock("transform: translateX(15px) translateX(25px) translateY(50%);", tr_repeat);
+    float m3[6]{};
+    tr_repeat.rare().evalTransformMatrix(200.0f, 80.0f, m3);
+    CHECK(std::fabs(m3[4] - 40.0f) < 0.05f && std::fabs(m3[5] - 40.0f) < 0.05f);
+
+    // 5. Newly wired 65+ properties & enum keywords
+    ComputedStyleCore ext_props{};
+    applyCssBlock(
+        "isolation: isolate; place-items: center end; place-self: stretch start; "
+        "object-position: 25% 12px; overscroll-behavior: contain none; tab-size: 4; "
+        "-webkit-line-clamp: 3; border-inline: 2px dashed #ff0000; border-block-start-width: 5px; "
+        "caret-color: #00ffcc; accent-color: #ff4488; appearance: none; "
+        "cursor: e-resize; mix-blend-mode: luminosity; "
+        "nav-up: #btn-up; nav-right: #btn-right; nav-down: #btn-down; nav-left: #btn-left;",
+        ext_props);
+    CHECK((ext_props.flags & kStyleFlagIsolation) != 0);
+    CHECK(ext_props.align_items == DONG_ALIGN_ITEMS_CENTER);
+    CHECK(ext_props.rare().has_justify_items == 1 && ext_props.rare().justify_items == DONG_ALIGN_ITEMS_END);
+    CHECK(ext_props.align_self == DONG_ALIGN_SELF_STRETCH);
+    CHECK(ext_props.rare().has_justify_self == 1 && ext_props.rare().justify_self == DONG_ALIGN_SELF_START);
+    CHECK(ext_props.rare().object_pos_x_pct == 1 && std::fabs(ext_props.rare().object_pos_x - 25.0f) < 0.05f);
+    CHECK(ext_props.rare().object_pos_y_pct == 0 && std::fabs(ext_props.rare().object_pos_y - 12.0f) < 0.05f);
+    CHECK(ext_props.rare().overscroll_behavior_x == DONG_OVERSCROLL_CONTAIN);
+    CHECK(ext_props.rare().overscroll_behavior_y == DONG_OVERSCROLL_NONE);
+    CHECK(std::fabs(ext_props.rare().tab_size - 4.0f) < 0.01f && ext_props.rare().tab_size_is_px == 0);
+    CHECK(ext_props.rare().line_clamp == 3);
+    CHECK(std::fabs(ext_props.borderWidthPx(3) - 2.0f) < 0.05f && ext_props.borderStyle(3) == DONG_BORDER_STYLE_DASHED);
+    CHECK(std::fabs(ext_props.borderWidthPx(1) - 2.0f) < 0.05f && ext_props.borderStyle(1) == DONG_BORDER_STYLE_DASHED);
+    CHECK(std::fabs(ext_props.borderWidthPx(0) - 5.0f) < 0.05f);
+    CHECK(ext_props.rare().has_caret_color == 1 && ext_props.rare().caret_color.rgba8 == DONG_RGBA8(0x00, 0xFF, 0xCC, 0xFF));
+    CHECK(ext_props.rare().has_accent_color == 1 && ext_props.rare().accent_color.rgba8 == DONG_RGBA8(0xFF, 0x44, 0x88, 0xFF));
+    CHECK(ext_props.rare().appearance == DONG_APPEARANCE_NONE);
+    CHECK(ext_props.cursor == DONG_CURSOR_E_RESIZE);
+    CHECK(ext_props.rare().mix_blend_mode == DONG_BLEND_LUMINOSITY);
+    CHECK(atoms.resolve(ext_props.rare().nav_target[0]) == "#btn-up");
+    CHECK(atoms.resolve(ext_props.rare().nav_target[1]) == "#btn-down");
+    CHECK(atoms.resolve(ext_props.rare().nav_target[2]) == "#btn-left");
+    CHECK(atoms.resolve(ext_props.rare().nav_target[3]) == "#btn-right");
+
+    // 6. Selectors: :not(), :is(), :where(), :nth-child(), :nth-of-type(), :first/last-of-type,
+    //    :focus-visible, [attr~=val], :empty with comment node, @media not & prefers-color-scheme
+    const DongNodeHandle list = arena.createElement("div");
+    CHECK(arena.appendChild(doc, list) == DONG_RESULT_OK);
+
+    const DongNodeHandle h2 = arena.createElement("h2");
+    CHECK(arena.appendChild(list, h2) == DONG_RESULT_OK);
+    // Put a comment inside h2 -> h2 MUST still match :empty!
+    const DongNodeHandle cmt = arena.createComment("ignored comment");
+    CHECK(arena.appendChild(h2, cmt) == DONG_RESULT_OK);
+
+    DongNodeHandle spans[4]{};
+    for (int i = 0; i < 4; ++i) {
+        spans[i] = arena.createElement("span");
+        arena.addClass(spans[i], atoms.intern("tag"));
+        if (i == 1) arena.addClass(spans[i], atoms.intern("skip"));
+        if (i == 2) {
+            arena.setAttr(spans[i], atoms.intern("data-words"), "alpha urgent beta");
+            arena.setStateFlag(spans[i], static_cast<ElementStateFlags>(kElemStateFocusVisible), true);
+        }
+        CHECK(arena.appendChild(list, spans[i]) == DONG_RESULT_OK);
+    }
+
+    StyleSheetV2 s2;
+    s2.parse(R"(
+        h2:empty { color: #112233; }
+        span.tag:not(.skip, .absent), div.never:is(.x, .y) { background-color: #203040; }
+        :where(div > span.tag) { opacity: 0.25; }
+        span.tag { opacity: 0.9; }
+        span:nth-of-type(2) { border-top-width: 6px; border-top-style: solid; }
+        span:first-of-type { padding-left: 7px; }
+        span:last-of-type { padding-right: 9px; }
+        div > :nth-child(2n+1) { margin-top: 5px; }
+        span[data-words~="urgent"]:focus-visible { outline-width: 3px; outline-style: solid; }
+        span::selection { background-color: #ff00aa; }
+        @media not (max-width: 600px) {
+            span.tag { width: 120px; }
+        }
+        @media (prefers-color-scheme: dark) {
+            h2:empty { background-color: #050607; }
+        }
+    )", atoms);
+
+    AncestorBloomFilter bloom;
+    bloom.addElement(arena, list);
+
+    auto evalNode = [&](DongNodeHandle n, float vw, bool dark) {
+        ComputedStyleCore st{};
+        std::vector<MatchedRule> matched;
+        s2.collectMatchingRules(arena, n, bloom, matched, nullptr, vw, 720.0f, dark);
+        for (const auto& mr : matched) {
+            const auto& r = s2.rules()[mr.rule_index];
+            for (uint32_t k = 0; k < r.decl_count; ++k) {
+                applyDeclaration(s2.declarations()[r.decl_offset + k], s2.stringArena(), atoms, st, &rctx);
+            }
+        }
+        return st;
+    };
+
+    const ComputedStyleCore st_h2_light = evalNode(h2, 800.0f, false);
+    const ComputedStyleCore st_h2_dark = evalNode(h2, 800.0f, true);
+    CHECK(st_h2_light.color.rgba8 == DONG_RGBA8(0x11, 0x22, 0x33, 0xFF)); // :empty ignored comment!
+    CHECK(st_h2_light.margin[0].isPx() && std::fabs(st_h2_light.margin[0].value() - 5.0f) < 0.05f); // child #1 (2*0+1)
+    CHECK(st_h2_light.background_color.isTransparent());
+    CHECK(st_h2_dark.background_color.rgba8 == DONG_RGBA8(0x05, 0x06, 0x07, 0xFF)); // prefers-color-scheme: dark
+
+    const ComputedStyleCore st_s0 = evalNode(spans[0], 800.0f, false);
+    const ComputedStyleCore st_s0_narrow = evalNode(spans[0], 500.0f, false);
+    const ComputedStyleCore st_s1 = evalNode(spans[1], 800.0f, false);
+    const ComputedStyleCore st_s2 = evalNode(spans[2], 800.0f, false);
+    const ComputedStyleCore st_s3 = evalNode(spans[3], 800.0f, false);
+
+    CHECK(st_s0.background_color.rgba8 == DONG_RGBA8(0x20, 0x30, 0x40, 0xFF));
+    CHECK(st_s1.background_color.isTransparent()); // excluded by :not(.skip, .absent)
+    // :where() has 0 specificity, so span.tag { opacity: 0.9 } wins even though declared later/same!
+    CHECK(std::fabs(st_s0.opacityFloat() - 0.9f) < 0.02f);
+    CHECK(st_s0.padding[3].isPx() && std::fabs(st_s0.padding[3].value() - 7.0f) < 0.05f); // :first-of-type
+    CHECK(std::fabs(st_s1.borderWidthPx(0) - 6.0f) < 0.05f); // 2nd <span> (:nth-of-type(2)), even though 3rd child!
+    CHECK(st_s1.margin[0].isPx() && std::fabs(st_s1.margin[0].value() - 5.0f) < 0.05f); // 3rd child (:nth-child(2n+1))
+    CHECK(std::fabs(st_s2.rare().outline_width - 3.0f) < 0.05f); // [data-words~="urgent"]:focus-visible
+    CHECK(st_s3.padding[1].isPx() && std::fabs(st_s3.padding[1].value() - 9.0f) < 0.05f); // :last-of-type
+    CHECK(st_s0.width.isPx() && std::fabs(st_s0.width.value() - 120.0f) < 0.05f); // @media not (max-width: 600px)
+    CHECK(st_s0_narrow.width.isAuto());
+
+    std::vector<MatchedRule> sel_pseudo;
+    s2.collectMatchingPseudoRules(arena, spans[0], DONG_PSEUDO_SELECTION, bloom, sel_pseudo, 800.0f, 720.0f);
+    CHECK(sel_pseudo.size() == 1);
+
+    return 0;
+}
+
 int main() {
     if (test_sizeof_invariants() != 0) return 1;
     if (test_atom_table() != 0) return 1;
@@ -819,6 +1048,7 @@ int main() {
     if (test_cow_rare_data_and_bitset() != 0) return 1;
     if (test_tokenizer_url_quotes_comments() != 0) return 1;
     if (test_selector_bloom_and_cascade() != 0) return 1;
+    if (test_w2_css_keywords_border_image_radius_transforms_selectors() != 0) return 1;
     std::printf("ALL test_dom_style_v2 CHECKS PASSED\n");
     return 0;
 }
