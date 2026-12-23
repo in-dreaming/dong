@@ -5,11 +5,14 @@ export const TSFG_CAPABILITY_DENIED = -100;
 export const DONG_KEY = Object.freeze({ ENTER: 40, BACKSPACE: 42 });
 export const DONG_DRAW_CMD = Object.freeze({
   RECT: 0, ROUNDED_RECT: 1, IMAGE: 2, TEXT: 3, SHADOW: 4,
-  LINEAR_GRADIENT: 5, RADIAL_GRADIENT: 6, CONIC_GRADIENT: 7,
-  CLIP_PUSH: 10, CLIP_POP: 11, LAYER_PUSH: 12, LAYER_POP: 13, HOST_VIEW: 20,
+  LINEAR_GRADIENT: 5, RADIAL_GRADIENT: 6, CONIC_GRADIENT: 7, NINE_SLICE: 8,
+  CLIP_PUSH: 10, CLIP_POP: 11, LAYER_PUSH: 12, LAYER_POP: 13,
+  HOST_VIEW: 20, VIDEO_FRAME: 21, BACKDROP_FILTER: 22,
 });
 export const DONG_DRAW_FLAG = Object.freeze({
   INSET_SHADOW: 1, BORDER_DASHED: 2, BORDER_DOTTED: 4, HAS_TRANSFORM: 8, REPEATING: 16,
+  ELLIPTICAL_RADII: 32, HAS_FILTER: 64, COLOR_MATRIX: 128, TEXTURE_PREMUL: 256,
+  ADDITIVE: 512, PIXELATED: 1024,
 });
 
 const TRAPS = "fuel,depth,divide-zero,bounds,borrow-conflict,span-expired,span-readonly,span-escape,undefined-numeric,tdz,narrow,oom,invalid-handle,remainder-zero,shift-count,invalid-utf8".split(",");

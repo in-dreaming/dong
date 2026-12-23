@@ -31,6 +31,7 @@ import {
   IDENTITY_TRANSFORM,
   ShelfAtlas,
   WebGL2DrawListRenderer,
+  computeNineSliceQuads,
   multiplyTransform2d,
   transformRectAabb,
 } from "./webgl2-renderer.mjs";
@@ -54,6 +55,7 @@ export {
   WasiExitError,
   WebGL2DrawListRenderer,
   attachInputIme,
+  computeNineSliceQuads,
   connectDongHotReload,
   createDongHost,
   createTsfgHost,
@@ -344,6 +346,18 @@ export async function createDongWebApp(options) {
       checkAlive();
       dirty = true;
       return dongBundle.registerFontMemory(family, bytes, fontOpts);
+    },
+
+    registerVideoSource(videoId, source, meta) {
+      checkAlive();
+      dirty = true;
+      renderer?.registerVideoSource?.(videoId, source, meta);
+    },
+
+    unregisterVideoSource(videoId) {
+      checkAlive();
+      dirty = true;
+      renderer?.unregisterVideoSource?.(videoId);
     },
 
     clearMemoryFonts() {

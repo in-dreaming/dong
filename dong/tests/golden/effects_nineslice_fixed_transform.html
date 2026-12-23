@@ -1,0 +1,77 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html { margin: 0; padding: 0; width: 640px; height: 480px; overflow: hidden; }
+  body { margin: 0; padding: 14px; width: 640px; height: 480px; box-sizing: border-box; overflow: hidden; background: #111827; color: #f8fafc; font-family: sans-serif; font-size: 13px; position: relative; }
+  .nine-slice {
+    width: 240px;
+    height: 140px;
+    padding: 18px;
+    box-sizing: border-box;
+    border-style: solid;
+    border-width: 18px;
+    border-color: transparent;
+    border-image-source: url("nineslice_frame.png");
+    border-image-slice: 4 fill;
+    border-image-width: 18px;
+    border-image-repeat: stretch;
+    color: #fff;
+    font-weight: 700;
+  }
+  .dashed-box {
+    margin-top: 16px;
+    width: 240px;
+    height: 68px;
+    padding: 12px;
+    box-sizing: border-box;
+    border: 4px dashed #38bdf8;
+    border-radius: 30px / 14px;
+    background: #1e293b;
+  }
+  .dotted-box {
+    margin-top: 14px;
+    width: 240px;
+    height: 68px;
+    padding: 12px;
+    box-sizing: border-box;
+    border: 5px dotted #f472b6;
+    border-radius: 50% / 25%;
+    background: #1f2937;
+  }
+  .transformed {
+    position: absolute;
+    left: 340px;
+    top: 120px;
+    width: 180px;
+    height: 110px;
+    background: #0f766e;
+    border: 3px solid #2dd4bf;
+    border-radius: 14px;
+    padding: 14px;
+    box-sizing: border-box;
+    transform: translate(16px, 8px) rotate(-12deg) scale(1.08);
+    font-weight: 700;
+  }
+  .fixed-badge {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    padding: 10px 16px;
+    border-radius: 8px;
+    background: #dc2626;
+    color: #fff;
+    font-weight: 700;
+  }
+</style>
+</head>
+<body>
+  <div class="nine-slice">9-Slice Border Image</div>
+  <div class="dashed-box">Dashed + Elliptical 30px/14px</div>
+  <div class="dotted-box">Dotted + Elliptical 50%/25%</div>
+  <div class="transformed">2D Transform: rotate + scale</div>
+  <div class="fixed-badge">position: fixed</div>
+</body>
+</html>

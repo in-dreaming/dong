@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_MOD_DIR = path.join(PKG_ROOT, "src-mod");
 const OUT_FILE = path.join(PKG_ROOT, "src", "index.mjs");
-const HARD_MAX_RAW_BYTES = 31000;
+const HARD_MAX_RAW_BYTES = 35500;
 const HARD_MAX_BROTLI_BYTES = 18500;
 
 const MODULE_ORDER = [
@@ -259,9 +259,13 @@ function applyGlobalAliases(tokens) {
     [["Math", ".", "ceil"], "_cl", "Math.ceil"],
     [["Math", ".", "round"], "_rn", "Math.round"],
     [["Math", ".", "abs"], "_ab", "Math.abs"],
+    [["Math", ".", "floor"], "_fl", "Math.floor"],
     [["Math", ".", "trunc"], "_tr", "Math.trunc"],
     [["Math", ".", "sin"], "_sn", "Math.sin"],
     [["Math", ".", "cos"], "_cs", "Math.cos"],
+    [["Object", ".", "freeze"], "_fr", "Object.freeze"],
+    [["Array", ".", "from"], "_af", "Array.from"],
+    [["Number", ".", "isFinite"], "_nf", "Number.isFinite"],
     [["Math"], "_M", "Math"],
     [["BigInt"], "_BI", "BigInt"],
     [["String"], "_S", "String"],
@@ -519,7 +523,6 @@ function collectSafeRenames(tokens) {
         declared.add(id);
       }
       if (id.length >= 2 && top === "par" && prev && (prev.value === "(" || prev.value === ",") && next && (next.value === "," || next.value === ")" || next.value === "=")) {
-        // Arrow or function parameter list check
         let d = 1;
         let k = i + 1;
         while (k < list.length && d > 0) {
@@ -598,6 +601,7 @@ function emitMinified(tokens) {
     } else if (tok.type === "word" && prev?.value !== ".") {
       if (val === "true") val = "!0";
       else if (val === "false") val = "!1";
+      else if (val === "undefined") val = "void 0";
     }
     const next = { type: tok.type, value: val };
     const closingHeader = val === ")" && headerParens.length > 0 && headerParens[headerParens.length - 1] === 1;
@@ -641,6 +645,103 @@ function emitMinified(tokens) {
   return out.join("").replace(/;}/g, "}");
 }
 
+function hoistRepeatedProps(tokens) {
+  // Pure-JS, zero-eval optimization: hoist repeated `.prop` accesses (and repeated string literals)
+  // into short top-level constants strictly when net raw-byte savings > 0.
+  const skipProps = new Set(["prototype", "constructor", "default", "then", "catch", "finally"]);
+  const propCounts = new Map();
+  const strCounts = new Map();
+  const usedIds = new Set([...KEEP_GLOBALS]);
+  const scan = (list) => {
+    for (let i = 0; i < list.length; i += 1) {
+      const t = list[i];
+      if (t.type === "tpl") {
+        for (const p of t.value) if (p.type === "tpl_expr") scan(p.tokens);
+        continue;
+      }
+      if (t.type === "word") usedIds.add(t.value);
+      if (t.type === "str" && t.value.length >= 6) {
+        strCounts.set(t.value, (strCounts.get(t.value) || 0) + 1);
+      }
+      if (t.type === "punct" && (t.value === "." || t.value === "?.")) {
+        const next = list[i + 1];
+        const next2 = list[i + 2];
+        if (next && next.type === "word" && next.value.length >= 5 && !skipProps.has(next.value)) {
+          if (list[i - 2]?.value === "new" && next2?.value === "(") continue;
+          propCounts.set(next.value, (propCounts.get(next.value) || 0) + 1);
+        }
+      }
+    }
+  };
+  scan(tokens);
+  const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const pool = [];
+  for (const pre of ["_", "$"]) {
+    for (const c of chars) {
+      const name = pre + c;
+      if (!usedIds.has(name) && !RESERVED_WORDS.has(name)) pool.push(name);
+    }
+  }
+  const cands = [];
+  for (const [prop, count] of propCounts) {
+    const net = count * (prop.length - 3) - (prop.length + 6);
+    if (net > 0) cands.push({ kind: "prop", key: prop, lit: JSON.stringify(prop), net });
+  }
+  for (const [str, count] of strCounts) {
+    // Only hoist if no property shares same literal (deduped below).
+    const net = count * (str.length - 2) - (str.length + 4);
+    if (net > 0) cands.push({ kind: "str", key: str, lit: str, net });
+  }
+  cands.sort((a, b) => b.net - a.net);
+  const chosen = [];
+  const propMap = new Map();
+  const strMap = new Map();
+  let pIdx = 0;
+  for (const c of cands) {
+    if (pIdx >= pool.length) break;
+    if (c.kind === "prop") {
+      const k = pool[pIdx++];
+      propMap.set(c.key, k);
+      chosen.push([k, c.lit]);
+    } else if (!strMap.has(c.key)) {
+      const k = pool[pIdx++];
+      strMap.set(c.key, k);
+      chosen.push([k, c.lit]);
+    }
+  }
+  if (chosen.length === 0) return { prefixTokens: [], tokens };
+
+  const rewrite = (list) => {
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const t = list[i];
+      if (t.type === "tpl") {
+        t.value = t.value.map((p) => (p.type === "tpl_expr" ? { ...p, tokens: rewrite(p.tokens) } : p));
+        out.push(t);
+        continue;
+      }
+      const next = list[i + 1];
+      if (t.type === "punct" && (t.value === "." || t.value === "?.") && next && next.type === "word" && propMap.has(next.value) && !(list[i - 2]?.value === "new" && list[i + 2]?.value === "(")) {
+        if (t.value === "?.") out.push({ type: "punct", value: "?.", nlBefore: false });
+        out.push({ type: "punct", value: "[", nlBefore: false });
+        out.push({ type: "word", value: propMap.get(next.value), nlBefore: false });
+        out.push({ type: "punct", value: "]", nlBefore: false });
+        i += 1;
+        continue;
+      }
+      if (t.type === "str" && strMap.has(t.value)) {
+        out.push({ type: "word", value: strMap.get(t.value), nlBefore: t.nlBefore });
+        continue;
+      }
+      out.push(t);
+    }
+    return out;
+  };
+  const rewritten = rewrite(tokens);
+  const prefixTokens = tokenizeJs(`let ${chosen.map(([k, v]) => `${k}=${v}`).join(",")};`);
+  return { prefixTokens, tokens: rewritten };
+}
+
 function build() {
   const parts = MODULE_ORDER.map((m) => stripModuleSyntax(fs.readFileSync(path.join(SRC_MOD_DIR, m), "utf8")));
   let tokens = tokenizeJs(parts.join("\n"));
@@ -652,6 +753,8 @@ function build() {
   tokens = mergeConsecutiveDecls(tokens);
   tokens = collapseRedundantSyntax(tokens);
   const renamed = collectSafeRenames(tokens);
+  const { prefixTokens: propPrefix, tokens: propTokens } = hoistRepeatedProps(tokens);
+  tokens = propPrefix.length ? [...propPrefix, ...propTokens] : propTokens;
   tokens = [...tokens, { type: "punct", value: ";", nlBefore: false }, ...exportTokens];
   const output = `// SPDX-License-Identifier: MIT\n${stripSingleBracesAndSemicolons(emitMinified(tokens))}\n`;
   fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });

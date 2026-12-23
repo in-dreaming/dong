@@ -27,11 +27,14 @@ export const DONG_DRAW_CMD = Object.freeze({
   GRADIENT: 5,
   RADIAL_GRADIENT: 6,
   CONIC_GRADIENT: 7,
+  NINE_SLICE: 8,
   CLIP_PUSH: 10,
   CLIP_POP: 11,
   LAYER_PUSH: 12,
   LAYER_POP: 13,
   HOST_VIEW: 20,
+  VIDEO_FRAME: 21,
+  BACKDROP_FILTER: 22,
 });
 
 export const DONG_DRAW_FLAG = Object.freeze({
@@ -41,6 +44,12 @@ export const DONG_DRAW_FLAG = Object.freeze({
   BORDER_DOTTED: 1 << 2,
   HAS_TRANSFORM: 1 << 3,
   REPEATING: 1 << 4,
+  ELLIPTICAL_RADII: 1 << 5,
+  HAS_FILTER: 1 << 6,
+  COLOR_MATRIX: 1 << 7,
+  TEXTURE_PREMUL: 1 << 8,
+  ADDITIVE: 1 << 9,
+  PIXELATED: 1 << 10,
 });
 
 /**
@@ -83,6 +92,15 @@ export const EXPECTED_DRAWLIST_LAYOUT = Object.freeze({
   glyphPenXOffset: 4,
   glyphFontIdOffset: 12,
   glyphFlagsOffset: 20,
+  cmdNineSliceUv: 168,
+  cmdNineSliceBorder: 184,
+  cmdFilterBlur: 200,
+  cmdFilterOpacity: 204,
+  cmdFilterColorMtx: 208,
+  cmdVideoId: 272,
+  cmdVideoFormat: 276,
+  cmdVideoColorSpace: 280,
+  cmdVideoColorRange: 284,
 });
 
 const LAYOUT_FIELD_KEYS = [
@@ -122,6 +140,12 @@ const LAYOUT_FIELD_KEYS = [
   "glyphPenXOffset",
   "glyphFontIdOffset",
   "glyphFlagsOffset",
+  "cmdNineSliceUv",
+  "cmdNineSliceBorder",
+  "cmdFilterBlur",
+  "cmdFilterOpacity",
+  "cmdFilterColorMtx",
+  "cmdVideoId",
 ];
 
 /**
@@ -260,6 +284,42 @@ export function readDrawListCommands(exports, memoryView, enginePtr, layout = EX
           dv.getFloat32(base + layout.cmdTransform + 16, true),
           dv.getFloat32(base + layout.cmdTransform + 20, true),
         ],
+        nineSliceUv: [
+          dv.getFloat32(base + layout.cmdNineSliceUv + 0, true),
+          dv.getFloat32(base + layout.cmdNineSliceUv + 4, true),
+          dv.getFloat32(base + layout.cmdNineSliceUv + 8, true),
+          dv.getFloat32(base + layout.cmdNineSliceUv + 12, true),
+        ],
+        nineSliceBorder: [
+          dv.getFloat32(base + layout.cmdNineSliceBorder + 0, true),
+          dv.getFloat32(base + layout.cmdNineSliceBorder + 4, true),
+          dv.getFloat32(base + layout.cmdNineSliceBorder + 8, true),
+          dv.getFloat32(base + layout.cmdNineSliceBorder + 12, true),
+        ],
+        filterBlur: dv.getFloat32(base + layout.cmdFilterBlur, true),
+        filterOpacity: dv.getFloat32(base + layout.cmdFilterOpacity, true),
+        filterColorMtx: [
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 0, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 4, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 8, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 12, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 16, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 20, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 24, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 28, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 32, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 36, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 40, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 44, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 48, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 52, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 56, true),
+          dv.getFloat32(base + layout.cmdFilterColorMtx + 60, true),
+        ],
+        videoId: dv.getUint32(base + layout.cmdVideoId, true),
+        videoFormat: dv.getUint32(base + layout.cmdVideoFormat, true),
+        videoColorSpace: dv.getUint32(base + layout.cmdVideoColorSpace, true),
+        videoColorRange: dv.getUint32(base + layout.cmdVideoColorRange, true),
       };
     }
     return out;

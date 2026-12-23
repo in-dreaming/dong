@@ -1,0 +1,31 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 640px; height: 480px; position: relative; background: #0f172a; font-family: sans-serif; color: #f8fafc; overflow: hidden; }
+  .grad-linear { position: absolute; left: 16px; top: 16px; width: 190px; height: 110px; border-radius: 12px; background: linear-gradient(135deg, #ef4444, #f59e0b, #3b82f6); box-shadow: 0 8px 18px rgba(0,0,0,0.6), inset 0 0 12px rgba(255,255,255,0.45); }
+  .grad-radial { position: absolute; left: 224px; top: 16px; width: 190px; height: 110px; border-radius: 12px; background: radial-gradient(circle at 50% 50%, #fef08a, #10b981, #064e3b); box-shadow: 4px 6px 14px rgba(16,185,129,0.5); }
+  .grad-conic { position: absolute; left: 432px; top: 16px; width: 190px; height: 110px; border-radius: 55px; background: conic-gradient(from 0deg, #ec4899, #8b5cf6, #06b6d4, #22c55e, #ec4899); }
+  .layer-group { position: absolute; left: 24px; top: 156px; width: 250px; height: 140px; opacity: 0.65; }
+  .lg-a { position: absolute; left: 0; top: 0; width: 150px; height: 100px; background: #e11d48; border-radius: 10px; }
+  .lg-b { position: absolute; left: 60px; top: 30px; width: 150px; height: 100px; background: #2563eb; border-radius: 10px; }
+  .blur-box { position: absolute; left: 320px; top: 164px; width: 180px; height: 110px; border-radius: 16px; background: #22d3ee; filter: blur(16px); }
+  .backdrop-scene { position: absolute; left: 24px; top: 322px; width: 592px; height: 132px; border-radius: 12px; background: linear-gradient(90deg, #f97316 0%, #f97316 20%, #0ea5e9 20%, #0ea5e9 40%, #84cc16 40%, #84cc16 60%, #a855f7 60%, #a855f7 80%, #ec4899 80%, #ec4899 100%); }
+  .backdrop-card { position: absolute; left: 104px; top: 344px; width: 432px; height: 88px; border-radius: 14px; background: rgba(15, 23, 42, 0.35); border: 2px solid rgba(255, 255, 255, 0.55); backdrop-filter: blur(8px); padding: 14px; box-sizing: border-box; font-weight: 700; font-size: 16px; }
+</style>
+</head>
+<body>
+  <div class="grad-linear"></div>
+  <div class="grad-radial"></div>
+  <div class="grad-conic"></div>
+  <div class="layer-group">
+    <div class="lg-a"></div>
+    <div class="lg-b"></div>
+  </div>
+  <div class="blur-box"></div>
+  <div class="backdrop-scene"></div>
+  <div class="backdrop-card">Backdrop Blur Glass Card (8px)</div>
+</body>
+</html>

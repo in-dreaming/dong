@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 export declare const DONG_WEB_ABI_VERSION: 2;
-export declare const DONG_DRAWLIST_ABI_VERSION: 2;
+export declare const DONG_DRAWLIST_ABI_VERSION: 3;
 export declare const TSFG_CAPABILITY_DENIED: -100;
 
 export declare const DONG_KEY: Readonly<{
@@ -17,11 +17,14 @@ export declare const DONG_DRAW_CMD: Readonly<{
   LINEAR_GRADIENT: 5;
   RADIAL_GRADIENT: 6;
   CONIC_GRADIENT: 7;
+  NINE_SLICE: 8;
   CLIP_PUSH: 10;
   CLIP_POP: 11;
   LAYER_PUSH: 12;
   LAYER_POP: 13;
   HOST_VIEW: 20;
+  VIDEO_FRAME: 21;
+  BACKDROP_FILTER: 22;
 }>;
 
 export declare const DONG_DRAW_FLAG: Readonly<{
@@ -30,6 +33,12 @@ export declare const DONG_DRAW_FLAG: Readonly<{
   BORDER_DOTTED: number;
   HAS_TRANSFORM: number;
   REPEATING: number;
+  ELLIPTICAL_RADII: number;
+  HAS_FILTER: number;
+  COLOR_MATRIX: number;
+  TEXTURE_PREMUL: number;
+  ADDITIVE: number;
+  PIXELATED: number;
 }>;
 
 export declare class WebCapabilityError extends Error {

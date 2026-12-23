@@ -38,6 +38,86 @@ const MODE_INSET_SHADOW = 7;
 export const IDENTITY_TRANSFORM = Object.freeze([1, 0, 0, 1, 0, 0]);
 
 /**
+ * Computes up to 9 destination quads and source UV sub-rects for a `NINE_SLICE` draw command,
+ * preserving unstretched corners while stretching edge and center cells.
+ *
+ * @param {{ x: number, y: number, width: number, height: number }} rect
+ * @param {ArrayLike<number>} uv `[u0, v0, u1, v1]`
+ * @param {ArrayLike<number>} sliceUv `[top, right, bottom, left]` fractions in `[0, 1]`
+ * @param {ArrayLike<number>} borderPx `[top, right, bottom, left]` destination widths in px
+ * @returns {Array<{ x: number, y: number, width: number, height: number, u0: number, v0: number, u1: number, v1: number }>}
+ */
+export function computeNineSliceQuads(rect, uv, sliceUv, borderPx) {
+  const rw = rect.width;
+  const rh = rect.height;
+  if (rw <= 0 || rh <= 0) return [];
+  const emptyUv = !uv || (uv[0] === 0 && uv[1] === 0 && uv[2] === 0 && uv[3] === 0);
+  const u0 = emptyUv ? 0 : uv[0];
+  const v0 = emptyUv ? 0 : uv[1];
+  const u1 = emptyUv ? 1 : uv[2];
+  const v1 = emptyUv ? 1 : uv[3];
+  const du = u1 - u0;
+  const dv = v1 - v0;
+
+  let st = Math.max(0, Math.min(1, sliceUv?.[0] || 0));
+  let sr = Math.max(0, Math.min(1, sliceUv?.[1] || 0));
+  let sb = Math.max(0, Math.min(1, sliceUv?.[2] || 0));
+  let sl = Math.max(0, Math.min(1, sliceUv?.[3] || 0));
+  if (sl + sr > 1) {
+    const inv = 1 / (sl + sr);
+    sl *= inv;
+    sr *= inv;
+  }
+  if (st + sb > 1) {
+    const inv = 1 / (st + sb);
+    st *= inv;
+    sb *= inv;
+  }
+
+  let wt = Math.max(0, borderPx?.[0] || 0);
+  let wr = Math.max(0, borderPx?.[1] || 0);
+  let wb = Math.max(0, borderPx?.[2] || 0);
+  let wl = Math.max(0, borderPx?.[3] || 0);
+  if (wl + wr > rw) {
+    const inv = rw / (wl + wr);
+    wl *= inv;
+    wr *= inv;
+  }
+  if (wt + wb > rh) {
+    const inv = rh / (wt + wb);
+    wt *= inv;
+    wb *= inv;
+  }
+
+  const xs = [rect.x, rect.x + wl, rect.x + rw - wr, rect.x + rw];
+  const ys = [rect.y, rect.y + wt, rect.y + rh - wb, rect.y + rh];
+  const us = [u0, u0 + du * sl, u1 - du * sr, u1];
+  const vs = [v0, v0 + dv * st, v1 - dv * sb, v1];
+  const quads = [];
+  for (let row = 0; row < 3; row += 1) {
+    const qh = ys[row + 1] - ys[row];
+    const svSpan = vs[row + 1] - vs[row];
+    if (qh <= 1e-4 || svSpan <= 1e-6) continue;
+    for (let col = 0; col < 3; col += 1) {
+      const qw = xs[col + 1] - xs[col];
+      const suSpan = us[col + 1] - us[col];
+      if (qw <= 1e-4 || suSpan <= 1e-6) continue;
+      quads.push({
+        x: xs[col],
+        y: ys[row],
+        width: qw,
+        height: qh,
+        u0: us[col],
+        v0: vs[row],
+        u1: us[col + 1],
+        v1: vs[row + 1],
+      });
+    }
+  }
+  return quads;
+}
+
+/**
  * Multiplies two 2D affine matrices `[a, b, c, d, tx, ty]` (`parent * local`).
  * Maps point `(x, y)` to `(a*x + c*y + tx, b*x + d*y + ty)`.
  * @param {ArrayLike<number>} parent
@@ -143,9 +223,41 @@ void main() {
     float aa = max(fwidth(dist), 1e-4);
     float outerA = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
     float a = outerA;
-    if (v_params.z > 0.0) {
-      float innerA = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist + v_params.z);
+    float stroke = v_params.z;
+    if (stroke > 0.0) {
+      float innerA = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist + stroke);
       a = clamp(outerA - innerA, 0.0, 1.0);
+      int borderStyle = int(v_params.w + 0.5);
+      if (borderStyle > 0 && a > 0.0) {
+        vec2 rectSize = max(v_rect.zw, vec2(1.0));
+        vec2 halfSize = rectSize * 0.5;
+        float totalPerim = max(2.0 * (rectSize.x + rectSize.y), 1.0);
+        float dxEdge = halfSize.x - abs(p.x);
+        float dyEdge = halfSize.y - abs(p.y);
+        float s = 0.0;
+        if (dyEdge <= dxEdge) {
+          s = (p.y <= 0.0) ? (p.x + halfSize.x) : (rectSize.x + rectSize.y + (halfSize.x - p.x));
+        } else {
+          s = (p.x >= 0.0) ? (rectSize.x + (p.y + halfSize.y)) : (2.0 * rectSize.x + rectSize.y + (halfSize.y - p.y));
+        }
+        if (borderStyle == 1) {
+          float nomPeriod = max(stroke * 5.0, 7.0);
+          float segs = max(floor(totalPerim / nomPeriod + 0.5), 4.0);
+          float period = totalPerim / segs;
+          float dashW = period * 0.6;
+          float phase = fract(s / period) * period;
+          float dDash = (phase <= dashW) ? max(-phase, phase - dashW) : min(phase - dashW, period - phase);
+          a *= clamp(0.5 - dDash / max(aa, 1.0), 0.0, 1.0);
+        } else {
+          float nomPeriod = max(stroke * 2.1, 3.0);
+          float segs = max(floor(totalPerim / nomPeriod + 0.5), 4.0);
+          float period = totalPerim / segs;
+          float phase = (fract(s / period) - 0.5) * period;
+          float radial = dist + stroke * 0.5;
+          float dotDist = length(vec2(phase, radial)) - stroke * 0.48;
+          a *= clamp(0.5 - dotDist / max(aa, 0.75), 0.0, 1.0);
+        }
+      }
     }
     fragColor = vec4(v_color.rgb, v_color.a * a);
   } else if (mode == 2) {
@@ -273,6 +385,82 @@ void main() {
     col.a *= 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
   }
   fragColor = col;
+}`;
+
+const BACKDROP_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_corner;
+uniform vec2 u_viewport;
+uniform vec4 u_rect;
+uniform vec4 u_uvRect;
+uniform vec4 u_xform0;
+uniform vec2 u_xform1;
+out vec2 v_local;
+out vec2 v_uv;
+void main() {
+  vec2 lp = u_rect.xy + a_corner * u_rect.zw;
+  vec2 pos = vec2(
+    u_xform0.x * lp.x + u_xform0.z * lp.y + u_xform1.x,
+    u_xform0.y * lp.x + u_xform0.w * lp.y + u_xform1.y
+  );
+  vec2 ndc = vec2((pos.x / max(u_viewport.x, 1.0)) * 2.0 - 1.0,
+                  1.0 - (pos.y / max(u_viewport.y, 1.0)) * 2.0);
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_local = a_corner;
+  v_uv = mix(u_uvRect.xy, u_uvRect.zw, a_corner);
+}`;
+
+const BACKDROP_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec4 u_rect;
+uniform vec4 u_radii;
+uniform vec2 u_step;
+uniform float u_opacity;
+uniform int u_useColorMtx;
+uniform vec4 u_colorRow0;
+uniform vec4 u_colorRow1;
+uniform vec4 u_colorRow2;
+uniform vec4 u_colorOffset;
+in vec2 v_local;
+in vec2 v_uv;
+out vec4 fragColor;
+float roundedBoxSdf4(vec2 p, vec2 size, vec4 radii) {
+  vec2 halfSize = max(size * 0.5, vec2(0.001));
+  float r = (p.x > 0.0)
+    ? ((p.y > 0.0) ? radii.z : radii.y)
+    : ((p.y > 0.0) ? radii.w : radii.x);
+  r = clamp(r, 0.0, min(halfSize.x, halfSize.y));
+  vec2 q = abs(p) - (halfSize - vec2(r));
+  return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+void main() {
+  vec4 acc;
+  if (length(u_step) > 1e-6) {
+    acc = texture(u_tex, v_uv) * 0.227027;
+    acc += texture(u_tex, v_uv + u_step * 1.384615) * 0.316216;
+    acc += texture(u_tex, v_uv - u_step * 1.384615) * 0.316216;
+    acc += texture(u_tex, v_uv + u_step * 3.230769) * 0.070270;
+    acc += texture(u_tex, v_uv - u_step * 3.230769) * 0.070270;
+  } else {
+    acc = texture(u_tex, v_uv);
+  }
+  if (u_useColorMtx != 0) {
+    vec3 rgb = vec3(
+      dot(acc.rgb, u_colorRow0.rgb) + u_colorOffset.r * acc.a,
+      dot(acc.rgb, u_colorRow1.rgb) + u_colorOffset.g * acc.a,
+      dot(acc.rgb, u_colorRow2.rgb) + u_colorOffset.b * acc.a
+    );
+    acc.rgb = clamp(rgb, 0.0, max(acc.a, 1.0));
+  }
+  float mask = 1.0;
+  if (max(max(u_radii.x, u_radii.y), max(u_radii.z, u_radii.w)) > 0.25) {
+    vec2 p = (v_local - 0.5) * u_rect.zw;
+    float dist = roundedBoxSdf4(p, u_rect.zw, u_radii);
+    float aa = max(fwidth(dist), 1e-4);
+    mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
+  }
+  fragColor = vec4(acc.rgb, acc.a) * (u_opacity * mask);
 }`;
 
 function compileProgram(gl, vsSrc, fsSrc) {
@@ -405,6 +593,8 @@ export class WebGL2DrawListRenderer {
     this._fontPathCache = new Map();
     /** @type {Map<number, { sourcePath: string, texture: WebGLTexture | null, width: number, height: number, loading: boolean }>} */
     this._imageCache = new Map();
+    /** @type {Map<number, { source: any, texture: WebGLTexture | null, width: number, height: number, lastTime: number, isExternalTex: boolean }>} */
+    this._videoCache = new Map();
     /** @type {Array<{ fbo: WebGLFramebuffer, tex: WebGLTexture, depthStencil: WebGLRenderbuffer, width: number, height: number, inUse: boolean }>} */
     this._fboPool = [];
     this._rasterScratchCap = 65536;
@@ -437,6 +627,10 @@ export class WebGL2DrawListRenderer {
       layerCount: 0,
       hostViews: 0,
       atlasUploads: 0,
+      nineSlices: 0,
+      videoFrames: 0,
+      backdropFilters: 0,
+      dashedBorders: 0,
       overlayStateRestored: false,
     };
 
@@ -467,6 +661,24 @@ export class WebGL2DrawListRenderer {
         stopCount: gl.getUniformLocation(this._gradProg, "u_stopCount"),
         stopPos: gl.getUniformLocation(this._gradProg, "u_stopPos"),
         stopColors: gl.getUniformLocation(this._gradProg, "u_stopColors"),
+      };
+
+      this._backdropProg = compileProgram(gl, BACKDROP_VS, BACKDROP_FS);
+      this._backdropLocs = {
+        viewport: gl.getUniformLocation(this._backdropProg, "u_viewport"),
+        rect: gl.getUniformLocation(this._backdropProg, "u_rect"),
+        uvRect: gl.getUniformLocation(this._backdropProg, "u_uvRect"),
+        xform0: gl.getUniformLocation(this._backdropProg, "u_xform0"),
+        xform1: gl.getUniformLocation(this._backdropProg, "u_xform1"),
+        tex: gl.getUniformLocation(this._backdropProg, "u_tex"),
+        radii: gl.getUniformLocation(this._backdropProg, "u_radii"),
+        step: gl.getUniformLocation(this._backdropProg, "u_step"),
+        opacity: gl.getUniformLocation(this._backdropProg, "u_opacity"),
+        useColorMtx: gl.getUniformLocation(this._backdropProg, "u_useColorMtx"),
+        colorRow0: gl.getUniformLocation(this._backdropProg, "u_colorRow0"),
+        colorRow1: gl.getUniformLocation(this._backdropProg, "u_colorRow1"),
+        colorRow2: gl.getUniformLocation(this._backdropProg, "u_colorRow2"),
+        colorOffset: gl.getUniformLocation(this._backdropProg, "u_colorOffset"),
       };
 
       this._quadVbo = gl.createBuffer();
@@ -1260,6 +1472,177 @@ export class WebGL2DrawListRenderer {
   }
 
   /**
+   * Registers an `HTMLVideoElement`, canvas, `ImageBitmap`, or raw `WebGLTexture` for `VIDEO_FRAME` commands.
+   * @param {number} videoId
+   * @param {any} source
+   * @param {{ isExternalTexture?: boolean, width?: number, height?: number }} [meta]
+   */
+  registerVideoSource(videoId, source, meta = {}) {
+    const id = videoId >>> 0;
+    const prev = this._videoCache.get(id);
+    if (prev && !prev.isExternalTex && prev.texture && prev.source !== source) {
+      this.gl.deleteTexture(prev.texture);
+    }
+    const isExternalTex = Boolean(meta.isExternalTexture);
+    this._videoCache.set(id, {
+      source,
+      texture: isExternalTex ? source : null,
+      width: meta.width || source?.videoWidth || source?.width || 0,
+      height: meta.height || source?.videoHeight || source?.height || 0,
+      lastTime: -1,
+      isExternalTex,
+    });
+  }
+
+  /**
+   * Unregisters a video source and releases its owned WebGLTexture if created internally.
+   * @param {number} videoId
+   */
+  unregisterVideoSource(videoId) {
+    const id = videoId >>> 0;
+    const prev = this._videoCache.get(id);
+    if (!prev) return;
+    if (!prev.isExternalTex && prev.texture) {
+      this.gl.deleteTexture(prev.texture);
+    }
+    this._videoCache.delete(id);
+  }
+
+  _resolveVideoTexture(videoId) {
+    const entry = this._videoCache.get(videoId >>> 0);
+    if (!entry || !entry.source) return null;
+    if (entry.isExternalTex) return entry.texture;
+    const src = entry.source;
+    const isVideoEl = typeof src.readyState === "number";
+    if (isVideoEl && src.readyState < 2) return entry.texture;
+    const w = src.videoWidth || src.width || entry.width;
+    const h = src.videoHeight || src.height || entry.height;
+    if (w <= 0 || h <= 0) return entry.texture;
+    const curTime = typeof src.currentTime === "number" ? src.currentTime : -2;
+    if (entry.texture && isVideoEl && curTime >= 0 && curTime === entry.lastTime) {
+      return entry.texture;
+    }
+    const gl = this.gl;
+    if (!entry.texture) {
+      entry.texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+    }
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    if (gl.UNPACK_FLIP_Y_WEBGL !== undefined) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    if (gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    entry.width = w;
+    entry.height = h;
+    entry.lastTime = curTime;
+    return entry.texture;
+  }
+
+  _drawBackdropFilter(cmd) {
+    const { rect, radii } = cmd;
+    if (rect.width <= 0 || rect.height <= 0) return;
+    this._flushBatch();
+    const gl = this.gl;
+    const blur = Math.max(0, Number(cmd.filterBlur) || 0);
+    const opacity = Number.isFinite(cmd.filterOpacity) ? Math.max(0, Math.min(1, cmd.filterOpacity)) : 1;
+    const hasColorMtx = (cmd.flags & DONG_DRAW_FLAG.COLOR_MATRIX) !== 0 && cmd.filterColorMtx;
+    const mtx = cmd.filterColorMtx;
+    const cap = this._acquireFbo(this._physW, this._physH);
+    const useBlur = blur > 0.25;
+    const tmp = useBlur ? this._acquireFbo(this._physW, this._physH) : null;
+
+    const aabb = transformRectAabb(rect, this._currentTransform);
+    const px = Math.max(0, Math.min(this._physW, Math.floor(aabb.x * this.dpr)));
+    const pyTop = Math.max(0, Math.min(this._physH, Math.floor(aabb.y * this.dpr)));
+    const pw = Math.max(1, Math.min(this._physW - px, Math.ceil(aabb.width * this.dpr)));
+    const ph = Math.max(1, Math.min(this._physH - pyTop, Math.ceil(aabb.height * this.dpr)));
+    const pyBottom = Math.max(0, this._physH - (pyTop + ph));
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, cap.tex);
+    if (typeof gl.copyTexSubImage2D === "function") {
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, px, pyBottom, px, pyBottom, pw, ph);
+    }
+
+    const u0 = px / this._physW;
+    const u1 = (px + pw) / this._physW;
+    const vTop = (pyBottom + ph) / this._physH;
+    const vBot = pyBottom / this._physH;
+    const L = this._backdropLocs;
+    const m = this._currentTransform;
+
+    gl.useProgram(this._backdropProg);
+    gl.bindVertexArray(this._gradVao);
+    gl.uniform1i(L.tex, 0);
+    gl.uniform2f(L.viewport, this._viewportW, this._viewportH);
+
+    if (useBlur && tmp) {
+      const sigma = Math.min(blur * 0.5 * this.dpr, 16);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.BLEND);
+      // Pass 1: horizontal separable blur into `tmp`.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, tmp.fbo);
+      gl.viewport(0, 0, this._physW, this._physH);
+      gl.bindTexture(gl.TEXTURE_2D, cap.tex);
+      gl.uniform4f(L.rect, 0, 0, this._viewportW, this._viewportH);
+      gl.uniform4f(L.uvRect, 0, 1, 1, 0);
+      gl.uniform4f(L.xform0, 1, 0, 0, 1);
+      gl.uniform2f(L.xform1, 0, 0);
+      gl.uniform4f(L.radii, 0, 0, 0, 0);
+      gl.uniform2f(L.step, sigma / this._physW, 0);
+      gl.uniform1f(L.opacity, 1);
+      gl.uniform1i(L.useColorMtx, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      this.lastFrameStats.drawCalls += 1;
+
+      // Restore active framebuffer, clip, and stencil before final vertical blur composite.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._activeFbo);
+      gl.viewport(0, 0, this._physW, this._physH);
+      const topClip = this._clipStack.length > 0 ? this._clipStack[this._clipStack.length - 1].rect : null;
+      this._applyScissor(topClip);
+      if (this._stencilDepth > 0) {
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilFunc(gl.EQUAL, this._stencilDepth, 0xff);
+      }
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.bindTexture(gl.TEXTURE_2D, tmp.tex);
+      gl.uniform2f(L.step, 0, sigma / this._physH);
+    } else {
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.bindTexture(gl.TEXTURE_2D, cap.tex);
+      gl.uniform2f(L.step, 0, 0);
+    }
+
+    gl.uniform4f(L.rect, rect.x, rect.y, rect.width, rect.height);
+    gl.uniform4f(L.uvRect, u0, vTop, u1, vBot);
+    gl.uniform4f(L.xform0, m[0], m[1], m[2], m[3]);
+    gl.uniform2f(L.xform1, m[4], m[5]);
+    gl.uniform4f(L.radii, radii[0], radii[1], radii[2], radii[3]);
+    gl.uniform1f(L.opacity, opacity);
+    gl.uniform1i(L.useColorMtx, hasColorMtx ? 1 : 0);
+    if (hasColorMtx) {
+      gl.uniform4f(L.colorRow0, mtx[0], mtx[1], mtx[2], mtx[3]);
+      gl.uniform4f(L.colorRow1, mtx[4], mtx[5], mtx[6], mtx[7]);
+      gl.uniform4f(L.colorRow2, mtx[8], mtx[9], mtx[10], mtx[11]);
+      gl.uniform4f(L.colorOffset, mtx[12], mtx[13], mtx[14], mtx[15]);
+    }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.lastFrameStats.drawCalls += 1;
+    this.lastFrameStats.backdropFilters += 1;
+
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    cap.inUse = false;
+    if (tmp) tmp.inUse = false;
+  }
+
+  /**
    * Renders the current frame's `DongDrawList` from Wasm linear memory.
    *
    * @param {Record<string, any>} exports
@@ -1288,6 +1671,10 @@ export class WebGL2DrawListRenderer {
     stats.layerCount = 0;
     stats.hostViews = 0;
     stats.atlasUploads = 0;
+    stats.nineSlices = 0;
+    stats.videoFrames = 0;
+    stats.backdropFilters = 0;
+    stats.dashedBorders = 0;
     stats.overlayStateRestored = false;
 
     const cmds = readDrawListCommands(exports, memoryView, enginePtr, this.layout);
@@ -1341,6 +1728,10 @@ export class WebGL2DrawListRenderer {
 
           case DONG_DRAW_CMD.ROUNDED_RECT: {
             const isPlain = cmd.radius <= 0.25 && cmd.strokeWidth <= 0;
+            const borderStyle = cmd.strokeWidth > 0
+              ? ((cmd.flags & DONG_DRAW_FLAG.BORDER_DASHED) ? 1 : (cmd.flags & DONG_DRAW_FLAG.BORDER_DOTTED) ? 2 : 0)
+              : 0;
+            if (borderStyle > 0) stats.dashedBorders += 1;
             this._queueQuad(
               null,
               cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height,
@@ -1349,7 +1740,7 @@ export class WebGL2DrawListRenderer {
               isPlain ? MODE_RECT : MODE_ROUNDED,
               cmd.radius,
               cmd.strokeWidth,
-              0,
+              borderStyle,
               cmd.radii,
             );
             break;
@@ -1417,6 +1808,47 @@ export class WebGL2DrawListRenderer {
             break;
           }
 
+          case DONG_DRAW_CMD.NINE_SLICE: {
+            const tex = this._resolveImageTexture(exports, memoryView, enginePtr, cmd.imageId);
+            if (!tex) break;
+            const hasTint = cmd.color.a > 0;
+            const r = hasTint ? cmd.color.r : 1;
+            const g = hasTint ? cmd.color.g : 1;
+            const b = hasTint ? cmd.color.b : 1;
+            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+            const a = (hasTint ? cmd.color.a : 1) * imgOp;
+            const quads = computeNineSliceQuads(cmd.rect, cmd.uv, cmd.nineSliceUv, cmd.nineSliceBorder);
+            for (let q = 0; q < quads.length; q += 1) {
+              const cell = quads[q];
+              this._queueQuad(tex, cell.x, cell.y, cell.width, cell.height, r, g, b, a, cell.u0, cell.v0, cell.u1, cell.v1, MODE_IMAGE, 0, 0, 0, null);
+            }
+            stats.nineSlices += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.VIDEO_FRAME: {
+            const tex = this._resolveVideoTexture(cmd.videoId);
+            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+            if (!tex) {
+              this._queueQuad(null, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, 0.094, 0.11, 0.141, 0.85 * imgOp, 0, 0, 1, 1, MODE_ROUNDED, cmd.radius, 0, 0, cmd.radii);
+              this._queueQuad(null, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, 0.35, 0.4, 0.5, 0.6 * imgOp, 0, 0, 1, 1, MODE_ROUNDED, cmd.radius, 1, 0, cmd.radii);
+              stats.videoFrames += 1;
+              break;
+            }
+            const emptyUv = cmd.uv[0] === 0 && cmd.uv[1] === 0 && cmd.uv[2] === 0 && cmd.uv[3] === 0;
+            const u0 = emptyUv ? 0.0 : cmd.uv[0];
+            const v0 = emptyUv ? 0.0 : cmd.uv[1];
+            const u1 = emptyUv ? 1.0 : cmd.uv[2];
+            const v1 = emptyUv ? 1.0 : cmd.uv[3];
+            this._queueQuad(tex, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, 1, 1, 1, imgOp, u0, v0, u1, v1, MODE_IMAGE, 0, 0, 0, cmd.radii);
+            stats.videoFrames += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.BACKDROP_FILTER:
+            this._drawBackdropFilter(cmd);
+            break;
+
           case DONG_DRAW_CMD.TEXT:
             this._drawText(exports, memoryView, enginePtr, cmd);
             break;
@@ -1474,6 +1906,7 @@ export class WebGL2DrawListRenderer {
     const gl = this.gl;
     gl.deleteProgram(this._uberProg);
     gl.deleteProgram(this._gradProg);
+    gl.deleteProgram(this._backdropProg);
     gl.deleteVertexArray(this._uberVao);
     gl.deleteVertexArray(this._gradVao);
     gl.deleteBuffer(this._quadVbo);
@@ -1484,6 +1917,10 @@ export class WebGL2DrawListRenderer {
       if (entry.texture) gl.deleteTexture(entry.texture);
     }
     this._imageCache.clear();
+    for (const entry of this._videoCache.values()) {
+      if (!entry.isExternalTex && entry.texture) gl.deleteTexture(entry.texture);
+    }
+    this._videoCache.clear();
     for (const f of this._fboPool) {
       gl.deleteFramebuffer(f.fbo);
       gl.deleteTexture(f.tex);

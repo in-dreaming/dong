@@ -1,0 +1,45 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html { margin: 0; padding: 0; width: 640px; height: 480px; overflow: hidden; }
+  body { margin: 0; padding: 14px; width: 640px; height: 480px; box-sizing: border-box; overflow: hidden; background: #10141c; color: #f8fafc; font-family: sans-serif; font-size: 13px; }
+  .hero { direction: ltr; padding: 10px; background: #1e293b; border-radius: 8px; margin-bottom: 12px; }
+  .rtl-block {
+    direction: rtl;
+    unicode-bidi: isolate;
+    text-align: right;
+    background: #172554;
+    padding: 12px;
+    border-radius: 8px;
+    margin-bottom: 12px;
+    width: 380px;
+    line-height: 1.5;
+  }
+  .shadow-line { font-size: 20px; font-weight: 700; color: #fef08a; text-shadow: 2px 3px 4px #dc2626, -1px -1px 0px #0f172a; margin-bottom: 10px; }
+  .deco-under { text-decoration: underline; color: #38bdf8; margin-right: 16px; }
+  .deco-strike { text-decoration: line-through; color: #fb7185; }
+  .cjk-emoji { margin-top: 10px; padding: 10px; background: #0f766e; border-radius: 8px; font-size: 18px; }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <div class="shadow-line">Text Shadow &amp; Typography 2026</div>
+    <div>
+      <span class="deco-under">Underlined LTR</span>
+      <span class="deco-strike">Strikethrough Sample</span>
+    </div>
+  </div>
+  <div class="rtl-block">
+    مرحبا بالعالم Dong 2.0 نص عربي طويل يلتف عبر عدة أسطر للتحقق من ترتيب الحروف RTL 12345 واختبار المحاذاة.
+  </div>
+  <div class="rtl-block" style="background:#3b0764;">
+    שלום עולם בדיקת טקסט דו־כיווני עם English 42 וגלישה לשורה שנייה.
+  </div>
+  <div class="cjk-emoji">
+    CJK 混合排版测试：日本語・한국어・中文 🎯🚀✨
+  </div>
+</body>
+</html>

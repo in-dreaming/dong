@@ -1,0 +1,48 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 16px; background: #1e2430; color: #e2e8f0; font-family: sans-serif; font-size: 14px; box-sizing: border-box; }
+  .row { display: flex; gap: 16px; align-items: center; margin-bottom: 14px; }
+  label { display: inline-block; width: 110px; color: #94a3b8; font-weight: 600; }
+  input[type="password"] { width: 220px; padding: 8px 10px; border: 2px solid #475569; border-radius: 6px; background: #0f172a; color: #f8fafc; font-size: 15px; }
+  select { width: 220px; padding: 7px 10px; border: 2px solid #475569; border-radius: 6px; background: #0f172a; color: #f8fafc; }
+  details { background: #111827; border: 1px solid #334155; border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; }
+  summary { font-weight: 700; color: #38bdf8; cursor: pointer; margin-bottom: 6px; }
+  ol { margin: 6px 0 0 22px; padding: 0; line-height: 1.6; }
+  .btn { display: inline-block; padding: 8px 16px; border-radius: 6px; border: none; font-weight: 700; margin-right: 10px; color: #fff; background: #2563eb; }
+  .btn-ok { background: #059669; }
+  .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #7c3aed; color: #f5f3ff; font-size: 12px; font-weight: 700; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <label>Password</label>
+    <input type="password" value="secret123">
+  </div>
+  <div class="row">
+    <label>Quality</label>
+    <select>
+      <option selected>High (Lavapipe)</option>
+      <option>Medium</option>
+      <option>Low</option>
+    </select>
+  </div>
+  <details open>
+    <summary>Expanded Details Panel</summary>
+    <div>Visible body content inside open disclosure element.</div>
+  </details>
+  <ol>
+    <li>First ordered item</li>
+    <li>Second ordered item</li>
+    <li>Third ordered item</li>
+  </ol>
+  <div style="margin-top: 16px;">
+    <button class="btn">Primary Action</button>
+    <button class="btn btn-ok">Confirm</button>
+    <span class="badge">v2 ABI 3</span>
+  </div>
+</body>
+</html>

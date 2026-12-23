@@ -67,6 +67,18 @@ function writeCmd(dv, base, spec) {
   dv.setFloat32(base + 140, spec.textBaselineY || 0, true);
   const xf = spec.transform || [1, 0, 0, 1, 0, 0];
   for (let i = 0; i < 6; i += 1) dv.setFloat32(base + 144 + i * 4, xf[i], true);
+  const nsUv = spec.nineSliceUv || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 168 + i * 4, nsUv[i], true);
+  const nsBd = spec.nineSliceBorder || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 184 + i * 4, nsBd[i], true);
+  dv.setFloat32(base + 200, spec.filterBlur || 0, true);
+  dv.setFloat32(base + 204, spec.filterOpacity ?? 1, true);
+  const mtx = spec.filterColorMtx || [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  for (let i = 0; i < 16; i += 1) dv.setFloat32(base + 208 + i * 4, mtx[i], true);
+  dv.setUint32(base + 272, spec.videoId || 0, true);
+  dv.setUint32(base + 276, spec.videoFormat || 0, true);
+  dv.setUint32(base + 280, spec.videoColorSpace || 0, true);
+  dv.setUint32(base + 284, spec.videoColorRange || 0, true);
 }
 
 function buildDrawListMemory(cmds, stops = []) {
@@ -182,6 +194,7 @@ function createMockGl() {
     bindTexture: () => {},
     texImage2D: () => {},
     texSubImage2D: () => {},
+    copyTexSubImage2D: (...a) => calls.push({ op: "copyTexSubImage2D", a }),
     texParameteri: () => {},
     deleteTexture: () => {},
     createFramebuffer: () => {
@@ -523,6 +536,7 @@ await test("createDongWebApp forwards dtMs to dong_web_tick_dt and falls back to
         3, 32, 288, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96,
         100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
         24, 20, 24, 32, 0, 4, 12, 20,
+        168, 184, 200, 204, 208, 272,
       ];
       vals.forEach((v, i) => dv.setUint32(ptr + i * 4, v, true));
       return vals.length;
@@ -637,6 +651,127 @@ await test("Canvas2DDrawListRenderer tints monochrome rasterized glyphs and draw
   assert.ok(mainCtx.ops.some((op) => op[0] === "fillText" && op[1] === "A"), "host:// glyph must draw codepoint 'A' via fillText");
   assert.equal(mainCtx.fillStyle, "rgba(17,34,51,1)");
   assert.equal(mainCtx.font, "italic 700 16px Inter");
+});
+
+await test("WebGL2 renderer handles ABI v3 NINE_SLICE, VIDEO_FRAME (registered & placeholder), BACKDROP_FILTER, and dashed/dotted borders", () => {
+  const { gl, calls } = createMockGl();
+  const uploadedBatches = [];
+  const texUploads = [];
+  gl.bufferSubData = (_t, _o, data) => {
+    uploadedBatches.push(new Float32Array(data));
+  };
+  gl.texImage2D = (...a) => texUploads.push(a);
+  const renderer = new WebGL2DrawListRenderer(gl, { clearColor: [0, 0, 0, 1] });
+  const fakeTex = { id: 999 };
+  renderer.registerImageTexture(7, fakeTex, 100, 100);
+  const fakeVideo = { readyState: 4, videoWidth: 320, videoHeight: 180, currentTime: 1.5 };
+  renderer.registerVideoSource(3, fakeVideo);
+
+  const cmds = [
+    {
+      type: DONG_DRAW_CMD.NINE_SLICE,
+      imageId: 7,
+      rect: [10, 20, 100, 80],
+      uv: [0, 0, 1, 1],
+      nineSliceUv: [0.25, 0.25, 0.25, 0.25],
+      nineSliceBorder: [10, 10, 10, 10],
+      color: [1, 1, 1, 1],
+      opacity: 1,
+    },
+    { type: DONG_DRAW_CMD.VIDEO_FRAME, videoId: 3, rect: [10, 110, 160, 90], opacity: 1 },
+    { type: DONG_DRAW_CMD.VIDEO_FRAME, videoId: 99, rect: [180, 110, 160, 90], opacity: 0.8 },
+    {
+      type: DONG_DRAW_CMD.BACKDROP_FILTER,
+      flags: DONG_DRAW_FLAG.COLOR_MATRIX,
+      rect: [20, 30, 120, 60],
+      radii: [8, 8, 8, 8],
+      filterBlur: 12,
+      filterOpacity: 0.9,
+      filterColorMtx: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.9],
+    },
+    { type: DONG_DRAW_CMD.ROUNDED_RECT, flags: DONG_DRAW_FLAG.BORDER_DASHED, rect: [0, 0, 80, 40], radii: [4, 4, 4, 4], strokeWidth: 2, color: [1, 0, 0, 1] },
+    { type: DONG_DRAW_CMD.ROUNDED_RECT, flags: DONG_DRAW_FLAG.BORDER_DOTTED, rect: [90, 0, 80, 40], radii: [4, 4, 4, 4], strokeWidth: 3, color: [0, 1, 0, 1] },
+  ];
+  const { exports, mv } = buildDrawListMemory(cmds);
+  const stats = renderer.render(exports, mv, 1, 400, 300, 1);
+
+  assert.equal(stats.nineSlices, 1);
+  assert.equal(stats.videoFrames, 2);
+  assert.equal(stats.backdropFilters, 1);
+  assert.equal(stats.dashedBorders, 2);
+
+  // 9-slice must emit exactly 9 quads preserving unstretched 10x10 corners.
+  const nsBatch = uploadedBatches.find((b) => b.length === 9 * 20);
+  assert.ok(nsBatch, "NINE_SLICE must queue 9 instanced quads");
+  assert.equal(nsBatch[0], 10);
+  assert.equal(nsBatch[1], 20);
+  assert.equal(nsBatch[2], 10);
+  assert.equal(nsBatch[3], 10);
+  assert.equal(nsBatch[10], 0.25);
+  assert.equal(nsBatch[11], 0.25);
+
+  // Live video source must upload via texImage2D on first render and skip when currentTime unchanged.
+  const videoUploadCount1 = texUploads.filter((a) => a[a.length - 1] === fakeVideo).length;
+  assert.equal(videoUploadCount1, 1);
+  renderer.render(exports, mv, 1, 400, 300, 1);
+  const videoUploadCount2 = texUploads.filter((a) => a[a.length - 1] === fakeVideo).length;
+  assert.equal(videoUploadCount2, 1, "unchanged currentTime must skip redundant video upload");
+
+  // Backdrop filter must capture via copyTexSubImage2D and run 2-pass blur with color matrix.
+  assert.ok(calls.some((c) => c.op === "copyTexSubImage2D"));
+  assert.ok(calls.some((c) => c.op === "uniform1i" && c.name === "u_useColorMtx" && c.v === 1));
+  assert.ok(calls.filter((c) => c.op === "createFramebuffer").length >= 2);
+
+  // Dashed (borderStyle=1) and dotted (borderStyle=2) flags must populate a_params.w.
+  const allParamsW = [];
+  for (const b of uploadedBatches) {
+    for (let i = 0; i < b.length; i += 20) {
+      if (b[i + 12] === 1 && b[i + 14] > 0) allParamsW.push(b[i + 15]);
+    }
+  }
+  assert.ok(allParamsW.includes(1), "dashed border must pass borderStyle=1");
+  assert.ok(allParamsW.includes(2), "dotted border must pass borderStyle=2");
+  renderer.destroy();
+});
+
+await test("Canvas2DDrawListRenderer handles ABI v3 NINE_SLICE, VIDEO_FRAME (registered & placeholder), BACKDROP_FILTER, and dotted borders", () => {
+  const mainCtx = createMockCtx2d();
+  const drawCalls = [];
+  mainCtx.drawImage = (...a) => drawCalls.push(a);
+  const renderer = new Canvas2DDrawListRenderer(mainCtx, { clearColor: [0, 0, 0, 0] });
+  const fakeImg = { width: 100, height: 100 };
+  const fakeVideo = { readyState: 4, videoWidth: 200, videoHeight: 100 };
+  renderer.registerImageTexture(5, fakeImg, 100, 100);
+  renderer.registerVideoSource(2, fakeVideo);
+
+  const cmds = [
+    {
+      type: DONG_DRAW_CMD.NINE_SLICE,
+      imageId: 5,
+      rect: [0, 0, 120, 90],
+      uv: [0, 0, 1, 1],
+      nineSliceUv: [0.2, 0.2, 0.2, 0.2],
+      nineSliceBorder: [10, 10, 10, 10],
+      color: [1, 1, 1, 1],
+      opacity: 1,
+    },
+    { type: DONG_DRAW_CMD.VIDEO_FRAME, videoId: 2, rect: [10, 100, 160, 80], opacity: 0.9 },
+    { type: DONG_DRAW_CMD.VIDEO_FRAME, videoId: 404, rect: [180, 100, 120, 80], opacity: 1 },
+    { type: DONG_DRAW_CMD.BACKDROP_FILTER, rect: [20, 20, 80, 40], radii: [6, 6, 6, 6], filterBlur: 8, filterOpacity: 0.75 },
+    { type: DONG_DRAW_CMD.ROUNDED_RECT, flags: DONG_DRAW_FLAG.BORDER_DOTTED, rect: [0, 200, 80, 30], radii: [4, 4, 4, 4], strokeWidth: 2, color: [0, 0, 1, 1] },
+  ];
+  const { exports, mv } = buildDrawListMemory(cmds);
+  const stats = renderer.render(exports, mv, 1, 320, 240, 1);
+
+  assert.equal(stats.nineSlices, 1);
+  assert.equal(stats.videoFrames, 2);
+  assert.equal(stats.backdropFilters, 1);
+  assert.equal(stats.dashedBorders, 1);
+  assert.equal(drawCalls.filter((a) => a[0] === fakeImg).length, 9);
+  assert.equal(drawCalls.filter((a) => a[0] === fakeVideo).length, 1);
+  assert.ok(mainCtx.ops.some((op) => op[0] === "fill" && typeof op[1] === "string" && op[1].includes("24,28,36")));
+  assert.ok(mainCtx.ops.some((op) => op[0] === "fill" && typeof op[1] === "string" && op[1].includes("255,255,255")));
+  assert.ok(mainCtx.ops.some((op) => op[0] === "setLineDash" && op[1].length === 2));
 });
 
 console.log(`All ${passed} @dong/web tests passed.`);

@@ -16,6 +16,7 @@ import {
 } from "./dong-host.mjs";
 import {
   IDENTITY_TRANSFORM,
+  computeNineSliceQuads,
   multiplyTransform2d,
 } from "./webgl2-renderer.mjs";
 
@@ -126,6 +127,7 @@ export class Canvas2DDrawListRenderer {
     this._fontPathCache = new Map();
     this._glyphCache = new Map();
     this._imageCache = new Map();
+    this._videoCache = new Map();
     this._layerPool = [];
     this._rasterScratchCap = 65536;
     this._rasterScratchPtr = 0;
@@ -146,6 +148,10 @@ export class Canvas2DDrawListRenderer {
       layerCount: 0,
       hostViews: 0,
       atlasUploads: 0,
+      nineSlices: 0,
+      videoFrames: 0,
+      backdropFilters: 0,
+      dashedBorders: 0,
       overlayStateRestored: false,
     };
   }
@@ -525,6 +531,14 @@ export class Canvas2DDrawListRenderer {
     this._imageCache.set(imageId >>> 0, { sourcePath: "", source, width, height, loading: false });
   }
 
+  registerVideoSource(videoId, source) {
+    this._videoCache.set(videoId >>> 0, source);
+  }
+
+  unregisterVideoSource(videoId) {
+    this._videoCache.delete(videoId >>> 0);
+  }
+
   render(exports, memoryView, enginePtr, width, height, dpr = this.dpr) {
     this.dpr = Math.max(1, Number(dpr) || 1);
     const vw = Math.max(1, Number(width) || 1);
@@ -544,6 +558,10 @@ export class Canvas2DDrawListRenderer {
     stats.layerCount = 0;
     stats.hostViews = 0;
     stats.atlasUploads = 0;
+    stats.nineSlices = 0;
+    stats.videoFrames = 0;
+    stats.backdropFilters = 0;
+    stats.dashedBorders = 0;
     stats.overlayStateRestored = false;
 
     const cmds = readDrawListCommands(exports, memoryView, enginePtr, this.layout);
@@ -595,8 +613,10 @@ export class Canvas2DDrawListRenderer {
               if (activeCtx.setLineDash) {
                 if (cmd.flags & DONG_DRAW_FLAG.BORDER_DASHED) {
                   activeCtx.setLineDash([Math.max(4, cmd.strokeWidth * 3), Math.max(2, cmd.strokeWidth * 2)]);
+                  stats.dashedBorders += 1;
                 } else if (cmd.flags & DONG_DRAW_FLAG.BORDER_DOTTED) {
                   activeCtx.setLineDash([Math.max(1, cmd.strokeWidth), Math.max(2, cmd.strokeWidth * 1.5)]);
+                  stats.dashedBorders += 1;
                 } else {
                   activeCtx.setLineDash([]);
                 }
@@ -636,6 +656,113 @@ export class Canvas2DDrawListRenderer {
             }
             activeCtx.restore?.();
             stats.drawCalls += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.NINE_SLICE: {
+            const img = this._resolveImage(exports, memoryView, enginePtr, cmd.imageId);
+            if (!img || typeof activeCtx.drawImage !== "function") break;
+            const srcW = img.width || cmd.rect.width;
+            const srcH = img.height || cmd.rect.height;
+            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+            const alpha = (cmd.color.a > 0 ? cmd.color.a : 1) * imgOp;
+            const quads = computeNineSliceQuads(cmd.rect, cmd.uv, cmd.nineSliceUv, cmd.nineSliceBorder);
+            activeCtx.save?.();
+            activeCtx.globalAlpha *= alpha;
+            if (Math.max(cmd.radii[0], cmd.radii[1], cmd.radii[2], cmd.radii[3]) > 0.25) {
+              traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
+              activeCtx.clip?.();
+            }
+            for (let q = 0; q < quads.length; q += 1) {
+              const cell = quads[q];
+              activeCtx.drawImage(
+                img,
+                cell.u0 * srcW,
+                cell.v0 * srcH,
+                Math.max(1e-3, (cell.u1 - cell.u0) * srcW),
+                Math.max(1e-3, (cell.v1 - cell.v0) * srcH),
+                cell.x,
+                cell.y,
+                cell.width,
+                cell.height,
+              );
+            }
+            activeCtx.restore?.();
+            stats.drawCalls += quads.length;
+            stats.nineSlices += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.VIDEO_FRAME: {
+            const src = this._videoCache.get(cmd.videoId >>> 0);
+            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+            const srcW = src ? (src.videoWidth || src.width || 0) : 0;
+            const srcH = src ? (src.videoHeight || src.height || 0) : 0;
+            const ready = src && srcW > 0 && srcH > 0 && (typeof src.readyState !== "number" || src.readyState >= 2) && typeof activeCtx.drawImage === "function";
+            activeCtx.save?.();
+            traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
+            if (ready) {
+              activeCtx.globalAlpha *= imgOp;
+              if (Math.max(cmd.radii[0], cmd.radii[1], cmd.radii[2], cmd.radii[3]) > 0.25) {
+                activeCtx.clip?.();
+              }
+              const emptyUv = cmd.uv[0] === 0 && cmd.uv[1] === 0 && cmd.uv[2] === 0 && cmd.uv[3] === 0;
+              const u0 = emptyUv ? 0 : cmd.uv[0];
+              const v0 = emptyUv ? 0 : cmd.uv[1];
+              const u1 = emptyUv ? 1 : cmd.uv[2];
+              const v1 = emptyUv ? 1 : cmd.uv[3];
+              activeCtx.drawImage(
+                src,
+                u0 * srcW,
+                v0 * srcH,
+                Math.max(1e-3, (u1 - u0) * srcW),
+                Math.max(1e-3, (v1 - v0) * srcH),
+                cmd.rect.x,
+                cmd.rect.y,
+                cmd.rect.width,
+                cmd.rect.height,
+              );
+            } else {
+              activeCtx.fillStyle = colorToCss({ r: 0.094, g: 0.11, b: 0.141, a: 0.85 }, imgOp);
+              activeCtx.fill?.();
+              activeCtx.strokeStyle = colorToCss({ r: 0.35, g: 0.4, b: 0.5, a: 0.6 }, imgOp);
+              activeCtx.lineWidth = 1;
+              activeCtx.stroke?.();
+            }
+            activeCtx.restore?.();
+            stats.drawCalls += 1;
+            stats.videoFrames += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.BACKDROP_FILTER: {
+            const blur = Math.max(0, Number(cmd.filterBlur) || 0);
+            const op = Number.isFinite(cmd.filterOpacity) ? Math.max(0, Math.min(1, cmd.filterOpacity)) : 1;
+            activeCtx.save?.();
+            traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
+            activeCtx.clip?.();
+            if (blur > 0.25 && activeCtx.filter !== undefined && activeCtx.canvas && typeof activeCtx.drawImage === "function") {
+              activeCtx.filter = `blur(${blur}px)`;
+              activeCtx.globalAlpha *= op;
+              activeCtx.drawImage(
+                activeCtx.canvas,
+                cmd.rect.x * this.dpr,
+                cmd.rect.y * this.dpr,
+                cmd.rect.width * this.dpr,
+                cmd.rect.height * this.dpr,
+                cmd.rect.x,
+                cmd.rect.y,
+                cmd.rect.width,
+                cmd.rect.height,
+              );
+              activeCtx.filter = "none";
+            } else {
+              activeCtx.fillStyle = colorToCss({ r: 1, g: 1, b: 1, a: 0.14 }, op);
+              activeCtx.fill?.();
+            }
+            activeCtx.restore?.();
+            stats.drawCalls += 1;
+            stats.backdropFilters += 1;
             break;
           }
 
@@ -683,6 +810,113 @@ export class Canvas2DDrawListRenderer {
             );
             activeCtx.restore?.();
             stats.drawCalls += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.NINE_SLICE: {
+            const img = this._resolveImage(exports, memoryView, enginePtr, cmd.imageId);
+            if (!img || typeof activeCtx.drawImage !== "function") break;
+            const srcW = img.width || cmd.rect.width;
+            const srcH = img.height || cmd.rect.height;
+            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+            const alpha = (cmd.color.a > 0 ? cmd.color.a : 1) * imgOp;
+            const quads = computeNineSliceQuads(cmd.rect, cmd.uv, cmd.nineSliceUv, cmd.nineSliceBorder);
+            activeCtx.save?.();
+            activeCtx.globalAlpha *= alpha;
+            if (Math.max(cmd.radii[0], cmd.radii[1], cmd.radii[2], cmd.radii[3]) > 0.25) {
+              traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
+              activeCtx.clip?.();
+            }
+            for (let q = 0; q < quads.length; q += 1) {
+              const cell = quads[q];
+              activeCtx.drawImage(
+                img,
+                cell.u0 * srcW,
+                cell.v0 * srcH,
+                Math.max(1e-3, (cell.u1 - cell.u0) * srcW),
+                Math.max(1e-3, (cell.v1 - cell.v0) * srcH),
+                cell.x,
+                cell.y,
+                cell.width,
+                cell.height,
+              );
+            }
+            activeCtx.restore?.();
+            stats.drawCalls += quads.length;
+            stats.nineSlices += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.VIDEO_FRAME: {
+            const src = this._videoCache.get(cmd.videoId >>> 0);
+            const imgOp = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+            const srcW = src ? (src.videoWidth || src.width || 0) : 0;
+            const srcH = src ? (src.videoHeight || src.height || 0) : 0;
+            const ready = src && srcW > 0 && srcH > 0 && (typeof src.readyState !== "number" || src.readyState >= 2) && typeof activeCtx.drawImage === "function";
+            activeCtx.save?.();
+            traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
+            if (ready) {
+              activeCtx.globalAlpha *= imgOp;
+              if (Math.max(cmd.radii[0], cmd.radii[1], cmd.radii[2], cmd.radii[3]) > 0.25) {
+                activeCtx.clip?.();
+              }
+              const emptyUv = cmd.uv[0] === 0 && cmd.uv[1] === 0 && cmd.uv[2] === 0 && cmd.uv[3] === 0;
+              const u0 = emptyUv ? 0 : cmd.uv[0];
+              const v0 = emptyUv ? 0 : cmd.uv[1];
+              const u1 = emptyUv ? 1 : cmd.uv[2];
+              const v1 = emptyUv ? 1 : cmd.uv[3];
+              activeCtx.drawImage(
+                src,
+                u0 * srcW,
+                v0 * srcH,
+                Math.max(1e-3, (u1 - u0) * srcW),
+                Math.max(1e-3, (v1 - v0) * srcH),
+                cmd.rect.x,
+                cmd.rect.y,
+                cmd.rect.width,
+                cmd.rect.height,
+              );
+            } else {
+              activeCtx.fillStyle = colorToCss({ r: 0.094, g: 0.11, b: 0.141, a: 0.85 }, imgOp);
+              activeCtx.fill?.();
+              activeCtx.strokeStyle = colorToCss({ r: 0.35, g: 0.4, b: 0.5, a: 0.6 }, imgOp);
+              activeCtx.lineWidth = 1;
+              activeCtx.stroke?.();
+            }
+            activeCtx.restore?.();
+            stats.drawCalls += 1;
+            stats.videoFrames += 1;
+            break;
+          }
+
+          case DONG_DRAW_CMD.BACKDROP_FILTER: {
+            const blur = Math.max(0, Number(cmd.filterBlur) || 0);
+            const op = Number.isFinite(cmd.filterOpacity) ? Math.max(0, Math.min(1, cmd.filterOpacity)) : 1;
+            activeCtx.save?.();
+            traceRoundedRect(activeCtx, cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height, cmd.radii);
+            activeCtx.clip?.();
+            if (blur > 0.25 && activeCtx.filter !== undefined && activeCtx.canvas && typeof activeCtx.drawImage === "function") {
+              activeCtx.filter = `blur(${blur}px)`;
+              activeCtx.globalAlpha *= op;
+              activeCtx.drawImage(
+                activeCtx.canvas,
+                cmd.rect.x * this.dpr,
+                cmd.rect.y * this.dpr,
+                cmd.rect.width * this.dpr,
+                cmd.rect.height * this.dpr,
+                cmd.rect.x,
+                cmd.rect.y,
+                cmd.rect.width,
+                cmd.rect.height,
+              );
+              activeCtx.filter = "none";
+            } else {
+              activeCtx.fillStyle = colorToCss({ r: 1, g: 1, b: 1, a: 0.14 }, op);
+              activeCtx.fill?.();
+            }
+            activeCtx.restore?.();
+            stats.drawCalls += 1;
+            stats.backdropFilters += 1;
             break;
           }
 

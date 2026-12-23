@@ -51,6 +51,8 @@ export async function createDongMinigameApp(opts) {
     loadHtml: (s) => sc("load_html", s, 1),
     loadStaticModule: (s) => sc("load_static_module", s, 0),
     registerFont: (f, b, wt = 400, it = 0) => (ck(), regFont(f, b, wt, it)),
+    registerVideoSource: (id, s, m) => (ck(), R?.registerVideoSource?.(id, s, m)),
+    unregisterVideoSource: (id) => (ck(), R?.unregisterVideoSource?.(id)),
     clearMemoryFonts: () => (ck(), H.clearMemoryFonts()),
     setClipboardText: (s) => (ck(), H.setClipboardText(s)),
     getClipboardText: () => (ck(), H.getClipboardText()),
