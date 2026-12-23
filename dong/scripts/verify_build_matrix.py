@@ -51,12 +51,29 @@ def _linux_taffy_prereq(rust_triple: str) -> Callable[[Path], str | None]:
         )
         if archive.exists():
             return None
-        if shutil.which("cargo") is not None:
-            return None
-        return (
-            f"missing {archive.relative_to(dong_root).as_posix()} "
-            f"and 'cargo' not found on PATH"
-        )
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            return (
+                f"missing {archive.relative_to(dong_root).as_posix()} "
+                f"and 'cargo' not found on PATH"
+            )
+        rustup = shutil.which("rustup")
+        if rustup is not None:
+            proc = subprocess.run(
+                [rustup, "target", "list", "--installed"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode == 0:
+                installed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+                if rust_triple not in installed:
+                    return (
+                        f"missing {archive.relative_to(dong_root).as_posix()} "
+                        f"and rustup target '{rust_triple}' is not installed"
+                    )
+        return None
 
     return check
 
