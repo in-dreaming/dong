@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: MIT
+/**
+ * Automated unit test suite for `@dong/minigame`.
+ * Covers: built bundle import/exports, 2D transform matrix & AABB math,
+ * cumulative keyboard input diff (`wx.onKeyboardInput`), WebGL2 transform stack /
+ * FBO / stencil / repeating gradient uniforms, Canvas2D fallback rendering,
+ * word/run text measurement cache & invalidation, clipboard bridge, fetch error
+ * propagation, `dong_web_tick_dt` forwarding, and bundle size reporting.
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+import {
+  DONG_DRAW_CMD,
+  DONG_DRAW_FLAG,
+  DONG_KEY,
+  IDENTITY_MATRIX,
+  createDongMinigameApp,
+  createMinigameHostImports,
+  diffCumulativeInput,
+  multiplyMatrix2d,
+  transformRectAabb,
+  validateStaticWasmPath,
+} from "../src/index.mjs";
+
+const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BUNDLE_PATH = path.join(PKG_ROOT, "src", "index.mjs");
+const LAYOUT_HEADER = [2, 32, 168, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96];
+
+let passed = 0;
+async function test(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`  PASS: ${name}`);
+}
+
+function writeCmd(dv, base, spec) {
+  dv.setUint32(base + 0, spec.type, true);
+  dv.setUint32(base + 4, spec.flags || 0, true);
+  const r = spec.rect || [0, 0, 100, 50];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 8 + i * 4, r[i], true);
+  const c = spec.color || [1, 0, 0, 1];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 24 + i * 4, c[i], true);
+  const rad = spec.radii || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 40 + i * 4, rad[i], true);
+  dv.setFloat32(base + 56, spec.strokeWidth || 0, true);
+  dv.setFloat32(base + 60, spec.blur || 0, true);
+  dv.setFloat32(base + 64, spec.spread || 0, true);
+  dv.setFloat32(base + 68, spec.opacity ?? 1, true);
+  dv.setUint32(base + 72, spec.imageId || 0, true);
+  const uv = spec.uv || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 76 + i * 4, uv[i], true);
+  dv.setUint32(base + 92, spec.glyphOffset || 0, true);
+  dv.setUint32(base + 96, spec.glyphCount || 0, true);
+  dv.setFloat32(base + 100, spec.gradientAngle || 0, true);
+  dv.setFloat32(base + 104, spec.gradCx ?? 0.5, true);
+  dv.setFloat32(base + 108, spec.gradCy ?? 0.5, true);
+  dv.setFloat32(base + 112, spec.gradRx ?? 0.5, true);
+  dv.setFloat32(base + 116, spec.gradRy ?? 0.5, true);
+  dv.setUint32(base + 120, spec.stopOffset || 0, true);
+  dv.setUint32(base + 124, spec.stopCount || 0, true);
+  dv.setUint32(base + 128, spec.hostViewId || 0, true);
+  dv.setFloat32(base + 132, spec.textFontSize || 0, true);
+  dv.setFloat32(base + 136, spec.textBaselineX || 0, true);
+  dv.setFloat32(base + 140, spec.textBaselineY || 0, true);
+  const xf = spec.transform || [1, 0, 0, 1, 0, 0];
+  for (let i = 0; i < 6; i += 1) dv.setFloat32(base + 144 + i * 4, xf[i], true);
+}
+
+function makeFakeWasm(cmds = [], stops = []) {
+  const mem = new WebAssembly.Memory({ initial: 2 });
+  let cursor = 1024;
+  const alloc = (sz) => {
+    const p = cursor;
+    cursor += (Math.max(1, sz) + 15) & ~15;
+    return p;
+  };
+  const cmdPtr = alloc(Math.max(1, cmds.length) * 168);
+  const stopPtr = alloc(Math.max(1, stops.length) * 20);
+  const dv = new DataView(mem.buffer);
+  cmds.forEach((cmd, i) => writeCmd(dv, cmdPtr + i * 168, cmd));
+  stops.forEach((st, i) => {
+    const p = stopPtr + i * 20;
+    dv.setFloat32(p + 0, st.pos, true);
+    for (let k = 0; k < 4; k += 1) dv.setFloat32(p + 4 + k * 4, st.color[k], true);
+  });
+
+  const events = [];
+  const fetchResults = [];
+  const readUtf8 = (ptr, len) => new TextDecoder().decode(new Uint8Array(mem.buffer, ptr, len));
+  const exports = {
+    memory: mem,
+    dong_web_abi_version: () => 2,
+    dong_web_drawlist_layout_info(ptr) {
+      const d = new DataView(mem.buffer);
+      LAYOUT_HEADER.forEach((v, i) => d.setUint32(ptr + i * 4, v, true));
+      return LAYOUT_HEADER.length;
+    },
+    dong_web_alloc: alloc,
+    dong_web_free: () => {},
+    dong_web_create: () => 1,
+    dong_web_destroy: () => {},
+    dong_web_invalidate_commands: () => {},
+    dong_web_register_memory_font: () => 0,
+    dong_web_clear_memory_fonts: () => events.push(["clear_fonts"]),
+    dong_web_load_html: () => 0,
+    dong_web_tick_dt: (_eng, dt) => {
+      events.push(["tick_dt", dt]);
+      return 0;
+    },
+    dong_web_mouse_move: (_eng, x, y) => {
+      events.push(["move", x, y]);
+      return 0;
+    },
+    dong_web_mouse_button: (_eng, btn, pressed) => {
+      events.push(["btn", btn, pressed]);
+      return 0;
+    },
+    dong_web_key: (_eng, code, pressed) => {
+      events.push(["key", code, pressed]);
+      return 0;
+    },
+    dong_web_text: (_eng, ptr, len) => {
+      events.push(["text", readUtf8(ptr, len)]);
+      return 0;
+    },
+    dong_web_complete_fetch: (_eng, reqId, status, _bp, _bl, ep, el) => {
+      fetchResults.push({ reqId, status, err: el ? readUtf8(ep, el) : "" });
+      return 0;
+    },
+    dong_web_get_drawlist(_eng, ptr) {
+      const d = new DataView(mem.buffer);
+      d.setUint32(ptr + 0, cmdPtr, true);
+      d.setUint32(ptr + 4, cmds.length, true);
+      d.setUint32(ptr + 8, 0, true);
+      d.setUint32(ptr + 12, 0, true);
+      d.setUint32(ptr + 16, stopPtr, true);
+      d.setUint32(ptr + 20, stops.length, true);
+      return 0;
+    },
+  };
+  return { mem, exports, events, fetchResults };
+}
+
+function makeMockGl() {
+  const calls = [];
+  let id = 1;
+  const gl = {
+    createProgram: () => ({ id: id++ }),
+    createShader: () => ({ id: id++ }),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    attachShader: () => {},
+    deleteShader: () => {},
+    bindAttribLocation: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    deleteProgram: () => {},
+    getUniformLocation: (_p, name) => ({ name }),
+    createBuffer: () => ({ id: id++ }),
+    bindBuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    deleteBuffer: () => {},
+    createVertexArray: () => ({ id: id++ }),
+    bindVertexArray: () => {},
+    deleteVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribDivisor: () => {},
+    pixelStorei: () => {},
+    createTexture: () => ({ id: id++ }),
+    bindTexture: () => {},
+    texParameteri: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    deleteTexture: () => {},
+    createFramebuffer: () => {
+      const fb = { id: id++ };
+      calls.push(["createFramebuffer", fb.id]);
+      return fb;
+    },
+    bindFramebuffer: (_t, fb) => calls.push(["bindFramebuffer", fb ? fb.id : 0]),
+    deleteFramebuffer: () => {},
+    createRenderbuffer: () => ({ id: id++ }),
+    bindRenderbuffer: () => {},
+    renderbufferStorage: () => {},
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    deleteRenderbuffer: () => {},
+    activeTexture: () => {},
+    useProgram: () => {},
+    viewport: () => {},
+    scissor: (...a) => calls.push(["scissor", ...a]),
+    enable: (c) => calls.push(["enable", c]),
+    disable: (c) => calls.push(["disable", c]),
+    colorMask: () => {},
+    clearColor: () => {},
+    clearStencil: () => {},
+    clear: () => {},
+    blendFuncSeparate: () => {},
+    stencilMask: () => {},
+    stencilFunc: (...a) => calls.push(["stencilFunc", ...a]),
+    stencilOp: (...a) => calls.push(["stencilOp", ...a]),
+    uniform1i: (loc, v) => calls.push(["uniform1i", loc.name, v]),
+    uniform1fv: () => {},
+    uniform2f: (loc, x, y) => calls.push(["uniform2f", loc.name, x, y]),
+    uniform4f: (loc, x, y, z, w) => calls.push(["uniform4f", loc.name, x, y, z, w]),
+    uniform4fv: () => {},
+    drawArraysInstanced: () => calls.push(["drawArraysInstanced"]),
+  };
+  return { gl, calls };
+}
+
+function makeMockCtx2d(measureCalls = { count: 0 }) {
+  const ops = [];
+  const ctx = {
+    font: "",
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    globalAlpha: 1,
+    shadowColor: "",
+    shadowBlur: 0,
+    textBaseline: "",
+    ops,
+    save: () => ops.push(["save"]),
+    restore: () => ops.push(["restore"]),
+    beginPath: () => ops.push(["beginPath"]),
+    closePath: () => ops.push(["closePath"]),
+    rect: (...a) => ops.push(["rect", ...a]),
+    moveTo: (...a) => ops.push(["moveTo", ...a]),
+    lineTo: (...a) => ops.push(["lineTo", ...a]),
+    arcTo: (...a) => ops.push(["arcTo", ...a]),
+    clip: () => ops.push(["clip"]),
+    fill: () => ops.push(["fill"]),
+    stroke: () => ops.push(["stroke"]),
+    fillRect: (...a) => ops.push(["fillRect", ...a]),
+    clearRect: (...a) => ops.push(["clearRect", ...a]),
+    setLineDash: (d) => ops.push(["setLineDash", d]),
+    setTransform: (...a) => ops.push(["setTransform", ...a]),
+    drawImage: (...a) => ops.push(["drawImage", a.length, ctx.globalAlpha]),
+    fillText: (...a) => ops.push(["fillText", ...a]),
+    createLinearGradient: () => {
+      const stops = [];
+      ops.push(["linearGradient", stops]);
+      return { addColorStop: (p, c) => stops.push([p, c]) };
+    },
+    measureText: (txt) => {
+      measureCalls.count += 1;
+      return { width: txt.length * 8, actualBoundingBoxAscent: 12, actualBoundingBoxDescent: 4 };
+    },
+  };
+  return ctx;
+}
+
+function makeFakeWx(ctx2d, offscreenCtx = ctx2d) {
+  const handlers = new Map();
+  return {
+    handlers,
+    onTouchStart: (fn) => handlers.set("TouchStart", fn),
+    onTouchMove: (fn) => handlers.set("TouchMove", fn),
+    onTouchEnd: (fn) => handlers.set("TouchEnd", fn),
+    onTouchCancel: (fn) => handlers.set("TouchCancel", fn),
+    onKeyboardInput: (fn) => handlers.set("KeyboardInput", fn),
+    onKeyboardConfirm: (fn) => handlers.set("KeyboardConfirm", fn),
+    onKeyboardComplete: (fn) => handlers.set("KeyboardComplete", fn),
+    offTouchStart: () => handlers.delete("TouchStart"),
+    offTouchMove: () => handlers.delete("TouchMove"),
+    offTouchEnd: () => handlers.delete("TouchEnd"),
+    offTouchCancel: () => handlers.delete("TouchCancel"),
+    offKeyboardInput: () => handlers.delete("KeyboardInput"),
+    offKeyboardConfirm: () => handlers.delete("KeyboardConfirm"),
+    offKeyboardComplete: () => handlers.delete("KeyboardComplete"),
+    createOffscreenCanvas: () => ({ width: 64, height: 64, getContext: () => offscreenCtx }),
+    request: ({ fail }) => fail?.({ errMsg: "network timeout" }),
+  };
+}
+
+console.log("@dong/minigame unit tests:");
+
+await test("validateStaticWasmPath accepts local .wasm/.wasm.br and rejects remote/traversal paths", () => {
+  assert.equal(validateStaticWasmPath("wasm/dong.wasm.br"), "wasm/dong.wasm.br");
+  assert.throws(() => validateStaticWasmPath("https://evil.example/a.wasm"));
+  assert.throws(() => validateStaticWasmPath("../dong.wasm"));
+});
+
+await test("multiplyMatrix2d & transformRectAabb compute exact nested affine transforms", () => {
+  assert.deepEqual(multiplyMatrix2d(IDENTITY_MATRIX, IDENTITY_MATRIX), [1, 0, 0, 1, 0, 0]);
+  const m = multiplyMatrix2d([1, 0, 0, 1, 10, 20], [0, 1, -1, 0, 0, 0]);
+  assert.deepEqual(transformRectAabb([0, 0, 30, 10], m), [0, 20, 10, 30]);
+});
+
+await test("diffCumulativeInput computes minimal Unicode codepoint diffs without duplication", () => {
+  assert.deepEqual(diffCumulativeInput("", "a"), { deleteCount: 0, insertText: "a" });
+  assert.deepEqual(diffCumulativeInput("a", "ab"), { deleteCount: 0, insertText: "b" });
+  assert.deepEqual(diffCumulativeInput("ab", "abc"), { deleteCount: 0, insertText: "c" });
+  assert.deepEqual(diffCumulativeInput("nih", "你"), { deleteCount: 3, insertText: "你" });
+  assert.deepEqual(diffCumulativeInput("a😀b", "a🎉b"), { deleteCount: 2, insertText: "🎉b" });
+});
+
+await test("WebGL2 renderer handles LAYER_PUSH transform stack, FBO group opacity, stencil rounded clip, and repeating gradients", async () => {
+  const cmds = [
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 1, transform: [1, 0, 0, 1, 12, 18] },
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 0.6, transform: [2, 0, 0, 2, 3, 4] },
+    { type: DONG_DRAW_CMD.CLIP_PUSH, rect: [0, 0, 50, 30], radii: [6, 3, 9, 2] },
+    { type: DONG_DRAW_CMD.LINEAR_GRADIENT, flags: DONG_DRAW_FLAG.REPEATING, rect: [0, 0, 50, 30], radii: [6, 3, 9, 2], stopOffset: 0, stopCount: 2 },
+    { type: DONG_DRAW_CMD.CLIP_POP },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+  ];
+  const stops = [{ pos: 0, color: [1, 0, 0, 1] }, { pos: 0.25, color: [0, 1, 0, 1] }];
+  const { exports, events } = makeFakeWasm(cmds, stops);
+  const { gl, calls } = makeMockGl();
+  const wx = makeFakeWx(makeMockCtx2d());
+  const app = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports }) }, wx },
+    canvas: { width: 375, height: 667, getContext: (k) => (k === "webgl2" ? gl : null) },
+    width: 375,
+    height: 667,
+  });
+
+  const { stats } = app.tickAndRender(24.5);
+  assert.equal(stats.layerCount, 2);
+  assert.equal(stats.gradientDraws, 1);
+  assert.equal(calls.filter((c) => c[0] === "createFramebuffer").length, 1);
+  assert.ok(calls.some((c) => c[0] === "uniform4f" && c[1] === "T0" && c[2] === 2 && c[5] === 2));
+  assert.ok(calls.some((c) => c[0] === "uniform2f" && c[1] === "T1" && c[2] === 15 && c[3] === 22));
+  assert.ok(calls.some((c) => c[0] === "uniform1i" && c[1] === "R" && c[2] === 1));
+  assert.deepEqual(events[0], ["tick_dt", 24.5]);
+  app.destroy();
+});
+
+await test("wx.onKeyboardInput cumulative string diffs cleanly without producing 'aababc'", async () => {
+  const { exports, events } = makeFakeWasm();
+  const wx = makeFakeWx(makeMockCtx2d());
+  const app = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports }) }, wx },
+    canvas: { width: 375, height: 667, getContext: () => null },
+  });
+
+  let buffer = "";
+  const applyToSim = () => {
+    buffer = "";
+    for (const ev of events) {
+      if (ev[0] === "text") buffer += ev[1];
+      else if (ev[0] === "key" && ev[1] === DONG_KEY.BACKSPACE && ev[2] === 1) {
+        const cps = Array.from(buffer);
+        cps.pop();
+        buffer = cps.join("");
+      }
+    }
+  };
+
+  wx.handlers.get("KeyboardInput")({ value: "a" });
+  wx.handlers.get("KeyboardInput")({ value: "ab" });
+  wx.handlers.get("KeyboardInput")({ value: "abc" });
+  applyToSim();
+  assert.equal(buffer, "abc");
+
+  wx.handlers.get("KeyboardInput")({ value: "a你" });
+  applyToSim();
+  assert.equal(buffer, "a你");
+
+  wx.handlers.get("KeyboardConfirm")({ value: "a你" });
+  applyToSim();
+  assert.equal(buffer, "a你");
+  assert.ok(events.some((e) => e[0] === "key" && e[1] === DONG_KEY.ENTER));
+
+  wx.handlers.get("TouchStart")({ changedTouches: [{ clientX: 20, clientY: 30 }] });
+  wx.handlers.get("TouchEnd")({ changedTouches: [{ clientX: 20, clientY: 30 }] });
+  assert.ok(events.some((e) => e[0] === "btn" && e[1] === 0 && e[2] === 1));
+  assert.ok(events.some((e) => e[0] === "btn" && e[1] === 0 && e[2] === 0));
+  assert.ok(!events.some((e) => e[0] === "btn" && e[1] === 1));
+  app.destroy();
+});
+
+await test("Canvas2D fallback renders rects, rounded borders, repeating gradients, and offscreen opacity layers", async () => {
+  const cmds = [
+    { type: DONG_DRAW_CMD.RECT, rect: [0, 0, 100, 40], color: [0.1, 0.2, 0.3, 1] },
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 0.5, transform: [1, 0, 0, 1, 8, 12] },
+    { type: DONG_DRAW_CMD.ROUNDED_RECT, flags: DONG_DRAW_FLAG.BORDER_DASHED, rect: [0, 0, 60, 30], radii: [8, 4, 2, 6], strokeWidth: 2, color: [1, 1, 1, 1] },
+    { type: DONG_DRAW_CMD.LINEAR_GRADIENT, flags: DONG_DRAW_FLAG.REPEATING, rect: [0, 0, 60, 30], radii: [8, 4, 2, 6], stopOffset: 0, stopCount: 2 },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+  ];
+  const stops = [{ pos: 0, color: [1, 0, 0, 1] }, { pos: 0.25, color: [0, 0, 1, 1] }];
+  const { exports } = makeFakeWasm(cmds, stops);
+  const mainCtx = makeMockCtx2d();
+  const offCtx = makeMockCtx2d();
+  const wx = makeFakeWx(mainCtx, offCtx);
+  const app = await createDongMinigameApp({
+    wasmPath: "wasm/dong.wasm.br",
+    env: { WXWebAssembly: { instantiate: async () => ({ exports }) }, wx },
+    canvas: { width: 320, height: 240, getContext: (k) => (k === "2d" ? mainCtx : null) },
+    width: 320,
+    height: 240,
+  });
+
+  const { stats } = app.tickAndRender(16);
+  assert.equal(stats.backend, "canvas2d");
+  assert.equal(stats.layerCount, 1);
+  assert.equal(stats.gradientDraws, 1);
+  assert.ok(offCtx.ops.some((op) => op[0] === "setTransform" && op[5] === 8 && op[6] === 12));
+  assert.ok(offCtx.ops.some((op) => op[0] === "setLineDash" && op[1].length === 2));
+  assert.ok(offCtx.ops.some((op) => op[0] === "linearGradient" && op[1].length > 2));
+  assert.ok(mainCtx.ops.some((op) => op[0] === "drawImage" && op[2] === 0.5));
+  app.destroy();
+});
+
+await test("text_measure LRU cache hits, invalidates on registerFont, clipboard works, and fetch propagates error", async () => {
+  const measureCalls = { count: 0 };
+  const ctx = makeMockCtx2d(measureCalls);
+  const wx = makeFakeWx(ctx);
+  const { exports, fetchResults } = makeFakeWasm();
+  const host = createMinigameHostImports({ env: { wx }, runtimeApi: wx });
+  host.attachMemory(exports.memory);
+  host._[16](exports, 1, null);
+
+  const enc = new TextEncoder();
+  const write = (ptr, str) => {
+    const b = enc.encode(str);
+    new Uint8Array(exports.memory.buffer).set(b, ptr);
+    return b.length;
+  };
+  const tl = write(100, "Hello");
+  const fl = write(200, "sans-serif");
+  assert.equal(host.imports.dong_host.text_measure(100, tl, 200, fl, 400, 0, 16, 320), 1);
+  assert.equal(host.imports.dong_host.text_measure(100, tl, 200, fl, 400, 0, 16, 320), 1);
+  assert.equal(measureCalls.count, 1);
+  assert.equal(host.fontStats.measureCacheMisses, 1);
+  assert.equal(host.fontStats.measureCacheHits, 1);
+
+  host.clearMeasureCache();
+  assert.equal(host.imports.dong_host.text_measure(100, tl, 200, fl, 400, 0, 16, 320), 1);
+  assert.equal(measureCalls.count, 2);
+
+  const cl = write(400, "clip-data");
+  assert.equal(host.imports.dong_host.clipboard_set_text(400, cl), 1);
+  assert.equal(host.imports.dong_host.clipboard_has_text(), 1);
+  assert.equal(host.imports.dong_host.clipboard_get_text(500, 504), 1);
+
+  const ul = write(600, "https://cdn.example/missing");
+  host.imports.dong_host.fetch_async(0, 77, 600, ul);
+  await host.flushPending();
+  assert.equal(fetchResults.length, 1);
+  assert.equal(fetchResults[0].status, 0);
+  assert.match(fetchResults[0].err, /network timeout/);
+});
+
+await test("bundle size gate (brotli < 18,500 bytes, raw < 31,000 bytes)", () => {
+  const buf = fs.readFileSync(BUNDLE_PATH);
+  const brotli = zlib.brotliCompressSync(buf).length;
+  console.log(`    bundle size: raw=${buf.byteLength} B, brotli=${brotli} B`);
+  assert.ok(brotli < 18500, `Bundle brotli size ${brotli} B exceeds 18,500 B`);
+  assert.ok(buf.byteLength < 31000, `Bundle raw size ${buf.byteLength} B exceeds 31,000 B (brotli=${brotli} B)`);
+});
+
+console.log(`All ${passed} @dong/minigame tests passed.`);

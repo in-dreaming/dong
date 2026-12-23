@@ -366,18 +366,70 @@ export function createDongHost(options) {
     return registerFontMemory(family, bytes, { weight, italic });
   });
 
-  function completeFetch(reqId, status, bodyBytes) {
+  let clipboardText = "";
+  const clipboardBridge = options.clipboard || null;
+
+  function setClipboardText(text) {
+    const str = String(text ?? "");
+    clipboardText = str;
+    if (clipboardBridge && typeof clipboardBridge.setText === "function") {
+      clipboardBridge.setText(str);
+    } else if (typeof env.navigator?.clipboard?.writeText === "function") {
+      try {
+        const res = env.navigator.clipboard.writeText(str);
+        if (res && typeof res.catch === "function") res.catch(() => {});
+      } catch {}
+    }
+    return true;
+  }
+
+  function getClipboardText() {
+    if (clipboardBridge && typeof clipboardBridge.getText === "function") {
+      const val = clipboardBridge.getText();
+      return typeof val === "string" ? val : "";
+    }
+    return clipboardText;
+  }
+
+  function completeFetch(reqId, status, bodyBytes, errMsg = "") {
     if (!wasmExports || !enginePtr || typeof wasmExports.dong_web_complete_fetch !== "function") {
       return;
     }
     const raw = bodyBytes ? toUint8Array(bodyBytes) : new Uint8Array(0);
+    const errBytes = errMsg ? encodeUtf8(String(errMsg)) : new Uint8Array(0);
+    const callComplete = (bodyPtr, bodyLen, errPtr, errLen) => {
+      wasmExports.dong_web_complete_fetch(
+        enginePtr >>> 0,
+        reqId >>> 0,
+        status | 0,
+        bodyPtr,
+        bodyLen,
+        errPtr,
+        errLen,
+      );
+    };
+    const withErr = (bodyPtr, bodyLen) => {
+      if (errBytes.byteLength === 0) {
+        callComplete(bodyPtr, bodyLen, 0, 0);
+      } else {
+        withWasmBytes(wasmExports, memoryView, errBytes, (errPtr, errLen) => {
+          callComplete(bodyPtr, bodyLen, errPtr, errLen);
+        });
+      }
+    };
     if (raw.byteLength === 0) {
-      wasmExports.dong_web_complete_fetch(enginePtr >>> 0, reqId >>> 0, status | 0, 0, 0);
+      withErr(0, 0);
       return;
     }
     withWasmBytes(wasmExports, memoryView, raw, (bodyPtr, bodyLen) => {
-      wasmExports.dong_web_complete_fetch(enginePtr >>> 0, reqId >>> 0, status | 0, bodyPtr, bodyLen);
+      withErr(bodyPtr, bodyLen);
     });
+  }
+
+  function clearMemoryFonts() {
+    if (wasmExports && typeof wasmExports.dong_web_clear_memory_fonts === "function") {
+      wasmExports.dong_web_clear_memory_fonts();
+    }
   }
 
   const dongHost = {
@@ -434,7 +486,7 @@ export function createDongHost(options) {
 
       if (!fetchFn) {
         const p = Promise.resolve().then(() => {
-          completeFetch(id, 0, null);
+          completeFetch(id, 0, null, "fetch unavailable");
         }).finally(() => pendingFetches.delete(p));
         pendingFetches.add(p);
         return 0;
@@ -444,14 +496,16 @@ export function createDongHost(options) {
         .then(() => fetchFn(url))
         .then(async (resp) => {
           if (!resp) {
-            completeFetch(id, 0, null);
+            completeFetch(id, 0, null, "empty response");
             return;
           }
           const ab = await resp.arrayBuffer();
-          completeFetch(id, resp.status ?? (resp.ok ? 200 : 500), new Uint8Array(ab));
+          const status = resp.status ?? (resp.ok ? 200 : 500);
+          const err = status === 0 ? (resp.statusText || "network error") : "";
+          completeFetch(id, status, new Uint8Array(ab), err);
         })
-        .catch(() => {
-          completeFetch(id, 0, null);
+        .catch((err) => {
+          completeFetch(id, 0, null, err?.message || String(err || "fetch failed"));
         })
         .finally(() => pendingFetches.delete(p));
       pendingFetches.add(p);
@@ -500,6 +554,41 @@ export function createDongHost(options) {
       }
       textProvider.requestFontLoad(family, src, w, it);
     },
+
+    clipboard_get_text(outPtrPtr, outLenPtr) {
+      if (!wasmExports) return 0;
+      const text = getClipboardText();
+      const dv0 = memoryView.dv();
+      if (!text) {
+        dv0.setUint32(outPtrPtr >>> 0, 0, true);
+        dv0.setUint32(outLenPtr >>> 0, 0, true);
+        return 0;
+      }
+      const bytes = encodeUtf8(text);
+      const alloc = allocWasmMemory(wasmExports, bytes.byteLength + 1, 1);
+      const dstPtr = alloc.ptr;
+      // Write AFTER alloc in case alloc triggered memory.grow.
+      if (bytes.byteLength > 0) {
+        memoryView.writeBytes(dstPtr, bytes);
+      }
+      memoryView.u8()[dstPtr + bytes.byteLength] = 0;
+      const dv = memoryView.dv();
+      dv.setUint32(outPtrPtr >>> 0, dstPtr >>> 0, true);
+      dv.setUint32(outLenPtr >>> 0, bytes.byteLength >>> 0, true);
+      return 1;
+    },
+
+    clipboard_set_text(textPtr, textLen) {
+      const text = memoryView.readUtf8(textPtr >>> 0, textLen >>> 0);
+      return setClipboardText(text) ? 1 : 0;
+    },
+
+    clipboard_has_text() {
+      if (clipboardBridge && typeof clipboardBridge.hasText === "function") {
+        return clipboardBridge.hasText() ? 1 : 0;
+      }
+      return getClipboardText().length > 0 ? 1 : 0;
+    },
   };
 
   return {
@@ -513,6 +602,9 @@ export function createDongHost(options) {
     hasFile,
     readFile,
     registerFontMemory,
+    clearMemoryFonts,
+    setClipboardText,
+    getClipboardText,
     bindInstance(exports, engPtr = 0) {
       wasmExports = exports;
       if (engPtr) enginePtr = engPtr >>> 0;

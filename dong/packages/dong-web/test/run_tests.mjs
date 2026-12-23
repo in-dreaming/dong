@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: MIT
+/**
+ * Automated unit test suite for `@dong/web`.
+ * Covers: 2D affine transform stack & AABB math, WebGL2 renderer uniforms/FBO/stencil/repeating,
+ * Canvas2D fallback renderer, touch button 0, IME composition non-duplication, clipboard bridge,
+ * fetch error propagation, and `dong_web_tick_dt` elapsed-time forwarding.
+ */
+
+import assert from "node:assert/strict";
+import {
+  Canvas2DDrawListRenderer,
+  DONG_DRAW_CMD,
+  DONG_DRAW_FLAG,
+  DONG_KEY,
+  EXPECTED_DRAWLIST_LAYOUT,
+  IDENTITY_TRANSFORM,
+  LinearMemoryView,
+  WebGL2DrawListRenderer,
+  attachInputIme,
+  createDongHost,
+  createDongWebApp,
+  multiplyTransform2d,
+  transformRectAabb,
+} from "../src/index.mjs";
+
+let passed = 0;
+async function test(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`  PASS: ${name}`);
+}
+
+function writeCmd(dv, base, spec) {
+  dv.setUint32(base + 0, spec.type, true);
+  dv.setUint32(base + 4, spec.flags || 0, true);
+  const r = spec.rect || [0, 0, 100, 50];
+  dv.setFloat32(base + 8, r[0], true);
+  dv.setFloat32(base + 12, r[1], true);
+  dv.setFloat32(base + 16, r[2], true);
+  dv.setFloat32(base + 20, r[3], true);
+  const c = spec.color || [1, 0, 0, 1];
+  dv.setFloat32(base + 24, c[0], true);
+  dv.setFloat32(base + 28, c[1], true);
+  dv.setFloat32(base + 32, c[2], true);
+  dv.setFloat32(base + 36, c[3], true);
+  const rad = spec.radii || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 40 + i * 4, rad[i], true);
+  dv.setFloat32(base + 56, spec.strokeWidth || 0, true);
+  dv.setFloat32(base + 60, spec.blur || 0, true);
+  dv.setFloat32(base + 64, spec.spread || 0, true);
+  dv.setFloat32(base + 68, spec.opacity ?? 1, true);
+  dv.setUint32(base + 72, spec.imageId || 0, true);
+  const uv = spec.uv || [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) dv.setFloat32(base + 76 + i * 4, uv[i], true);
+  dv.setUint32(base + 92, spec.glyphOffset || 0, true);
+  dv.setUint32(base + 96, spec.glyphCount || 0, true);
+  dv.setFloat32(base + 100, spec.gradientAngle || 0, true);
+  dv.setFloat32(base + 104, spec.gradCx ?? 0.5, true);
+  dv.setFloat32(base + 108, spec.gradCy ?? 0.5, true);
+  dv.setFloat32(base + 112, spec.gradRx ?? 0.5, true);
+  dv.setFloat32(base + 116, spec.gradRy ?? 0.5, true);
+  dv.setUint32(base + 120, spec.stopOffset || 0, true);
+  dv.setUint32(base + 124, spec.stopCount || 0, true);
+  dv.setUint32(base + 128, spec.hostViewId || 0, true);
+  dv.setFloat32(base + 132, spec.textFontSize || 0, true);
+  dv.setFloat32(base + 136, spec.textBaselineX || 0, true);
+  dv.setFloat32(base + 140, spec.textBaselineY || 0, true);
+  const xf = spec.transform || [1, 0, 0, 1, 0, 0];
+  for (let i = 0; i < 6; i += 1) dv.setFloat32(base + 144 + i * 4, xf[i], true);
+}
+
+function buildDrawListMemory(cmds, stops = []) {
+  const mem = new WebAssembly.Memory({ initial: 2 });
+  const mv = new LinearMemoryView(mem);
+  let cursor = 1024;
+  const alloc = (sz) => {
+    const p = cursor;
+    cursor += (sz + 15) & ~15;
+    return p;
+  };
+  const cmdPtr = alloc(Math.max(1, cmds.length) * EXPECTED_DRAWLIST_LAYOUT.cmdSize);
+  const stopPtr = alloc(Math.max(1, stops.length) * EXPECTED_DRAWLIST_LAYOUT.stopSize);
+  const dv = mv.dv();
+  cmds.forEach((cmd, idx) => writeCmd(dv, cmdPtr + idx * EXPECTED_DRAWLIST_LAYOUT.cmdSize, cmd));
+  stops.forEach((st, idx) => {
+    const p = stopPtr + idx * EXPECTED_DRAWLIST_LAYOUT.stopSize;
+    dv.setFloat32(p + 0, st.pos, true);
+    dv.setFloat32(p + 4, st.color[0], true);
+    dv.setFloat32(p + 8, st.color[1], true);
+    dv.setFloat32(p + 12, st.color[2], true);
+    dv.setFloat32(p + 16, st.color[3], true);
+  });
+  const exports = {
+    memory: mem,
+    dong_web_alloc: alloc,
+    dong_web_free: () => {},
+    dong_web_get_drawlist(_ptr, outListPtr) {
+      const d = mv.dv();
+      d.setUint32(outListPtr + 0, cmdPtr, true);
+      d.setUint32(outListPtr + 4, cmds.length, true);
+      d.setUint32(outListPtr + 8, 0, true);
+      d.setUint32(outListPtr + 12, 0, true);
+      d.setUint32(outListPtr + 16, stopPtr, true);
+      d.setUint32(outListPtr + 20, stops.length, true);
+      return 0;
+    },
+  };
+  return { exports, mv };
+}
+
+function createMockGl() {
+  const calls = [];
+  const uniformValues = new Map();
+  let nextId = 1;
+  const gl = {
+    VERTEX_SHADER: 35633,
+    FRAGMENT_SHADER: 35632,
+    COMPILE_STATUS: 35713,
+    LINK_STATUS: 35714,
+    ARRAY_BUFFER: 34962,
+    STATIC_DRAW: 35044,
+    DYNAMIC_DRAW: 35048,
+    FLOAT: 5126,
+    TEXTURE_2D: 3553,
+    TEXTURE0: 33984,
+    RGBA: 6408,
+    UNSIGNED_BYTE: 5121,
+    NEAREST: 9728,
+    LINEAR: 9729,
+    CLAMP_TO_EDGE: 33071,
+    TEXTURE_MIN_FILTER: 10241,
+    TEXTURE_MAG_FILTER: 10240,
+    TEXTURE_WRAP_S: 10242,
+    TEXTURE_WRAP_T: 10243,
+    UNPACK_ALIGNMENT: 3317,
+    FRAMEBUFFER: 36160,
+    RENDERBUFFER: 36161,
+    DEPTH24_STENCIL8: 35056,
+    COLOR_ATTACHMENT0: 36064,
+    DEPTH_STENCIL_ATTACHMENT: 33306,
+    COLOR_BUFFER_BIT: 16384,
+    STENCIL_BUFFER_BIT: 1024,
+    DEPTH_TEST: 2929,
+    CULL_FACE: 2884,
+    SCISSOR_TEST: 3089,
+    STENCIL_TEST: 2960,
+    BLEND: 3042,
+    FUNC_ADD: 32774,
+    SRC_ALPHA: 770,
+    ONE_MINUS_SRC_ALPHA: 771,
+    ONE: 1,
+    TRIANGLE_STRIP: 5,
+    EQUAL: 514,
+    KEEP: 7680,
+    INCR: 7682,
+    DECR: 7683,
+    createShader: () => ({ id: nextId++ }),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    deleteShader: () => {},
+    createProgram: () => ({ id: nextId++ }),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => "",
+    deleteProgram: () => {},
+    getUniformLocation: (_p, name) => ({ name }),
+    createBuffer: () => ({ id: nextId++ }),
+    bindBuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    deleteBuffer: () => {},
+    createVertexArray: () => ({ id: nextId++ }),
+    bindVertexArray: () => {},
+    deleteVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribDivisor: () => {},
+    createTexture: () => ({ id: nextId++ }),
+    bindTexture: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    texParameteri: () => {},
+    deleteTexture: () => {},
+    createFramebuffer: () => {
+      const fb = { id: nextId++ };
+      calls.push({ op: "createFramebuffer", fb });
+      return fb;
+    },
+    bindFramebuffer: (_t, fb) => calls.push({ op: "bindFramebuffer", fb }),
+    deleteFramebuffer: () => {},
+    createRenderbuffer: () => ({ id: nextId++ }),
+    bindRenderbuffer: () => {},
+    renderbufferStorage: () => {},
+    framebufferTexture2D: () => {},
+    framebufferRenderbuffer: () => {},
+    deleteRenderbuffer: () => {},
+    pixelStorei: () => {},
+    activeTexture: () => {},
+    useProgram: () => {},
+    viewport: () => {},
+    scissor: (...a) => calls.push({ op: "scissor", a }),
+    enable: (c) => calls.push({ op: "enable", c }),
+    disable: (c) => calls.push({ op: "disable", c }),
+    colorMask: () => {},
+    clearColor: () => {},
+    clearStencil: () => {},
+    clear: () => {},
+    blendEquationSeparate: () => {},
+    blendFuncSeparate: () => {},
+    stencilMask: () => {},
+    stencilFunc: (...a) => calls.push({ op: "stencilFunc", a }),
+    stencilOp: (...a) => calls.push({ op: "stencilOp", a }),
+    uniform1i: (loc, v) => {
+      uniformValues.set(loc.name, v);
+      calls.push({ op: "uniform1i", name: loc.name, v });
+    },
+    uniform1f: (loc, v) => uniformValues.set(loc.name, v),
+    uniform1fv: () => {},
+    uniform2f: (loc, x, y) => {
+      uniformValues.set(loc.name, [x, y]);
+      calls.push({ op: "uniform2f", name: loc.name, v: [x, y] });
+    },
+    uniform4f: (loc, x, y, z, w) => {
+      uniformValues.set(loc.name, [x, y, z, w]);
+      calls.push({ op: "uniform4f", name: loc.name, v: [x, y, z, w] });
+    },
+    uniform4fv: () => {},
+    drawArrays: () => calls.push({ op: "drawArrays" }),
+    drawArraysInstanced: (_m, _f, _c, n) => calls.push({ op: "drawArraysInstanced", n }),
+  };
+  return { gl, calls, uniformValues };
+}
+
+function createMockCtx2d() {
+  const ops = [];
+  const gradientStub = () => {
+    const stops = [];
+    return {
+      stops,
+      addColorStop: (pos, color) => stops.push({ pos, color }),
+    };
+  };
+  const ctx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    globalAlpha: 1,
+    shadowColor: "",
+    shadowBlur: 0,
+    font: "",
+    textBaseline: "",
+    ops,
+    save: () => ops.push(["save"]),
+    restore: () => ops.push(["restore"]),
+    beginPath: () => ops.push(["beginPath"]),
+    closePath: () => ops.push(["closePath"]),
+    rect: (...a) => ops.push(["rect", ...a]),
+    moveTo: (...a) => ops.push(["moveTo", ...a]),
+    lineTo: (...a) => ops.push(["lineTo", ...a]),
+    arcTo: (...a) => ops.push(["arcTo", ...a]),
+    clip: () => ops.push(["clip"]),
+    fill: () => ops.push(["fill", ctx.fillStyle]),
+    stroke: () => ops.push(["stroke", ctx.strokeStyle, ctx.lineWidth]),
+    fillRect: (...a) => ops.push(["fillRect", ...a]),
+    clearRect: (...a) => ops.push(["clearRect", ...a]),
+    setLineDash: (d) => ops.push(["setLineDash", d]),
+    setTransform: (...a) => ops.push(["setTransform", ...a]),
+    translate: (...a) => ops.push(["translate", ...a]),
+    scale: (...a) => ops.push(["scale", ...a]),
+    drawImage: (...a) => ops.push(["drawImage", a.length, ctx.globalAlpha]),
+    fillText: (...a) => ops.push(["fillText", ...a]),
+    createLinearGradient: (...a) => {
+      const g = gradientStub();
+      ops.push(["createLinearGradient", ...a, g.stops]);
+      return g;
+    },
+    createRadialGradient: (...a) => {
+      const g = gradientStub();
+      ops.push(["createRadialGradient", ...a, g.stops]);
+      return g;
+    },
+    createConicGradient: (...a) => {
+      const g = gradientStub();
+      ops.push(["createConicGradient", ...a, g.stops]);
+      return g;
+    },
+  };
+  return ctx;
+}
+
+function makeFakeElement() {
+  const listeners = new Map();
+  return {
+    width: 400,
+    height: 300,
+    value: "",
+    style: { cursor: "default" },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+    addEventListener(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+    },
+    removeEventListener(name, fn) {
+      const arr = listeners.get(name);
+      if (arr) listeners.set(name, arr.filter((f) => f !== fn));
+    },
+    emit(name, evt) {
+      for (const fn of listeners.get(name) || []) fn(evt);
+    },
+    focus() {},
+  };
+}
+
+console.log("@dong/web unit tests:");
+
+await test("multiplyTransform2d composes translate, scale, and 90-degree rotation", () => {
+  assert.deepEqual(multiplyTransform2d(IDENTITY_TRANSFORM, IDENTITY_TRANSFORM), [1, 0, 0, 1, 0, 0]);
+  const translate = [1, 0, 0, 1, 100, 50];
+  const rot90 = [0, 1, -1, 0, 0, 0];
+  const combined = multiplyTransform2d(translate, rot90);
+  // rotate (10, 0) -> (0, 10), then translate -> (100, 60)
+  const px = combined[0] * 10 + combined[2] * 0 + combined[4];
+  const py = combined[1] * 10 + combined[3] * 0 + combined[5];
+  assert.equal(px, 100);
+  assert.equal(py, 60);
+
+  const aabb = transformRectAabb({ x: 0, y: 0, width: 20, height: 10 }, combined);
+  assert.deepEqual(aabb, { x: 90, y: 50, width: 10, height: 20 });
+});
+
+await test("WebGL2 renderer applies LAYER_PUSH 2D transform stack without FBO for opaque layers, allocates FBO only for opacity < 1, handles stencil & repeating gradients", () => {
+  const { gl, calls } = createMockGl();
+  const renderer = new WebGL2DrawListRenderer(gl, { clearColor: [0, 0, 0, 1] });
+  const stops = [
+    { pos: 0, color: [1, 0, 0, 1] },
+    { pos: 0.25, color: [0, 0, 1, 1] },
+  ];
+  const cmds = [
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 1.0, transform: [1, 0, 0, 1, 20, 30] },
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 0.5, transform: [2, 0, 0, 2, 5, 10] },
+    { type: DONG_DRAW_CMD.CLIP_PUSH, rect: [0, 0, 40, 20], radii: [8, 4, 2, 6] },
+    { type: DONG_DRAW_CMD.LINEAR_GRADIENT, flags: DONG_DRAW_FLAG.REPEATING, rect: [0, 0, 40, 20], radii: [8, 4, 2, 6], stopOffset: 0, stopCount: 2 },
+    { type: DONG_DRAW_CMD.CLIP_POP },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+  ];
+  const { exports, mv } = buildDrawListMemory(cmds, stops);
+  const stats = renderer.render(exports, mv, 1, 400, 300, 1);
+
+  assert.equal(stats.layerCount, 2);
+  assert.equal(stats.stencilClips, 1);
+  assert.equal(stats.gradientDraws, 1);
+  assert.equal(calls.filter((c) => c.op === "createFramebuffer").length, 1);
+  const xform0Calls = calls.filter((c) => c.op === "uniform4f" && c.name === "u_xform0");
+  const xform1Calls = calls.filter((c) => c.op === "uniform2f" && c.name === "u_xform1");
+  assert.ok(xform0Calls.some((c) => c.v[0] === 2 && c.v[3] === 2), "nested scale matrix must be applied");
+  assert.ok(xform1Calls.some((c) => c.v[0] === 25 && c.v[1] === 40), "nested translation must equal (20+5, 30+10)");
+  assert.ok(calls.some((c) => c.op === "uniform1i" && c.name === "u_repeating" && c.v === 1), "repeating gradient uniform must be 1");
+});
+
+await test("attachInputIme sends left button 0 on touchstart/touchend (never middle button 1)", () => {
+  const canvas = makeFakeElement();
+  const events = [];
+  attachInputIme({
+    canvas,
+    target: {
+      width: 400,
+      height: 300,
+      sendMouseMove: (x, y) => events.push(["move", x, y]),
+      sendMouseButton: (btn, pressed) => events.push(["btn", btn, pressed]),
+      sendMouseWheel: () => {},
+      sendKey: () => {},
+      sendText: () => {},
+      sendTextEditing: () => {},
+    },
+  });
+  canvas.emit("touchstart", { changedTouches: [{ identifier: 7, clientX: 50, clientY: 60 }] });
+  canvas.emit("touchend", { changedTouches: [{ identifier: 7, clientX: 52, clientY: 61 }] });
+  assert.deepEqual(events, [
+    ["move", 50, 60],
+    ["btn", 0, true],
+    ["move", 52, 61],
+    ["btn", 0, false],
+  ]);
+});
+
+await test("attachInputIme IME composition avoids duplicate sendText during pre-edit and commits once on compositionend", () => {
+  const canvas = makeFakeElement();
+  const ime = makeFakeElement();
+  const log = [];
+  attachInputIme({
+    canvas,
+    imeTarget: ime,
+    target: {
+      sendMouseMove: () => {},
+      sendMouseButton: () => {},
+      sendMouseWheel: () => {},
+      sendKey: (k, p) => log.push(["key", k, p]),
+      sendText: (t) => log.push(["text", t]),
+      sendTextEditing: (t, cur, sel) => log.push(["edit", t, cur, sel]),
+    },
+  });
+  ime.emit("compositionstart", { data: "n" });
+  ime.emit("compositionupdate", { data: "ni" });
+  ime.emit("compositionupdate", { data: "nih" });
+  ime.emit("input", { isComposing: true, inputType: "insertCompositionText", data: "nih" });
+  ime.emit("compositionend", { data: "你" });
+
+  assert.deepEqual(log, [
+    ["edit", "n", 1, 0],
+    ["edit", "ni", 2, 0],
+    ["edit", "nih", 3, 0],
+    ["edit", "", 0, 0],
+    ["text", "你"],
+  ]);
+});
+
+await test("dong-host clipboard bridge and fetch error propagation work end-to-end", async () => {
+  const mem = new WebAssembly.Memory({ initial: 2 });
+  const mv = new LinearMemoryView(mem);
+  let cursor = 512;
+  const fetchResults = [];
+  const exports = {
+    memory: mem,
+    dong_web_alloc: (sz) => {
+      const p = cursor;
+      cursor += (sz + 15) & ~15;
+      return p;
+    },
+    dong_web_free: () => {},
+    dong_web_complete_fetch(_eng, reqId, status, bodyPtr, bodyLen, errPtr, errLen) {
+      fetchResults.push({
+        reqId,
+        status,
+        body: bodyLen ? mv.readUtf8(bodyPtr, bodyLen) : "",
+        err: errLen ? mv.readUtf8(errPtr, errLen) : "",
+      });
+    },
+  };
+  const bundle = createDongHost({
+    memoryView: mv,
+    fetch: async () => {
+      throw new Error("connection refused");
+    },
+  });
+  bundle.bindInstance(exports, 1);
+
+  const text = "hello 你好";
+  const bytes = new TextEncoder().encode(text);
+  mv.writeBytes(64, bytes);
+  assert.equal(bundle.dongHost.clipboard_set_text(64, bytes.length), 1);
+  assert.equal(bundle.dongHost.clipboard_has_text(), 1);
+  assert.equal(bundle.dongHost.clipboard_get_text(128, 132), 1);
+  const outPtr = mv.dv().getUint32(128, true);
+  const outLen = mv.dv().getUint32(132, true);
+  assert.equal(mv.readUtf8(outPtr, outLen), text);
+  assert.equal(mv.u8()[outPtr + outLen], 0);
+
+  const url = new TextEncoder().encode("https://example.invalid/fail");
+  mv.writeBytes(200, url);
+  bundle.dongHost.fetch_async(0, 42, 200, url.length);
+  await bundle.flushPendingFetches();
+  assert.equal(fetchResults.length, 1);
+  assert.equal(fetchResults[0].reqId, 42);
+  assert.equal(fetchResults[0].status, 0);
+  assert.match(fetchResults[0].err, /connection refused/);
+});
+
+await test("Canvas2DDrawListRenderer renders rects, rounded borders, repeating gradients, transforms, and offscreen opacity layers", () => {
+  const mainCtx = createMockCtx2d();
+  const offscreenCtx = createMockCtx2d();
+  const env = {
+    OffscreenCanvas: class {
+      constructor(w, h) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return offscreenCtx;
+      }
+    },
+  };
+  const renderer = new Canvas2DDrawListRenderer(mainCtx, { env, clearColor: [0, 0, 0, 0] });
+  const stops = [
+    { pos: 0, color: [1, 0, 0, 1] },
+    { pos: 0.2, color: [0, 1, 0, 1] },
+  ];
+  const cmds = [
+    { type: DONG_DRAW_CMD.RECT, rect: [0, 0, 100, 50], color: [0.2, 0.3, 0.4, 1] },
+    { type: DONG_DRAW_CMD.LAYER_PUSH, flags: DONG_DRAW_FLAG.HAS_TRANSFORM, opacity: 0.5, transform: [1, 0, 0, 1, 10, 20] },
+    { type: DONG_DRAW_CMD.ROUNDED_RECT, flags: DONG_DRAW_FLAG.BORDER_DASHED, rect: [0, 0, 80, 40], radii: [10, 6, 4, 2], strokeWidth: 2, color: [1, 1, 1, 1] },
+    { type: DONG_DRAW_CMD.LINEAR_GRADIENT, flags: DONG_DRAW_FLAG.REPEATING, rect: [0, 0, 80, 40], radii: [10, 6, 4, 2], stopOffset: 0, stopCount: 2 },
+    { type: DONG_DRAW_CMD.LAYER_POP },
+    { type: DONG_DRAW_CMD.HOST_VIEW, rect: [5, 5, 20, 20], hostViewId: 9, opacity: 1 },
+  ];
+  const { exports, mv } = buildDrawListMemory(cmds, stops);
+  const stats = renderer.render(exports, mv, 1, 320, 200, 1);
+
+  assert.equal(stats.backend, "canvas2d");
+  assert.equal(stats.layerCount, 1);
+  assert.equal(stats.gradientDraws, 1);
+  assert.equal(stats.hostViews, 1);
+  assert.ok(mainCtx.ops.some((op) => op[0] === "fillRect" && op[1] === 0 && op[3] === 100));
+  assert.ok(offscreenCtx.ops.some((op) => op[0] === "setTransform" && op[5] === 10 && op[6] === 20));
+  assert.ok(offscreenCtx.ops.some((op) => op[0] === "setLineDash" && op[1].length === 2));
+  const gradOp = offscreenCtx.ops.find((op) => op[0] === "createLinearGradient");
+  assert.ok(gradOp && gradOp[5].length > 2, "repeating gradient must expand stops across [0, 1]");
+  assert.ok(mainCtx.ops.some((op) => op[0] === "drawImage" && op[2] === 0.5), "group opacity layer must composite offscreen canvas");
+});
+
+await test("createDongWebApp forwards dtMs to dong_web_tick_dt and falls back to Canvas2D when WebGL2 is unavailable", async () => {
+  const mem = new WebAssembly.Memory({ initial: 2 });
+  const dtCalls = [];
+  const exports = {
+    memory: mem,
+    dong_web_abi_version: () => 2,
+    dong_web_drawlist_layout_info(ptr) {
+      const dv = new DataView(mem.buffer);
+      const vals = [
+        2, 32, 168, 0, 4, 8, 24, 40, 56, 60, 64, 68, 72, 76, 92, 96,
+        100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+        24, 20, 24, 32, 0, 4, 12, 20,
+      ];
+      vals.forEach((v, i) => dv.setUint32(ptr + i * 4, v, true));
+      return vals.length;
+    },
+    dong_web_alloc: () => 1024,
+    dong_web_free: () => {},
+    dong_web_create: () => 1,
+    dong_web_destroy: () => {},
+    dong_web_tick_dt: (_eng, dt) => {
+      dtCalls.push(dt);
+      return 0;
+    },
+    dong_web_get_drawlist: () => 1,
+  };
+  const ctx2d = createMockCtx2d();
+  const canvas = {
+    width: 300,
+    height: 200,
+    getContext: (kind) => (kind === "2d" ? ctx2d : null),
+  };
+  const app = await createDongWebApp({
+    wasm: { exports },
+    canvas,
+    bindInput: false,
+  });
+  assert.ok(app.renderer instanceof Canvas2DDrawListRenderer);
+  app.tick(33.3);
+  app.tickAndRender(250); // clamped to 100
+  assert.deepEqual(dtCalls, [33.3, 100]);
+  app.destroy();
+});
+
+console.log(`All ${passed} @dong/web tests passed.`);

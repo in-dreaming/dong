@@ -27,15 +27,24 @@ import {
   withWasmBytes,
 } from "./tsfg-host.mjs";
 import { WasiExitError, createWasiShim } from "./wasi-shim.mjs";
-import { ShelfAtlas, WebGL2DrawListRenderer } from "./webgl2-renderer.mjs";
+import {
+  IDENTITY_TRANSFORM,
+  ShelfAtlas,
+  WebGL2DrawListRenderer,
+  multiplyTransform2d,
+  transformRectAabb,
+} from "./webgl2-renderer.mjs";
+import { Canvas2DDrawListRenderer } from "./canvas2d-renderer.mjs";
 
 export {
+  Canvas2DDrawListRenderer,
   DONG_DRAW_CMD,
   DONG_DRAW_FLAG,
   DONG_DRAWLIST_ABI_VERSION,
   DONG_KEY,
   DONG_WEB_ABI_VERSION,
   EXPECTED_DRAWLIST_LAYOUT,
+  IDENTITY_TRANSFORM,
   LinearMemoryView,
   ShelfAtlas,
   TSFG_CAPABILITY_DENIED,
@@ -52,9 +61,11 @@ export {
   extractPrimaryFontFamily,
   mapDomKeyToDong,
   mapDomMouseButtonToDong,
+  multiplyTransform2d,
   normalizeWheelDelta,
   parseHostFontSpec,
   readDrawListCommands,
+  transformRectAabb,
   validateDrawListLayout,
 };
 
@@ -187,7 +198,7 @@ export async function createDongWebApp(options) {
   });
 
   let dirty = true;
-  /** @type {WebGL2DrawListRenderer | null} */
+  /** @type {WebGL2DrawListRenderer | Canvas2DDrawListRenderer | null} */
   let renderer = null;
   const dongBundle = createDongHost({
     memoryView,
@@ -195,6 +206,7 @@ export async function createDongWebApp(options) {
     env,
     fetch: fetchFn,
     files: options.files,
+    clipboard: options.clipboard,
     onLog: options.onLog,
     onHostEvent: options.onHostEvent,
     onFontRegistered: () => {
@@ -262,24 +274,33 @@ export async function createDongWebApp(options) {
     });
   }
 
-  renderer = gl
-    ? new WebGL2DrawListRenderer(gl, {
-      overlayMode: options.overlayMode === true,
-      clearColor: options.clearColor,
-      dpr,
-      env,
-      createImageBitmap: options.createImageBitmap,
-      textProvider,
-      readVfsFile: (p) => dongBundle.readFile(p),
-      fetch: fetchFn,
-      onHostView: options.onHostView || null,
-      onAssetLoaded: () => {
-        dirty = true;
-        options.onNeedsRender?.();
-      },
-      layout: drawListLayout,
-    })
-    : null;
+  const rendererOpts = {
+    overlayMode: options.overlayMode === true,
+    clearColor: options.clearColor,
+    dpr,
+    env,
+    createImageBitmap: options.createImageBitmap,
+    textProvider,
+    readVfsFile: (p) => dongBundle.readFile(p),
+    fetch: fetchFn,
+    onHostView: options.onHostView || null,
+    onAssetLoaded: () => {
+      dirty = true;
+      options.onNeedsRender?.();
+    },
+    layout: drawListLayout,
+  };
+
+  if (gl) {
+    renderer = new WebGL2DrawListRenderer(gl, rendererOpts);
+  } else if (options.canvas && typeof options.canvas.getContext === "function") {
+    const ctx2d = options.ctx2d || options.canvas.getContext("2d");
+    renderer = ctx2d ? new Canvas2DDrawListRenderer(ctx2d, rendererOpts) : null;
+  } else if (options.ctx2d) {
+    renderer = new Canvas2DDrawListRenderer(options.ctx2d, rendererOpts);
+  } else {
+    renderer = null;
+  }
 
   let destroyed = false;
   let hotReloadClient = null;
@@ -323,6 +344,21 @@ export async function createDongWebApp(options) {
       checkAlive();
       dirty = true;
       return dongBundle.registerFontMemory(family, bytes, fontOpts);
+    },
+
+    clearMemoryFonts() {
+      checkAlive();
+      dongBundle.clearMemoryFonts();
+    },
+
+    setClipboardText(text) {
+      checkAlive();
+      return dongBundle.setClipboardText(text);
+    },
+
+    getClipboardText() {
+      checkAlive();
+      return dongBundle.getClipboardText();
     },
 
     loadTbc(moduleName, bytes) {
@@ -444,9 +480,12 @@ export async function createDongWebApp(options) {
       return readDrawListCommands(exports, memoryView, enginePtr, drawListLayout);
     },
 
-    tick() {
+    tick(dtMs = 16.6667) {
       checkAlive();
-      const rc = exports.dong_web_tick(enginePtr) | 0;
+      const clampedDt = Number.isFinite(dtMs) ? Math.max(0, Math.min(100, dtMs)) : 16.6667;
+      const rc = (typeof exports.dong_web_tick_dt === "function"
+        ? exports.dong_web_tick_dt(enginePtr, clampedDt)
+        : exports.dong_web_tick(enginePtr)) | 0;
       if (hotReloadClient?.hasPendingCommit) {
         hotReloadClient.flushFrameEndCommit();
       }
@@ -460,9 +499,12 @@ export async function createDongWebApp(options) {
       return renderer.render(exports, memoryView, enginePtr, width, height, dpr);
     },
 
-    tickAndRender() {
+    tickAndRender(dtMs = 16.6667) {
       checkAlive();
-      const rc = exports.dong_web_tick(enginePtr) | 0;
+      const clampedDt = Number.isFinite(dtMs) ? Math.max(0, Math.min(100, dtMs)) : 16.6667;
+      const rc = (typeof exports.dong_web_tick_dt === "function"
+        ? exports.dong_web_tick_dt(enginePtr, clampedDt)
+        : exports.dong_web_tick(enginePtr)) | 0;
       const stats = renderer ? renderer.render(exports, memoryView, enginePtr, width, height, dpr) : null;
       dirty = false;
       if (hotReloadClient?.hasPendingCommit) {

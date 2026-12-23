@@ -121,8 +121,12 @@ async function boot() {
   window.addEventListener("resize", onResize);
 
   let rafId = 0;
-  function frame() {
-    const { stats } = app.tickAndRender();
+  let lastNowMs = null;
+  function frame(nowMs) {
+    const t = typeof nowMs === "number" ? nowMs : (typeof performance !== "undefined" ? performance.now() : Date.now());
+    const dtMs = lastNowMs === null ? 16.6667 : Math.max(0, Math.min(100, t - lastNowMs));
+    lastNowMs = t;
+    const { stats } = app.tickAndRender(dtMs);
     if (hmr?.hasPendingCommit) {
       hmr.flushFrameEndCommit();
     }

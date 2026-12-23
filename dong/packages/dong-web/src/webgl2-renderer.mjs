@@ -35,6 +35,51 @@ const MODE_TEXT_COLOR = 5;
 const MODE_STENCIL_MASK = 6;
 const MODE_INSET_SHADOW = 7;
 
+export const IDENTITY_TRANSFORM = Object.freeze([1, 0, 0, 1, 0, 0]);
+
+/**
+ * Multiplies two 2D affine matrices `[a, b, c, d, tx, ty]` (`parent * local`).
+ * Maps point `(x, y)` to `(a*x + c*y + tx, b*x + d*y + ty)`.
+ * @param {ArrayLike<number>} parent
+ * @param {ArrayLike<number>} local
+ * @returns {[number, number, number, number, number, number]}
+ */
+export function multiplyTransform2d(parent, local) {
+  const pa = parent[0], pb = parent[1], pc = parent[2], pd = parent[3], ptx = parent[4], pty = parent[5];
+  const la = local[0], lb = local[1], lc = local[2], ld = local[3], ltx = local[4], lty = local[5];
+  return [
+    pa * la + pc * lb,
+    pb * la + pd * lb,
+    pa * lc + pc * ld,
+    pb * lc + pd * ld,
+    pa * ltx + pc * lty + ptx,
+    pb * ltx + pd * lty + pty,
+  ];
+}
+
+/**
+ * Returns the axis-aligned bounding box of `rect` transformed by 2D affine matrix `m`.
+ * @param {{ x: number, y: number, width: number, height: number }} rect
+ * @param {ArrayLike<number>} m
+ * @returns {{ x: number, y: number, width: number, height: number }}
+ */
+export function transformRectAabb(rect, m) {
+  const x0 = rect.x;
+  const y0 = rect.y;
+  const x1 = rect.x + rect.width;
+  const y1 = rect.y + rect.height;
+  const a = m[0], b = m[1], c = m[2], d = m[3], tx = m[4], ty = m[5];
+  const px0 = a * x0 + c * y0 + tx, py0 = b * x0 + d * y0 + ty;
+  const px1 = a * x1 + c * y0 + tx, py1 = b * x1 + d * y0 + ty;
+  const px2 = a * x0 + c * y1 + tx, py2 = b * x0 + d * y1 + ty;
+  const px3 = a * x1 + c * y1 + tx, py3 = b * x1 + d * y1 + ty;
+  const minX = Math.min(px0, px1, px2, px3);
+  const maxX = Math.max(px0, px1, px2, px3);
+  const minY = Math.min(py0, py1, py2, py3);
+  const maxY = Math.max(py0, py1, py2, py3);
+  return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
+}
+
 const UBER_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_corner;
@@ -44,6 +89,8 @@ layout(location = 3) in vec4 a_uv;
 layout(location = 4) in vec4 a_params;
 layout(location = 5) in vec4 a_radii;
 uniform vec2 u_viewport;
+uniform vec4 u_xform0;
+uniform vec2 u_xform1;
 out vec2 v_local;
 out vec2 v_uv;
 out vec4 v_rect;
@@ -51,7 +98,11 @@ out vec4 v_color;
 out vec4 v_params;
 out vec4 v_radii;
 void main() {
-  vec2 pos = a_rect.xy + a_corner * a_rect.zw;
+  vec2 lp = a_rect.xy + a_corner * a_rect.zw;
+  vec2 pos = vec2(
+    u_xform0.x * lp.x + u_xform0.z * lp.y + u_xform1.x,
+    u_xform0.y * lp.x + u_xform0.w * lp.y + u_xform1.y
+  );
   vec2 ndc = vec2((pos.x / max(u_viewport.x, 1.0)) * 2.0 - 1.0,
                   1.0 - (pos.y / max(u_viewport.y, 1.0)) * 2.0);
   gl_Position = vec4(ndc, 0.0, 1.0);
@@ -141,9 +192,15 @@ precision highp float;
 layout(location = 0) in vec2 a_corner;
 uniform vec2 u_viewport;
 uniform vec4 u_rect;
+uniform vec4 u_xform0;
+uniform vec2 u_xform1;
 out vec2 v_local;
 void main() {
-  vec2 pos = u_rect.xy + a_corner * u_rect.zw;
+  vec2 lp = u_rect.xy + a_corner * u_rect.zw;
+  vec2 pos = vec2(
+    u_xform0.x * lp.x + u_xform0.z * lp.y + u_xform1.x,
+    u_xform0.y * lp.x + u_xform0.w * lp.y + u_xform1.y
+  );
   vec2 ndc = vec2((pos.x / max(u_viewport.x, 1.0)) * 2.0 - 1.0,
                   1.0 - (pos.y / max(u_viewport.y, 1.0)) * 2.0);
   gl_Position = vec4(ndc, 0.0, 1.0);
@@ -362,6 +419,7 @@ export class WebGL2DrawListRenderer {
     this._activeFbo = null;
     this._clipStack = [];
     this._layerStack = [];
+    this._currentTransform = IDENTITY_TRANSFORM;
     this._stencilDepth = 0;
     this._docGen = 0;
     this._lastFboW = 0;
@@ -392,10 +450,14 @@ export class WebGL2DrawListRenderer {
       this._uberProg = compileProgram(gl, UBER_VS, UBER_FS);
       this._uberViewportLoc = gl.getUniformLocation(this._uberProg, "u_viewport");
       this._uberTexLoc = gl.getUniformLocation(this._uberProg, "u_tex");
+      this._uberXform0Loc = gl.getUniformLocation(this._uberProg, "u_xform0");
+      this._uberXform1Loc = gl.getUniformLocation(this._uberProg, "u_xform1");
 
       this._gradProg = compileProgram(gl, GRADIENT_VS, GRADIENT_FS);
       this._gradLocs = {
         viewport: gl.getUniformLocation(this._gradProg, "u_viewport"),
+        xform0: gl.getUniformLocation(this._gradProg, "u_xform0"),
+        xform1: gl.getUniformLocation(this._gradProg, "u_xform1"),
         rect: gl.getUniformLocation(this._gradProg, "u_rect"),
         radii: gl.getUniformLocation(this._gradProg, "u_radii"),
         angle: gl.getUniformLocation(this._gradProg, "u_angle"),
@@ -571,8 +633,11 @@ export class WebGL2DrawListRenderer {
   _flushBatch() {
     if (this._instanceCount === 0) return;
     const gl = this.gl;
+    const m = this._currentTransform;
     gl.useProgram(this._uberProg);
     gl.uniform2f(this._uberViewportLoc, this._viewportW, this._viewportH);
+    gl.uniform4f(this._uberXform0Loc, m[0], m[1], m[2], m[3]);
+    gl.uniform2f(this._uberXform1Loc, m[4], m[5]);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this._batchTexture || this._whiteTex);
     gl.uniform1i(this._uberTexLoc, 0);
@@ -605,8 +670,11 @@ export class WebGL2DrawListRenderer {
     }
 
     const gl = this.gl;
+    const m = this._currentTransform;
     gl.useProgram(this._gradProg);
     gl.uniform2f(this._gradLocs.viewport, this._viewportW, this._viewportH);
+    gl.uniform4f(this._gradLocs.xform0, m[0], m[1], m[2], m[3]);
+    gl.uniform2f(this._gradLocs.xform1, m[4], m[5]);
     gl.uniform4f(this._gradLocs.rect, rect.x, rect.y, rect.width, rect.height);
     gl.uniform4f(this._gradLocs.radii, radii[0], radii[1], radii[2], radii[3]);
     gl.uniform1f(this._gradLocs.angle, gradientAngle);
@@ -637,16 +705,19 @@ export class WebGL2DrawListRenderer {
     gl.scissor(sx, syBottom, sw, sh);
   }
 
-  _drawStencilMask(rect, radius, op, refVal) {
+  _drawStencilMask(rect, radii, op, refVal, maskTransform = this._currentTransform) {
     const gl = this.gl;
     this._flushBatch();
+    const prevTransform = this._currentTransform;
+    this._currentTransform = maskTransform;
     gl.enable(gl.STENCIL_TEST);
     gl.colorMask(false, false, false, false);
     gl.stencilMask(0xff);
     gl.stencilFunc(gl.EQUAL, refVal, 0xff);
     gl.stencilOp(gl.KEEP, gl.KEEP, op);
-    this._queueQuad(null, rect.x, rect.y, rect.width, rect.height, 0, 0, 0, 0, 0, 0, 1, 1, MODE_STENCIL_MASK, radius, 0, 0);
+    this._queueQuad(null, rect.x, rect.y, rect.width, rect.height, 0, 0, 0, 0, 0, 0, 1, 1, MODE_STENCIL_MASK, 0, 0, 0, radii);
     this._flushBatch();
+    this._currentTransform = prevTransform;
     gl.colorMask(true, true, true, true);
     gl.stencilMask(0x00);
   }
@@ -654,9 +725,13 @@ export class WebGL2DrawListRenderer {
   _pushClip(cmd) {
     this._flushBatch();
     const prev = this._clipStack.length > 0 ? this._clipStack[this._clipStack.length - 1].rect : { x: 0, y: 0, width: this._viewportW, height: this._viewportH };
-    const clipped = intersectRect(prev, cmd.rect);
-    const isRounded = cmd.radius > 0.25;
-    this._clipStack.push({ rect: clipped, rawRect: cmd.rect, radius: cmd.radius, isRounded });
+    const maskTransform = [...this._currentTransform];
+    const aabb = transformRectAabb(cmd.rect, maskTransform);
+    const clipped = intersectRect(prev, aabb);
+    const radii = cmd.radii ? [cmd.radii[0], cmd.radii[1], cmd.radii[2], cmd.radii[3]] : [cmd.radius || 0, cmd.radius || 0, cmd.radius || 0, cmd.radius || 0];
+    const maxR = Math.max(radii[0], radii[1], radii[2], radii[3]);
+    const isRounded = maxR > 0.25;
+    this._clipStack.push({ rect: clipped, rawRect: cmd.rect, radii, isRounded, maskTransform });
     if (this._clipStack.length > this.lastFrameStats.clipDepthMax) {
       this.lastFrameStats.clipDepthMax = this._clipStack.length;
     }
@@ -669,7 +744,7 @@ export class WebGL2DrawListRenderer {
         gl.clearStencil(0);
         gl.clear(gl.STENCIL_BUFFER_BIT);
       }
-      this._drawStencilMask(cmd.rect, cmd.radius, gl.INCR, this._stencilDepth);
+      this._drawStencilMask(cmd.rect, radii, gl.INCR, this._stencilDepth, maskTransform);
       this._stencilDepth += 1;
       gl.stencilFunc(gl.EQUAL, this._stencilDepth, 0xff);
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
@@ -683,7 +758,7 @@ export class WebGL2DrawListRenderer {
     const popped = this._clipStack.pop();
     const gl = this.gl;
     if (popped.isRounded && this._stencilDepth > 0) {
-      this._drawStencilMask(popped.rawRect, popped.radius, gl.DECR, this._stencilDepth);
+      this._drawStencilMask(popped.rawRect, popped.radii, gl.DECR, this._stencilDepth, popped.maskTransform);
       this._stencilDepth -= 1;
       if (this._stencilDepth > 0) {
         gl.stencilFunc(gl.EQUAL, this._stencilDepth, 0xff);
@@ -748,30 +823,45 @@ export class WebGL2DrawListRenderer {
   _pushLayer(cmd) {
     this._flushBatch();
     const gl = this.gl;
-    const fboEntry = this._acquireFbo(this._physW, this._physH);
+    const opacity = Number.isFinite(cmd.opacity) ? Math.max(0, Math.min(1, cmd.opacity)) : 1;
+    const localMat = (cmd.flags & DONG_DRAW_FLAG.HAS_TRANSFORM) && cmd.transform
+      ? cmd.transform
+      : IDENTITY_TRANSFORM;
+    const prevTransform = this._currentTransform;
+    const nextTransform = multiplyTransform2d(prevTransform, localMat);
+    const useFbo = opacity < 0.999;
+
+    let fboEntry = null;
     const prevFbo = this._activeFbo;
     const prevClipStack = this._clipStack;
     const prevStencilDepth = this._stencilDepth;
 
+    if (useFbo) {
+      fboEntry = this._acquireFbo(this._physW, this._physH);
+      this._activeFbo = fboEntry.fbo;
+      this._clipStack = [];
+      this._stencilDepth = 0;
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboEntry.fbo);
+      gl.viewport(0, 0, this._physW, this._physH);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.clearColor(0, 0, 0, 0);
+      gl.stencilMask(0xff);
+      gl.clearStencil(0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    }
+
+    this._currentTransform = nextTransform;
     this._layerStack.push({
+      useFbo,
       fboEntry,
-      opacity: Math.max(0, Math.min(1, cmd.opacity)),
+      opacity,
       prevFbo,
       prevClipStack,
       prevStencilDepth,
+      prevTransform,
     });
-    this._activeFbo = fboEntry.fbo;
-    this._clipStack = [];
-    this._stencilDepth = 0;
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fboEntry.fbo);
-    gl.viewport(0, 0, this._physW, this._physH);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.disable(gl.STENCIL_TEST);
-    gl.clearColor(0, 0, 0, 0);
-    gl.stencilMask(0xff);
-    gl.clearStencil(0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     this.lastFrameStats.layerCount += 1;
   }
 
@@ -780,29 +870,35 @@ export class WebGL2DrawListRenderer {
     this._flushBatch();
     const gl = this.gl;
     const layer = this._layerStack.pop();
-    this._activeFbo = layer.prevFbo;
-    this._clipStack = layer.prevClipStack;
-    this._stencilDepth = layer.prevStencilDepth;
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._activeFbo);
-    gl.viewport(0, 0, this._physW, this._physH);
-    const topClip = this._clipStack.length > 0 ? this._clipStack[this._clipStack.length - 1].rect : null;
-    this._applyScissor(topClip);
-    if (this._stencilDepth > 0) {
-      gl.enable(gl.STENCIL_TEST);
-      gl.stencilFunc(gl.EQUAL, this._stencilDepth, 0xff);
-    } else {
-      gl.disable(gl.STENCIL_TEST);
+    if (layer.useFbo && layer.fboEntry) {
+      this._activeFbo = layer.prevFbo;
+      this._clipStack = layer.prevClipStack;
+      this._stencilDepth = layer.prevStencilDepth;
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._activeFbo);
+      gl.viewport(0, 0, this._physW, this._physH);
+      const topClip = this._clipStack.length > 0 ? this._clipStack[this._clipStack.length - 1].rect : null;
+      this._applyScissor(topClip);
+      if (this._stencilDepth > 0) {
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilFunc(gl.EQUAL, this._stencilDepth, 0xff);
+      } else {
+        gl.disable(gl.STENCIL_TEST);
+      }
+
+      // FBO color attachment holds premultiplied RGB written under (SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA).
+      // Composite in viewport space with identity transform and premultiplied opacity.
+      const op = layer.opacity;
+      this._currentTransform = IDENTITY_TRANSFORM;
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this._queueQuad(layer.fboEntry.tex, 0, 0, this._viewportW, this._viewportH, op, op, op, op, 0, 1, 1, 0, MODE_IMAGE, 0, 0, 0);
+      this._flushBatch();
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      layer.fboEntry.inUse = false;
     }
 
-    // FBO color attachment holds premultiplied RGB written under (SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA).
-    // Composite with premultiplied-source blend (ONE, ONE_MINUS_SRC_ALPHA) and premultiplied opacity (op, op, op, op).
-    const op = layer.opacity;
-    gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    this._queueQuad(layer.fboEntry.tex, 0, 0, this._viewportW, this._viewportH, op, op, op, op, 0, 1, 1, 0, MODE_IMAGE, 0, 0, 0);
-    this._flushBatch();
-    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    layer.fboEntry.inUse = false;
+    this._currentTransform = layer.prevTransform;
   }
 
   _ensureScratchBuffers(exports) {
@@ -1204,6 +1300,7 @@ export class WebGL2DrawListRenderer {
       this._activeFbo = this.overlayMode ? savedState.framebuffer : null;
       this._clipStack = [];
       this._layerStack = [];
+      this._currentTransform = IDENTITY_TRANSFORM;
       this._stencilDepth = 0;
       this._instanceCount = 0;
       this._batchTexture = null;
@@ -1348,6 +1445,7 @@ export class WebGL2DrawListRenderer {
               rect: cmd.rect,
               opacity: cmd.opacity,
               gl,
+              transform: [...this._currentTransform],
             });
             break;
 

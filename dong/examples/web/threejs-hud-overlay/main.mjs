@@ -203,10 +203,14 @@ async function boot() {
   window.addEventListener("resize", onResize);
 
   let rafId = 0;
+  let lastNowMs = null;
   function animate(nowMs) {
-    scene3d.render(nowMs * 0.001, canvas.width, canvas.height);
+    const t = typeof nowMs === "number" ? nowMs : (typeof performance !== "undefined" ? performance.now() : Date.now());
+    const dtMs = lastNowMs === null ? 16.6667 : Math.max(0, Math.min(100, t - lastNowMs));
+    lastNowMs = t;
+    scene3d.render(t * 0.001, canvas.width, canvas.height);
     if (showHud) {
-      const { stats } = hud.tickAndRender();
+      const { stats } = hud.tickAndRender(dtMs);
       statusEl.textContent = `overlayMode: true · restored=${stats?.overlayStateRestored} · cmds=${stats?.commandCount}`;
     } else {
       statusEl.textContent = "overlayMode: hidden";
