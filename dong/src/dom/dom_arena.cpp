@@ -11,8 +11,19 @@ namespace {
 constexpr uint32_t kMinClassCap = 1;
 constexpr uint32_t kMinAttrCap = 1;
 constexpr uint32_t kMinStrCap = 4;
+constexpr uint32_t kMaxLargeStrPow2Cap = 1u << 20; // 1 MiB power-of-two rounding cap
+constexpr uint32_t kMaxStrSlack = 4096u;
+constexpr uint32_t kMaxEntrySlack = 64u;
 
 constexpr uint32_t kIdDeletedSentinel = 0xFFFFFFFFu;
+
+inline uint32_t nextPow2Cap(uint32_t need, uint32_t max_pow2) noexcept {
+    uint32_t cap = 1u;
+    while (cap < need && cap < max_pow2) {
+        cap <<= 1;
+    }
+    return (cap < need) ? need : cap;
+}
 
 inline uint32_t nextGeneration(uint32_t gen) noexcept {
     gen += 1u;
@@ -70,6 +81,29 @@ int DOMArena::bucketIndex(uint32_t cap) noexcept {
     return -1;
 }
 
+bool DOMArena::popLargeBlock(std::vector<FreeBlock>& list,
+                             uint32_t need,
+                             uint32_t max_slack,
+                             FreeBlock* out) noexcept {
+    size_t best_idx = list.size();
+    uint32_t best_cap = UINT32_MAX;
+    for (size_t i = 0; i < list.size(); ++i) {
+        const FreeBlock& b = list[i];
+        if (b.cap >= need && (b.cap / 2u <= need || (b.cap - need) <= max_slack)) {
+            if (b.cap < best_cap) {
+                best_cap = b.cap;
+                best_idx = i;
+                if (b.cap == need) break;
+            }
+        }
+    }
+    if (best_idx == list.size()) return false;
+    *out = list[best_idx];
+    list[best_idx] = list.back();
+    list.pop_back();
+    return true;
+}
+
 // ============================================================================
 // Pool allocation (offset 0 = empty sentinel; free-list link stored in first u32)
 // ============================================================================
@@ -80,14 +114,19 @@ uint32_t DOMArena::allocString(std::string_view sv, uint32_t* out_cap) {
         return 0;
     }
     const uint32_t need = static_cast<uint32_t>(sv.size());
-    const uint32_t cap = roundCap(need, kMinStrCap);
+    constexpr uint32_t kMaxBucketStrCap = kMinStrCap << (kNumBuckets - 1);
+    uint32_t cap = roundCap(need, kMinStrCap);
     // String buckets start at kMinStrCap (4 << i).
     int bucket = -1;
-    for (uint32_t i = 0; i < kNumBuckets; ++i) {
-        if (cap == (kMinStrCap << i)) {
-            bucket = static_cast<int>(i);
-            break;
+    if (need <= kMaxBucketStrCap) {
+        for (uint32_t i = 0; i < kNumBuckets; ++i) {
+            if (cap == (kMinStrCap << i)) {
+                bucket = static_cast<int>(i);
+                break;
+            }
         }
+    } else {
+        cap = (need <= kMaxLargeStrPow2Cap) ? nextPow2Cap(need, kMaxLargeStrPow2Cap) : need;
     }
 
     // If sv aliases into string_storage_, save the offset so reallocation cannot dangle it.
@@ -100,6 +139,8 @@ uint32_t DOMArena::allocString(std::string_view sv, uint32_t* out_cap) {
     const char* src_ptr = sv.data();
 
     uint32_t offset = 0;
+    uint32_t actual_cap = cap;
+    FreeBlock large{};
     if (bucket >= 0 && free_str_buckets_[bucket] != 0) {
         offset = free_str_buckets_[bucket];
         if (aliases_storage) {
@@ -109,6 +150,13 @@ uint32_t DOMArena::allocString(std::string_view sv, uint32_t* out_cap) {
         uint32_t next = 0;
         std::memcpy(&next, string_storage_.data() + offset, sizeof(next));
         free_str_buckets_[bucket] = next;
+    } else if (bucket < 0 && popLargeBlock(free_large_strings_, need, kMaxStrSlack, &large)) {
+        offset = large.offset;
+        actual_cap = large.cap;
+        if (aliases_storage) {
+            temp_copy.assign(sv.data(), need);
+            src_ptr = temp_copy.data();
+        }
     } else {
         const size_t cur_size = string_storage_.size();
         if (cur_size > static_cast<size_t>(UINT32_MAX) - cap) {
@@ -122,7 +170,7 @@ uint32_t DOMArena::allocString(std::string_view sv, uint32_t* out_cap) {
         }
     }
     std::memmove(string_storage_.data() + offset, src_ptr, need);
-    *out_cap = cap;
+    *out_cap = actual_cap;
     return offset;
 }
 
@@ -136,7 +184,7 @@ void DOMArena::freeString(uint32_t offset, uint32_t cap) {
             return;
         }
     }
-    // Oversized strings (> max bucket) remain unrecycled until arena reset.
+    free_large_strings_.push_back(FreeBlock{offset, cap});
 }
 
 uint32_t DOMArena::allocClasses(uint32_t need, uint16_t* out_cap) {
@@ -144,12 +192,20 @@ uint32_t DOMArena::allocClasses(uint32_t need, uint16_t* out_cap) {
         *out_cap = 0;
         return 0;
     }
-    const uint32_t cap = std::min<uint32_t>(roundCap(need, kMinClassCap), UINT16_MAX);
+    constexpr uint32_t kMaxBucketCap = 1u << (kNumBuckets - 1);
+    const uint32_t cap = (need <= kMaxBucketCap)
+        ? roundCap(need, kMinClassCap)
+        : std::min<uint32_t>(nextPow2Cap(need, 1u << 15), UINT16_MAX);
     const int bucket = bucketIndex(cap);
     uint32_t offset = 0;
+    uint32_t actual_cap = cap;
+    FreeBlock large{};
     if (bucket >= 0 && free_class_buckets_[bucket] != 0) {
         offset = free_class_buckets_[bucket];
         free_class_buckets_[bucket] = class_pool_[offset];
+    } else if (bucket < 0 && popLargeBlock(free_large_classes_, need, kMaxEntrySlack, &large)) {
+        offset = large.offset;
+        actual_cap = large.cap;
     } else {
         const size_t cur_size = class_pool_.size();
         if (cur_size > static_cast<size_t>(UINT32_MAX) - cap) {
@@ -159,7 +215,7 @@ uint32_t DOMArena::allocClasses(uint32_t need, uint16_t* out_cap) {
         offset = static_cast<uint32_t>(cur_size);
         class_pool_.resize(cur_size + cap, DONG_ATOM_INVALID);
     }
-    *out_cap = static_cast<uint16_t>(cap);
+    *out_cap = static_cast<uint16_t>(actual_cap);
     return offset;
 }
 
@@ -169,6 +225,8 @@ void DOMArena::freeClasses(uint32_t offset, uint16_t cap) {
     if (bucket >= 0) {
         class_pool_[offset] = free_class_buckets_[bucket];
         free_class_buckets_[bucket] = offset;
+    } else {
+        free_large_classes_.push_back(FreeBlock{offset, cap});
     }
 }
 
@@ -177,12 +235,20 @@ uint32_t DOMArena::allocAttrs(uint32_t need, uint16_t* out_cap) {
         *out_cap = 0;
         return 0;
     }
-    const uint32_t cap = std::min<uint32_t>(roundCap(need, kMinAttrCap), UINT16_MAX);
+    constexpr uint32_t kMaxBucketCap = 1u << (kNumBuckets - 1);
+    const uint32_t cap = (need <= kMaxBucketCap)
+        ? roundCap(need, kMinAttrCap)
+        : std::min<uint32_t>(nextPow2Cap(need, 1u << 15), UINT16_MAX);
     const int bucket = bucketIndex(cap);
     uint32_t offset = 0;
+    uint32_t actual_cap = cap;
+    FreeBlock large{};
     if (bucket >= 0 && free_attr_buckets_[bucket] != 0) {
         offset = free_attr_buckets_[bucket];
         free_attr_buckets_[bucket] = attr_pool_[offset].val_offset;
+    } else if (bucket < 0 && popLargeBlock(free_large_attrs_, need, kMaxEntrySlack, &large)) {
+        offset = large.offset;
+        actual_cap = large.cap;
     } else {
         const size_t cur_size = attr_pool_.size();
         if (cur_size > static_cast<size_t>(UINT32_MAX) - cap) {
@@ -192,7 +258,7 @@ uint32_t DOMArena::allocAttrs(uint32_t need, uint16_t* out_cap) {
         offset = static_cast<uint32_t>(cur_size);
         attr_pool_.resize(cur_size + cap);
     }
-    *out_cap = static_cast<uint16_t>(cap);
+    *out_cap = static_cast<uint16_t>(actual_cap);
     return offset;
 }
 
@@ -202,6 +268,8 @@ void DOMArena::freeAttrs(uint32_t offset, uint16_t cap) {
     if (bucket >= 0) {
         attr_pool_[offset].val_offset = free_attr_buckets_[bucket];
         free_attr_buckets_[bucket] = offset;
+    } else {
+        free_large_attrs_.push_back(FreeBlock{offset, cap});
     }
 }
 
@@ -224,12 +292,19 @@ void DOMArena::idMapRehash(size_t new_cap) {
     }
     id_map_.swap(next);
     id_map_count_ = live;
+    id_map_tombstones_ = 0;
 }
 
 void DOMArena::idMapSet(DongAtomId id_atom, uint32_t node_slot) {
     if (id_atom == DONG_ATOM_INVALID) return;
-    if (id_map_.empty() || (id_map_count_ + 1) * 10 > id_map_.size() * 7) {
-        idMapRehash(id_map_.empty() ? 32 : id_map_.size() * 2);
+    if (id_map_.empty() ||
+        (static_cast<size_t>(id_map_count_) + id_map_tombstones_ + 1u) * 10u > id_map_.size() * 7u) {
+        const size_t new_cap = id_map_.empty()
+            ? 32u
+            : (((static_cast<size_t>(id_map_count_) + 1u) * 10u > id_map_.size() * 7u)
+                   ? id_map_.size() * 2u
+                   : id_map_.size());
+        idMapRehash(new_cap);
     }
     const size_t mask = id_map_.size() - 1;
     size_t idx = hashAtom(id_atom) & mask;
@@ -243,8 +318,12 @@ void DOMArena::idMapSet(DongAtomId id_atom, uint32_t node_slot) {
         if (s.id_atom == kIdDeletedSentinel && tombstone == id_map_.size()) {
             tombstone = idx;
         } else if (s.id_atom == DONG_ATOM_INVALID) {
-            const size_t dst = (tombstone != id_map_.size()) ? tombstone : idx;
-            id_map_[dst] = IdSlot{id_atom, node_slot};
+            if (tombstone != id_map_.size()) {
+                id_map_[tombstone] = IdSlot{id_atom, node_slot};
+                if (id_map_tombstones_ > 0) --id_map_tombstones_;
+            } else {
+                id_map_[idx] = IdSlot{id_atom, node_slot};
+            }
             ++id_map_count_;
             return;
         }
@@ -263,6 +342,7 @@ void DOMArena::idMapErase(DongAtomId id_atom, uint32_t node_slot) {
             s.id_atom = kIdDeletedSentinel;
             s.node_slot = 0;
             if (id_map_count_ > 0) --id_map_count_;
+            ++id_map_tombstones_;
             return;
         }
         idx = (idx + 1) & mask;
@@ -607,6 +687,28 @@ bool DOMArena::isAncestorOrSelf(uint32_t maybe_ancestor, uint32_t node) const no
     return false;
 }
 
+void DOMArena::unregisterSubtreeIds(uint32_t root_slot) {
+    if (root_slot == 0 || root_slot >= nodes_.size()) return;
+    std::vector<uint32_t> stack;
+    stack.push_back(root_slot);
+    while (!stack.empty()) {
+        const uint32_t slot = stack.back();
+        stack.pop_back();
+        const NodeHeader& h = nodes_[slot];
+        if (h.kind == DONG_NODE_INVALID) continue;
+        if (h.kind == DONG_NODE_ELEMENT || h.kind == DONG_NODE_PSEUDO_ELEMENT) {
+            const ElementData& e = elements_[h.data_index];
+            if (e.id_atom != DONG_ATOM_INVALID) idMapErase(e.id_atom, slot);
+            if (e.pseudo_before != 0) stack.push_back(e.pseudo_before);
+            if (e.pseudo_after != 0) stack.push_back(e.pseudo_after);
+            if (e.pseudo_marker != 0) stack.push_back(e.pseudo_marker);
+        }
+        for (uint32_t c = h.first_child; c != 0; c = nodes_[c].next_sibling) {
+            stack.push_back(c);
+        }
+    }
+}
+
 void DOMArena::propagateInDocument(uint32_t root_slot, bool in_doc) {
     if (((nodes_[root_slot].flags & kNodeFlagInDocument) != 0) == in_doc) return;
     std::vector<uint32_t> stack;
@@ -615,8 +717,19 @@ void DOMArena::propagateInDocument(uint32_t root_slot, bool in_doc) {
         const uint32_t slot = stack.back();
         stack.pop_back();
         NodeHeader& h = nodes_[slot];
+        if (h.kind == DONG_NODE_INVALID) continue;
         if (in_doc) h.flags |= kNodeFlagInDocument;
         else h.flags &= static_cast<uint8_t>(~kNodeFlagInDocument);
+        if (h.kind == DONG_NODE_ELEMENT || h.kind == DONG_NODE_PSEUDO_ELEMENT) {
+            const ElementData& e = elements_[h.data_index];
+            if (e.id_atom != DONG_ATOM_INVALID) {
+                if (in_doc) idMapSet(e.id_atom, slot);
+                else idMapErase(e.id_atom, slot);
+            }
+            if (e.pseudo_before != 0) stack.push_back(e.pseudo_before);
+            if (e.pseudo_after != 0) stack.push_back(e.pseudo_after);
+            if (e.pseudo_marker != 0) stack.push_back(e.pseudo_marker);
+        }
         for (uint32_t c = h.first_child; c != 0; c = nodes_[c].next_sibling) {
             stack.push_back(c);
         }
@@ -699,10 +812,14 @@ DongResult DOMArena::remove(DongNodeHandle node) {
     const DongResult vr = validateHandle(node);
     if (vr != DONG_RESULT_OK) return vr;
     const uint32_t par = nodes_[node.index].parent;
+    const bool was_in_doc = (nodes_[node.index].flags & kNodeFlagInDocument) != 0;
     if (par != 0) {
         nodes_[par].flags |= (kNodeFlagDirtyLayout | kNodeFlagDirtyPaint);
     }
     unlinkSlot(node.index);
+    if (par == 0 || !was_in_doc) {
+        unregisterSubtreeIds(node.index);
+    }
     return DONG_RESULT_OK;
 }
 
