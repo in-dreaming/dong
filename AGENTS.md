@@ -16,7 +16,7 @@ This file is the single source of truth for AI coding agents working in this rep
 - **Unified Frontend & Multi-Backend GPU HAL**:
   1. **Unified Paint Frontend** (`src/render/shared_paint_frontend_v2.{hpp,cpp}`): Shared UI, control, marker, popup, text, SceneGraph, and DirectDraw emission across both native GPU (`DongRenderContextV2`) and host DrawList (`HostDrawListContextV2`).
   2. **Public C11 GPU HAL** (`include/dong_gpu_ops_v2.h`): 192 B `DongGpuOpsV2` + 56 B `DongGpuSurfaceOpsV2` + zero-copy `DongGpuExternalTextureDescV2` (72 B), driving **Vulkan 1.2+** (`dong_gpu_vk_ops_v2.cpp`, `kVulkanFramesInFlightV2 = 2u` single-submit), **Native Metal** (`dong_gpu_mtl_ops_v2.mm`, `CAMetalLayer`/`IOSurface`, zero MoltenVK), and **WebGPU** (`dong_gpu_wgpu_ops_v2.cpp`) with offline-precompiled Slang bytecode (SPIR-V/MSL/WGSL) and Dual-Kawase blur (`filter_blur_v2.slang`).
-  3. **Host-Agnostic `DongDrawListV2` ABI v3 & Single-`.wasm` Reactor** (`include/dong_drawlist_v2.h`, `sizeof(DongDrawCmdV2) == 288`, `src/render/host_drawlist_v2.cpp`, `src/web/dong_web_exports_v2.cpp`): Powers `@dong/web`, `@dong/minigame` (modular `src-mod/*` bundled by `tools/build.mjs`, **`< 15 KB brotli` (`13,610 B` measured, CI gate `< 18,500 B`) and `< 31 KB raw` (`30,987 B` measured, CI gate `< 31,000 B`)**), and **Godot 4.3+ GDExtension** (`integrations/godot/`).
+  3. **Host-Agnostic `DongDrawListV2` ABI v3 & Single-`.wasm` Reactor** (`include/dong_drawlist_v2.h`, `sizeof(DongDrawCmdV2) == 288`, `src/render/host_drawlist_v2.cpp`, `src/web/dong_web_exports_v2.cpp`): Powers `@dong/web`, `@dong/minigame` (modular `src-mod/*` bundled by `tools/build.mjs`, **`< 16 KB brotli` (`15,552 B` measured, CI gate `< 18,500 B`) and `< 35.5 KB raw` (`34,486 B` measured, CI gate `< 35,500 B`)**), and **Godot 4.3+ GDExtension** (`integrations/godot/`).
 
 ## Build System
 
@@ -100,7 +100,7 @@ python strip_builtins.py -i target/wasm32-wasip1/release/libdong_taffy.a -o targ
 - `backends/gpu/` — `gpu_driver_v2.{hpp,cpp}`, `dong_gpu_vk_ops_v2.{hpp,cpp}`, `dong_gpu_mtl_ops_v2.{hpp,mm}`, `dong_gpu_wgpu_ops_v2.{hpp,cpp}`, `shaders/{uber_quad_v2,slug_text_v2,video_yuv_v2,filter_blur_v2,scene3d_textured_v2}.slang`, `shaders/dong_shader_types_v2.h`, `generated_shaders/dong_shaders_embedded.hpp`
 - `appcore/` — `include/{dong_app.h,dong_scene3d.h,dong_overlay.h,dong_math.h}` + `src/{app_v2.cpp,app_macos_v2.mm,scene3d_v2.cpp,overlay_v2.cpp}` (Win32/X11/macOS/headless window, HiDPI, native IME/clipboard, fullscreen, gamepad, strict VFS, dynamic Scene3D)
 - `deps/taffy_ffi/` — Rust FFI wrapper around Taffy 0.17 (`include/dong_taffy.h`, `src/lib.rs`, `strip_builtins.py`, `tests/test_dong_taffy.c`)
-- `packages/` — `dong-ui/` (`@dong/ui`), `dong-web/` (`@dong/web`), `dong-minigame/` (`@dong/minigame`, modular `src-mod/*` + `tools/build.mjs`, `< 15 KB brotli` / `< 31 KB raw`)
+- `packages/` — `dong-ui/` (`@dong/ui`), `dong-web/` (`@dong/web`), `dong-minigame/` (`@dong/minigame`, modular `src-mod/*` + `tools/build.mjs`, `< 16 KB brotli` / `< 35.5 KB raw`)
 - `integrations/godot/` — Godot 4.3+ GDExtension (`DongContextSingleton`, `DongViewControl`, `DongScreen3D`, `DongDrawListRenderer`, `DongFileSystemBridge`)
 - `tests/` — 22 currently registered v2 tests in `build.zig` (`test_dong_taffy` + 16 unit + 5 Vulkan; 25 after Wave 4 adds `test_appcore_v2`, `test_media_av_v2`, `test_fuzz_resilience_v2`), `examples/tsfg_unit_tests.cpp` (48 tests: 24 VM + 24 `AOT_DYNAMIC`), and `tests/web/*.test.mjs`
 

@@ -43,7 +43,7 @@
 | 领域 | 能力 | 源码路径 |
 |------|------|----------|
 | `tsfg v1.0.0-rc.8` | 零封送 `dong_tsfg_abi.h`（32 B `DongDomMutation`、64 B `DongUiEvent`、64 B `DongQuadInstance`）、Per-slot 模块隔离、静态 AOT 注册、签名 `.tpak` 热更新与回滚 | `include/dong_tsfg_abi.h`, `include/dong_script_v2.h`, `src/script/` |
-| `@dong/web` 与 `@dong/minigame` | 单 `.wasm` Reactor、WebGL2 + Canvas2D 回退；小游戏模块化 `src-mod/*` + `tools/build.mjs`，实测 `13,610 B` brotli（`< 15 KB` 目标，门禁 `< 18,500 B`）与 `30,987 B` raw（`< 31 KB` 门禁） | `src/web/dong_web_exports_v2.cpp`, `packages/dong-web/`, `packages/dong-minigame/` |
+| `@dong/web` 与 `@dong/minigame` | 单 `.wasm` Reactor、WebGL2 + Canvas2D 回退（含 `NINE_SLICE`/`VIDEO_FRAME`/`BACKDROP_FILTER`/虚线点线边框）；小游戏模块化 `src-mod/*` + `tools/build.mjs`，实测 `15,552 B` brotli（`< 16 KB` 目标，门禁 `< 18,500 B`）与 `34,486 B` raw（`< 35.5 KB` 门禁） | `src/web/dong_web_exports_v2.cpp`, `packages/dong-web/`, `packages/dong-minigame/` |
 | Godot 4.3+ GDExtension | `DongContextSingleton`、`DongViewControl`、`DongScreen3D`、池化材质、GPU 渐变/毛玻璃着色器、IME/剪贴板/HTTP/光标 | `integrations/godot/`, [godot.md](../guide/integrations/godot.md) |
 | AppCore v2 | Win32/X11/macOS/无头窗口、HiDPI、原生 IME/剪贴板、全屏、手柄导航、严格 VFS、动态 `Scene3D` 多屏展廊 | `appcore/` |
 
@@ -55,4 +55,4 @@
 | `tsfg` 单元测试 | `zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast` | 48 项（24 VM + 24 `AOT_DYNAMIC`） |
 | Web / 小游戏测试 | `node packages/dong-web/test/run_tests.mjs`、`node packages/dong-minigame/test/run_tests.mjs`、`node tests/web/dong-wasm-e2e.test.mjs` | Host、Renderer、体积门禁与 Wasm E2E |
 | 构建矩阵校验 | `python scripts/verify_build_matrix.py` | Native ReleaseFast、`-Dtsfg=false`、Web `-Dtsfg=false`/default 及交叉目标校验 |
-| 黄金像素回归（Wave 4） | `scripts/run_golden_regression.py` | 与非空白基线做 RMSE 对比 |
+| 黄金像素回归 | `scripts/run_golden_regression.py` | 5 个 640x480 Lavapipe 基线，RMSE 对比与非空白校验 |

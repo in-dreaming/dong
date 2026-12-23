@@ -17,7 +17,7 @@ Dong v2 采用自研轻量架构——零内嵌浏览器开销、零运行时着
 - **HarfBuzz + Slug GPU 矢量文本**：支持 Unicode UAX #9 双向排版（Bidi 嵌套深度 0 至 125）、HarfBuzz 可变字体（Variable Fonts）、68x64 位 `cmap_pages` 覆盖率位图（`U+0000` 至 `U+10FFFF`）、内嵌 14,672 B DejaVu Sans 2.37 ASCII/Latin 兜底字体、软件 COLRv1（`hb_paint_funcs_t`）与 COLRv0/CBDT/sbix 彩色 Emoji 图集，以及 `SlugCacheV2` 帧内锁定与动态扩容；Web / 小游戏 / Godot 端同时提供纯 C++ 二次贝塞尔栅格化器与宿主字体提供者。
 - **原生 `<video>` v2 与 `DongAudioSinkV2` 音视频管线**：通过 `dong_video_provider.h` ABI v2（`open_memory` VFS 沙箱契约 + 音频 PCM 提取回调）对接 Win32 Media Foundation、Apple `AVAssetReader`、Android `dlopen` `AMediaCodec` 与 Linux `dlopen` GStreamer 1.0；搭配 `dong_audio_sink_v2.h`（WASAPI / CoreAudio / Linux Pulse 与 ALSA / Android AAudio / Wasm / 宿主混音回调）实现 Audio Master Clock 音画同步。
 - **`tsfg v1.0.0-rc.8` 零封送静态 TypeScript 与热更新**：通过 `dong_tsfg_abi.h`（32 B `DongDomMutation` 批缓冲 / 64 B `DongUiEvent` / 64 B `DongQuadInstance`；旧 `tsfg_cmd_protocol.h` 已移除）与 `dong_script_v2.h`（Per-slot 模块隔离、`register_static_modules`、`get_loaded_tier`、`clear_last_error`）驱动 `@dong/ui`。支持 `.tbc` VM、AOT 动态库（`hot-dll`/`hot-so`）、多模块静态合链 `.o` 与 Ed25519 签名 `.tpak` 帧末静默热更新/回滚。可通过 `-Dtsfg=false` 编译无脚本精简核心。
-- **统一渲染前端、C11 GPU HAL 与跨宿主 `DongDrawListV2` ABI v3**：`SharedPaintFrontendV2` 统一驱动桌面 **Vulkan**（2 帧在飞、单次 `vkQueueSubmit`）、**Native Metal**（`CAMetalLayer`/`IOSurface`，零 MoltenVK）、**WebGPU**（离线预编译 Slang SPIR-V/MSL/WGSL），以及面向 `@dong/web`、`@dong/minigame`（**`< 15 KB brotli` / `< 31 KB raw`**）和 **Godot 4.3+ GDExtension** 的 `DongDrawListV2` ABI v3（`288 B` 命令）。
+- **统一渲染前端、C11 GPU HAL 与跨宿主 `DongDrawListV2` ABI v3**：`SharedPaintFrontendV2` 统一驱动桌面 **Vulkan**（2 帧在飞、单次 `vkQueueSubmit`）、**Native Metal**（`CAMetalLayer`/`IOSurface`，零 MoltenVK）、**WebGPU**（离线预编译 Slang SPIR-V/MSL/WGSL），以及面向 `@dong/web`、`@dong/minigame`（**`< 16 KB brotli` / `< 35.5 KB raw`**）和 **Godot 4.3+ GDExtension** 的 `DongDrawListV2` ABI v3（`288 B` 命令）。
 
 ---
 
@@ -44,7 +44,7 @@ Dong v2 采用自研轻量架构——零内嵌浏览器开销、零运行时着
 | **macOS / iOS** | `zig build` | Native Metal (`CAMetalLayer`) | `AVAssetReader` + CoreAudio / `.tbc`, `hot-dylib`, 静态 AOT `.o`, `.tpak` |
 | **Android** | `zig build -Dtarget=aarch64-linux-android` | `-Dvulkan=false` / `DongDrawListV2` | `dlopen` `AMediaCodec` + `AAudio` / `.tbc`, 静态 AOT `.o`, `.tpak` |
 | **Web 浏览器** | `zig build web` | 单 `.wasm` + WebGL2 / Canvas2D (`@dong/web`) | 宿主音频时钟 / `.tbc`, 静态 AOT `.o`, `.tpak` |
-| **微信 / 抖音小游戏** | `zig build web` | 单 `.wasm` + WebGL2 / Canvas2D (`@dong/minigame`, `< 15 KB brotli`) | 宿主音频时钟 / `.tbc`, 静态 AOT `.o`, `.tpak` |
+| **微信 / 抖音小游戏** | `zig build web` | 单 `.wasm` + WebGL2 / Canvas2D (`@dong/minigame`, `< 16 KB brotli`) | 宿主音频时钟 / `.tbc`, 静态 AOT `.o`, `.tpak` |
 | **Godot 4.3+** | `dong-core` + GDExtension | `DongDrawListV2` ABI v3 → `RenderingServer` / `SubViewport` | 宿主混音回调 / 共享 `DongScriptEngineV2` |
 
 ---
@@ -133,7 +133,7 @@ Dong v2 Core（C++20，纯 Zig 0.16 构建）
 | `html_render_test` | 无头 Vulkan PNG/BMP 截图与渲染回归工具 |
 | [`dong/examples/web/`](./dong/examples/web/) | 浏览器工作台、WebGL2 多屏展廊与微信小游戏模板 |
 | [`dong/packages/dong-ui/`](./dong/packages/dong-ui/) | `@dong/ui` 官方 TypeScript UI 框架（基于 `dong_tsfg_abi.h`） |
-| [`dong/packages/dong-web/`](./dong/packages/dong-web/) · [`dong-minigame/`](./dong/packages/dong-minigame/) | 浏览器与微信/抖音小游戏 Wasm + WebGL2/Canvas2D 运行层（小游戏包 `< 15 KB brotli`） |
+| [`dong/packages/dong-web/`](./dong/packages/dong-web/) · [`dong-minigame/`](./dong/packages/dong-minigame/) | 浏览器与微信/抖音小游戏 Wasm + WebGL2/Canvas2D 运行层（小游戏包 `< 16 KB brotli` / `< 35.5 KB raw`） |
 | [`dong/integrations/godot/`](./dong/integrations/godot/) | Godot 4.3+ GDExtension（`DongContextSingleton`、`DongViewControl`、`DongScreen3D`） |
 
 ---

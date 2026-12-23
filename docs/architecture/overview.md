@@ -21,7 +21,7 @@ Dong v2 是以纯 **Zig 0.16** 单源构建的轻量原生 HTML / CSS / TypeScri
          │                             │
          ▼                             ▼
   C11 GPU HAL (dong_gpu_ops_v2.h)    HostDrawListContextV2 (ABI v3, 288 B)
-  Vulkan (2 FiF) / Metal / WebGPU    @dong/web · @dong/minigame (< 15 KB br)
+  Vulkan (2 FiF) / Metal / WebGPU    @dong/web · @dong/minigame (< 16 KB br)
   appcore/ v2 (HiDPI/IME/Scene3D)    Godot 4.3+ GDExtension
 ```
 
@@ -49,7 +49,7 @@ Dong v2 是以纯 **Zig 0.16** 单源构建的轻量原生 HTML / CSS / TypeScri
 | `backends/gpu/` | `GpuDriverV2`、`dong_gpu_vk_ops_v2.cpp`、`dong_gpu_mtl_ops_v2.mm`、`dong_gpu_wgpu_ops_v2.cpp`、`shaders/*_v2.slang`、`generated_shaders/dong_shaders_embedded.hpp` |
 | `deps/taffy_ffi/` | Taffy 0.17 Rust FFI 静态库、`include/dong_taffy.h`、`tests/test_dong_taffy.c`、`strip_builtins.py` |
 | `appcore/` | Win32/X11/macOS/无头窗口、HiDPI、原生 IME/剪贴板、全屏、手柄导航、严格 VFS 与动态 3D HTML 屏幕（`dong_app.h`、`dong_scene3d.h`、`dong_overlay.h`、`dong_math.h`） |
-| `packages/` | `@dong/ui`、`@dong/web`、`@dong/minigame`（`src-mod/*` + `tools/build.mjs`，`< 15 KB brotli` / `< 31 KB raw`） |
+| `packages/` | `@dong/ui`、`@dong/web`、`@dong/minigame`（`src-mod/*` + `tools/build.mjs`，`< 16 KB brotli` / `< 35.5 KB raw`） |
 | `integrations/godot/` | Godot 4.3+ GDExtension（`DongContextSingleton`、`DongViewControl`、`DongScreen3D`、`DongDrawListRenderer`、`DongFileSystemBridge`） |
 
 ## 公开 C API 速览

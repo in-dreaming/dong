@@ -131,6 +131,8 @@ const v2_unit_tests = [_][]const u8{
     "test_v2_text_stack",
     "test_dong_runtime_v2",
     "test_host_drawlist_v2",
+    "test_media_av_v2",
+    "test_fuzz_resilience_v2",
 };
 
 const v2_vulkan_tests = [_][]const u8{
@@ -901,6 +903,7 @@ pub fn build(b: *std.Build) void {
     const examples_step = b.step("examples", "Build and install AppCore v2 and all flagship examples to zig-out/bin");
     const appcore_step = b.step("appcore", "Build and install libdong_appcore.a");
 
+    var appcore_lib_opt: ?*std.Build.Step.Compile = null;
     if (enable_vulkan or target.result.os.tag == .macos) {
         const static_cpp_flags = commonCppFlags(b, target, optimize, false, true, enable_vulkan);
         const static_c_flags = commonCFlags(b, optimize, false, true);
@@ -937,6 +940,7 @@ pub fn build(b: *std.Build) void {
             .linkage = .static,
             .root_module = appcore_mod,
         });
+        appcore_lib_opt = appcore_lib;
         const install_appcore = b.addInstallArtifact(appcore_lib, .{});
         appcore_step.dependOn(&install_appcore.step);
         b.getInstallStep().dependOn(&install_appcore.step);
@@ -1266,6 +1270,77 @@ pub fn build(b: *std.Build) void {
             trun.setCwd(b.path("."));
             test_step.dependOn(&trun.step);
         }
+    }
+
+    if (appcore_lib_opt) |appcore_lib| {
+        const appcore_tmod = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .link_libcpp = true,
+            .strip = !is_debug,
+        });
+        appcore_tmod.addIncludePath(b.path("appcore/include"));
+        appcore_tmod.addIncludePath(b.path("include"));
+        appcore_tmod.addIncludePath(b.path("deps/taffy_ffi/include"));
+        appcore_tmod.addCSourceFiles(.{
+            .files = &.{"tests/test_appcore_v2.cpp"},
+            .flags = test_flags,
+        });
+        appcore_tmod.linkLibrary(appcore_lib);
+        appcore_tmod.linkLibrary(dong_static);
+        appcore_tmod.addObjectFile(b.path(taffy_archive));
+        if (enable_tsfg) {
+            linkTsfgRuntime(b, appcore_tmod, target, true);
+        }
+        if (enable_vulkan) {
+            linkVulkan(b, appcore_tmod, target);
+        }
+        if (target.result.os.tag == .macos) {
+            appcore_tmod.linkFramework("Cocoa", .{});
+            appcore_tmod.linkFramework("QuartzCore", .{});
+            appcore_tmod.linkFramework("Carbon", .{});
+            appcore_tmod.linkFramework("Metal", .{});
+            appcore_tmod.linkFramework("IOSurface", .{});
+            appcore_tmod.linkFramework("Foundation", .{});
+            appcore_tmod.linkFramework("AVFoundation", .{});
+            appcore_tmod.linkFramework("CoreMedia", .{});
+            appcore_tmod.linkFramework("CoreVideo", .{});
+            appcore_tmod.linkFramework("AudioToolbox", .{});
+        }
+        if (target.result.os.tag == .windows) {
+            appcore_tmod.linkSystemLibrary("user32", .{});
+            appcore_tmod.linkSystemLibrary("gdi32", .{});
+            appcore_tmod.linkSystemLibrary("winhttp", .{});
+        } else if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
+            if (!target.result.abi.isAndroid()) {
+                appcore_tmod.linkSystemLibrary("X11", .{});
+            }
+            appcore_tmod.linkSystemLibrary("m", .{});
+            if (!target.result.abi.isAndroid()) {
+                appcore_tmod.linkSystemLibrary("pthread", .{});
+            }
+        } else {
+            appcore_tmod.linkSystemLibrary("m", .{});
+            if (!target.result.abi.isAndroid()) {
+                appcore_tmod.linkSystemLibrary("pthread", .{});
+            }
+        }
+
+        const appcore_texe = b.addExecutable(.{
+            .name = "test_appcore_v2",
+            .root_module = appcore_tmod,
+        });
+        appcore_texe.link_gc_sections = true;
+        if (build_taffy) {
+            appcore_texe.step.dependOn(taffy_step);
+        } else {
+            ensureTaffyAvailablePath(b, taffy_archive, taffy_step, &appcore_texe.step);
+        }
+
+        const appcore_trun = b.addRunArtifact(appcore_texe);
+        appcore_trun.setCwd(b.path("."));
+        test_step.dependOn(&appcore_trun.step);
     }
 
     // =========================================================================

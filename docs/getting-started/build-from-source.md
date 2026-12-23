@@ -47,20 +47,18 @@ zig build test-v2 -Doptimize=ReleaseFast
 # tsfg 单元测试（48 项：24 VM + 24 AOT_DYNAMIC）
 zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast
 
-# Web / 小游戏 Node 单元测试与 Wasm E2E 测试
-node packages/dong-web/test/run_tests.mjs
-node packages/dong-minigame/test/run_tests.mjs
-node tests/web/dong-wasm-e2e.test.mjs
+# Web / 小游戏 Node 单元测试、Wasm E2E 与黄金像素回归
+node packages/dong-web/test/run_tests.mjs        # 10/10
+node packages/dong-minigame/test/run_tests.mjs   # 11/11 (< 18,500 B brotli, < 35,500 B raw)
+node tests/wasm_e2e_test.mjs                     # 7/7
+python scripts/run_golden_regression.py          # 5/5 (Lavapipe RMSE <= 2.0)
 ```
 
-> Wave 4 同时引入 `scripts/run_golden_regression.py` 黄金像素回归脚本与 `tests/wasm_e2e_test.mjs` 入口（以合入分支为准）。
-
-### `test-v2` 当前注册测试清单（22 项）
+### `test-v2` 注册测试清单（25 项）
 
 - **Taffy C-ABI（1 项）**：`test_dong_taffy`
-- **无 Vulkan 单元测试（16 项）**：`test_mini_html_parser`、`test_dom_style_v2`、`test_render_ir_v2`、`test_stacking_context_v2`、`test_text_layout_core_v2`、`test_slug_cache_v2`、`test_painter_v2`、`test_gpu_driver_v2`、`test_hb_slug`、`test_font_resolver_v2`、`test_color_emoji_atlas_v2`、`test_image_atlas_v2`、`test_slug_text_system_v2`、`test_v2_text_stack`、`test_dong_runtime_v2`、`test_host_drawlist_v2`
-- **Vulkan 集成测试（5 项）**：`test_vulkan_spirv_smoke`、`test_gpu_driver_v2_vk`、`test_dong_v2_e2e_vk`、`test_render_context_v2`、`test_v2_restored_pillars`
-- **Wave 4 新增（合入后共 25 项）**：`test_appcore_v2`、`test_media_av_v2`、`test_fuzz_resilience_v2`
+- **无 Vulkan 单元测试（18 项）**：`test_mini_html_parser`、`test_dom_style_v2`、`test_render_ir_v2`、`test_stacking_context_v2`、`test_text_layout_core_v2`、`test_slug_cache_v2`、`test_painter_v2`、`test_gpu_driver_v2`、`test_hb_slug`、`test_font_resolver_v2`、`test_color_emoji_atlas_v2`、`test_image_atlas_v2`、`test_slug_text_system_v2`、`test_v2_text_stack`、`test_dong_runtime_v2`、`test_host_drawlist_v2`、`test_media_av_v2`、`test_fuzz_resilience_v2`
+- **Vulkan / AppCore 集成测试（6 项）**：`test_vulkan_spirv_smoke`、`test_gpu_driver_v2_vk`、`test_dong_v2_e2e_vk`、`test_render_context_v2`、`test_v2_restored_pillars`、`test_appcore_v2`
 
 ## 构建选项
 
