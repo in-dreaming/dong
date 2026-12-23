@@ -559,7 +559,7 @@ async function boot() {
     if (hoveredHit && !hoveredHit.screen.isBillboard) {
       const s = hoveredHit.screen;
       const norm = normalizeWheelDelta(ev);
-      exports.dong_web_mouse_wheel(s.engPtr, norm.dx, norm.dy);
+      exports.dong_web_mouse_wheel(s.engPtr, norm.deltaX, norm.deltaY);
       s.dirty = true;
     } else {
       const { forward } = getCameraBasis(cam);
@@ -599,8 +599,12 @@ async function boot() {
   });
 
   // Render an offscreen Dong screen view into its WebGL2 FBO texture
-  function renderScreenToFbo(s) {
-    exports.dong_web_tick(s.engPtr);
+  function renderScreenToFbo(s, dtMs = 16.6667) {
+    if (typeof exports.dong_web_tick_dt === "function") {
+      exports.dong_web_tick_dt(s.engPtr, dtMs);
+    } else {
+      exports.dong_web_tick(s.engPtr);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, s.rt.fbo);
     gl.viewport(0, 0, s.rt.width, s.rt.height);
     gl.disable(gl.SCISSOR_TEST);
@@ -628,7 +632,8 @@ async function boot() {
 
   function frame(now) {
     requestAnimationFrame(frame);
-    const dt = Math.min(0.05, (now - lastTs) / 1000);
+    const dtMs = Math.max(0, Math.min(100, now - lastTs));
+    const dt = Math.min(0.05, dtMs / 1000);
     lastTs = now;
 
     // 1. Update WASD/QE free-fly camera
@@ -659,7 +664,7 @@ async function boot() {
     // 3. Re-render dirty 3D screens into their FBO textures
     let totalCmds = 0;
     for (const s of screens) {
-      if (s.dirty) renderScreenToFbo(s);
+      if (s.dirty) renderScreenToFbo(s, dtMs);
       totalCmds += s.lastCmds;
     }
 
@@ -728,7 +733,7 @@ async function boot() {
           }),
         );
       }
-      hudApp.tickAndRender();
+      hudApp.tickAndRender(dtMs);
     }
   }
 

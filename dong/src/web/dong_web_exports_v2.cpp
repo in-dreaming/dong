@@ -1,14 +1,19 @@
+#include "../core/dong_runtime_v2.hpp"
 #include "../../include/dong_drawlist_v2.h"
 #include "../../include/dong_platform.h"
 #include "../../include/dong_script_v2.h"
+#include "../../include/dong_tsfg_abi.h"
 #include "../../include/dong_view_v2.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(__wasm__)
@@ -53,6 +58,15 @@ DONG_WASM_IMPORT("dong_host", "request_font_load")
 void dong_host_request_font_load(const char* fam_ptr, uint32_t fam_len,
                                  int32_t weight, int32_t italic,
                                  const char* src_ptr, uint32_t src_len);
+
+DONG_WASM_IMPORT("dong_host", "clipboard_get_text")
+int32_t dong_host_clipboard_get_text(uint32_t* out_ptr, uint32_t* out_len);
+
+DONG_WASM_IMPORT("dong_host", "clipboard_set_text")
+int32_t dong_host_clipboard_set_text(const char* text_ptr, uint32_t text_len);
+
+DONG_WASM_IMPORT("dong_host", "clipboard_has_text")
+int32_t dong_host_clipboard_has_text(void);
 #else
 static void dong_host_log(int32_t, const char*, uint32_t) {}
 static int32_t dong_host_fs_exists(const char*, uint32_t) { return 0; }
@@ -64,6 +78,9 @@ static int32_t dong_host_text_measure(const char*, uint32_t, const char*, uint32
                                       int32_t, int32_t, float, float*) { return 0; }
 static void dong_host_request_font_load(const char*, uint32_t, int32_t, int32_t,
                                         const char*, uint32_t) {}
+static int32_t dong_host_clipboard_get_text(uint32_t*, uint32_t*) { return 0; }
+static int32_t dong_host_clipboard_set_text(const char*, uint32_t) { return 0; }
+static int32_t dong_host_clipboard_has_text(void) { return 0; }
 #endif
 
 } // extern "C"
@@ -71,6 +88,8 @@ static void dong_host_request_font_load(const char*, uint32_t, int32_t, int32_t,
 namespace {
 
 constexpr uint32_t kDongWebAbiVersion = 2u;
+constexpr float kDefaultTickDtMs = 16.6667f;
+constexpr float kMaxTickDtMs = 100.0f;
 
 struct StoredMemoryFont {
     std::string family;
@@ -87,12 +106,138 @@ struct DongWebInstance {
     int32_t last_mouse_y = 0;
     uint32_t width = 0u;
     uint32_t height = 0u;
+    size_t active_composition_codepoints = 0u;
     DongDrawListV2 drawlist{};
 };
 
 std::vector<DongWebInstance*> g_instances;
 std::vector<StoredMemoryFont> g_memory_fonts;
 bool g_platform_bound = false;
+
+size_t countUtf8Codepoints(const char* ptr, size_t len) {
+    if (!ptr || len == 0u) return 0u;
+    size_t count = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const auto byte = static_cast<uint8_t>(ptr[i]);
+        if ((byte & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void eraseActiveComposition(DongWebInstance* inst) {
+    if (!inst || !inst->view || inst->active_composition_codepoints == 0u) return;
+    const size_t n = inst->active_composition_codepoints;
+    inst->active_composition_codepoints = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        (void)dong_view_v2_send_key(inst->view, DONG_KEY_BACKSPACE, 1);
+        (void)dong_view_v2_send_key(inst->view, DONG_KEY_BACKSPACE, 0);
+    }
+}
+
+std::string_view trimAscii(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+        s.remove_prefix(1u);
+    }
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
+        s.remove_suffix(1u);
+    }
+    return s;
+}
+
+bool equalsAsciiIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0u; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char* cursorEnumToCss(uint8_t cursor_val) {
+    switch (cursor_val) {
+        case DONG_CURSOR_DEFAULT:     return "default";
+        case DONG_CURSOR_POINTER:     return "pointer";
+        case DONG_CURSOR_TEXT:        return "text";
+        case DONG_CURSOR_MOVE:        return "move";
+        case DONG_CURSOR_NOT_ALLOWED: return "not-allowed";
+        case DONG_CURSOR_CROSSHAIR:   return "crosshair";
+        case DONG_CURSOR_WAIT:        return "wait";
+        case DONG_CURSOR_HELP:        return "help";
+        case DONG_CURSOR_E_RESIZE:    return "e-resize";
+        case DONG_CURSOR_W_RESIZE:    return "w-resize";
+        case DONG_CURSOR_N_RESIZE:    return "n-resize";
+        case DONG_CURSOR_S_RESIZE:    return "s-resize";
+        case DONG_CURSOR_GRAB:        return "grab";
+        case DONG_CURSOR_GRABBING:    return "grabbing";
+        default:                      return nullptr;
+    }
+}
+
+const char* matchCursorKeyword(std::string_view raw) {
+    static constexpr const char* kCursors[] = {
+        "default", "pointer", "text", "move", "not-allowed",
+        "crosshair", "wait", "help", "e-resize", "w-resize",
+        "n-resize", "s-resize", "grab", "grabbing",
+    };
+    for (const char* kw : kCursors) {
+        if (equalsAsciiIgnoreCase(raw, kw)) {
+            return kw;
+        }
+    }
+    return nullptr;
+}
+
+const char* parseCursorFromStyle(std::string_view style_val, bool* out_explicit_auto) {
+    if (out_explicit_auto) *out_explicit_auto = false;
+    const char* result = nullptr;
+    size_t pos = 0u;
+    while (pos < style_val.size()) {
+        const size_t semi = style_val.find(';', pos);
+        const std::string_view decl = (semi == std::string_view::npos)
+                                          ? style_val.substr(pos)
+                                          : style_val.substr(pos, semi - pos);
+        pos = (semi == std::string_view::npos) ? style_val.size() : (semi + 1u);
+
+        const size_t colon = decl.find(':');
+        if (colon == std::string_view::npos) continue;
+        const std::string_view prop = trimAscii(decl.substr(0u, colon));
+        if (!equalsAsciiIgnoreCase(prop, "cursor")) continue;
+
+        std::string_view val = trimAscii(decl.substr(colon + 1u));
+        constexpr std::string_view kImportant = "!important";
+        if (val.size() >= kImportant.size() &&
+            equalsAsciiIgnoreCase(val.substr(val.size() - kImportant.size()), kImportant)) {
+            val = trimAscii(val.substr(0u, val.size() - kImportant.size()));
+        }
+        if (equalsAsciiIgnoreCase(val, "auto")) {
+            result = nullptr;
+            if (out_explicit_auto) *out_explicit_auto = true;
+        } else if (const char* matched = matchCursorKeyword(val)) {
+            result = matched;
+            if (out_explicit_auto) *out_explicit_auto = false;
+        }
+    }
+    return result;
+}
+
+bool getAttrValue(DongView* view, DongNodeHandle node, std::string_view name, std::string_view* out_val) {
+    DongAtomId atom = DONG_ATOM_INVALID;
+    if (dong_atom_intern(view, DongStringView{name.data(), name.size()}, &atom) != DONG_RESULT_OK) {
+        return false;
+    }
+    DongStringView sv{};
+    if (dong_dom_get_attr(view, node, atom, &sv) != DONG_RESULT_OK) {
+        return false;
+    }
+    if (out_val) {
+        *out_val = (sv.ptr && sv.len > 0u) ? std::string_view(sv.ptr, sv.len) : std::string_view{};
+    }
+    return true;
+}
 
 int wasmFsExists(DongFileSystem*, const char* path) {
     if (!path || !path[0]) return 0;
@@ -147,12 +292,42 @@ DongLogger g_wasm_logger = {
     nullptr,
 };
 
+char* wasmClipboardGetText(DongClipboard*) {
+    uint32_t ptr_u32 = 0u;
+    uint32_t len_u32 = 0u;
+    if (!dong_host_clipboard_get_text(&ptr_u32, &len_u32) || ptr_u32 == 0u) {
+        return nullptr;
+    }
+    return reinterpret_cast<char*>(static_cast<uintptr_t>(ptr_u32));
+}
+
+int wasmClipboardSetText(DongClipboard*, const char* text) {
+    if (!text) return 0;
+    return dong_host_clipboard_set_text(text, static_cast<uint32_t>(std::strlen(text)));
+}
+
+int wasmClipboardHasText(DongClipboard*) {
+    return dong_host_clipboard_has_text();
+}
+
+const DongClipboardVTable g_wasm_clipboard_vtable = {
+    wasmClipboardGetText,
+    wasmClipboardSetText,
+    wasmClipboardHasText,
+};
+
+DongClipboard g_wasm_clipboard = {
+    &g_wasm_clipboard_vtable,
+    nullptr,
+};
+
 void ensurePlatformBound() {
     if (g_platform_bound) return;
     g_platform_bound = true;
     if (DongPlatform* plat = dong_platform_get()) {
         dong_platform_set_file_system(plat, &g_wasm_fs);
         dong_platform_set_logger(plat, &g_wasm_logger);
+        dong_platform_set_clipboard(plat, &g_wasm_clipboard);
     }
 }
 
@@ -189,6 +364,11 @@ void scriptHostEventCb(const char* name, const char* payload, void*) {
 void scriptFetchCb(DongScriptEngineV2*, uint32_t view_id, uint32_t req_id, const char* url, void*) {
     const char* u = url ? url : "";
     (void)dong_host_fetch_async(view_id, req_id, u, static_cast<uint32_t>(std::strlen(u)));
+}
+
+float clampDtMs(float dt_ms) {
+    if (!std::isfinite(dt_ms) || dt_ms < 0.0f) return 0.0f;
+    return std::min(dt_ms, kMaxTickDtMs);
 }
 
 } // namespace
@@ -289,6 +469,7 @@ void dong_web_destroy(DongWebInstance* inst) {
 DONG_WASM_EXPORT("dong_web_load_html")
 int32_t dong_web_load_html(DongWebInstance* inst, const char* html_ptr, uint32_t html_len) {
     if (!inst || !inst->view) return DONG_RESULT_ERR_INVALID_ARG;
+    inst->active_composition_codepoints = 0u;
     const DongStringView sv{html_ptr ? html_ptr : "", static_cast<size_t>(html_len)};
     const DongResult rc = dong_view_v2_load_html(inst->view, sv);
     if (rc == DONG_RESULT_OK) {
@@ -308,16 +489,22 @@ int32_t dong_web_resize(DongWebInstance* inst, uint32_t width, uint32_t height) 
     return static_cast<int32_t>(dong_view_v2_resize(inst->view, inst->width, inst->height));
 }
 
-DONG_WASM_EXPORT("dong_web_tick")
-int32_t dong_web_tick(DongWebInstance* inst) {
+DONG_WASM_EXPORT("dong_web_tick_dt")
+int32_t dong_web_tick_dt(DongWebInstance* inst, float dt_ms) {
     if (!inst || !inst->view || !inst->host_ctx) return DONG_RESULT_ERR_INVALID_ARG;
+    const float clamped_dt_ms = clampDtMs(dt_ms);
+    (void)dong_view_v2_tick(inst->view, static_cast<double>(clamped_dt_ms) * 0.001);
     if (inst->script) {
-        (void)dong_script_v2_tick_view(inst->script, inst->view, 16.6667f);
-    } else {
-        (void)dong_view_v2_tick_events(inst->view);
+        (void)dong_script_v2_tick_view(inst->script, inst->view, clamped_dt_ms);
     }
+    (void)dong_view_v2_tick_events(inst->view);
     const DongResult rc = dong_host_ctx_v2_build_drawlist(inst->host_ctx, inst->view, &inst->drawlist);
     return static_cast<int32_t>(rc);
+}
+
+DONG_WASM_EXPORT("dong_web_tick")
+int32_t dong_web_tick(DongWebInstance* inst) {
+    return dong_web_tick_dt(inst, kDefaultTickDtMs);
 }
 
 DONG_WASM_EXPORT("dong_web_mouse_move")
@@ -351,6 +538,7 @@ int32_t dong_web_key(DongWebInstance* inst, uint32_t key_code, int32_t pressed) 
 DONG_WASM_EXPORT("dong_web_text")
 int32_t dong_web_text(DongWebInstance* inst, const char* text_ptr, uint32_t text_len) {
     if (!inst || !inst->view) return DONG_RESULT_ERR_INVALID_ARG;
+    eraseActiveComposition(inst);
     return static_cast<int32_t>(dong_view_v2_send_text(
         inst->view, DongStringView{text_ptr ? text_ptr : "", static_cast<size_t>(text_len)}));
 }
@@ -359,14 +547,147 @@ DONG_WASM_EXPORT("dong_web_text_editing")
 int32_t dong_web_text_editing(DongWebInstance* inst, const char* text_ptr, uint32_t text_len,
                               int32_t /*cursor*/, int32_t /*selection_len*/) {
     if (!inst || !inst->view) return DONG_RESULT_ERR_INVALID_ARG;
+    eraseActiveComposition(inst);
     if (!text_ptr || text_len == 0u) return DONG_RESULT_OK;
-    return static_cast<int32_t>(dong_view_v2_send_text(
-        inst->view, DongStringView{text_ptr, static_cast<size_t>(text_len)}));
+    const DongResult rc = dong_view_v2_send_text(
+        inst->view, DongStringView{text_ptr, static_cast<size_t>(text_len)});
+    if (rc == DONG_RESULT_OK) {
+        inst->active_composition_codepoints = countUtf8Codepoints(text_ptr, static_cast<size_t>(text_len));
+    }
+    return static_cast<int32_t>(rc);
 }
 
 DONG_WASM_EXPORT("dong_web_get_cursor")
-int32_t dong_web_get_cursor(DongWebInstance*) {
-    return 0; // Default cursor
+const char* dong_web_get_cursor(DongWebInstance* inst, int32_t x, int32_t y) {
+    if (!inst || !inst->view) return "default";
+    auto& impl = inst->view->impl;
+    if (impl.isStylesDirty() || impl.isLayoutDirty()) {
+        (void)dong_view_v2_layout(inst->view);
+    }
+
+    DongNodeHandle node = DONG_NODE_HANDLE_INVALID;
+    if (dong_view_v2_hit_test(inst->view, x, y, DONG_FALSE, &node) != DONG_RESULT_OK) {
+        return "default";
+    }
+    if (!impl.arena().isAlive(node)) {
+        return "default";
+    }
+
+    const auto& arena = impl.arena();
+    const auto* styles = impl.stylesData();
+    const size_t style_count = impl.stylesCount();
+    bool saw_text = false;
+
+    for (int depth = 0; depth < 64 && arena.isAlive(node); ++depth) {
+        const DongNodeKind kind = arena.nodeKind(node);
+        if (kind == DONG_NODE_TEXT) {
+            saw_text = true;
+        } else if (kind == DONG_NODE_ELEMENT) {
+            const dong::dom::ElementData* el = arena.getElement(node);
+            std::string_view val;
+            bool has_inline_cursor = false;
+            bool explicit_auto = false;
+            const char* inline_cursor = nullptr;
+            if (getAttrValue(inst->view, node, "style", &val)) {
+                inline_cursor = parseCursorFromStyle(val, &explicit_auto);
+                has_inline_cursor = (inline_cursor != nullptr) || explicit_auto;
+            }
+            if (inline_cursor) {
+                return inline_cursor;
+            }
+            if (getAttrValue(inst->view, node, "disabled", nullptr) && !has_inline_cursor) {
+                return "not-allowed";
+            }
+            if (el && el->style_index < style_count && styles) {
+                if (const char* css_cursor = cursorEnumToCss(styles[el->style_index].cursor)) {
+                    return css_cursor;
+                }
+            }
+            if (explicit_auto) {
+                return saw_text ? "text" : "default";
+            }
+            if (el) {
+                using B = dong::dom::BuiltinAtom;
+                const DongAtomId tag = el->tag;
+                if (tag == static_cast<DongAtomId>(B::A) ||
+                    tag == static_cast<DongAtomId>(B::Button) ||
+                    tag == static_cast<DongAtomId>(B::Select) ||
+                    tag == static_cast<DongAtomId>(B::Summary)) {
+                    return "pointer";
+                }
+                if (tag == static_cast<DongAtomId>(B::Textarea)) {
+                    return "text";
+                }
+                if (tag == static_cast<DongAtomId>(B::Input)) {
+                    if (getAttrValue(inst->view, node, "type", &val) &&
+                        (equalsAsciiIgnoreCase(val, "button") ||
+                         equalsAsciiIgnoreCase(val, "submit") ||
+                         equalsAsciiIgnoreCase(val, "reset") ||
+                         equalsAsciiIgnoreCase(val, "checkbox") ||
+                         equalsAsciiIgnoreCase(val, "radio") ||
+                         equalsAsciiIgnoreCase(val, "range") ||
+                         equalsAsciiIgnoreCase(val, "color") ||
+                         equalsAsciiIgnoreCase(val, "file"))) {
+                        return "pointer";
+                    }
+                    return "text";
+                }
+            }
+            if (getAttrValue(inst->view, node, "href", nullptr) ||
+                getAttrValue(inst->view, node, "onclick", nullptr)) {
+                return "pointer";
+            }
+            if (getAttrValue(inst->view, node, "role", &val)) {
+                if (equalsAsciiIgnoreCase(val, "button") ||
+                    equalsAsciiIgnoreCase(val, "link") ||
+                    equalsAsciiIgnoreCase(val, "tab") ||
+                    equalsAsciiIgnoreCase(val, "menuitem") ||
+                    equalsAsciiIgnoreCase(val, "checkbox") ||
+                    equalsAsciiIgnoreCase(val, "radio") ||
+                    equalsAsciiIgnoreCase(val, "switch")) {
+                    return "pointer";
+                }
+                if (equalsAsciiIgnoreCase(val, "textbox")) {
+                    return "text";
+                }
+            }
+            if (getAttrValue(inst->view, node, "contenteditable", &val)) {
+                if (val.empty() || equalsAsciiIgnoreCase(val, "true") ||
+                    equalsAsciiIgnoreCase(val, "plaintext-only")) {
+                    return "text";
+                }
+            }
+            if (getAttrValue(inst->view, node, "placeholder", nullptr)) {
+                return "text";
+            }
+            if (getAttrValue(inst->view, node, "type", &val)) {
+                if (equalsAsciiIgnoreCase(val, "text") ||
+                    equalsAsciiIgnoreCase(val, "password") ||
+                    equalsAsciiIgnoreCase(val, "email") ||
+                    equalsAsciiIgnoreCase(val, "search") ||
+                    equalsAsciiIgnoreCase(val, "url") ||
+                    equalsAsciiIgnoreCase(val, "tel") ||
+                    equalsAsciiIgnoreCase(val, "number")) {
+                    return "text";
+                }
+                if (equalsAsciiIgnoreCase(val, "button") ||
+                    equalsAsciiIgnoreCase(val, "submit") ||
+                    equalsAsciiIgnoreCase(val, "reset") ||
+                    equalsAsciiIgnoreCase(val, "checkbox") ||
+                    equalsAsciiIgnoreCase(val, "radio") ||
+                    equalsAsciiIgnoreCase(val, "range") ||
+                    equalsAsciiIgnoreCase(val, "color") ||
+                    equalsAsciiIgnoreCase(val, "file")) {
+                    return "pointer";
+                }
+            }
+        }
+        DongNodeHandle parent = arena.parent(node);
+        if (!arena.isAlive(parent)) break;
+        node = parent;
+    }
+
+    return saw_text ? "text" : "default";
 }
 
 DONG_WASM_EXPORT("dong_web_register_memory_font")
@@ -374,23 +695,50 @@ int32_t dong_web_register_memory_font(const char* fam_ptr, uint32_t fam_len,
                                       int32_t weight, int32_t italic,
                                       const uint8_t* data_ptr, uint32_t data_len) {
     if (!data_ptr || data_len == 0u) return DONG_RESULT_ERR_INVALID_ARG;
-    std::string fam = (fam_ptr && fam_len > 0u) ? std::string(fam_ptr, fam_len) : std::string("sans-serif");
-    StoredMemoryFont sf{};
-    sf.family = fam;
-    sf.weight = weight;
-    sf.italic = italic;
-    sf.bytes.assign(data_ptr, data_ptr + data_len);
-    g_memory_fonts.push_back(sf);
+    const std::string fam = (fam_ptr && fam_len > 0u) ? std::string(fam_ptr, fam_len) : std::string("sans-serif");
+    const int32_t norm_italic = italic ? 1 : 0;
+
+    bool found = false;
+    bool unchanged = false;
+    for (auto& existing : g_memory_fonts) {
+        if (existing.family == fam && existing.weight == weight && existing.italic == norm_italic) {
+            found = true;
+            if (existing.bytes.size() == static_cast<size_t>(data_len) &&
+                std::memcmp(existing.bytes.data(), data_ptr, static_cast<size_t>(data_len)) == 0) {
+                unchanged = true;
+            } else {
+                existing.bytes.assign(data_ptr, data_ptr + data_len);
+            }
+            break;
+        }
+    }
+    if (unchanged) {
+        return DONG_RESULT_OK;
+    }
+    if (!found) {
+        StoredMemoryFont sf{};
+        sf.family = fam;
+        sf.weight = weight;
+        sf.italic = norm_italic;
+        sf.bytes.assign(data_ptr, data_ptr + data_len);
+        g_memory_fonts.push_back(std::move(sf));
+    }
 
     DongResult rc = DONG_RESULT_OK;
     for (DongWebInstance* inst : g_instances) {
         if (inst && inst->host_ctx) {
             const DongResult r = dong_host_ctx_v2_register_memory_font(
-                inst->host_ctx, fam.c_str(), weight, italic, data_ptr, static_cast<size_t>(data_len));
+                inst->host_ctx, fam.c_str(), weight, norm_italic, data_ptr, static_cast<size_t>(data_len));
             if (r != DONG_RESULT_OK) rc = r;
         }
     }
     return static_cast<int32_t>(rc);
+}
+
+DONG_WASM_EXPORT("dong_web_clear_memory_fonts")
+void dong_web_clear_memory_fonts(void) {
+    g_memory_fonts.clear();
+    g_memory_fonts.shrink_to_fit();
 }
 
 DONG_WASM_EXPORT("dong_web_invalidate_commands")
@@ -541,10 +889,18 @@ int32_t dong_web_complete_fetch(DongWebInstance* inst,
                                 uint32_t req_id,
                                 int32_t status_code,
                                 const uint8_t* body_ptr,
-                                uint32_t body_len) {
+                                uint32_t body_len,
+                                const char* err_ptr,
+                                uint32_t err_len) {
     if (!inst || !inst->script) return DONG_RESULT_ERR_INVALID_ARG;
+    std::string err_str;
+    const char* err_cstr = nullptr;
+    if (err_ptr && err_len > 0u) {
+        err_str.assign(err_ptr, static_cast<size_t>(err_len));
+        err_cstr = err_str.c_str();
+    }
     return static_cast<int32_t>(dong_script_v2_complete_fetch(
-        inst->script, req_id, status_code, body_ptr, static_cast<size_t>(body_len), nullptr));
+        inst->script, req_id, status_code, body_ptr, static_cast<size_t>(body_len), err_cstr));
 }
 
 } // extern "C"

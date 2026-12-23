@@ -12,8 +12,12 @@
     "./dong-host": "./src/dong-host.mjs",
     "./text-provider": "./src/text-provider.mjs",
     "./webgl2-renderer": "./src/webgl2-renderer.mjs",
+    "./canvas2d-renderer": "./src/canvas2d-renderer.mjs",
     "./input-ime": "./src/input-ime.mjs",
     "./hot-reload-ws": "./src/hot-reload-ws.mjs"
+  },
+  "scripts": {
+    "test": "node ./test/run_tests.mjs"
   },
   "engines": {
     "node": ">=22.0.0"

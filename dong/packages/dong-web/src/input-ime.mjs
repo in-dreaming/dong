@@ -201,10 +201,16 @@ export function attachInputIme(options) {
   const nowMs = typeof options.nowMs === "function" ? options.nowMs : () => Date.now();
   const TOUCH_MOUSE_GUARD_MS = 500;
   let composing = false;
+  let lastComposition = "";
   let activeTouchId = null;
   let lastTouchMs = -Infinity;
   let keyDownSentText = "";
   let keyDownSentBackspace = false;
+  let keyDownSentCtrlV = false;
+
+  function codepointLength(str) {
+    return Array.from(str).length;
+  }
 
   function clearImeValue() {
     if (imeTarget && typeof imeTarget.value === "string" && imeTarget.value.length > 0) {
@@ -287,7 +293,7 @@ export function attachInputIme(options) {
     activeTouchId = touch.identifier;
     const { x, y } = toLogicalCoords(touch.clientX, touch.clientY);
     target.sendMouseMove(x, y);
-    target.sendMouseButton(1, true);
+    target.sendMouseButton(0, true);
     focusImeTarget();
   };
 
@@ -312,7 +318,7 @@ export function attachInputIme(options) {
       if (activeTouchId === null || t.identifier === activeTouchId) {
         const { x, y } = toLogicalCoords(t.clientX, t.clientY);
         target.sendMouseMove(x, y);
-        target.sendMouseButton(1, false);
+        target.sendMouseButton(0, false);
         activeTouchId = null;
         break;
       }
@@ -322,14 +328,17 @@ export function attachInputIme(options) {
   const onKeyDown = (e) => {
     keyDownSentText = "";
     keyDownSentBackspace = false;
+    keyDownSentCtrlV = false;
     if (composing || e.isComposing || e.keyCode === 229 || e.key === "Process") return;
     const keyCode = mapDomKeyToDong(e);
     if (keyCode === DONG_KEY.TAB && typeof e.preventDefault === "function") {
       e.preventDefault();
     }
+    const isCtrlOrMeta = !!(e.ctrlKey || e.metaKey);
     if (keyCode !== DONG_KEY.UNKNOWN) {
       target.sendKey(keyCode, true);
       if (keyCode === DONG_KEY.BACKSPACE) keyDownSentBackspace = true;
+      if (isCtrlOrMeta && e.key?.toLowerCase() === "v") keyDownSentCtrlV = true;
     }
     if (typeof e.key === "string" && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
       keyDownSentText = e.key;
@@ -340,10 +349,33 @@ export function attachInputIme(options) {
   const onKeyUp = (e) => {
     keyDownSentText = "";
     keyDownSentBackspace = false;
+    keyDownSentCtrlV = false;
     if (composing || e.isComposing || e.keyCode === 229 || e.key === "Process") return;
     const keyCode = mapDomKeyToDong(e);
     if (keyCode !== DONG_KEY.UNKNOWN) {
       target.sendKey(keyCode, false);
+    }
+  };
+
+  const onPaste = (e) => {
+    const pasted = typeof e.clipboardData?.getData === "function"
+      ? e.clipboardData.getData("text/plain")
+      : "";
+    if (typeof pasted === "string") {
+      target.setClipboardText?.(pasted);
+      if (!composing && pasted.length > 0 && !keyDownSentCtrlV) {
+        target.sendText(pasted);
+      }
+      if (typeof e.preventDefault === "function") e.preventDefault();
+    }
+    keyDownSentCtrlV = false;
+  };
+
+  const onCopy = (e) => {
+    const text = target.getClipboardText?.();
+    if (typeof text === "string" && text.length > 0 && typeof e.clipboardData?.setData === "function") {
+      e.clipboardData.setData("text/plain", text);
+      if (typeof e.preventDefault === "function") e.preventDefault();
     }
   };
 
@@ -374,18 +406,24 @@ export function attachInputIme(options) {
   const onCompositionStart = (e) => {
     composing = true;
     const data = typeof e.data === "string" ? e.data : "";
-    target.sendTextEditing(data, data.length, 0);
+    lastComposition = data;
+    if (data.length > 0) {
+      target.sendTextEditing(data, codepointLength(data), 0);
+    }
   };
 
   const onCompositionUpdate = (e) => {
     composing = true;
     const data = typeof e.data === "string" ? e.data : "";
-    target.sendTextEditing(data, data.length, 0);
+    if (data === lastComposition) return;
+    lastComposition = data;
+    target.sendTextEditing(data, codepointLength(data), 0);
   };
 
   const onCompositionEnd = (e) => {
     composing = false;
     const data = typeof e.data === "string" ? e.data : "";
+    lastComposition = "";
     target.sendTextEditing("", 0, 0);
     if (data.length > 0) {
       target.sendText(data);
@@ -405,6 +443,9 @@ export function attachInputIme(options) {
     [imeTarget, "keydown", onKeyDown, false],
     [imeTarget, "keyup", onKeyUp, false],
     [imeTarget, "input", onInput, false],
+    [imeTarget, "paste", onPaste, false],
+    [imeTarget, "copy", onCopy, false],
+    [imeTarget, "cut", onCopy, false],
     [imeTarget, "compositionstart", onCompositionStart, false],
     [imeTarget, "compositionupdate", onCompositionUpdate, false],
     [imeTarget, "compositionend", onCompositionEnd, false],

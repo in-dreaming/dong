@@ -82,8 +82,14 @@ async function main() {
     ? requestAnimationFrame
     : (cb) => setTimeout(cb, 16);
 
-  function loop() {
-    app.tickAndRender();
+  const nowFn = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+  let lastNow = nowFn();
+
+  function loop(ts) {
+    const now = typeof ts === "number" ? ts : nowFn();
+    const dtMs = Math.max(0, Math.min(100, now - lastNow));
+    lastNow = now;
+    app.tickAndRender(dtMs);
     raf(loop);
   }
   raf(loop);
