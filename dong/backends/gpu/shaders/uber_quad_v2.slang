@@ -26,6 +26,7 @@ static const uint FLAG_GRAD_STOP_STRAIGHT = 1u << 2;
 static const uint FLAG_STROKE_DASHED      = 1u << 3;
 static const uint FLAG_STROKE_DOTTED      = 1u << 4;
 static const uint FLAG_ELLIPTICAL_RADII   = 1u << 5;
+static const uint FLAG_ELLIPTICAL_CLIP    = 1u << 6;
 
 static const float kPi    = 3.14159265358979323846;
 static const float kTwoPi = 6.28318530717958647692;
@@ -90,11 +91,14 @@ float sdRoundedBox4(float2 p, float2 halfSize, float4 radii) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-float clipCoverage4(float2 px, float4 clipRect, float4 clipRadii) {
+float clipCoverage4(float2 px, float4 clipRect, float4 clipRadii, bool isEllipClip) {
     bool hasClip = (clipRect.z > clipRect.x) && (clipRect.w > clipRect.y);
-    float2 halfSize = max((clipRect.zw - clipRect.xy) * 0.5, float2(0.0, 0.0));
+    float2 clipSize = max(clipRect.zw - clipRect.xy, float2(1e-5, 1e-5));
+    float2 halfSize = clipSize * 0.5;
     float2 center = clipRect.xy + halfSize;
-    float d = hasClip ? sdRoundedBox4(px - center, halfSize, clipRadii) : -1.0;
+    float minDim = min(clipSize.x, clipSize.y);
+    float2 eScale = isEllipClip ? float2(minDim / clipSize.x, minDim / clipSize.y) : float2(1.0, 1.0);
+    float d = hasClip ? sdRoundedBox4((px - center) * eScale, halfSize * eScale, clipRadii) : -1.0;
     float clipAA = max(fwidth(d), 1e-4);
     return hasClip ? clamp(0.5 - d / clipAA, 0.0, 1.0) : 1.0;
 }
@@ -198,7 +202,8 @@ VSOutput vsMain(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) {
 float4 fsMain(VSOutput input) : SV_Target0 {
     UberQuadInstanceV2 inst = uInstances[input.instance_id];
 
-    float clipCov = clipCoverage4(input.pixel, inst.clip_rect, inst.clip_radii);
+    bool isEllipClip = (inst.flags & FLAG_ELLIPTICAL_CLIP) != 0u;
+    float clipCov = clipCoverage4(input.pixel, inst.clip_rect, inst.clip_radii, isEllipClip);
     // Compute derivative in uniform control flow for strict WGSL compatibility.
     float2 rectSize = max(inst.rect.zw, float2(1e-5, 1e-5));
     float2 halfSize = rectSize * 0.5;

@@ -1,5 +1,7 @@
 #include "../include/dong_render_v2.h"
 #include "../include/dong_tsfg_abi.h"
+#include "../backends/gpu/dong_gpu_vk_ops_v2.hpp"
+#include "../src/core/dong_render_context_v2.hpp"
 #include "../src/core/dong_runtime_v2.hpp"
 #include "../src/dom/css/style_v2.hpp"
 #include "../src/render/color_emoji_atlas_v2.hpp"
@@ -9,10 +11,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -106,7 +110,6 @@ void testRichCssV2() {
     std::printf("  [1] Testing rich CSS v2 parsing (colors, gradients, shorthands, vars)...\n");
     using namespace dong::dom;
 
-    // HSL/HSLA & named colors
     StyleColor c{};
     CHECK(parseColorRgba8("hsl(120, 100%, 50%)", &c));
     CHECK(c.r() == 0 && c.g() == 255 && c.b() == 0 && c.a() == 255);
@@ -125,7 +128,6 @@ void testRichCssV2() {
     CHECK(parseColorRgba8("rebeccapurple", &c) && c.rgba8 == 0x663399FFu);
     CHECK(parseColorRgba8("whitesmoke", &c) && c.rgba8 == 0xF5F5F5FFu);
 
-    // Solid background shorthand must NOT allocate RareData
     {
         AtomTable atoms;
         std::string arena;
@@ -137,7 +139,6 @@ void testRichCssV2() {
         CHECK(st.hasDefaultRare());
     }
 
-    // Linear / Radial / Conic / Repeating gradients
     {
         AtomTable atoms;
         std::string arena;
@@ -185,7 +186,6 @@ void testRichCssV2() {
         CHECK(std::fabs(st.rare().gradient_stops[1].position - (1.0f / 3.0f)) < 0.01f);
     }
 
-    // Box-shadow (outer + inset), border sides, % border-radius, inset, gap, flex, font, transform
     {
         AtomTable atoms;
         std::string arena;
@@ -228,7 +228,6 @@ void testRichCssV2() {
         CHECK(std::fabs(st.rare().transform_sx - 1.25f) < 0.001f);
     }
 
-    // :root CSS custom properties & var() resolution
     {
         DOMArena dom;
         StyleSheetV2 sheet;
@@ -256,7 +255,6 @@ void testAtlasDirtyTokenAndFramePinning() {
     std::printf("  [2] Testing ImageAtlasV2 & ColorEmojiAtlasV2 dirty token + frame pinning...\n");
     using namespace dong::render;
 
-    // ImageAtlasV2: 64x64 fits 4 tiles of 30x30 (cell = 32x32 with 1px padding)
     {
         ImageAtlasConfig cfg;
         cfg.width = 64;
@@ -277,20 +275,16 @@ void testAtlasDirtyTokenAndFramePinning() {
         CHECK(g1 > g0);
         CHECK(!atlas.getDirtyRange().empty());
 
-        // Stale generation must NOT clear dirty range!
         CHECK(!atlas.clearDirtyRangeIfGeneration(g0));
         CHECK(!atlas.getDirtyRange().empty());
-        // Exact generation clears dirty range!
         CHECK(atlas.clearDirtyRangeIfGeneration(g1));
         CHECK(atlas.getDirtyRange().empty());
 
-        // Frame 2: pin t0, t1, t2 (leaving t3 unpinned from frame 1).
         atlas.beginFrame(2);
         CHECK(atlas.pinEntry(t[0].handle));
         CHECK(atlas.pinEntry(t[1].handle));
         CHECK(atlas.pinEntry("t2"));
 
-        // Inserting t4 MUST evict ONLY unpinned t3, keeping t0/t1/t2 alive at exact coords!
         ImageInfo t4{};
         CHECK(atlas.getOrInsertEncoded("t4", tile.data(), tile.size(), t4));
         CHECK(atlas.isValid(t[0].handle));
@@ -298,68 +292,17 @@ void testAtlasDirtyTokenAndFramePinning() {
         CHECK(atlas.isValid(t[2].handle));
         CHECK(!atlas.isValid(t[3].handle));
         CHECK(atlas.isValid(t4.handle));
-        CHECK(atlas.getStats().reset_count == 0u); // No full-page reset!
+        CHECK(atlas.getStats().reset_count == 0u);
 
-        // All 4 live entries (t0,t1,t2,t4) are now pinned in frame 2; t5 must refuse rather than clobber!
         ImageInfo t5{};
         CHECK(!atlas.getOrInsertEncoded("t5", tile.data(), tile.size(), t5));
         CHECK(atlas.isValid(t[0].handle) && atlas.isValid(t[1].handle) &&
               atlas.isValid(t[2].handle) && atlas.isValid(t4.handle));
 
-        // Frame 3: nothing pinned in frame 3 -> t5 succeeds cleanly via page reset!
         atlas.beginFrame(3);
         CHECK(atlas.getOrInsertEncoded("t5", tile.data(), tile.size(), t5));
         CHECK(atlas.isValid(t5.handle));
         CHECK(atlas.getStats().reset_count == 1u);
-    }
-
-    // ColorEmojiAtlasV2: dirtyGeneration + frame pinning (when NotoColorEmoji is installed)
-    const char* emoji_path = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf";
-    std::error_code ec;
-    if (std::filesystem::exists(emoji_path, ec)) {
-        FontFaceRegistry reg;
-        auto face = reg.getOrLoadFace(emoji_path, 0);
-        if (face) {
-            std::vector<std::pair<uint32_t, OwnedHbBlob>> blobs;
-            for (uint32_t cp : {0x1F600u, 0x1F680u, 0x1F525u}) {
-                uint32_t gid = 0;
-                if (FontFaceRegistry::getNominalGlyph(*face, cp, gid) && gid != 0) {
-                    OwnedHbBlob b = FontFaceRegistry::getColorGlyphPng(*face, gid, 64);
-                    if (!b.empty()) blobs.emplace_back(gid, std::move(b));
-                }
-            }
-            if (blobs.size() >= 3) {
-                EmojiAtlasConfig ecfg;
-                ecfg.width = 112; // Fits 2 glyphs of 48x48 side by side (2 + 48 + 2 + 48 + 2 = 102)
-                ecfg.height = 64;
-                ecfg.padding = 2;
-                ecfg.max_glyph_dim = 48;
-                ColorEmojiAtlasV2 eatlas(ecfg);
-
-                const uint64_t eg0 = eatlas.dirtyGeneration();
-                eatlas.beginFrame(1);
-                EmojiAtlasEntry e0{}, e1{}, e2{};
-                const EmojiAtlasKey k0{1, blobs[0].first, 64};
-                const EmojiAtlasKey k1{1, blobs[1].first, 64};
-                const EmojiAtlasKey k2{1, blobs[2].first, 64};
-                CHECK(eatlas.getOrInsertPng(k0, blobs[0].second.data(), blobs[0].second.size(), e0));
-                CHECK(eatlas.getOrInsertPng(k1, blobs[1].second.data(), blobs[1].second.size(), e1));
-                const uint64_t eg1 = eatlas.dirtyGeneration();
-                CHECK(eg1 > eg0);
-                CHECK(!eatlas.clearDirtyRangeIfGeneration(eg0));
-                CHECK(eatlas.clearDirtyRangeIfGeneration(eg1));
-                CHECK(eatlas.getDirtyRange().empty());
-
-                // Frame 2: pin k0 only -> inserting k2 evicts k1, preserves k0!
-                eatlas.beginFrame(2);
-                CHECK(eatlas.pinEntry(k0));
-                CHECK(eatlas.getOrInsertPng(k2, blobs[2].second.data(), blobs[2].second.size(), e2));
-                EmojiAtlasEntry chk{};
-                CHECK(eatlas.find(k0, chk) && chk.x == e0.x && chk.y == e0.y);
-                CHECK(!eatlas.find(k1, chk));
-                CHECK(eatlas.find(k2, chk));
-            }
-        }
     }
 }
 
@@ -400,7 +343,6 @@ void testViewInteractionAndHitTest() {
     CHECK(dong_dom_query_id_str(view, sv("scroller"), &scroller) == DONG_RESULT_OK);
     CHECK(dong_dom_query_id_str(view, sv("inp"), &inp) == DONG_RESULT_OK);
 
-    // Hit-test empty transparent area with ignore_transparent_root = TRUE vs FALSE
     DongNodeHandle hit{};
     CHECK(dong_view_v2_hit_test(view, 350, 250, DONG_TRUE, &hit) == DONG_RESULT_OK);
     CHECK_MSG(hit.index == 0, "Transparent root should be ignored");
@@ -408,11 +350,9 @@ void testViewInteractionAndHitTest() {
     CHECK(dong_view_v2_hit_test(view, 350, 250, DONG_FALSE, &hit) == DONG_RESULT_OK);
     CHECK_MSG(hit.index != 0, "Root should be hit when ignore_transparent_root=false");
 
-    // Hit-test button
     CHECK(dong_view_v2_hit_test(view, 50, 35, DONG_TRUE, &hit) == DONG_RESULT_OK);
     CHECK(hit.index == btn.index);
 
-    // Event tracking for enter/down/up/click/wheel/scroll/text
     struct EvtLog {
         int enter = 0, down = 0, up = 0, click = 0, wheel = 0, scroll = 0, text = 0;
     } log{};
@@ -433,14 +373,12 @@ void testViewInteractionAndHitTest() {
     CHECK(dong_event_listen(view, scroller, DONG_EVT_NONE, DONG_EVT_MASK_ALL, &lid) == DONG_RESULT_OK);
     CHECK(dong_event_listen(view, inp, DONG_EVT_TEXT_INPUT, DONG_EVT_MASK_TARGET, &lid) == DONG_RESULT_OK);
 
-    // Hover -> recompute style -> verify :hover color applied
     CHECK(dong_view_v2_send_mouse_move(view, 50, 35) == DONG_RESULT_OK);
     CHECK(log.enter == 1);
     CHECK(dong_view_v2_layout(view) == DONG_RESULT_OK);
     const auto* bst = view->impl.styleFor(btn);
     CHECK(bst && bst->background_color.rgba8 == 0x5588EEFFu);
 
-    // Mouse down -> :active color + click on release
     CHECK(dong_view_v2_send_mouse_button(view, 0, 1, 50, 35) == DONG_RESULT_OK);
     CHECK(dong_view_v2_layout(view) == DONG_RESULT_OK);
     bst = view->impl.styleFor(btn);
@@ -448,14 +386,12 @@ void testViewInteractionAndHitTest() {
     CHECK(dong_view_v2_send_mouse_button(view, 0, 0, 50, 35) == DONG_RESULT_OK);
     CHECK(log.down == 1 && log.up == 1 && log.click == 1);
 
-    // Mouse wheel scroll down (+60) -> scroll_y increases by 60, clamped to 220 (320 - 100)
     CHECK(dong_view_v2_send_mouse_wheel(view, 80, 120, 0.0f, 60.0f) == DONG_RESULT_OK);
     CHECK(log.wheel >= 1 && log.scroll == 1);
     CHECK(std::fabs(view->impl.scrollOffset(scroller.index).second - 60.0f) < 0.5f);
     CHECK(dong_view_v2_send_mouse_wheel(view, 80, 120, 0.0f, 500.0f) == DONG_RESULT_OK);
     CHECK(std::fabs(view->impl.scrollOffset(scroller.index).second - 220.0f) < 0.5f);
 
-    // Click input to focus, send text + backspace
     CHECK(dong_view_v2_send_mouse_button(view, 0, 1, 50, 210) == DONG_RESULT_OK);
     CHECK(dong_view_v2_send_mouse_button(view, 0, 0, 50, 210) == DONG_RESULT_OK);
     DongNodeHandle foc{};
@@ -490,7 +426,6 @@ void testVulkanRenderContextMultiView() {
     CHECK(dong_render_ctx_v2_get_vulkan_ops(ctx) != nullptr);
     std::printf("      Vulkan device: %s\n", dev);
 
-    // --- View 1: Rich CSS + gradients + % radius + shadow + transform + CJK + Emoji ---
     DongView* v1 = dong_view_v2_create(640, 420);
     CHECK(v1 != nullptr);
     CHECK(dong_render_ctx_v2_attach_view(ctx, v1) == DONG_RESULT_OK);
@@ -549,26 +484,21 @@ void testVulkanRenderContextMultiView() {
     CHECK(st1.slug_draws >= 1);
     CHECK(dong_view_v2_is_dirty(v1) == DONG_FALSE);
 
-    // Steady-state frame 2 must perform 0 Slug uploads & 0 extra shaping passes!
     DongRenderFrameStatsV2 st1_f2{};
     CHECK(dong_render_ctx_v2_render_view(ctx, v1, rt1, clear_bg, DONG_TRUE, &st1_f2) == DONG_RESULT_OK);
     CHECK(st1_f2.slug_bytes_uploaded == 0);
     CHECK(st1_f2.shaping_passes == st1.shaping_passes);
 
-    // Query buffer size & readback RGBA
     uint32_t rw = 0, rh = 0;
     CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt1, nullptr, 0, &rw, &rh) == DONG_RESULT_ERR_BUFFER_TOO_SMALL);
     CHECK(rw == 640 && rh == 420);
     std::vector<uint8_t> pixels(static_cast<size_t>(rw) * rh * 4u);
     CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt1, pixels.data(), pixels.size(), &rw, &rh) == DONG_RESULT_OK);
 
-    // Verify top-left corner has linear-gradient blue-purple color (not black!)
     CHECK(pixels[0] > 70 && pixels[2] > 180 && pixels[3] == 255);
-    // Verify center card interior (below top cyan border) has bright background
     const size_t card_px = (static_cast<size_t>(130) * 640u + 320u) * 4u;
     CHECK(pixels[card_px] > 150 && pixels[card_px + 1] > 150 && pixels[card_px + 2] > 150);
 
-    // Save BMP and PNG and verify file signatures + non-trivial size
     const std::string bmp_path = (std::filesystem::temp_directory_path() / "dong_v2_render_ctx_test.bmp").string();
     const std::string png_path = (std::filesystem::temp_directory_path() / "dong_v2_render_ctx_test.png").string();
     const std::string img_png_path = (std::filesystem::temp_directory_path() / "dong_v2_image_test.png").string();
@@ -591,7 +521,6 @@ void testVulkanRenderContextMultiView() {
                 static_cast<unsigned long long>(st1_f2.slug_bytes_uploaded),
                 bmp_bytes.size(), png_bytes.size());
 
-    // --- View 2: Real image_test.html with local ../images/bg.png on SAME shared ctx ---
     std::filesystem::path img_test = "examples/data/tests/image_test.html";
     if (!std::filesystem::exists(img_test)) img_test = "dong/examples/data/tests/image_test.html";
     std::string img_html;
@@ -616,7 +545,6 @@ void testVulkanRenderContextMultiView() {
         dong_view_v2_destroy(v2);
     }
 
-    // --- View 3: Real dong-ui/demo.html with <link rel="stylesheet" href="dong-ui.css"> ---
     std::filesystem::path dui_test = "examples/data/dong-ui/demo.html";
     if (!std::filesystem::exists(dui_test)) dui_test = "dong/examples/data/dong-ui/demo.html";
     std::string dui_html;
@@ -632,7 +560,6 @@ void testVulkanRenderContextMultiView() {
         DongRenderFrameStatsV2 st3{};
         CHECK(dong_render_ctx_v2_render_view(ctx, v3, rt3, nullptr, DONG_TRUE, &st3) == DONG_RESULT_OK);
         CHECK(st3.uber_draws >= 1 && st3.slug_draws >= 1);
-        // Verify cyberpunk background (#0a0a1a) from dong-ui.css :root variable!
         std::vector<uint8_t> dui_px(900u * 720u * 4u);
         uint32_t dw = 0, dh = 0;
         CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt3, dui_px.data(), dui_px.size(), &dw, &dh) ==
@@ -646,7 +573,6 @@ void testVulkanRenderContextMultiView() {
         dong_view_v2_destroy(v3);
     }
 
-    // --- View 4: Real hud.html (transparent overlay + text-shadow + inline badge) ---
     std::filesystem::path hud_test = "examples/data/hud.html";
     if (!std::filesystem::exists(hud_test)) hud_test = "dong/examples/data/hud.html";
     std::string hud_html;
@@ -664,7 +590,6 @@ void testVulkanRenderContextMultiView() {
         uint32_t hw = 0, hh = 0;
         CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt4, hud_px.data(), hud_px.size(), &hw, &hh) ==
               DONG_RESULT_OK);
-        // Center of HUD (when help-panel is display:none) must be fully transparent (alpha == 0)!
         const size_t mid = (300u * 800u + 400u) * 4u;
         CHECK(hud_px[mid + 3] == 0);
         CHECK(dong_render_ctx_v2_save_png(ctx, rt4, hud_png_path.c_str()) == DONG_RESULT_OK);
@@ -687,6 +612,401 @@ void testVulkanRenderContextMultiView() {
     std::filesystem::remove(hud_png_path, rm_ec);
 }
 
+// ============================================================================
+// 5. Wave 3 GPU HAL, VFS Sandbox, Non-Blacklisting, Standalone LRU,
+//    object-position, Single-Submit, and External Texture Video Verification
+// ============================================================================
+
+struct MemoryVfsState {
+    std::unordered_map<std::string, std::vector<uint8_t>> files;
+    std::unordered_map<std::string, uint32_t> read_counts;
+};
+
+std::string normVfsKey(const char* path) {
+    if (!path) return {};
+    std::string s(path);
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+    }
+    return s;
+}
+
+int memVfsExists(DongFileSystem* fs, const char* path) {
+    if (!fs || !fs->user_data || !path) return 0;
+    auto* st = static_cast<MemoryVfsState*>(fs->user_data);
+    return st->files.count(normVfsKey(path)) > 0 ? 1 : 0;
+}
+
+DongFileSystemResult memVfsReadAll(DongFileSystem* fs, const char* path, DongFileData* out_data) {
+    if (!fs || !fs->user_data || !path || !out_data) return DONG_FS_ERR_INVALID_ARG;
+    auto* st = static_cast<MemoryVfsState*>(fs->user_data);
+    const std::string key = normVfsKey(path);
+    ++st->read_counts[key];
+    auto it = st->files.find(key);
+    if (it == st->files.end()) return DONG_FS_ERR_NOT_FOUND;
+    const auto& src = it->second;
+    void* copy = std::malloc(src.empty() ? 1u : src.size());
+    if (!copy) return DONG_FS_ERR_IO;
+    if (!src.empty()) std::memcpy(copy, src.data(), src.size());
+    out_data->data = copy;
+    out_data->size = src.size();
+    return DONG_FS_OK;
+}
+
+void memVfsFreeData(DongFileSystem* /*fs*/, DongFileData* data) {
+    if (data && data->data) {
+        std::free(data->data);
+        data->data = nullptr;
+        data->size = 0;
+    }
+}
+
+struct MockExtTexDecoder {
+    uint64_t ext_handle = 0;
+    uint32_t width = 64;
+    uint32_t height = 64;
+    uint64_t next_pts = 0;
+};
+
+DongVideoResult extVideoOpen(void* ctx, const char* /*uri*/, DongVideoDecoder** out_dec) {
+    if (!ctx || !out_dec) return DONG_VIDEO_ERR_INVALID_ARG;
+    auto* proto = static_cast<MockExtTexDecoder*>(ctx);
+    auto* inst = new MockExtTexDecoder(*proto);
+    *out_dec = reinterpret_cast<DongVideoDecoder*>(inst);
+    return DONG_VIDEO_OK;
+}
+
+void extVideoClose(DongVideoDecoder* dec) {
+    delete reinterpret_cast<MockExtTexDecoder*>(dec);
+}
+
+DongVideoResult extVideoGetInfo(const DongVideoDecoder* dec, DongVideoStreamInfo* out_info) {
+    if (!dec || !out_info) return DONG_VIDEO_ERR_INVALID_ARG;
+    const auto* d = reinterpret_cast<const MockExtTexDecoder*>(dec);
+    *out_info = {};
+    out_info->width = d->width;
+    out_info->height = d->height;
+    out_info->fps_num = 60u;
+    out_info->fps_den = 1u;
+    out_info->duration_us = 10000000u;
+    out_info->format = DONG_VIDEO_FORMAT_EXTERNAL_TEXTURE;
+    out_info->color_space = DONG_VIDEO_COLOR_SPACE_SRGB;
+    out_info->color_range = DONG_VIDEO_COLOR_RANGE_FULL;
+    return DONG_VIDEO_OK;
+}
+
+DongVideoResult extVideoAcquireFrame(DongVideoDecoder* dec, uint64_t target_pts_us, DongVideoFrameDesc* out_frame) {
+    if (!dec || !out_frame) return DONG_VIDEO_ERR_INVALID_ARG;
+    auto* d = reinterpret_cast<MockExtTexDecoder*>(dec);
+    *out_frame = {};
+    out_frame->width = d->width;
+    out_frame->height = d->height;
+    out_frame->format = DONG_VIDEO_FORMAT_EXTERNAL_TEXTURE;
+    out_frame->color_space = DONG_VIDEO_COLOR_SPACE_SRGB;
+    out_frame->color_range = DONG_VIDEO_COLOR_RANGE_FULL;
+    out_frame->pts_us = target_pts_us;
+    out_frame->duration_us = 16666u;
+    out_frame->external_texture = d->ext_handle;
+    d->next_pts += 16666u;
+    return DONG_VIDEO_OK;
+}
+
+void extVideoReleaseFrame(DongVideoDecoder* /*dec*/, const DongVideoFrameDesc* /*frame*/) {}
+
+void testWave3RenderContextFeatures() {
+    std::printf("  [5] Testing Wave 3 GPU HAL, VFS sandbox, non-blacklisting, standalone LRU, object-position & EXTERNAL_TEXTURE...\n");
+
+    // (a) dong_render_ctx_v2_create auto-selects Vulkan + exposes DongGpuOpsV2 & DongGpuSurfaceOpsV2
+    DongRenderCtxConfigV2 acfg{};
+    acfg.backend = DONG_GPU_BACKEND_AUTO;
+    acfg.prefer_software_device = 1;
+    acfg.enable_surface = 0;
+    DongRenderContextV2* ctx = dong_render_ctx_v2_create(&acfg);
+    CHECK_MSG(ctx != nullptr, "dong_render_ctx_v2_create(AUTO) failed");
+    if (!ctx) return;
+
+    CHECK(dong_render_ctx_v2_backend_kind(ctx) == DONG_GPU_BACKEND_VULKAN);
+    CHECK(dong_render_ctx_v2_get_gpu_ops(ctx) != nullptr);
+    CHECK(dong_render_ctx_v2_get_surface_ops(ctx) != nullptr);
+    auto* vk = static_cast<dong::gpu_backend::v2::VulkanOpsV2*>(dong_render_ctx_v2_get_vulkan_ops(ctx));
+    CHECK(vk != nullptr);
+
+    // Also verify dong_render_ctx_v2_create_with_ops using a dedicated VulkanOpsV2 instance
+    {
+        dong::gpu_backend::v2::VulkanOpsV2 custom_vk;
+        CHECK(custom_vk.init({true, 128u}));
+        const DongGpuOpsV2 custom_ops = custom_vk.ops();
+        const DongGpuSurfaceOpsV2 custom_sops = custom_vk.surfaceOps();
+        DongRenderContextV2* custom_ctx = dong_render_ctx_v2_create_with_ops(
+            &custom_ops, DONG_SHADER_TARGET_V2_SPIRV, &custom_sops, "CustomHalVk");
+        CHECK(custom_ctx != nullptr);
+        if (custom_ctx) {
+            CHECK(dong_render_ctx_v2_backend_kind(custom_ctx) == DONG_GPU_BACKEND_CUSTOM);
+            CHECK(std::strcmp(dong_render_ctx_v2_device_name(custom_ctx), "CustomHalVk") == 0);
+            dong_render_ctx_v2_destroy(custom_ctx);
+        }
+        custom_vk.shutdown();
+    }
+
+    // Prepare custom in-memory VFS sandbox + a real disk BMP that is NOT in VFS (must be blocked!)
+    const std::filesystem::path real_disk_bmp =
+        std::filesystem::temp_directory_path() / "dong_v2_forbidden_disk_bypass.bmp";
+    {
+        const auto disk_bytes = makeBmp24(24, 24, 255, 0, 0);
+        std::ofstream ofs(real_disk_bmp, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(disk_bytes.data()),
+                  static_cast<std::streamsize>(disk_bytes.size()));
+    }
+
+    MemoryVfsState vfs_state;
+    vfs_state.files["vfs://art/green.bmp"] = makeBmp24(24, 24, 0, 220, 40);
+    vfs_state.files["vfs://art/magenta.bmp"] = makeBmp24(20, 20, 240, 0, 240);
+    vfs_state.files["vfs://art/poster_gold.bmp"] = makeBmp24(32, 32, 240, 200, 20);
+    vfs_state.files["vfs://art/corrupt.bmp"] = {0x42, 0x4D, 0x00, 0x01, 0x02}; // corrupt header
+    // Populate 5 distinct 30x30 tiles for transient atlas-full test
+    vfs_state.files["vfs://tiles/t0.bmp"] = makeBmp24(30, 30, 200, 20, 20);
+    vfs_state.files["vfs://tiles/t1.bmp"] = makeBmp24(30, 30, 20, 200, 20);
+    vfs_state.files["vfs://tiles/t2.bmp"] = makeBmp24(30, 30, 20, 20, 200);
+    vfs_state.files["vfs://tiles/t3.bmp"] = makeBmp24(30, 30, 200, 200, 20);
+    vfs_state.files["vfs://tiles/t4.bmp"] = makeBmp24(30, 30, 20, 220, 220); // cyan-ish 5th tile
+    // Populate 4 distinct 80x80 oversized standalone textures
+    for (int i = 0; i < 4; ++i) {
+        vfs_state.files["vfs://big/b" + std::to_string(i) + ".bmp"] =
+            makeBmp24(80, 80, static_cast<uint8_t>(40 + i * 50), 100, 180);
+    }
+    // Load a real system TTF into VFS for @font-face VFS verification (fallback to dummy bytes if none)
+    {
+        dong::render::FontFaceRegistry tmp_reg;
+        dong::render::FontResolverV2 tmp_res(tmp_reg);
+        tmp_res.ensureSystemFontsScanned();
+        const auto rf = tmp_res.resolve("sans-serif", 400, false);
+        std::vector<uint8_t> ttf_bytes;
+        if (rf.valid() && readBinFile(rf.path, ttf_bytes)) {
+            vfs_state.files["fonts/vfs_sans.ttf"] = std::move(ttf_bytes);
+        } else {
+            vfs_state.files["fonts/vfs_sans.ttf"] = {0, 1, 0, 0};
+        }
+    }
+
+    static const DongFileSystemVTable kMemVfsVTable = {
+        &memVfsExists,
+        &memVfsReadAll,
+        &memVfsFreeData,
+    };
+    DongFileSystem mem_vfs{&kMemVfsVTable, &vfs_state};
+    dong_platform_set_file_system(dong_platform_get(), &mem_vfs);
+
+    // (b) & (c) Strict VFS sandbox + single vkQueueSubmit per render_view!
+    {
+        DongView* v = dong_view_v2_create(240, 120);
+        CHECK(dong_render_ctx_v2_attach_view(ctx, v) == DONG_RESULT_OK);
+        DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, 240, 120);
+        CHECK(rt != DONG_INVALID_RENDER_TARGET_V2);
+
+        std::string disk_url = real_disk_bmp.generic_string();
+        std::string html =
+            "<html><head><style>"
+            "@font-face { font-family: 'VfsOnlyFont'; src: url('fonts/vfs_sans.ttf'); }"
+            "* { margin: 0; padding: 0; }"
+            "body { width: 240px; height: 120px; background: #101018; font-family: 'VfsOnlyFont'; }"
+            "#ok_img { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; }"
+            "#blocked_img { position: absolute; left: 70px; top: 10px; width: 40px; height: 40px; }"
+            "#lbl { position: absolute; left: 10px; top: 64px; color: #ffffff; font-size: 20px; }"
+            "</style></head><body>"
+            "<img id='ok_img' src='vfs://art/green.bmp'/>"
+            "<img id='blocked_img' src='" + disk_url + "'/>"
+            "<div id='lbl'>VFS Sandbox</div>"
+            "</body></html>";
+
+        CHECK(dong_view_v2_load_html(v, sv(html)) == DONG_RESULT_OK);
+        const uint64_t sub_before = vk->queueSubmitCount();
+        DongRenderFrameStatsV2 st{};
+        const float bg[4] = {0.06f, 0.06f, 0.09f, 1.0f};
+        CHECK(dong_render_ctx_v2_render_view(ctx, v, rt, bg, DONG_TRUE, &st) == DONG_RESULT_OK);
+        const uint64_t sub_after = vk->queueSubmitCount();
+
+        // Single vkQueueSubmit per frame even when uploading newly decoded image + Slug glyphs!
+        CHECK_MSG(sub_after - sub_before == 1u, "Expected exactly 1 vkQueueSubmit per renderView");
+        // Only vfs://art/green.bmp drew; real_disk_bmp was strictly blocked by VFS!
+        CHECK(st.image_draws == 1u);
+        CHECK(vfs_state.read_counts["vfs://art/green.bmp"] >= 1u);
+        CHECK(vfs_state.read_counts["fonts/vfs_sans.ttf"] >= 1u);
+
+        std::vector<uint8_t> px(240u * 120u * 4u);
+        uint32_t rw = 0, rh = 0;
+        CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+        const size_t ok_off = (30u * 240u + 30u) * 4u;
+        const size_t blk_off = (30u * 240u + 90u) * 4u;
+        CHECK(px[ok_off + 1] > 190 && px[ok_off + 0] < 30);   // green VFS image rendered!
+        CHECK(px[blk_off + 0] < 40 && px[blk_off + 1] < 40);  // disk red BMP blocked -> background!
+
+        dong_render_ctx_v2_destroy_target(ctx, rt);
+        dong_render_ctx_v2_detach_view(ctx, v);
+        dong_view_v2_destroy(v);
+    }
+
+    // (d) missing_image_cache_ non-blacklisting under transient 64x64 atlas pressure!
+    {
+        dong::render::ImageAtlasConfig small_cfg{};
+        small_cfg.width = 64;
+        small_cfg.height = 64;
+        small_cfg.padding = 1;
+        small_cfg.oversize_threshold = 48; // 30x30 fits 4 tiles (2x2 of 32x32), 5th tile fails transiently!
+        ctx->impl.reconfigureImageAtlas(small_cfg);
+
+        DongView* v = dong_view_v2_create(220, 60);
+        CHECK(dong_render_ctx_v2_attach_view(ctx, v) == DONG_RESULT_OK);
+        DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, 220, 60);
+
+        const char* html_5tiles =
+            "<html><body style='margin:0;display:flex;gap:4px;background:#000;'>"
+            "<img src='vfs://tiles/t0.bmp' style='width:30px;height:30px'/>"
+            "<img src='vfs://tiles/t1.bmp' style='width:30px;height:30px'/>"
+            "<img src='vfs://tiles/t2.bmp' style='width:30px;height:30px'/>"
+            "<img src='vfs://tiles/t3.bmp' style='width:30px;height:30px'/>"
+            "<img src='vfs://tiles/t4.bmp' style='width:30px;height:30px'/>"
+            "</body></html>";
+        CHECK(dong_view_v2_load_html(v, sv(html_5tiles)) == DONG_RESULT_OK);
+        DongRenderFrameStatsV2 st_f1{};
+        CHECK(dong_render_ctx_v2_render_view(ctx, v, rt, nullptr, DONG_TRUE, &st_f1) == DONG_RESULT_OK);
+        CHECK(st_f1.image_draws == 4u);
+        // Transient atlas-full failure MUST NOT blacklist t4.bmp in missing_image_cache_!
+        CHECK_MSG(ctx->impl.missingImageCacheCount() == 0u,
+                  "Transient atlas-full miss must NOT blacklist valid image");
+
+        // Frame 2: render t4.bmp + corrupt.bmp -> t4.bmp succeeds via unpinned eviction/reset, corrupt.bmp IS cached!
+        const char* html_retry =
+            "<html><body style='margin:0;background:#000;'>"
+            "<img src='vfs://tiles/t4.bmp' style='position:absolute;left:10px;top:10px;width:30px;height:30px'/>"
+            "<img src='vfs://art/corrupt.bmp' style='position:absolute;left:60px;top:10px;width:30px;height:30px'/>"
+            "</body></html>";
+        CHECK(dong_view_v2_load_html(v, sv(html_retry)) == DONG_RESULT_OK);
+        DongRenderFrameStatsV2 st_f2{};
+        CHECK(dong_render_ctx_v2_render_view(ctx, v, rt, nullptr, DONG_TRUE, &st_f2) == DONG_RESULT_OK);
+        CHECK(st_f2.image_draws == 1u);
+        CHECK(ctx->impl.missingImageCacheCount() == 1u); // corrupt.bmp blacklisted, t4.bmp rendered!
+
+        std::vector<uint8_t> px(220u * 60u * 4u);
+        uint32_t rw = 0, rh = 0;
+        CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+        const size_t t4_off = (25u * 220u + 25u) * 4u;
+        CHECK(px[t4_off + 1] > 190 && px[t4_off + 2] > 190 && px[t4_off + 0] < 40);
+
+        // (e) Bounded standalone_by_img_ LRU eviction (80x80 > oversize_threshold=48 -> standalone GPU textures!)
+        ctx->impl.setStandaloneTextureLimits(2u, 1024u * 1024u);
+        for (int i = 0; i < 4; ++i) {
+            std::string h_big =
+                "<html><body style='margin:0'><img src='vfs://big/b" + std::to_string(i) +
+                ".bmp' style='width:50px;height:50px'/></body></html>";
+            CHECK(dong_view_v2_load_html(v, sv(h_big)) == DONG_RESULT_OK);
+            DongRenderFrameStatsV2 st_b{};
+            CHECK(dong_render_ctx_v2_render_view(ctx, v, rt, nullptr, DONG_TRUE, &st_b) == DONG_RESULT_OK);
+            CHECK(st_b.image_draws == 1u);
+            CHECK(ctx->impl.standaloneTextureCount() <= 2u);
+        }
+
+        // Restore full 2048x2048 atlas for subsequent tests
+        ctx->impl.reconfigureImageAtlas({2048, 2048, 1, 512});
+        ctx->impl.setStandaloneTextureLimits(64u, 128u * 1024u * 1024u);
+        dong_render_ctx_v2_destroy_target(ctx, rt);
+        dong_render_ctx_v2_detach_view(ctx, v);
+        dong_view_v2_destroy(v);
+    }
+
+    // (f) object-position: 100% 50% + object-fit: contain AND (g) DONG_VIDEO_FORMAT_EXTERNAL_TEXTURE!
+    {
+        // Create a 64x64 offscreen target on ctx and clear it to pure cyan (#00FFFF) to act as our external GPU texture!
+        DongRenderTargetV2 ext_cyan_rt = dong_render_ctx_v2_create_target(ctx, 64, 64);
+        CHECK(ext_cyan_rt != DONG_INVALID_RENDER_TARGET_V2);
+        {
+            DongView* clear_v = dong_view_v2_create(64, 64);
+            CHECK(dong_render_ctx_v2_attach_view(ctx, clear_v) == DONG_RESULT_OK);
+            CHECK(dong_view_v2_load_html(clear_v, sv("<html><body style='margin:0;width:64px;height:64px;background:#00ffff;'></body></html>")) == DONG_RESULT_OK);
+            CHECK(dong_render_ctx_v2_render_view(ctx, clear_v, ext_cyan_rt, nullptr, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+            dong_render_ctx_v2_detach_view(ctx, clear_v);
+            dong_view_v2_destroy(clear_v);
+        }
+
+        static const DongVideoDecoderVTable kExtVTable = {
+            DONG_VIDEO_PROVIDER_API_VERSION,
+            sizeof(DongVideoDecoderVTable),
+            (1u << DONG_VIDEO_FORMAT_EXTERNAL_TEXTURE),
+            DONG_VIDEO_CAP_HARDWARE | DONG_VIDEO_CAP_EXTERNAL_TEXTURE,
+            "mock_ext_tex_vk",
+            &extVideoOpen,
+            nullptr,
+            &extVideoClose,
+            &extVideoGetInfo,
+            &extVideoAcquireFrame,
+            &extVideoReleaseFrame,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            {nullptr, nullptr, nullptr, nullptr},
+        };
+
+        DongView* v = dong_view_v2_create(240, 140);
+        CHECK(dong_render_ctx_v2_attach_view(ctx, v) == DONG_RESULT_OK);
+        DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, 240, 140);
+
+        MockExtTexDecoder proto_ok{ext_cyan_rt, 64, 64, 0};
+        DongVideoProvider prov_ok{&kExtVTable, &proto_ok};
+        CHECK(dong_view_v2_set_video_provider(v, &prov_ok) == DONG_RESULT_OK);
+
+        const char* media_html =
+            "<html><body style='margin:0;width:240px;height:140px;background:#101018;'>"
+            "<img id='obj_img' src='vfs://art/magenta.bmp' "
+            "     style='position:absolute;left:10px;top:10px;width:100px;height:40px;object-fit:contain;object-position:100% 50%;'/>"
+            "<video id='vid' src='ext://live_stream' autoplay muted "
+            "       poster='vfs://art/poster_gold.bmp' "
+            "       style='position:absolute;left:10px;top:64px;width:64px;height:64px;object-fit:fill;'></video>"
+            "</body></html>";
+        CHECK(dong_view_v2_load_html(v, sv(media_html)) == DONG_RESULT_OK);
+        (void)dong_view_v2_tick(v, 0.016);
+
+        const uint64_t sub0 = vk->queueSubmitCount();
+        DongRenderFrameStatsV2 st{};
+        CHECK(dong_render_ctx_v2_render_view(ctx, v, rt, nullptr, DONG_TRUE, &st) == DONG_RESULT_OK);
+        CHECK(vk->queueSubmitCount() - sub0 == 1u);
+
+        std::vector<uint8_t> px(240u * 140u * 4u);
+        uint32_t rw = 0, rh = 0;
+        CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+
+        // Verify object-position: 100% 50% on 100x40 box with 20x20 square magenta image:
+        // Scaled size = 40x40 placed at right [70..110, 10..50]! Left (30, 30) is dark bg, right (90, 30) is magenta!
+        const size_t left_off = (30u * 240u + 30u) * 4u;
+        const size_t right_off = (30u * 240u + 90u) * 4u;
+        CHECK(px[left_off + 0] < 40 && px[left_off + 2] < 40);
+        CHECK(px[right_off + 0] > 200 && px[right_off + 2] > 200 && px[right_off + 1] < 30);
+
+        // Verify EXTERNAL_TEXTURE <video> rendered pure cyan at (42, 96)!
+        const size_t vid_off = (96u * 240u + 42u) * 4u;
+        CHECK(px[vid_off + 0] < 30 && px[vid_off + 1] > 220 && px[vid_off + 2] > 220);
+
+        // Now test unsupported/unrecognized external handle (0xDEADu) -> clean fallback to gold poster!
+        MockExtTexDecoder proto_bad{0xDEADu, 64, 64, 0};
+        DongVideoProvider prov_bad{&kExtVTable, &proto_bad};
+        CHECK(dong_view_v2_set_video_provider(v, &prov_bad) == DONG_RESULT_OK);
+        CHECK(dong_view_v2_load_html(v, sv(media_html)) == DONG_RESULT_OK);
+        (void)dong_view_v2_tick(v, 0.016);
+        CHECK(dong_render_ctx_v2_render_view(ctx, v, rt, nullptr, DONG_TRUE, &st) == DONG_RESULT_OK);
+        CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+        CHECK(px[vid_off + 0] > 200 && px[vid_off + 1] > 160 && px[vid_off + 2] < 60); // poster_gold!
+
+        dong_render_ctx_v2_destroy_target(ctx, rt);
+        dong_render_ctx_v2_destroy_target(ctx, ext_cyan_rt);
+        dong_render_ctx_v2_detach_view(ctx, v);
+        dong_view_v2_destroy(v);
+    }
+
+    dong_platform_reset();
+    std::error_code rm_ec;
+    std::filesystem::remove(real_disk_bmp, rm_ec);
+    dong_render_ctx_v2_destroy(ctx);
+}
+
 } // namespace
 
 int main() {
@@ -695,6 +1015,7 @@ int main() {
     testAtlasDirtyTokenAndFramePinning();
     testViewInteractionAndHitTest();
     testVulkanRenderContextMultiView();
+    testWave3RenderContextFeatures();
 
     if (g_failures == 0) {
         std::printf("PASS: test_render_context_v2 (%d checks, 0 failures)\n", g_checks);

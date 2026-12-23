@@ -11,6 +11,8 @@ namespace dong::gpu_backend::v2 {
 
 namespace {
 
+constexpr size_t kMaxDrawBindingsV2 = 16u;
+
 VkFormat toVkFormat(DongGpuTextureFormatV2 fmt) noexcept {
     switch (fmt) {
         case DongGpuTextureFormatV2::RGBA8_UNORM:  return VK_FORMAT_R8G8B8A8_UNORM;
@@ -18,6 +20,7 @@ VkFormat toVkFormat(DongGpuTextureFormatV2 fmt) noexcept {
         case DongGpuTextureFormatV2::RG16_UINT:    return VK_FORMAT_R16G16_UINT;
         case DongGpuTextureFormatV2::R8_UNORM:     return VK_FORMAT_R8_UNORM;
         case DongGpuTextureFormatV2::RG8_UNORM:    return VK_FORMAT_R8G8_UNORM;
+        case DongGpuTextureFormatV2::BGRA8_UNORM:  return VK_FORMAT_B8G8R8A8_UNORM;
     }
     return VK_FORMAT_R8G8B8A8_UNORM;
 }
@@ -29,17 +32,18 @@ size_t bytesPerPixel(DongGpuTextureFormatV2 fmt) noexcept {
         case DongGpuTextureFormatV2::RG16_UINT:    return 4u;
         case DongGpuTextureFormatV2::R8_UNORM:     return 1u;
         case DongGpuTextureFormatV2::RG8_UNORM:    return 2u;
+        case DongGpuTextureFormatV2::BGRA8_UNORM:  return 4u;
     }
     return 4u;
 }
 
-VkDescriptorType toVkDescriptorType(embedded_shaders::BindingKind kind) noexcept {
+VkDescriptorType toVkDescriptorType(DongGpuBindingKindV2 kind) noexcept {
     switch (kind) {
-        case embedded_shaders::BindingKind::ConstantBuffer: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        case embedded_shaders::BindingKind::Buffer:         return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        case embedded_shaders::BindingKind::Texture:        return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        case embedded_shaders::BindingKind::Sampler:        return VK_DESCRIPTOR_TYPE_SAMPLER;
-        default:                                            return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        case DONG_GPU_BINDING_KIND_CONSTANT_BUFFER: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        case DONG_GPU_BINDING_KIND_BUFFER:          return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        case DONG_GPU_BINDING_KIND_TEXTURE:         return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        case DONG_GPU_BINDING_KIND_SAMPLER:         return VK_DESCRIPTOR_TYPE_SAMPLER;
+        default:                                    return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     }
 }
 
@@ -140,6 +144,11 @@ size_t alignUp(size_t value, size_t alignment) noexcept {
     return (value + alignment - 1u) & ~(alignment - 1u);
 }
 
+VkDeviceSize alignUpVk(VkDeviceSize value, VkDeviceSize alignment) noexcept {
+    if (alignment <= 1u) return value;
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
 bool hasExtension(const std::vector<VkExtensionProperties>& exts, const char* name) noexcept {
     if (!name) return false;
     for (const auto& e : exts) {
@@ -167,22 +176,8 @@ int scorePhysicalDevice(VkPhysicalDeviceType type, bool prefer_software) noexcep
     }
 }
 
-// ABI-identical local platform surface creation structs (zero <X11/Xlib.h> or <windows.h> linkage in libdong).
-#if !defined(_WIN32) && !defined(__APPLE__)
-constexpr VkStructureType kVkStructureTypeXlibSurfaceCreateInfoKHR =
-    static_cast<VkStructureType>(1000004000);
-
-struct DongVkXlibSurfaceCreateInfoKHR {
-    VkStructureType sType;
-    const void*     pNext;
-    VkFlags         flags;
-    void*           dpy;
-    unsigned long   window;
-};
-
-using PFN_DongCreateXlibSurfaceKHR = VkResult(VKAPI_PTR*)(
-    VkInstance, const DongVkXlibSurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*);
-#elif defined(_WIN32)
+// ABI-identical local platform surface creation structs (zero X11/Wayland/Android/Win32 header deps).
+#if defined(_WIN32)
 constexpr VkStructureType kVkStructureTypeWin32SurfaceCreateInfoKHR =
     static_cast<VkStructureType>(1000009000);
 
@@ -196,9 +191,45 @@ struct DongVkWin32SurfaceCreateInfoKHR {
 
 using PFN_DongCreateWin32SurfaceKHR = VkResult(VKAPI_PTR*)(
     VkInstance, const DongVkWin32SurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+#elif !defined(__APPLE__)
+constexpr VkStructureType kVkStructureTypeXlibSurfaceCreateInfoKHR =
+    static_cast<VkStructureType>(1000004000);
+constexpr VkStructureType kVkStructureTypeWaylandSurfaceCreateInfoKHR =
+    static_cast<VkStructureType>(1000006000);
+constexpr VkStructureType kVkStructureTypeAndroidSurfaceCreateInfoKHR =
+    static_cast<VkStructureType>(1000008000);
+
+struct DongVkXlibSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    void*           dpy;
+    unsigned long   window;
+};
+
+struct DongVkWaylandSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    void*           display;
+    void*           surface;
+};
+
+struct DongVkAndroidSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    void*           window;
+};
+
+using PFN_DongCreateXlibSurfaceKHR = VkResult(VKAPI_PTR*)(
+    VkInstance, const DongVkXlibSurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+using PFN_DongCreateWaylandSurfaceKHR = VkResult(VKAPI_PTR*)(
+    VkInstance, const DongVkWaylandSurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+using PFN_DongCreateAndroidSurfaceKHR = VkResult(VKAPI_PTR*)(
+    VkInstance, const DongVkAndroidSurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*);
 #endif
 
-// Matches cbuffer uniforms in backends/gpu/shaders/scene3d_textured_v2.slang (160 bytes, column-major).
 struct alignas(16) Scene3DUniformsV2 {
     float mvp[16];
     float model[16];
@@ -207,9 +238,6 @@ struct alignas(16) Scene3DUniformsV2 {
 };
 static_assert(sizeof(Scene3DUniformsV2) == 160u, "Scene3DUniformsV2 must be 160 bytes");
 
-// Applies clip_fix * in_mvp for OpenGL-convention perspective matrices (Y-up, Z in [-1, 1])
-// into Vulkan clip space (Y-down with positive viewport height, Z in [0, 1]):
-//   (x, y, z, w) -> (x, -y, 0.5*z + 0.5*w, w)
 void applyVulkanClipFix(const float in_mvp[16], float out_mvp[16]) noexcept {
     for (int col = 0; col < 4; ++col) {
         const float x = in_mvp[col * 4 + 0];
@@ -231,18 +259,49 @@ void setIdentityMat4(float out_m[16]) noexcept {
 } // namespace
 
 struct VulkanOpsV2::Impl {
+    // =========================================================================
+    // Slab / Block VkDeviceMemory Sub-Allocator
+    // Linear buffers and optimal images use disjoint SlabBlocks so
+    // bufferImageGranularity conflicts cannot occur under any packing pattern.
+    // =========================================================================
+    struct MemSlice {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        void* mapped = nullptr;
+        uint32_t block_id = UINT32_MAX; // UINT32_MAX = dedicated vkAllocateMemory
+        bool dedicated_mapped = false;
+    };
+
+    struct SlabFreeRange {
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+    };
+
+    struct SlabBlock {
+        uint32_t block_id = 0;
+        uint32_t memory_type_index = 0;
+        bool is_optimal_image = false;
+        bool host_visible = false;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* mapped_base = nullptr;
+        VkDeviceSize capacity = 0;
+        uint32_t live_allocations = 0;
+        std::vector<SlabFreeRange> free_ranges;
+    };
+
     struct BufferObj {
         VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        void* mapped = nullptr;
+        MemSlice mem{};
         size_t size = 0;
+        bool device_local_only = false;
     };
 
     struct TextureObj {
         VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        MemSlice mem{};
         VkImageView view = VK_NULL_HANDLE;
-        VkImageView fb_view = VK_NULL_HANDLE; // mip-0 view for framebuffer (equals view if mip_levels==1)
+        VkImageView fb_view = VK_NULL_HANDLE;
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
         uint32_t width = 0;
         uint32_t height = 0;
@@ -252,6 +311,12 @@ struct VulkanOpsV2::Impl {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         bool render_target = false;
         bool mipmaps_dirty = false;
+        bool dirty_for_shader_read = false;
+        bool external_image = false;
+        bool owns_view = true;
+        uint64_t external_native_handle = 0;
+        DongGpuExternalReleaseFnV2 release_cb = nullptr;
+        void* release_user_data = nullptr;
     };
 
     struct PipelineObj {
@@ -260,7 +325,7 @@ struct VulkanOpsV2::Impl {
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
-        std::vector<embedded_shaders::BindingDesc> bindings;
+        std::vector<DongGpuShaderBindingDescV2> bindings;
     };
 
     struct SubmissionSlot {
@@ -273,15 +338,24 @@ struct VulkanOpsV2::Impl {
         size_t transient_staging_used = 0;
         BufferObj transient_ubo{};
         size_t transient_ubo_used = 0;
+        VkPipeline bound_graphics_pipeline = VK_NULL_HANDLE;
+        bool has_pending_buffer_transfers = false;
         uint64_t fence_value = 0;
         bool recording = false;
+    };
+
+    struct PresentFrameSlot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkSemaphore acquire_sem = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool submitted = false;
     };
 
     struct DeferredDestroy {
         uint64_t fence_value = 0;
         VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImage image = VK_NULL_HANDLE;
+        MemSlice mem{};
         VkImageView view = VK_NULL_HANDLE;
         VkImageView extra_view = VK_NULL_HANDLE;
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
@@ -291,6 +365,9 @@ struct VulkanOpsV2::Impl {
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         VkShaderModule vs = VK_NULL_HANDLE;
         VkShaderModule fs = VK_NULL_HANDLE;
+        DongGpuExternalReleaseFnV2 external_release_cb = nullptr;
+        void* external_release_user = nullptr;
+        uint64_t external_native_handle = 0;
     };
 
     VulkanOpsV2Config cfg{};
@@ -306,9 +383,12 @@ struct VulkanOpsV2::Impl {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 
     VkRenderPass rp_clear_rgba8 = VK_NULL_HANDLE;
     VkRenderPass rp_load_rgba8 = VK_NULL_HANDLE;
+    VkRenderPass rp_clear_bgra8 = VK_NULL_HANDLE;
+    VkRenderPass rp_load_bgra8 = VK_NULL_HANDLE;
     VkRenderPass rp_clear_rgba16f = VK_NULL_HANDLE;
     VkRenderPass rp_load_rgba16f = VK_NULL_HANDLE;
 
@@ -316,11 +396,18 @@ struct VulkanOpsV2::Impl {
     uint64_t next_fence = 1;
     uint64_t completed_fence = 0;
     uint64_t last_submitted_fence = 0;
+    uint64_t queue_submit_count = 0;
+
+    uint32_t next_slab_block_id = 1u;
+    std::vector<SlabBlock> slab_blocks;
+    size_t active_sub_allocations = 0;
+    size_t active_dedicated_allocations = 0;
 
     std::unordered_map<DongGpuHandleV2, BufferObj> buffers;
     std::unordered_map<DongGpuHandleV2, TextureObj> textures;
     std::unordered_map<DongGpuHandleV2, VkSampler> samplers;
     std::unordered_map<DongGpuHandleV2, PipelineObj> pipelines;
+    std::vector<DongGpuHandleV2> dirty_shader_read_textures;
     std::vector<DeferredDestroy> deferred_destroys;
 
     std::vector<std::unique_ptr<SubmissionSlot>> free_slots;
@@ -333,7 +420,7 @@ struct VulkanOpsV2::Impl {
     uint32_t active_rt_w = 0;
     uint32_t active_rt_h = 0;
 
-    // Optional native surface + swapchain presentation state (dynamically resolved WSI procs).
+    // Optional native surface + 2-frames-in-flight swapchain presentation state.
     bool surface_ext_enabled = false;
     bool swapchain_ext_enabled = false;
     PFN_vkDestroySurfaceKHR pfn_destroy_surface = nullptr;
@@ -357,11 +444,10 @@ struct VulkanOpsV2::Impl {
     bool swapchain_needs_recreate = false;
     std::vector<VkImage> swapchain_images;
     std::vector<VkSemaphore> present_done_sems;
-    VkSemaphore acquire_sem = VK_NULL_HANDLE;
-    VkFence present_fence = VK_NULL_HANDLE;
-    VkCommandBuffer present_cmd = VK_NULL_HANDLE;
+    PresentFrameSlot present_frames[kVulkanFramesInFlightV2]{};
+    uint32_t present_frame_index = 0u;
 
-    // Lazy Scene3D + HUD overlay rendering resources (kept separate from user liveCounts).
+    // Lazy Scene3D + HUD overlay rendering resources.
     bool scene3d_initialized = false;
     VkRenderPass rp_scene3d_depth = VK_NULL_HANDLE;
     VkShaderModule scene3d_vs = VK_NULL_HANDLE;
@@ -374,12 +460,12 @@ struct VulkanOpsV2::Impl {
     VkSampler scene3d_sampler = VK_NULL_HANDLE;
 
     VkImage scene3d_white_img = VK_NULL_HANDLE;
-    VkDeviceMemory scene3d_white_mem = VK_NULL_HANDLE;
+    MemSlice scene3d_white_mem{};
     VkImageView scene3d_white_view = VK_NULL_HANDLE;
     bool scene3d_white_uploaded = false;
 
     VkImage scene3d_depth_img = VK_NULL_HANDLE;
-    VkDeviceMemory scene3d_depth_mem = VK_NULL_HANDLE;
+    MemSlice scene3d_depth_mem{};
     VkImageView scene3d_depth_view = VK_NULL_HANDLE;
     uint32_t scene3d_depth_w = 0;
     uint32_t scene3d_depth_h = 0;
@@ -395,14 +481,216 @@ struct VulkanOpsV2::Impl {
         return (active_slot && active_slot->recording) ? next_fence : last_submitted_fence;
     }
 
+    void markTextureDirtyForShaderRead(DongGpuHandleV2 h, TextureObj& tex) {
+        if (!tex.dirty_for_shader_read && tex.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            tex.dirty_for_shader_read = true;
+            dirty_shader_read_textures.push_back(h);
+        }
+    }
+
     VkRenderPass renderPassFor(VkFormat fmt, bool clear) const noexcept {
         if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
             return clear ? rp_clear_rgba16f : rp_load_rgba16f;
+        }
+        if (fmt == VK_FORMAT_B8G8R8A8_UNORM) {
+            return clear ? rp_clear_bgra8 : rp_load_bgra8;
         }
         if (fmt == VK_FORMAT_R8G8B8A8_UNORM) {
             return clear ? rp_clear_rgba8 : rp_load_rgba8;
         }
         return VK_NULL_HANDLE;
+    }
+
+    // -------------------------------------------------------------------------
+    // Slab / Block VkDeviceMemory Sub-Allocator Implementation
+    // -------------------------------------------------------------------------
+    bool allocateMemorySlice(const VkMemoryRequirements& req,
+                             uint32_t mem_type_idx,
+                             bool is_optimal_image,
+                             bool want_host_map,
+                             MemSlice& out) {
+        out = {};
+        if (mem_type_idx == UINT32_MAX || req.size == 0u) return false;
+        const VkDeviceSize align = std::max<VkDeviceSize>(req.alignment, 16u);
+        const VkDeviceSize block_target = static_cast<VkDeviceSize>(
+            is_optimal_image ? std::max<size_t>(cfg.image_slab_block_bytes, 4u * 1024u * 1024u)
+                             : std::max<size_t>(cfg.buffer_slab_block_bytes, 4u * 1024u * 1024u));
+
+        // Large allocations (> 50% of slab block size) receive a dedicated allocation.
+        if (req.size > (block_target / 2u)) {
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = mem_type_idx;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            if (vkAllocateMemory(device, &mai, nullptr, &mem) != VK_SUCCESS) {
+                return false;
+            }
+            void* mapped = nullptr;
+            if (want_host_map) {
+                if (vkMapMemory(device, mem, 0u, req.size, 0u, &mapped) != VK_SUCCESS) {
+                    vkFreeMemory(device, mem, nullptr);
+                    return false;
+                }
+            }
+            out.memory = mem;
+            out.offset = 0u;
+            out.size = req.size;
+            out.mapped = mapped;
+            out.block_id = UINT32_MAX;
+            out.dedicated_mapped = (mapped != nullptr);
+            ++active_dedicated_allocations;
+            return true;
+        }
+
+        auto tryAllocFromBlock = [&](SlabBlock& blk) -> bool {
+            for (size_t i = 0; i < blk.free_ranges.size(); ++i) {
+                const VkDeviceSize r_begin = blk.free_ranges[i].offset;
+                const VkDeviceSize r_end = r_begin + blk.free_ranges[i].size;
+                const VkDeviceSize aligned_begin = alignUpVk(r_begin, align);
+                if (aligned_begin + req.size <= r_end) {
+                    const VkDeviceSize prefix = aligned_begin - r_begin;
+                    const VkDeviceSize suffix = r_end - (aligned_begin + req.size);
+                    if (prefix > 0u && suffix > 0u) {
+                        blk.free_ranges[i] = {r_begin, prefix};
+                        blk.free_ranges.insert(blk.free_ranges.begin() + static_cast<std::ptrdiff_t>(i + 1u),
+                                               SlabFreeRange{aligned_begin + req.size, suffix});
+                    } else if (prefix > 0u) {
+                        blk.free_ranges[i] = {r_begin, prefix};
+                    } else if (suffix > 0u) {
+                        blk.free_ranges[i] = {aligned_begin + req.size, suffix};
+                    } else {
+                        blk.free_ranges.erase(blk.free_ranges.begin() + static_cast<std::ptrdiff_t>(i));
+                    }
+                    ++blk.live_allocations;
+                    ++active_sub_allocations;
+                    out.memory = blk.memory;
+                    out.offset = aligned_begin;
+                    out.size = req.size;
+                    out.mapped = blk.mapped_base ? (static_cast<uint8_t*>(blk.mapped_base) + aligned_begin) : nullptr;
+                    out.block_id = blk.block_id;
+                    out.dedicated_mapped = false;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (auto& blk : slab_blocks) {
+            if (blk.memory_type_index == mem_type_idx &&
+                blk.is_optimal_image == is_optimal_image &&
+                blk.host_visible == want_host_map) {
+                if (tryAllocFromBlock(blk)) return true;
+            }
+        }
+
+        // Allocate a new slab block and sub-allocate from offset 0.
+        const VkDeviceSize alloc_cap = std::max(block_target, alignUpVk(req.size * 2u, 65536u));
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = alloc_cap;
+        mai.memoryTypeIndex = mem_type_idx;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(device, &mai, nullptr, &mem) != VK_SUCCESS) {
+            return false;
+        }
+        void* mapped_base = nullptr;
+        if (want_host_map) {
+            if (vkMapMemory(device, mem, 0u, alloc_cap, 0u, &mapped_base) != VK_SUCCESS) {
+                vkFreeMemory(device, mem, nullptr);
+                return false;
+            }
+        }
+        SlabBlock blk{};
+        blk.block_id = next_slab_block_id++;
+        blk.memory_type_index = mem_type_idx;
+        blk.is_optimal_image = is_optimal_image;
+        blk.host_visible = want_host_map;
+        blk.memory = mem;
+        blk.mapped_base = mapped_base;
+        blk.capacity = alloc_cap;
+        blk.free_ranges.push_back({0u, alloc_cap});
+        slab_blocks.push_back(std::move(blk));
+        return tryAllocFromBlock(slab_blocks.back());
+    }
+
+    void freeMemorySlice(MemSlice& slice) {
+        if (!slice.memory) {
+            slice = {};
+            return;
+        }
+        if (slice.block_id == UINT32_MAX) {
+            if (slice.dedicated_mapped) {
+                vkUnmapMemory(device, slice.memory);
+            }
+            vkFreeMemory(device, slice.memory, nullptr);
+            if (active_dedicated_allocations > 0u) --active_dedicated_allocations;
+            slice = {};
+            return;
+        }
+
+        for (size_t bi = 0; bi < slab_blocks.size(); ++bi) {
+            auto& blk = slab_blocks[bi];
+            if (blk.block_id != slice.block_id) continue;
+            if (blk.live_allocations > 0u) --blk.live_allocations;
+            if (active_sub_allocations > 0u) --active_sub_allocations;
+
+            // Insert & coalesce free range sorted by offset.
+            SlabFreeRange returned{slice.offset, slice.size};
+            auto pos = std::lower_bound(
+                blk.free_ranges.begin(), blk.free_ranges.end(), returned.offset,
+                [](const SlabFreeRange& a, VkDeviceSize off) { return a.offset < off; });
+            auto it = blk.free_ranges.insert(pos, returned);
+
+            // Merge with next neighbor if contiguous.
+            auto next_it = it + 1;
+            if (next_it != blk.free_ranges.end() && it->offset + it->size == next_it->offset) {
+                it->size += next_it->size;
+                blk.free_ranges.erase(next_it);
+            }
+            // Merge with previous neighbor if contiguous.
+            if (it != blk.free_ranges.begin()) {
+                auto prev_it = it - 1;
+                if (prev_it->offset + prev_it->size == it->offset) {
+                    prev_it->size += it->size;
+                    blk.free_ranges.erase(it);
+                }
+            }
+
+            // Keep 1 warm empty slab per (memory_type, kind); release extra completely-idle slabs.
+            if (blk.live_allocations == 0u) {
+                size_t empty_peers = 0u;
+                for (const auto& other : slab_blocks) {
+                    if (other.live_allocations == 0u &&
+                        other.memory_type_index == blk.memory_type_index &&
+                        other.is_optimal_image == blk.is_optimal_image &&
+                        other.host_visible == blk.host_visible) {
+                        ++empty_peers;
+                    }
+                }
+                if (empty_peers > 1u) {
+                    if (blk.mapped_base) vkUnmapMemory(device, blk.memory);
+                    vkFreeMemory(device, blk.memory, nullptr);
+                    slab_blocks.erase(slab_blocks.begin() + static_cast<std::ptrdiff_t>(bi));
+                }
+            }
+            break;
+        }
+        slice = {};
+    }
+
+    void destroyAllSlabBlocks() {
+        for (auto& blk : slab_blocks) {
+            if (blk.mapped_base && blk.memory) {
+                vkUnmapMemory(device, blk.memory);
+            }
+            if (blk.memory) {
+                vkFreeMemory(device, blk.memory, nullptr);
+            }
+        }
+        slab_blocks.clear();
+        active_sub_allocations = 0u;
+        active_dedicated_allocations = 0u;
     }
 
     void destroyDeferredEntry(DeferredDestroy& d) {
@@ -417,7 +705,10 @@ struct VulkanOpsV2::Impl {
         if (d.fs) vkDestroyShaderModule(device, d.fs, nullptr);
         if (d.sampler) vkDestroySampler(device, d.sampler, nullptr);
         if (d.buffer) vkDestroyBuffer(device, d.buffer, nullptr);
-        if (d.memory) vkFreeMemory(device, d.memory, nullptr);
+        if (d.mem.memory) freeMemorySlice(d.mem);
+        if (d.external_release_cb) {
+            d.external_release_cb(d.external_release_user, d.external_native_handle);
+        }
         d = {};
     }
 
@@ -433,7 +724,8 @@ struct VulkanOpsV2::Impl {
         deferred_destroys.resize(keep);
     }
 
-    bool createRawBuffer(size_t size, VkBufferUsageFlags usage, BufferObj& out) {
+    // Host-visible buffer (used for transient staging / readback / Scene3D UBO arena).
+    bool createHostBuffer(size_t size, VkBufferUsageFlags usage, BufferObj& out) {
         out = {};
         out.size = size;
         VkBufferCreateInfo bci{};
@@ -446,73 +738,108 @@ struct VulkanOpsV2::Impl {
         }
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device, out.buffer, &req);
-        const uint32_t mem_idx = findMemoryType(
+        uint32_t mem_idx = findMemoryType(
             mem_props, req.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (mem_idx == UINT32_MAX) {
-            vkDestroyBuffer(device, out.buffer, nullptr);
+        if (mem_idx == UINT32_MAX ||
+            !allocateMemorySlice(req, mem_idx, false, true, out.mem) ||
+            vkBindBufferMemory(device, out.buffer, out.mem.memory, out.mem.offset) != VK_SUCCESS) {
+            if (out.buffer) vkDestroyBuffer(device, out.buffer, nullptr);
+            if (out.mem.memory) freeMemorySlice(out.mem);
             out = {};
             return false;
         }
-        VkMemoryAllocateInfo mai{};
-        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = mem_idx;
-        if (vkAllocateMemory(device, &mai, nullptr, &out.memory) != VK_SUCCESS) {
-            vkDestroyBuffer(device, out.buffer, nullptr);
-            out = {};
-            return false;
-        }
-        if (vkBindBufferMemory(device, out.buffer, out.memory, 0) != VK_SUCCESS) {
-            vkDestroyBuffer(device, out.buffer, nullptr);
-            vkFreeMemory(device, out.memory, nullptr);
-            out = {};
-            return false;
-        }
-        if (vkMapMemory(device, out.memory, 0, size, 0, &out.mapped) != VK_SUCCESS) {
-            vkDestroyBuffer(device, out.buffer, nullptr);
-            vkFreeMemory(device, out.memory, nullptr);
-            out = {};
-            return false;
-        }
+        out.device_local_only = false;
         return true;
     }
 
-    void destroyRawBuffer(BufferObj& b, bool allow_defer = false) {
-        if (b.mapped && b.memory) {
-            vkUnmapMemory(device, b.memory);
-            b.mapped = nullptr;
+    // DEVICE_LOCAL SSBO/UBO buffer: prefers ReBAR (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT),
+    // otherwise allocates pure DEVICE_LOCAL and stages writes via CopyPass vkCmdCopyBuffer.
+    bool createDeviceBuffer(size_t size, VkBufferUsageFlags usage, BufferObj& out) {
+        out = {};
+        out.size = size;
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = size;
+        bci.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device, &bci, nullptr, &out.buffer) != VK_SUCCESS) {
+            return false;
         }
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device, out.buffer, &req);
+
+        uint32_t rebar_idx = UINT32_MAX;
+        if (!cfg.force_staged_device_local_buffers) {
+            rebar_idx = findMemoryType(
+                mem_props, req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+
+        if (rebar_idx != UINT32_MAX &&
+            allocateMemorySlice(req, rebar_idx, false, true, out.mem)) {
+            if (vkBindBufferMemory(device, out.buffer, out.mem.memory, out.mem.offset) == VK_SUCCESS) {
+                out.device_local_only = false;
+                return true;
+            }
+            freeMemorySlice(out.mem);
+        }
+
+        const uint32_t dev_idx = findMemoryType(
+            mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (dev_idx != UINT32_MAX &&
+            allocateMemorySlice(req, dev_idx, false, false, out.mem)) {
+            if (vkBindBufferMemory(device, out.buffer, out.mem.memory, out.mem.offset) == VK_SUCCESS) {
+                out.device_local_only = true;
+                return true;
+            }
+            freeMemorySlice(out.mem);
+        }
+
+        vkDestroyBuffer(device, out.buffer, nullptr);
+        out = {};
+        return createHostBuffer(size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, out);
+    }
+
+    void destroyBufferObj(BufferObj& b, bool allow_defer = false) {
         if (allow_defer && hasPendingGpuWork()) {
             DeferredDestroy d{};
             d.fence_value = retireFenceTag();
             d.buffer = b.buffer;
-            d.memory = b.memory;
+            d.mem = b.mem;
             deferred_destroys.push_back(d);
         } else {
             if (b.buffer) vkDestroyBuffer(device, b.buffer, nullptr);
-            if (b.memory) vkFreeMemory(device, b.memory, nullptr);
+            if (b.mem.memory) freeMemorySlice(b.mem);
         }
         b = {};
     }
 
     void destroyTextureObj(TextureObj& t, bool allow_defer = false) {
-        VkImageView extra_v = (t.fb_view && t.fb_view != t.view) ? t.fb_view : VK_NULL_HANDLE;
+        VkImageView extra_v = (t.owns_view && t.fb_view && t.fb_view != t.view) ? t.fb_view : VK_NULL_HANDLE;
+        VkImageView main_v = t.owns_view ? t.view : VK_NULL_HANDLE;
+        VkImage owned_img = t.external_image ? VK_NULL_HANDLE : t.image;
         if (allow_defer && hasPendingGpuWork()) {
             DeferredDestroy d{};
             d.fence_value = retireFenceTag();
             d.framebuffer = t.framebuffer;
-            d.view = t.view;
+            d.view = main_v;
             d.extra_view = extra_v;
-            d.image = t.image;
-            d.memory = t.memory;
+            d.image = owned_img;
+            d.mem = t.mem;
+            d.external_release_cb = t.release_cb;
+            d.external_release_user = t.release_user_data;
+            d.external_native_handle = t.external_native_handle;
             deferred_destroys.push_back(d);
         } else {
             if (t.framebuffer) vkDestroyFramebuffer(device, t.framebuffer, nullptr);
             if (extra_v) vkDestroyImageView(device, extra_v, nullptr);
-            if (t.view) vkDestroyImageView(device, t.view, nullptr);
-            if (t.image) vkDestroyImage(device, t.image, nullptr);
-            if (t.memory) vkFreeMemory(device, t.memory, nullptr);
+            if (main_v) vkDestroyImageView(device, main_v, nullptr);
+            if (owned_img) vkDestroyImage(device, owned_img, nullptr);
+            if (t.mem.memory) freeMemorySlice(t.mem);
+            if (t.release_cb) t.release_cb(t.release_user_data, t.external_native_handle);
         }
         t = {};
     }
@@ -528,10 +855,10 @@ struct VulkanOpsV2::Impl {
                                size_t& out_offset,
                                void*& out_mapped) {
         const size_t aligned_off = alignUp(used, std::max<size_t>(alignment, 16u));
-        if (arena.buffer && aligned_off + bytes <= arena.size) {
+        if (arena.buffer && arena.mem.mapped && aligned_off + bytes <= arena.size) {
             out_buf = arena.buffer;
             out_offset = aligned_off;
-            out_mapped = static_cast<uint8_t*>(arena.mapped) + aligned_off;
+            out_mapped = static_cast<uint8_t*>(arena.mem.mapped) + aligned_off;
             used = aligned_off + bytes;
             return true;
         }
@@ -540,34 +867,72 @@ struct VulkanOpsV2::Impl {
                 std::max(arena.size * 2u, min_capacity),
                 alignUp(bytes, 65536u));
             BufferObj grown{};
-            if (!createRawBuffer(target_cap, usage, grown)) {
+            if (!createHostBuffer(target_cap, usage, grown)) {
                 return false;
             }
             if (arena.buffer) {
-                destroyRawBuffer(arena, true);
+                destroyBufferObj(arena, true);
             }
             arena = grown;
             out_buf = arena.buffer;
             out_offset = 0u;
-            out_mapped = arena.mapped;
+            out_mapped = arena.mem.mapped;
             used = bytes;
             return true;
         }
-        // Mid-frame overflow: allocate a one-shot buffer retired on slot completion.
         BufferObj tmp{};
-        if (!createRawBuffer(bytes, usage, tmp)) {
+        if (!createHostBuffer(bytes, usage, tmp)) {
             return false;
         }
         out_buf = tmp.buffer;
         out_offset = 0u;
-        out_mapped = tmp.mapped;
+        out_mapped = tmp.mem.mapped;
         slot.staging_bufs.push_back(tmp);
         return true;
     }
 
+    void flushPendingBufferTransfers(SubmissionSlot& slot) noexcept {
+        if (!slot.has_pending_buffer_transfers) return;
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(slot.cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+        slot.has_pending_buffer_transfers = false;
+    }
+
+    void flushDirtyShaderReadTextures(VkCommandBuffer cmd, DongGpuHandleV2 exclude_rt) {
+        if (dirty_shader_read_textures.empty()) return;
+        size_t keep = 0u;
+        for (size_t i = 0; i < dirty_shader_read_textures.size(); ++i) {
+            const DongGpuHandleV2 h = dirty_shader_read_textures[i];
+            if (h == exclude_rt) {
+                dirty_shader_read_textures[keep++] = h;
+                continue;
+            }
+            auto it = textures.find(h);
+            if (it == textures.end()) {
+                continue;
+            }
+            auto& tex = it->second;
+            tex.dirty_for_shader_read = false;
+            if (tex.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                if (tex.mip_levels > 1u && tex.mipmaps_dirty) {
+                    generateMipmaps(cmd, tex);
+                } else {
+                    transitionTracked(cmd, tex.image, tex.layout,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, tex.mip_levels);
+                }
+            }
+        }
+        dirty_shader_read_textures.resize(keep);
+    }
+
     void generateMipmaps(VkCommandBuffer cmd, TextureObj& t) noexcept {
         if (t.mip_levels <= 1u || !t.mipmaps_dirty) return;
-        // Mip 0 holds fresh render-target output; mips 1..N-1 are overwritten via linear blit chain.
         transitionTracked(cmd, t.image, t.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0u, 1u);
         cmdTransitionImage(cmd, t.image,
                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -777,27 +1142,33 @@ struct VulkanOpsV2::Impl {
         return raw;
     }
 
+    void resetCompletedSlot(SubmissionSlot& slot) {
+        if (slot.fence_value > completed_fence) {
+            completed_fence = slot.fence_value;
+        }
+        for (auto& sb : slot.staging_bufs) {
+            destroyBufferObj(sb);
+        }
+        slot.staging_bufs.clear();
+        slot.transient_staging_used = 0u;
+        slot.transient_ubo_used = 0u;
+        slot.bound_graphics_pipeline = VK_NULL_HANDLE;
+        slot.has_pending_buffer_transfers = false;
+        for (VkDescriptorPool p : slot.desc_pools) {
+            vkResetDescriptorPool(device, p, 0u);
+        }
+        slot.active_desc_pool = 0;
+        vkResetCommandBuffer(slot.cmd, 0u);
+        vkResetFences(device, 1u, &slot.fence);
+        slot.recording = false;
+    }
+
     void pollCompletedSlots() {
         size_t keep = 0;
         for (size_t i = 0; i < in_flight_slots.size(); ++i) {
             auto& slot = in_flight_slots[i];
             if (vkGetFenceStatus(device, slot->fence) == VK_SUCCESS) {
-                if (slot->fence_value > completed_fence) {
-                    completed_fence = slot->fence_value;
-                }
-                for (auto& sb : slot->staging_bufs) {
-                    destroyRawBuffer(sb);
-                }
-                slot->staging_bufs.clear();
-                slot->transient_staging_used = 0u;
-                slot->transient_ubo_used = 0u;
-                for (VkDescriptorPool p : slot->desc_pools) {
-                    vkResetDescriptorPool(device, p, 0u);
-                }
-                slot->active_desc_pool = 0;
-                vkResetCommandBuffer(slot->cmd, 0u);
-                vkResetFences(device, 1u, &slot->fence);
-                slot->recording = false;
+                resetCompletedSlot(*slot);
                 free_slots.push_back(std::move(slot));
             } else {
                 in_flight_slots[keep++] = std::move(slot);
@@ -807,9 +1178,15 @@ struct VulkanOpsV2::Impl {
         reapDeferredDestroys(false);
     }
 
+    // 2-frames-in-flight command/descriptor-pool/fence ring:
+    // allows up to kVulkanFramesInFlightV2 concurrent submissions before throttling on the oldest fence.
     SubmissionSlot* ensureActiveSlot() {
         if (!active_slot) {
             pollCompletedSlots();
+            while (free_slots.empty() && in_flight_slots.size() >= kVulkanFramesInFlightV2) {
+                (void)vkWaitForFences(device, 1u, &in_flight_slots.front()->fence, VK_TRUE, UINT64_MAX);
+                pollCompletedSlots();
+            }
             if (free_slots.empty()) {
                 if (!createSlot()) return nullptr;
             }
@@ -823,6 +1200,8 @@ struct VulkanOpsV2::Impl {
             if (vkBeginCommandBuffer(active_slot->cmd, &bi) != VK_SUCCESS) {
                 return nullptr;
             }
+            active_slot->bound_graphics_pipeline = VK_NULL_HANDLE;
+            active_slot->has_pending_buffer_transfers = false;
             active_slot->recording = true;
         }
         return active_slot.get();
@@ -830,11 +1209,11 @@ struct VulkanOpsV2::Impl {
 
     void destroySlot(SubmissionSlot& s) {
         for (auto& sb : s.staging_bufs) {
-            destroyRawBuffer(sb);
+            destroyBufferObj(sb);
         }
         s.staging_bufs.clear();
-        destroyRawBuffer(s.transient_staging, false);
-        destroyRawBuffer(s.transient_ubo, false);
+        destroyBufferObj(s.transient_staging, false);
+        destroyBufferObj(s.transient_ubo, false);
         s.transient_staging_used = 0u;
         s.transient_ubo_used = 0u;
         for (VkDescriptorPool p : s.desc_pools) {
@@ -874,8 +1253,60 @@ struct VulkanOpsV2::Impl {
                pfn_acquire_next_image && pfn_queue_present;
     }
 
+    void waitPresentFrames() {
+        if (!device) return;
+        for (uint32_t i = 0; i < kVulkanFramesInFlightV2; ++i) {
+            auto& pf = present_frames[i];
+            if (pf.submitted && pf.fence) {
+                (void)vkWaitForFences(device, 1u, &pf.fence, VK_TRUE, UINT64_MAX);
+                (void)vkResetFences(device, 1u, &pf.fence);
+                pf.submitted = false;
+            }
+        }
+    }
+
+    bool initPresentFrameSlots() {
+        for (uint32_t i = 0; i < kVulkanFramesInFlightV2; ++i) {
+            auto& pf = present_frames[i];
+            VkCommandBufferAllocateInfo cbai{};
+            cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cbai.commandPool = cmd_pool;
+            cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cbai.commandBufferCount = 1u;
+            if (vkAllocateCommandBuffers(device, &cbai, &pf.cmd) != VK_SUCCESS) {
+                return false;
+            }
+            VkSemaphoreCreateInfo sem_ci{};
+            sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            if (vkCreateSemaphore(device, &sem_ci, nullptr, &pf.acquire_sem) != VK_SUCCESS) {
+                return false;
+            }
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            if (vkCreateFence(device, &fci, nullptr, &pf.fence) != VK_SUCCESS) {
+                return false;
+            }
+            pf.submitted = false;
+        }
+        present_frame_index = 0u;
+        return true;
+    }
+
+    void destroyPresentFrameSlots() {
+        waitPresentFrames();
+        for (uint32_t i = 0; i < kVulkanFramesInFlightV2; ++i) {
+            auto& pf = present_frames[i];
+            if (pf.fence) vkDestroyFence(device, pf.fence, nullptr);
+            if (pf.acquire_sem) vkDestroySemaphore(device, pf.acquire_sem, nullptr);
+            if (pf.cmd && cmd_pool) vkFreeCommandBuffers(device, cmd_pool, 1u, &pf.cmd);
+            pf = {};
+        }
+        present_frame_index = 0u;
+    }
+
     void destroySwapchainOnly() {
         if (device) {
+            waitPresentFrames();
             vkDeviceWaitIdle(device);
             for (VkSemaphore sem : present_done_sems) {
                 if (sem) vkDestroySemaphore(device, sem, nullptr);
@@ -904,6 +1335,7 @@ struct VulkanOpsV2::Impl {
         swapchain_requested_w = width;
         swapchain_requested_h = height;
 
+        waitPresentFrames();
         vkDeviceWaitIdle(device);
 
         VkSurfaceCapabilitiesKHR caps{};
@@ -964,7 +1396,7 @@ struct VulkanOpsV2::Impl {
             }
         }
 
-        uint32_t img_count = std::max(caps.minImageCount, 2u);
+        uint32_t img_count = std::max(caps.minImageCount, kVulkanFramesInFlightV2 + 1u);
         if (caps.maxImageCount > 0u && img_count > caps.maxImageCount) {
             img_count = caps.maxImageCount;
         }
@@ -1062,30 +1494,45 @@ struct VulkanOpsV2::Impl {
         return sc_img_count > 0u;
     }
 
+    bool finalizeAttachedSurface(uint32_t width, uint32_t height) {
+        VkBool32 supported = VK_FALSE;
+        if (pfn_get_surface_support(physical, queue_family, surface, &supported) != VK_SUCCESS ||
+            supported != VK_TRUE) {
+            return false;
+        }
+        if (!initPresentFrameSlots()) {
+            return false;
+        }
+        if (!createOrRecreateSwapchain(width > 0u ? width : 1u, height > 0u ? height : 1u)) {
+            return false;
+        }
+        return true;
+    }
+
     void destroyScene3DDepthAndFb(bool allow_defer) {
         if (!device) return;
         if (allow_defer && hasPendingGpuWork()) {
-            if (scene3d_fb || scene3d_depth_view || scene3d_depth_img || scene3d_depth_mem) {
+            if (scene3d_fb || scene3d_depth_view || scene3d_depth_img || scene3d_depth_mem.memory) {
                 DeferredDestroy d{};
                 d.fence_value = retireFenceTag();
                 d.framebuffer = scene3d_fb;
                 d.view = scene3d_depth_view;
                 d.image = scene3d_depth_img;
-                d.memory = scene3d_depth_mem;
+                d.mem = scene3d_depth_mem;
                 deferred_destroys.push_back(d);
             }
         } else {
             if (scene3d_fb) vkDestroyFramebuffer(device, scene3d_fb, nullptr);
             if (scene3d_depth_view) vkDestroyImageView(device, scene3d_depth_view, nullptr);
             if (scene3d_depth_img) vkDestroyImage(device, scene3d_depth_img, nullptr);
-            if (scene3d_depth_mem) vkFreeMemory(device, scene3d_depth_mem, nullptr);
+            if (scene3d_depth_mem.memory) freeMemorySlice(scene3d_depth_mem);
         }
         scene3d_fb = VK_NULL_HANDLE;
         scene3d_fb_target = kInvalidGpuHandleV2;
         scene3d_fb_color_view = VK_NULL_HANDLE;
         scene3d_depth_view = VK_NULL_HANDLE;
         scene3d_depth_img = VK_NULL_HANDLE;
-        scene3d_depth_mem = VK_NULL_HANDLE;
+        scene3d_depth_mem = {};
         scene3d_depth_w = 0u;
         scene3d_depth_h = 0u;
     }
@@ -1095,10 +1542,10 @@ struct VulkanOpsV2::Impl {
         destroyScene3DDepthAndFb(false);
         if (scene3d_white_view) vkDestroyImageView(device, scene3d_white_view, nullptr);
         if (scene3d_white_img) vkDestroyImage(device, scene3d_white_img, nullptr);
-        if (scene3d_white_mem) vkFreeMemory(device, scene3d_white_mem, nullptr);
+        if (scene3d_white_mem.memory) freeMemorySlice(scene3d_white_mem);
         scene3d_white_view = VK_NULL_HANDLE;
         scene3d_white_img = VK_NULL_HANDLE;
-        scene3d_white_mem = VK_NULL_HANDLE;
+        scene3d_white_mem = {};
         scene3d_white_uploaded = false;
 
         if (scene3d_sampler) vkDestroySampler(device, scene3d_sampler, nullptr);
@@ -1141,7 +1588,6 @@ struct VulkanOpsV2::Impl {
             return false;
         }
 
-        // Render pass with color (RGBA8_UNORM, CLEAR) + depth (D32_SFLOAT, CLEAR).
         VkAttachmentDescription atts[2]{};
         atts[0].format = VK_FORMAT_R8G8B8A8_UNORM;
         atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1236,22 +1682,20 @@ struct VulkanOpsV2::Impl {
             return false;
         }
 
-        std::vector<VkDescriptorSetLayoutBinding> dsl_bindings;
-        dsl_bindings.reserve(shader->binding_count);
-        for (size_t i = 0; i < shader->binding_count; ++i) {
+        VkDescriptorSetLayoutBinding dsl_bindings[kMaxDrawBindingsV2]{};
+        const size_t bcount = std::min<size_t>(shader->binding_count, kMaxDrawBindingsV2);
+        for (size_t i = 0; i < bcount; ++i) {
             const auto& b = shader->bindings[i];
-            VkDescriptorSetLayoutBinding db{};
-            db.binding = b.slot;
-            db.descriptorType = toVkDescriptorType(b.kind);
-            db.descriptorCount = 1u;
-            db.stageFlags = toVkStageFlags(b.stage_mask);
-            dsl_bindings.push_back(db);
+            dsl_bindings[i].binding = b.slot;
+            dsl_bindings[i].descriptorType = toVkDescriptorType(static_cast<DongGpuBindingKindV2>(b.kind));
+            dsl_bindings[i].descriptorCount = 1u;
+            dsl_bindings[i].stageFlags = toVkStageFlags(b.stage_mask);
         }
 
         VkDescriptorSetLayoutCreateInfo dsl_ci{};
         dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        dsl_ci.bindingCount = static_cast<uint32_t>(dsl_bindings.size());
-        dsl_ci.pBindings = dsl_bindings.data();
+        dsl_ci.bindingCount = static_cast<uint32_t>(bcount);
+        dsl_ci.pBindings = dsl_bindings;
         if (vkCreateDescriptorSetLayout(device, &dsl_ci, nullptr, &scene3d_dsl) != VK_SUCCESS) {
             destroyScene3DResources();
             return false;
@@ -1306,7 +1750,6 @@ struct VulkanOpsV2::Impl {
             ds.depthWriteEnable = depth_write;
             ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
-            // Premultiplied alpha blending (matches DongRenderContextV2 RGBA8 outputs & floor grid).
             VkPipelineColorBlendAttachmentState cba{};
             cba.blendEnable = VK_TRUE;
             cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -1344,7 +1787,7 @@ struct VulkanOpsV2::Impl {
             gpci.layout = scene3d_pipe_layout;
             gpci.renderPass = rp_scene3d_depth;
             gpci.subpass = 0u;
-            return vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &gpci, nullptr, &out_pipe) == VK_SUCCESS;
+            return vkCreateGraphicsPipelines(device, pipeline_cache, 1u, &gpci, nullptr, &out_pipe) == VK_SUCCESS;
         };
 
         if (!buildPipe(VK_TRUE, VK_TRUE, scene3d_pipe_depth) ||
@@ -1372,7 +1815,6 @@ struct VulkanOpsV2::Impl {
             return false;
         }
 
-        // 1x1 white dummy texture so procedural floor grid draws always bind a valid VkImageView.
         VkImageCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1393,16 +1835,9 @@ struct VulkanOpsV2::Impl {
         vkGetImageMemoryRequirements(device, scene3d_white_img, &req);
         const uint32_t mem_idx =
             findMemoryType(mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mem_idx == UINT32_MAX) {
-            destroyScene3DResources();
-            return false;
-        }
-        VkMemoryAllocateInfo mai{};
-        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = mem_idx;
-        if (vkAllocateMemory(device, &mai, nullptr, &scene3d_white_mem) != VK_SUCCESS ||
-            vkBindImageMemory(device, scene3d_white_img, scene3d_white_mem, 0u) != VK_SUCCESS) {
+        if (mem_idx == UINT32_MAX ||
+            !allocateMemorySlice(req, mem_idx, true, false, scene3d_white_mem) ||
+            vkBindImageMemory(device, scene3d_white_img, scene3d_white_mem.memory, scene3d_white_mem.offset) != VK_SUCCESS) {
             destroyScene3DResources();
             return false;
         }
@@ -1459,16 +1894,9 @@ struct VulkanOpsV2::Impl {
             vkGetImageMemoryRequirements(device, scene3d_depth_img, &req);
             const uint32_t mem_idx =
                 findMemoryType(mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            if (mem_idx == UINT32_MAX) {
-                destroyScene3DDepthAndFb(false);
-                return false;
-            }
-            VkMemoryAllocateInfo mai{};
-            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            mai.allocationSize = req.size;
-            mai.memoryTypeIndex = mem_idx;
-            if (vkAllocateMemory(device, &mai, nullptr, &scene3d_depth_mem) != VK_SUCCESS ||
-                vkBindImageMemory(device, scene3d_depth_img, scene3d_depth_mem, 0u) != VK_SUCCESS) {
+            if (mem_idx == UINT32_MAX ||
+                !allocateMemorySlice(req, mem_idx, true, false, scene3d_depth_mem) ||
+                vkBindImageMemory(device, scene3d_depth_img, scene3d_depth_mem.memory, scene3d_depth_mem.offset) != VK_SUCCESS) {
                 destroyScene3DDepthAndFb(false);
                 return false;
             }
@@ -1531,7 +1959,6 @@ bool VulkanOpsV2::init(const VulkanOpsV2Config& config) {
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "dong_v2";
-    // Embedded Slang SPIR-V uses spirv_1_5, which requires Vulkan 1.2+.
     app.apiVersion = VK_API_VERSION_1_2;
 
     std::vector<const char*> inst_exts;
@@ -1539,18 +1966,30 @@ bool VulkanOpsV2::init(const VulkanOpsV2Config& config) {
         uint32_t ext_count = 0u;
         if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0u) {
             std::vector<VkExtensionProperties> avail(ext_count);
-            if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, avail.data()) == VK_SUCCESS) {
-                const char* platform_ext =
+            if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, avail.data()) == VK_SUCCESS &&
+                hasExtension(avail, "VK_KHR_surface")) {
+                bool added_platform = false;
 #if defined(_WIN32)
-                    "VK_KHR_win32_surface";
-#elif defined(__APPLE__)
-                    nullptr;
-#else
-                    "VK_KHR_xlib_surface";
+                if (hasExtension(avail, "VK_KHR_win32_surface")) {
+                    inst_exts.push_back("VK_KHR_win32_surface");
+                    added_platform = true;
+                }
+#elif !defined(__APPLE__)
+                if (hasExtension(avail, "VK_KHR_xlib_surface")) {
+                    inst_exts.push_back("VK_KHR_xlib_surface");
+                    added_platform = true;
+                }
+                if (hasExtension(avail, "VK_KHR_wayland_surface")) {
+                    inst_exts.push_back("VK_KHR_wayland_surface");
+                    added_platform = true;
+                }
+                if (hasExtension(avail, "VK_KHR_android_surface")) {
+                    inst_exts.push_back("VK_KHR_android_surface");
+                    added_platform = true;
+                }
 #endif
-                if (platform_ext && hasExtension(avail, "VK_KHR_surface") && hasExtension(avail, platform_ext)) {
+                if (added_platform) {
                     inst_exts.push_back("VK_KHR_surface");
-                    inst_exts.push_back(platform_ext);
                     impl_->surface_ext_enabled = true;
                 }
             }
@@ -1652,7 +2091,6 @@ bool VulkanOpsV2::init(const VulkanOpsV2Config& config) {
         impl_->max_anisotropy = std::clamp(chosen_props.limits.maxSamplerAnisotropy, 1.0f, 16.0f);
     }
 
-    // Probe supported depth attachment format (D32_SFLOAT -> D24_UNORM_S8_UINT -> D16_UNORM).
     const VkFormat depth_candidates[3] = {
         VK_FORMAT_D32_SFLOAT,
         VK_FORMAT_D24_UNORM_S8_UINT,
@@ -1697,6 +2135,10 @@ bool VulkanOpsV2::init(const VulkanOpsV2Config& config) {
     }
     vkGetDeviceQueue(impl_->device, chosen_qf, 0u, &impl_->queue);
 
+    VkPipelineCacheCreateInfo pcci{};
+    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    (void)vkCreatePipelineCache(impl_->device, &pcci, nullptr, &impl_->pipeline_cache);
+
     VkCommandPoolCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1710,11 +2152,16 @@ bool VulkanOpsV2::init(const VulkanOpsV2Config& config) {
         VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED);
     impl_->rp_load_rgba8 = impl_->createRenderPass(
         VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    impl_->rp_clear_bgra8 = impl_->createRenderPass(
+        VK_FORMAT_B8G8R8A8_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED);
+    impl_->rp_load_bgra8 = impl_->createRenderPass(
+        VK_FORMAT_B8G8R8A8_UNORM, VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     impl_->rp_clear_rgba16f = impl_->createRenderPass(
         VK_FORMAT_R16G16B16A16_SFLOAT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED);
     impl_->rp_load_rgba16f = impl_->createRenderPass(
         VK_FORMAT_R16G16B16A16_SFLOAT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (!impl_->rp_clear_rgba8 || !impl_->rp_load_rgba8 ||
+        !impl_->rp_clear_bgra8 || !impl_->rp_load_bgra8 ||
         !impl_->rp_clear_rgba16f || !impl_->rp_load_rgba16f) {
         shutdown();
         return false;
@@ -1753,13 +2200,19 @@ void VulkanOpsV2::shutdown() {
         impl_->samplers.clear();
         for (auto& [_, t] : impl_->textures) impl_->destroyTextureObj(t);
         impl_->textures.clear();
-        for (auto& [_, b] : impl_->buffers) impl_->destroyRawBuffer(b);
+        impl_->dirty_shader_read_textures.clear();
+        for (auto& [_, b] : impl_->buffers) impl_->destroyBufferObj(b);
         impl_->buffers.clear();
+
+        impl_->destroyAllSlabBlocks();
 
         if (impl_->rp_clear_rgba8) vkDestroyRenderPass(impl_->device, impl_->rp_clear_rgba8, nullptr);
         if (impl_->rp_load_rgba8) vkDestroyRenderPass(impl_->device, impl_->rp_load_rgba8, nullptr);
+        if (impl_->rp_clear_bgra8) vkDestroyRenderPass(impl_->device, impl_->rp_clear_bgra8, nullptr);
+        if (impl_->rp_load_bgra8) vkDestroyRenderPass(impl_->device, impl_->rp_load_bgra8, nullptr);
         if (impl_->rp_clear_rgba16f) vkDestroyRenderPass(impl_->device, impl_->rp_clear_rgba16f, nullptr);
         if (impl_->rp_load_rgba16f) vkDestroyRenderPass(impl_->device, impl_->rp_load_rgba16f, nullptr);
+        if (impl_->pipeline_cache) vkDestroyPipelineCache(impl_->device, impl_->pipeline_cache, nullptr);
         if (impl_->cmd_pool) vkDestroyCommandPool(impl_->device, impl_->cmd_pool, nullptr);
         vkDestroyDevice(impl_->device, nullptr);
     }
@@ -1796,127 +2249,35 @@ DongGpuOpsV2 VulkanOpsV2::ops() noexcept {
     o.submit_and_signal = sSubmitAndSignal;
     o.query_completed_fence = sQueryCompletedFence;
     o.wait_fence = sWaitFence;
+    o.import_external_texture = sImportExternalTexture;
+    o.release_external_texture = sReleaseExternalTexture;
+    o.readback_texture_rgba8 = sReadbackTextureRGBA8;
     return o;
+}
+
+DongGpuSurfaceOpsV2 VulkanOpsV2::surfaceOps() noexcept {
+    DongGpuSurfaceOpsV2 s{};
+    s.user_data = this;
+    s.attach_surface = sAttachSurface;
+    s.resize_surface = sResizeSurface;
+    s.set_vsync = sSetSurfaceVsync;
+    s.present_texture = sPresentSurfaceTexture;
+    s.detach_surface = sDetachSurface;
+    s.has_surface = sHasSurface;
+    return s;
 }
 
 DongGpuHandleV2 VulkanOpsV2::createOffscreenTarget(uint32_t width, uint32_t height,
                                                    DongGpuTextureFormatV2 format,
                                                    bool enable_mipmaps) {
-    if (!enable_mipmaps || !impl_ || !initialized_ || width == 0u || height == 0u) {
-        DongGpuTextureDescV2 desc{};
-        desc.width = width;
-        desc.height = height;
-        desc.format = format;
-        desc.render_target = true;
-        desc.debug_name = "dong_vk_offscreen_rt";
-        return sCreateTexture(this, &desc);
-    }
-
-    auto* impl = impl_;
-    if (impl->limits.maxImageDimension2D > 0u &&
-        (width > impl->limits.maxImageDimension2D || height > impl->limits.maxImageDimension2D)) {
-        return kInvalidGpuHandleV2;
-    }
-
-    const VkFormat vk_fmt = toVkFormat(format);
-    VkFormatProperties fp{};
-    vkGetPhysicalDeviceFormatProperties(impl->physical, vk_fmt, &fp);
-    const VkFormatFeatureFlags req_feats =
-        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    const uint32_t mip_levels = ((fp.optimalTilingFeatures & req_feats) == req_feats)
-                                    ? computeMipLevels(width, height)
-                                    : 1u;
-    if (mip_levels <= 1u) {
-        return createOffscreenTarget(width, height, format, false);
-    }
-
-    Impl::TextureObj t{};
-    t.width = width;
-    t.height = height;
-    t.mip_levels = mip_levels;
-    t.format = format;
-    t.vk_format = vk_fmt;
-    t.render_target = true;
-    t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    t.mipmaps_dirty = false;
-
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = t.vk_format;
-    ici.extent = {width, height, 1u};
-    ici.mipLevels = t.mip_levels;
-    ici.arrayLayers = 1u;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(impl->device, &ici, nullptr, &t.image) != VK_SUCCESS) return kInvalidGpuHandleV2;
-
-    VkMemoryRequirements req{};
-    vkGetImageMemoryRequirements(impl->device, t.image, &req);
-    const uint32_t mem_idx = findMemoryType(
-        impl->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mem_idx == UINT32_MAX) {
-        impl->destroyTextureObj(t);
-        return kInvalidGpuHandleV2;
-    }
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mem_idx;
-    if (vkAllocateMemory(impl->device, &mai, nullptr, &t.memory) != VK_SUCCESS ||
-        vkBindImageMemory(impl->device, t.image, t.memory, 0u) != VK_SUCCESS) {
-        impl->destroyTextureObj(t);
-        return kInvalidGpuHandleV2;
-    }
-
-    // Full mip chain view for 3D trilinear + anisotropic sampling.
-    VkImageViewCreateInfo vci{};
-    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    vci.image = t.image;
-    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = t.vk_format;
-    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    vci.subresourceRange.baseMipLevel = 0u;
-    vci.subresourceRange.levelCount = t.mip_levels;
-    vci.subresourceRange.layerCount = 1u;
-    if (vkCreateImageView(impl->device, &vci, nullptr, &t.view) != VK_SUCCESS) {
-        impl->destroyTextureObj(t);
-        return kInvalidGpuHandleV2;
-    }
-
-    // Mip-0 single-level view for render-target framebuffer attachment.
-    vci.subresourceRange.levelCount = 1u;
-    if (vkCreateImageView(impl->device, &vci, nullptr, &t.fb_view) != VK_SUCCESS) {
-        impl->destroyTextureObj(t);
-        return kInvalidGpuHandleV2;
-    }
-
-    VkRenderPass rp = impl->renderPassFor(t.vk_format, true);
-    if (!rp) {
-        impl->destroyTextureObj(t);
-        return kInvalidGpuHandleV2;
-    }
-    VkFramebufferCreateInfo fbci{};
-    fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fbci.renderPass = rp;
-    fbci.attachmentCount = 1u;
-    fbci.pAttachments = &t.fb_view;
-    fbci.width = width;
-    fbci.height = height;
-    fbci.layers = 1u;
-    if (vkCreateFramebuffer(impl->device, &fbci, nullptr, &t.framebuffer) != VK_SUCCESS) {
-        impl->destroyTextureObj(t);
-        return kInvalidGpuHandleV2;
-    }
-
-    const DongGpuHandleV2 h = impl->next_handle++;
-    impl->textures.emplace(h, t);
-    return h;
+    DongGpuTextureDescV2 desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = format;
+    desc.render_target = DONG_TRUE;
+    desc.enable_mipmaps = enable_mipmaps ? DONG_TRUE : DONG_FALSE;
+    desc.debug_name = "dong_vk_offscreen_rt";
+    return sCreateTexture(this, &desc);
 }
 
 void VulkanOpsV2::setVsync(bool enabled) noexcept {
@@ -1939,19 +2300,21 @@ bool VulkanOpsV2::readbackTextureRGBA8(DongGpuHandleV2 tex,
                                        uint32_t& out_h) {
     if (!impl_ || !initialized_ || impl_->in_render_pass || impl_->in_copy_pass) return false;
     auto it = impl_->textures.find(tex);
-    if (it == impl_->textures.end() || it->second.format != DongGpuTextureFormatV2::RGBA8_UNORM) {
+    if (it == impl_->textures.end()) return false;
+    if (it->second.format != DongGpuTextureFormatV2::RGBA8_UNORM &&
+        it->second.format != DongGpuTextureFormatV2::BGRA8_UNORM) {
         return false;
     }
     auto& t = it->second;
     const size_t bytes = static_cast<size_t>(t.width) * static_cast<size_t>(t.height) * 4u;
     Impl::BufferObj staging{};
-    if (!impl_->createRawBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, staging)) {
+    if (!impl_->createHostBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, staging)) {
         return false;
     }
 
     auto* slot = impl_->ensureActiveSlot();
     if (!slot) {
-        impl_->destroyRawBuffer(staging);
+        impl_->destroyBufferObj(staging);
         return false;
     }
     const VkImageLayout restore_layout =
@@ -1967,11 +2330,14 @@ bool VulkanOpsV2::readbackTextureRGBA8(DongGpuHandleV2 tex,
     vkCmdCopyImageToBuffer(slot->cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            staging.buffer, 1u, &region);
     transitionTracked(slot->cmd, t.image, t.layout, restore_layout, 0u, 1u);
+    if (restore_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        impl_->markTextureDirtyForShaderRead(tex, t);
+    }
 
     const uint64_t prev_submitted = impl_->last_submitted_fence;
     const uint64_t f = sSubmitAndSignal(this);
     if (f == 0u || f <= prev_submitted) {
-        impl_->destroyRawBuffer(staging);
+        impl_->destroyBufferObj(staging);
         return false;
     }
     sWaitFence(this, f);
@@ -1979,8 +2345,13 @@ bool VulkanOpsV2::readbackTextureRGBA8(DongGpuHandleV2 tex,
     out_w = t.width;
     out_h = t.height;
     out_rgba.resize(bytes);
-    std::memcpy(out_rgba.data(), staging.mapped, bytes);
-    impl_->destroyRawBuffer(staging);
+    std::memcpy(out_rgba.data(), staging.mem.mapped, bytes);
+    if (t.format == DongGpuTextureFormatV2::BGRA8_UNORM) {
+        for (size_t i = 0; i + 3u < bytes; i += 4u) {
+            std::swap(out_rgba[i], out_rgba[i + 2u]);
+        }
+    }
+    impl_->destroyBufferObj(staging);
     return true;
 }
 
@@ -2006,39 +2377,7 @@ bool VulkanOpsV2::attachXlibWindow(void* display, unsigned long window, uint32_t
         impl_->surface = VK_NULL_HANDLE;
         return false;
     }
-
-    VkBool32 supported = VK_FALSE;
-    if (impl_->pfn_get_surface_support(impl_->physical, impl_->queue_family, impl_->surface, &supported) != VK_SUCCESS ||
-        supported != VK_TRUE) {
-        detachSwapchain();
-        return false;
-    }
-
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = impl_->cmd_pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1u;
-    if (vkAllocateCommandBuffers(impl_->device, &cbai, &impl_->present_cmd) != VK_SUCCESS) {
-        detachSwapchain();
-        return false;
-    }
-
-    VkSemaphoreCreateInfo sem_ci{};
-    sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    if (vkCreateSemaphore(impl_->device, &sem_ci, nullptr, &impl_->acquire_sem) != VK_SUCCESS) {
-        detachSwapchain();
-        return false;
-    }
-
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(impl_->device, &fci, nullptr, &impl_->present_fence) != VK_SUCCESS) {
-        detachSwapchain();
-        return false;
-    }
-
-    if (!impl_->createOrRecreateSwapchain(width > 0u ? width : 1u, height > 0u ? height : 1u)) {
+    if (!impl_->finalizeAttachedSurface(width, height)) {
         detachSwapchain();
         return false;
     }
@@ -2046,6 +2385,76 @@ bool VulkanOpsV2::attachXlibWindow(void* display, unsigned long window, uint32_t
 #else
     (void)display;
     (void)window;
+    (void)width;
+    (void)height;
+    return false;
+#endif
+}
+
+bool VulkanOpsV2::attachWaylandWindow(void* wl_display, void* wl_surface, uint32_t width, uint32_t height) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (!impl_ || !initialized_ || !impl_->surface_ext_enabled || !impl_->swapchain_ext_enabled ||
+        !wl_display || !wl_surface) {
+        return false;
+    }
+    detachSwapchain();
+    if (!impl_->loadWsiProcs()) return false;
+
+    auto pfn_create_wl = reinterpret_cast<PFN_DongCreateWaylandSurfaceKHR>(
+        vkGetInstanceProcAddr(impl_->instance, "vkCreateWaylandSurfaceKHR"));
+    if (!pfn_create_wl) return false;
+
+    DongVkWaylandSurfaceCreateInfoKHR sci{};
+    sci.sType = kVkStructureTypeWaylandSurfaceCreateInfoKHR;
+    sci.display = wl_display;
+    sci.surface = wl_surface;
+    if (pfn_create_wl(impl_->instance, &sci, nullptr, &impl_->surface) != VK_SUCCESS ||
+        !impl_->surface) {
+        impl_->surface = VK_NULL_HANDLE;
+        return false;
+    }
+    if (!impl_->finalizeAttachedSurface(width, height)) {
+        detachSwapchain();
+        return false;
+    }
+    return true;
+#else
+    (void)wl_display;
+    (void)wl_surface;
+    (void)width;
+    (void)height;
+    return false;
+#endif
+}
+
+bool VulkanOpsV2::attachAndroidWindow(void* native_window, uint32_t width, uint32_t height) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (!impl_ || !initialized_ || !impl_->surface_ext_enabled || !impl_->swapchain_ext_enabled ||
+        !native_window) {
+        return false;
+    }
+    detachSwapchain();
+    if (!impl_->loadWsiProcs()) return false;
+
+    auto pfn_create_android = reinterpret_cast<PFN_DongCreateAndroidSurfaceKHR>(
+        vkGetInstanceProcAddr(impl_->instance, "vkCreateAndroidSurfaceKHR"));
+    if (!pfn_create_android) return false;
+
+    DongVkAndroidSurfaceCreateInfoKHR sci{};
+    sci.sType = kVkStructureTypeAndroidSurfaceCreateInfoKHR;
+    sci.window = native_window;
+    if (pfn_create_android(impl_->instance, &sci, nullptr, &impl_->surface) != VK_SUCCESS ||
+        !impl_->surface) {
+        impl_->surface = VK_NULL_HANDLE;
+        return false;
+    }
+    if (!impl_->finalizeAttachedSurface(width, height)) {
+        detachSwapchain();
+        return false;
+    }
+    return true;
+#else
+    (void)native_window;
     (void)width;
     (void)height;
     return false;
@@ -2074,39 +2483,7 @@ bool VulkanOpsV2::attachWin32Window(void* hinstance, void* hwnd, uint32_t width,
         impl_->surface = VK_NULL_HANDLE;
         return false;
     }
-
-    VkBool32 supported = VK_FALSE;
-    if (impl_->pfn_get_surface_support(impl_->physical, impl_->queue_family, impl_->surface, &supported) != VK_SUCCESS ||
-        supported != VK_TRUE) {
-        detachSwapchain();
-        return false;
-    }
-
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = impl_->cmd_pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1u;
-    if (vkAllocateCommandBuffers(impl_->device, &cbai, &impl_->present_cmd) != VK_SUCCESS) {
-        detachSwapchain();
-        return false;
-    }
-
-    VkSemaphoreCreateInfo sem_ci{};
-    sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    if (vkCreateSemaphore(impl_->device, &sem_ci, nullptr, &impl_->acquire_sem) != VK_SUCCESS) {
-        detachSwapchain();
-        return false;
-    }
-
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(impl_->device, &fci, nullptr, &impl_->present_fence) != VK_SUCCESS) {
-        detachSwapchain();
-        return false;
-    }
-
-    if (!impl_->createOrRecreateSwapchain(width > 0u ? width : 1u, height > 0u ? height : 1u)) {
+    if (!impl_->finalizeAttachedSurface(width, height)) {
         detachSwapchain();
         return false;
     }
@@ -2127,13 +2504,14 @@ bool VulkanOpsV2::resizeSwapchain(uint32_t width, uint32_t height) {
 }
 
 bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
-    if (!impl_ || !initialized_ || !impl_->swapchain || !impl_->present_cmd ||
-        !impl_->acquire_sem || !impl_->present_fence ||
+    if (!impl_ || !initialized_ || !impl_->swapchain ||
         impl_->in_render_pass || impl_->in_copy_pass) {
         return false;
     }
     auto it = impl_->textures.find(src_rgba_tex);
-    if (it == impl_->textures.end() || it->second.format != DongGpuTextureFormatV2::RGBA8_UNORM) {
+    if (it == impl_->textures.end() ||
+        (it->second.format != DongGpuTextureFormatV2::RGBA8_UNORM &&
+         it->second.format != DongGpuTextureFormatV2::BGRA8_UNORM)) {
         return false;
     }
 
@@ -2148,15 +2526,29 @@ bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
         }
     }
 
+    const uint32_t slot_idx = impl_->present_frame_index;
+    auto& pf = impl_->present_frames[slot_idx];
+    if (!pf.cmd || !pf.acquire_sem || !pf.fence) {
+        return false;
+    }
+
+    // Wait on frame (N - 2)'s presentation blit BEFORE reusing this ring slot (zero post-present stall!).
+    if (pf.submitted) {
+        (void)vkWaitForFences(impl_->device, 1u, &pf.fence, VK_TRUE, UINT64_MAX);
+        (void)vkResetFences(impl_->device, 1u, &pf.fence);
+        pf.submitted = false;
+    }
+    impl_->pollCompletedSlots();
+
     uint32_t img_idx = 0u;
     VkResult acq = impl_->pfn_acquire_next_image(
-        impl_->device, impl_->swapchain, UINT64_MAX, impl_->acquire_sem, VK_NULL_HANDLE, &img_idx);
+        impl_->device, impl_->swapchain, UINT64_MAX, pf.acquire_sem, VK_NULL_HANDLE, &img_idx);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         if (!impl_->createOrRecreateSwapchain(impl_->swapchain_requested_w, impl_->swapchain_requested_h)) {
             return false;
         }
         acq = impl_->pfn_acquire_next_image(
-            impl_->device, impl_->swapchain, UINT64_MAX, impl_->acquire_sem, VK_NULL_HANDLE, &img_idx);
+            impl_->device, impl_->swapchain, UINT64_MAX, pf.acquire_sem, VK_NULL_HANDLE, &img_idx);
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         return false;
@@ -2164,7 +2556,7 @@ bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
     if (img_idx >= impl_->swapchain_images.size() || img_idx >= impl_->present_done_sems.size()) {
         return false;
     }
-    bool suboptimal = (acq == VK_SUBOPTIMAL_KHR);
+    const bool suboptimal = (acq == VK_SUBOPTIMAL_KHR);
 
     auto& src = it->second;
     VkImage dst_img = impl_->swapchain_images[img_idx];
@@ -2172,41 +2564,41 @@ bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
 
     auto recoverAcquireSem = [&]() {
         if (impl_->device) {
+            impl_->waitPresentFrames();
             vkDeviceWaitIdle(impl_->device);
-            if (impl_->acquire_sem) {
-                vkDestroySemaphore(impl_->device, impl_->acquire_sem, nullptr);
-                impl_->acquire_sem = VK_NULL_HANDLE;
+            if (pf.acquire_sem) {
+                vkDestroySemaphore(impl_->device, pf.acquire_sem, nullptr);
+                pf.acquire_sem = VK_NULL_HANDLE;
             }
             VkSemaphoreCreateInfo sem_ci{};
             sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-            (void)vkCreateSemaphore(impl_->device, &sem_ci, nullptr, &impl_->acquire_sem);
+            (void)vkCreateSemaphore(impl_->device, &sem_ci, nullptr, &pf.acquire_sem);
         }
         impl_->swapchain_needs_recreate = true;
     };
 
-    if (vkResetCommandBuffer(impl_->present_cmd, 0u) != VK_SUCCESS) {
+    if (vkResetCommandBuffer(pf.cmd, 0u) != VK_SUCCESS) {
         recoverAcquireSem();
         return false;
     }
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(impl_->present_cmd, &bi) != VK_SUCCESS) {
+    if (vkBeginCommandBuffer(pf.cmd, &bi) != VK_SUCCESS) {
         recoverAcquireSem();
         return false;
     }
 
-    // Transition source RGBA8 texture (mip 0) -> TRANSFER_SRC_OPTIMAL.
-    transitionTracked(impl_->present_cmd, src.image, src.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0u, 1u);
-
-    // Transition swapchain image UNDEFINED -> TRANSFER_DST_OPTIMAL (chained from acquire_sem at TRANSFER stage).
-    cmdTransitionImage(impl_->present_cmd, dst_img,
+    transitionTracked(pf.cmd, src.image, src.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0u, 1u);
+    cmdTransitionImage(pf.cmd, dst_img,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        0u, VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-    // Avoid linear->sRGB double-gamma when presenting UNORM sRGB-encoded bytes to an R8G8B8A8_SRGB swapchain.
-    if (impl_->swapchain_format == VK_FORMAT_R8G8B8A8_SRGB &&
+    if (((impl_->swapchain_format == VK_FORMAT_R8G8B8A8_SRGB &&
+          src.format == DongGpuTextureFormatV2::RGBA8_UNORM) ||
+         (impl_->swapchain_format == VK_FORMAT_B8G8R8A8_SRGB &&
+          src.format == DongGpuTextureFormatV2::BGRA8_UNORM)) &&
         src.width == impl_->swapchain_w && src.height == impl_->swapchain_h) {
         VkImageCopy copy{};
         copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2214,7 +2606,7 @@ bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
         copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         copy.dstSubresource.layerCount = 1u;
         copy.extent = {src.width, src.height, 1u};
-        vkCmdCopyImage(impl_->present_cmd,
+        vkCmdCopyImage(pf.cmd,
                        src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1u, &copy);
@@ -2228,20 +2620,19 @@ bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
         blit.dstSubresource.layerCount = 1u;
         blit.dstOffsets[0] = {0, 0, 0};
         blit.dstOffsets[1] = {static_cast<int32_t>(impl_->swapchain_w), static_cast<int32_t>(impl_->swapchain_h), 1};
-        vkCmdBlitImage(impl_->present_cmd,
+        vkCmdBlitImage(pf.cmd,
                        src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1u, &blit, VK_FILTER_LINEAR);
     }
 
-    // Transition swapchain image -> PRESENT_SRC_KHR and restore src -> SHADER_READ_ONLY_OPTIMAL.
-    cmdTransitionImage(impl_->present_cmd, dst_img,
+    cmdTransitionImage(pf.cmd, dst_img,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                        VK_ACCESS_TRANSFER_WRITE_BIT, 0u,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    transitionTracked(impl_->present_cmd, src.image, src.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, 1u);
+    transitionTracked(pf.cmd, src.image, src.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, 1u);
 
-    if (vkEndCommandBuffer(impl_->present_cmd) != VK_SUCCESS) {
+    if (vkEndCommandBuffer(pf.cmd) != VK_SUCCESS) {
         recoverAcquireSem();
         return false;
     }
@@ -2250,16 +2641,19 @@ bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.waitSemaphoreCount = 1u;
-    si.pWaitSemaphores = &impl_->acquire_sem;
+    si.pWaitSemaphores = &pf.acquire_sem;
     si.pWaitDstStageMask = &wait_stage;
     si.commandBufferCount = 1u;
-    si.pCommandBuffers = &impl_->present_cmd;
+    si.pCommandBuffers = &pf.cmd;
     si.signalSemaphoreCount = 1u;
     si.pSignalSemaphores = &render_done_sem;
-    if (vkQueueSubmit(impl_->queue, 1u, &si, impl_->present_fence) != VK_SUCCESS) {
+    if (vkQueueSubmit(impl_->queue, 1u, &si, pf.fence) != VK_SUCCESS) {
         recoverAcquireSem();
         return false;
     }
+    pf.submitted = true;
+    ++impl_->queue_submit_count;
+    impl_->present_frame_index = (slot_idx + 1u) % kVulkanFramesInFlightV2;
 
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -2269,11 +2663,6 @@ bool VulkanOpsV2::presentTexture(DongGpuHandleV2 src_rgba_tex) {
     pi.pSwapchains = &impl_->swapchain;
     pi.pImageIndices = &img_idx;
     const VkResult pres = impl_->pfn_queue_present(impl_->queue, &pi);
-
-    // Ensure blit submission completed so present_cmd/acquire_sem/src_rgba_tex are safe immediately.
-    (void)vkWaitForFences(impl_->device, 1u, &impl_->present_fence, VK_TRUE, UINT64_MAX);
-    (void)vkResetFences(impl_->device, 1u, &impl_->present_fence);
-    impl_->pollCompletedSlots();
 
     if (suboptimal || pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
         impl_->swapchain_needs_recreate = true;
@@ -2285,18 +2674,7 @@ void VulkanOpsV2::detachSwapchain() {
     if (!impl_) return;
     impl_->destroySwapchainOnly();
     if (impl_->device) {
-        if (impl_->present_fence) {
-            vkDestroyFence(impl_->device, impl_->present_fence, nullptr);
-            impl_->present_fence = VK_NULL_HANDLE;
-        }
-        if (impl_->acquire_sem) {
-            vkDestroySemaphore(impl_->device, impl_->acquire_sem, nullptr);
-            impl_->acquire_sem = VK_NULL_HANDLE;
-        }
-        if (impl_->present_cmd && impl_->cmd_pool) {
-            vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &impl_->present_cmd);
-            impl_->present_cmd = VK_NULL_HANDLE;
-        }
+        impl_->destroyPresentFrameSlots();
     }
     if (impl_->surface && impl_->instance && impl_->pfn_destroy_surface) {
         impl_->pfn_destroy_surface(impl_->instance, impl_->surface, nullptr);
@@ -2326,31 +2704,35 @@ bool VulkanOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPas
     auto* slot = impl_->ensureActiveSlot();
     if (!slot) return false;
 
-    // Upload 1x1 white dummy texture once (used by floor grid so binding 0 is always a valid VkImageView).
+    impl_->flushPendingBufferTransfers(*slot);
+
     if (!impl_->scene3d_white_uploaded) {
         const uint32_t white_px = 0xFFFFFFFFu;
-        Impl::BufferObj white_stage{};
-        if (!impl_->createRawBuffer(sizeof(white_px), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, white_stage)) {
+        VkBuffer staging_buf = VK_NULL_HANDLE;
+        size_t staging_off = 0u;
+        void* staging_ptr = nullptr;
+        if (!impl_->allocateFromSlotArena(*slot, slot->transient_staging, slot->transient_staging_used,
+                                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                          sizeof(white_px), 16u, 65536u,
+                                          staging_buf, staging_off, staging_ptr)) {
             return false;
         }
-        std::memcpy(white_stage.mapped, &white_px, sizeof(white_px));
+        std::memcpy(staging_ptr, &white_px, sizeof(white_px));
         VkImageLayout white_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         transitionTracked(slot->cmd, impl_->scene3d_white_img, white_layout,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy region{};
+        region.bufferOffset = static_cast<VkDeviceSize>(staging_off);
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         region.imageSubresource.layerCount = 1u;
         region.imageExtent = {1u, 1u, 1u};
-        vkCmdCopyBufferToImage(slot->cmd, white_stage.buffer, impl_->scene3d_white_img,
+        vkCmdCopyBufferToImage(slot->cmd, staging_buf, impl_->scene3d_white_img,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
         transitionTracked(slot->cmd, impl_->scene3d_white_img, white_layout,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        slot->staging_bufs.push_back(white_stage);
         impl_->scene3d_white_uploaded = true;
     }
 
-    // Build ordered draw list (1: floor grids, 2: 3D HTML screens, 3: 2D HUD overlays) and transition
-    // every sampled texture into SHADER_READ_ONLY_OPTIMAL BEFORE beginning the render pass.
     struct PreparedDraw {
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
@@ -2368,17 +2750,22 @@ bool VulkanOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPas
             auto tit = impl_->textures.find(q.texture);
             if (tit == impl_->textures.end()) return;
             auto& tex = tit->second;
-            if (tex.mip_levels > 1u && tex.mipmaps_dirty) {
+            if (tex.mip_levels > 1u && tex.mipmaps_dirty && q.mipmaps_dirty) {
                 impl_->generateMipmaps(slot->cmd, tex);
-            } else {
-                transitionTracked(slot->cmd, tex.image, tex.layout,
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, tex.mip_levels);
+            } else if (tex.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                if (tex.mip_levels > 1u && tex.mipmaps_dirty) {
+                    impl_->generateMipmaps(slot->cmd, tex);
+                } else {
+                    transitionTracked(slot->cmd, tex.image, tex.layout,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, tex.mip_levels);
+                }
             }
             view = tex.view;
         }
         PreparedDraw pd{};
         if (desc.depth_test) {
-            pd.pipeline = q.is_floor_grid ? impl_->scene3d_pipe_floor : impl_->scene3d_pipe_depth;
+            pd.pipeline = (q.is_floor_grid || q.translucent) ? impl_->scene3d_pipe_floor
+                                                             : impl_->scene3d_pipe_depth;
         } else {
             pd.pipeline = impl_->scene3d_pipe_nodepth;
         }
@@ -2394,27 +2781,39 @@ bool VulkanOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPas
     };
 
     if (desc.quads && desc.quad_count > 0u) {
-        // Draw floor grid(s) first so panels resting on or near y=0 never z-fight or get obscured.
+        // 1. Floor grids (depth test ON, depth write OFF)
         for (size_t i = 0; i < desc.quad_count; ++i) {
             if (desc.quads[i].is_floor_grid) appendQuad(desc.quads[i]);
         }
-        // Sort 3D screen quads back-to-front by clip-space center depth so rounded anti-aliased edges composite cleanly.
+        // 2. Opaque 3D HTML screens (depth test ON, depth write ON) before any translucent screens
         struct DepthEntry {
             size_t idx;
             float depth;
         };
-        std::vector<DepthEntry> screen_order;
-        screen_order.reserve(desc.quad_count);
+        std::vector<DepthEntry> opaque_order;
+        std::vector<DepthEntry> translucent_order;
+        opaque_order.reserve(desc.quad_count);
+        translucent_order.reserve(desc.quad_count);
         for (size_t i = 0; i < desc.quad_count; ++i) {
             if (desc.quads[i].is_floor_grid) continue;
             const float cz = desc.quads[i].mvp[14];
             const float cw = desc.quads[i].mvp[15];
             const float ndc_z = (cw > 1e-5f || cw < -1e-5f) ? (cz / cw) : 1.0f;
-            screen_order.push_back(DepthEntry{i, ndc_z});
+            if (desc.quads[i].translucent) {
+                translucent_order.push_back(DepthEntry{i, ndc_z});
+            } else {
+                opaque_order.push_back(DepthEntry{i, ndc_z});
+            }
         }
-        std::stable_sort(screen_order.begin(), screen_order.end(),
+        std::stable_sort(opaque_order.begin(), opaque_order.end(),
                          [](const DepthEntry& a, const DepthEntry& b) { return a.depth > b.depth; });
-        for (const auto& entry : screen_order) {
+        std::stable_sort(translucent_order.begin(), translucent_order.end(),
+                         [](const DepthEntry& a, const DepthEntry& b) { return a.depth > b.depth; });
+        for (const auto& entry : opaque_order) {
+            appendQuad(desc.quads[entry.idx]);
+        }
+        // 3. Translucent 3D HTML screens back-to-front (depth test ON, depth write OFF)
+        for (const auto& entry : translucent_order) {
             appendQuad(desc.quads[entry.idx]);
         }
     }
@@ -2456,14 +2855,13 @@ bool VulkanOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPas
             pd.ubo.color[2] = ov.opacity;
             pd.ubo.color[3] = ov.opacity;
             pd.ubo.highlight[0] = 0.0f;
-            pd.ubo.highlight[1] = 1.0f; // 2D overlay mode (uv (0,0) top-left .. (1,1) bottom-right)
+            pd.ubo.highlight[1] = 1.0f;
             pd.ubo.highlight[2] = 0.0f;
             pd.ubo.highlight[3] = 0.0f;
             draws.push_back(pd);
         }
     }
 
-    // Sub-allocate all per-draw UBOs from the persistent per-slot UBO arena (zero per-frame vkAllocateMemory).
     const size_t ubo_align = std::max<size_t>(
         static_cast<size_t>(impl_->limits.minUniformBufferOffsetAlignment), 256u);
     const size_t ubo_stride = alignUp(sizeof(Scene3DUniformsV2), ubo_align);
@@ -2502,9 +2900,9 @@ bool VulkanOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPas
 
     vkCmdBeginRenderPass(slot->cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     rt.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    if (rt.mip_levels > 1u) rt.mipmaps_dirty = true;
+    impl_->markTextureDirtyForShaderRead(target_rt, rt);
 
-    // Positive Vulkan viewport height: clip_fix already maps Y-up OpenGL clip space to Vulkan Y-down,
-    // and overlay pixel coordinates map directly to Vulkan NDC [-1, 1] (top=-1, bottom=+1).
     VkViewport vp{};
     vp.x = 0.0f;
     vp.y = 0.0f;
@@ -2569,6 +2967,7 @@ bool VulkanOpsV2::renderScene3DFrame(DongGpuHandleV2 target_rt, const Scene3DPas
     }
 
     vkCmdEndRenderPass(slot->cmd);
+    slot->bound_graphics_pipeline = VK_NULL_HANDLE;
 
     const uint64_t prev_submitted = impl_->last_submitted_fence;
     const uint64_t f = sSubmitAndSignal(this);
@@ -2589,7 +2988,28 @@ VulkanOpsV2LiveCounts VulkanOpsV2::liveCounts() const noexcept {
     if (impl_->active_slot) c.staging_buffers += impl_->active_slot->staging_bufs.size();
     for (const auto& s : impl_->in_flight_slots) c.staging_buffers += s->staging_bufs.size();
     for (const auto& s : impl_->free_slots) c.staging_buffers += s->staging_bufs.size();
+
+    size_t internal_slot_arenas = 0u;
+    auto countSlotArenas = [&](const Impl::SubmissionSlot& s) {
+        if (s.transient_staging.buffer && s.transient_staging.mem.block_id != UINT32_MAX) ++internal_slot_arenas;
+        if (s.transient_ubo.buffer && s.transient_ubo.mem.block_id != UINT32_MAX) ++internal_slot_arenas;
+    };
+    if (impl_->active_slot) countSlotArenas(*impl_->active_slot);
+    for (const auto& s : impl_->in_flight_slots) countSlotArenas(*s);
+    for (const auto& s : impl_->free_slots) countSlotArenas(*s);
+
+    c.memory_blocks = impl_->slab_blocks.size() + impl_->active_dedicated_allocations;
+    c.sub_allocations = (impl_->active_sub_allocations >= internal_slot_arenas)
+                            ? (impl_->active_sub_allocations - internal_slot_arenas)
+                            : 0u;
+    c.dedicated_allocations = impl_->active_dedicated_allocations;
+    c.queue_submits = impl_->queue_submit_count;
+    c.frames_in_flight_limit = kVulkanFramesInFlightV2;
     return c;
+}
+
+uint64_t VulkanOpsV2::queueSubmitCount() const noexcept {
+    return impl_ ? impl_->queue_submit_count : 0u;
 }
 
 DongGpuHandleV2 VulkanOpsV2::sCreateBuffer(void* ctx, const DongGpuBufferDescV2* desc) {
@@ -2600,7 +3020,7 @@ DongGpuHandleV2 VulkanOpsV2::sCreateBuffer(void* ctx, const DongGpuBufferDescV2*
     else usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
     Impl::BufferObj b{};
-    if (!self->impl_->createRawBuffer(desc->size_bytes, usage, b)) return kInvalidGpuHandleV2;
+    if (!self->impl_->createDeviceBuffer(desc->size_bytes, usage, b)) return kInvalidGpuHandleV2;
     const DongGpuHandleV2 h = self->impl_->next_handle++;
     self->impl_->buffers.emplace(h, b);
     return h;
@@ -2611,7 +3031,7 @@ void VulkanOpsV2::sDestroyBuffer(void* ctx, DongGpuHandleV2 buf) {
     if (!self || !self->impl_) return;
     auto it = self->impl_->buffers.find(buf);
     if (it == self->impl_->buffers.end()) return;
-    self->impl_->destroyRawBuffer(it->second, true);
+    self->impl_->destroyBufferObj(it->second, true);
     self->impl_->buffers.erase(it);
 }
 
@@ -2624,17 +3044,32 @@ DongGpuHandleV2 VulkanOpsV2::sCreateTexture(void* ctx, const DongGpuTextureDescV
         return kInvalidGpuHandleV2;
     }
 
+    const VkFormat vk_fmt = toVkFormat(desc->format);
+    uint32_t mip_levels = 1u;
+    if (desc->enable_mipmaps) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(impl->physical, vk_fmt, &fp);
+        const VkFormatFeatureFlags req_feats =
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((fp.optimalTilingFeatures & req_feats) == req_feats) {
+            mip_levels = computeMipLevels(desc->width, desc->height);
+        }
+    }
+
     Impl::TextureObj t{};
     t.width = desc->width;
     t.height = desc->height;
+    t.mip_levels = mip_levels;
     t.format = desc->format;
-    t.vk_format = toVkFormat(desc->format);
-    t.render_target = desc->render_target;
+    t.vk_format = vk_fmt;
+    t.render_target = (desc->render_target != DONG_FALSE);
     t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (desc->render_target) {
-        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (t.render_target) {
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
 
     VkImageCreateInfo ici{};
@@ -2642,7 +3077,7 @@ DongGpuHandleV2 VulkanOpsV2::sCreateTexture(void* ctx, const DongGpuTextureDescV
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = t.vk_format;
     ici.extent = {desc->width, desc->height, 1u};
-    ici.mipLevels = 1u;
+    ici.mipLevels = t.mip_levels;
     ici.arrayLayers = 1u;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -2655,16 +3090,9 @@ DongGpuHandleV2 VulkanOpsV2::sCreateTexture(void* ctx, const DongGpuTextureDescV
     vkGetImageMemoryRequirements(impl->device, t.image, &req);
     const uint32_t mem_idx = findMemoryType(
         impl->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mem_idx == UINT32_MAX) {
-        impl->destroyTextureObj(t);
-        return kInvalidGpuHandleV2;
-    }
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mem_idx;
-    if (vkAllocateMemory(impl->device, &mai, nullptr, &t.memory) != VK_SUCCESS ||
-        vkBindImageMemory(impl->device, t.image, t.memory, 0u) != VK_SUCCESS) {
+    if (mem_idx == UINT32_MAX ||
+        !impl->allocateMemorySlice(req, mem_idx, true, false, t.mem) ||
+        vkBindImageMemory(impl->device, t.image, t.mem.memory, t.mem.offset) != VK_SUCCESS) {
         impl->destroyTextureObj(t);
         return kInvalidGpuHandleV2;
     }
@@ -2675,15 +3103,24 @@ DongGpuHandleV2 VulkanOpsV2::sCreateTexture(void* ctx, const DongGpuTextureDescV
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = t.vk_format;
     vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    vci.subresourceRange.levelCount = 1u;
+    vci.subresourceRange.baseMipLevel = 0u;
+    vci.subresourceRange.levelCount = t.mip_levels;
     vci.subresourceRange.layerCount = 1u;
     if (vkCreateImageView(impl->device, &vci, nullptr, &t.view) != VK_SUCCESS) {
         impl->destroyTextureObj(t);
         return kInvalidGpuHandleV2;
     }
-    t.fb_view = t.view;
+    if (t.mip_levels > 1u) {
+        vci.subresourceRange.levelCount = 1u;
+        if (vkCreateImageView(impl->device, &vci, nullptr, &t.fb_view) != VK_SUCCESS) {
+            impl->destroyTextureObj(t);
+            return kInvalidGpuHandleV2;
+        }
+    } else {
+        t.fb_view = t.view;
+    }
 
-    if (desc->render_target) {
+    if (t.render_target) {
         VkRenderPass rp = impl->renderPassFor(t.vk_format, true);
         if (!rp) {
             impl->destroyTextureObj(t);
@@ -2693,7 +3130,7 @@ DongGpuHandleV2 VulkanOpsV2::sCreateTexture(void* ctx, const DongGpuTextureDescV
         fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
         fbci.renderPass = rp;
         fbci.attachmentCount = 1u;
-        fbci.pAttachments = &t.view;
+        fbci.pAttachments = &t.fb_view;
         fbci.width = desc->width;
         fbci.height = desc->height;
         fbci.layers = 1u;
@@ -2704,7 +3141,8 @@ DongGpuHandleV2 VulkanOpsV2::sCreateTexture(void* ctx, const DongGpuTextureDescV
     }
 
     const DongGpuHandleV2 h = impl->next_handle++;
-    impl->textures.emplace(h, t);
+    auto [it, _] = impl->textures.emplace(h, t);
+    impl->markTextureDirtyForShaderRead(h, it->second);
     return h;
 }
 
@@ -2729,6 +3167,123 @@ void VulkanOpsV2::sDestroyTexture(void* ctx, DongGpuHandleV2 tex) {
     if (it == impl->textures.end()) return;
     impl->destroyTextureObj(it->second, true);
     impl->textures.erase(it);
+}
+
+DongGpuHandleV2 VulkanOpsV2::sImportExternalTexture(void* ctx, const DongGpuExternalTextureDescV2* desc) {
+    auto* self = static_cast<VulkanOpsV2*>(ctx);
+    if (!self || !self->impl_ || !desc || desc->width == 0u || desc->height == 0u || desc->native_handle == 0u) {
+        return kInvalidGpuHandleV2;
+    }
+    auto* impl = self->impl_;
+
+    if (desc->kind == DONG_GPU_EXT_TEX_OPAQUE_HOST) {
+        auto src_it = impl->textures.find(static_cast<DongGpuHandleV2>(desc->native_handle));
+        if (src_it == impl->textures.end()) return kInvalidGpuHandleV2;
+        if (src_it->second.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            if (auto* slot = impl->ensureActiveSlot()) {
+                transitionTracked(slot->cmd, src_it->second.image, src_it->second.layout,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, src_it->second.mip_levels);
+                src_it->second.dirty_for_shader_read = false;
+            }
+        }
+        Impl::TextureObj t = src_it->second;
+        t.mem = {};
+        t.framebuffer = VK_NULL_HANDLE;
+        t.fb_view = VK_NULL_HANDLE;
+        t.render_target = false;
+        t.external_image = true;
+        t.owns_view = false;
+        t.dirty_for_shader_read = false;
+        t.external_native_handle = desc->native_handle;
+        t.release_cb = desc->release_callback;
+        t.release_user_data = desc->release_user_data;
+        const DongGpuHandleV2 h = impl->next_handle++;
+        auto [it, _] = impl->textures.emplace(h, t);
+        if (it->second.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            impl->markTextureDirtyForShaderRead(h, it->second);
+        }
+        return h;
+    }
+
+    if (desc->kind != DONG_GPU_EXT_TEX_VULKAN_IMAGE) {
+        return kInvalidGpuHandleV2;
+    }
+
+#if defined(VK_USE_64_BIT_PTR_DEFINES) && (VK_USE_64_BIT_PTR_DEFINES == 1)
+    VkImage vk_img = reinterpret_cast<VkImage>(static_cast<uintptr_t>(desc->native_handle));
+    VkImageView ext_view = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(desc->native_view));
+#else
+    VkImage vk_img = static_cast<VkImage>(desc->native_handle);
+    VkImageView ext_view = static_cast<VkImageView>(desc->native_view);
+#endif
+    if (vk_img == VK_NULL_HANDLE) return kInvalidGpuHandleV2;
+
+    Impl::TextureObj t{};
+    t.image = vk_img;
+    t.width = desc->width;
+    t.height = desc->height;
+    t.mip_levels = 1u;
+    t.format = desc->format;
+    t.vk_format = (desc->native_format != 0u) ? static_cast<VkFormat>(desc->native_format)
+                                              : toVkFormat(desc->format);
+    t.layout = (desc->native_layout != 0u) ? static_cast<VkImageLayout>(desc->native_layout)
+                                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    t.render_target = false;
+    t.external_image = true;
+    t.external_native_handle = desc->native_handle;
+    t.release_cb = desc->release_callback;
+    t.release_user_data = desc->release_user_data;
+
+    if (ext_view != VK_NULL_HANDLE) {
+        t.view = ext_view;
+        t.fb_view = ext_view;
+        t.owns_view = false;
+    } else {
+        VkImageViewCreateInfo vci{};
+        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.image = t.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = t.vk_format;
+        vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vci.subresourceRange.levelCount = 1u;
+        vci.subresourceRange.layerCount = 1u;
+        if (vkCreateImageView(impl->device, &vci, nullptr, &t.view) != VK_SUCCESS) {
+            return kInvalidGpuHandleV2;
+        }
+        t.fb_view = t.view;
+        t.owns_view = true;
+    }
+
+    const DongGpuHandleV2 h = impl->next_handle++;
+    auto [it, _] = impl->textures.emplace(h, t);
+    impl->markTextureDirtyForShaderRead(h, it->second);
+    return h;
+}
+
+void VulkanOpsV2::sReleaseExternalTexture(void* ctx, DongGpuHandleV2 tex) {
+    sDestroyTexture(ctx, tex);
+}
+
+DongBool VulkanOpsV2::sReadbackTextureRGBA8(void* ctx, DongGpuHandleV2 tex,
+                                            uint8_t* out_rgba, size_t capacity_bytes,
+                                            uint32_t* out_width, uint32_t* out_height) {
+    auto* self = static_cast<VulkanOpsV2*>(ctx);
+    if (!self || !self->impl_) return DONG_FALSE;
+    auto it = self->impl_->textures.find(tex);
+    if (it == self->impl_->textures.end()) return DONG_FALSE;
+    if (out_width) *out_width = it->second.width;
+    if (out_height) *out_height = it->second.height;
+    const size_t needed = static_cast<size_t>(it->second.width) * static_cast<size_t>(it->second.height) * 4u;
+    if (!out_rgba) return DONG_TRUE;
+    if (capacity_bytes < needed) return DONG_FALSE;
+
+    std::vector<uint8_t> tmp;
+    uint32_t w = 0u, h = 0u;
+    if (!self->readbackTextureRGBA8(tex, tmp, w, h) || tmp.size() < needed) {
+        return DONG_FALSE;
+    }
+    std::memcpy(out_rgba, tmp.data(), needed);
+    return DONG_TRUE;
 }
 
 DongGpuHandleV2 VulkanOpsV2::sCreateSampler(void* ctx, DongGpuSamplerFilterV2 filter) {
@@ -2775,7 +3330,8 @@ DongGpuHandleV2 VulkanOpsV2::sCreatePipeline(void* ctx, const DongGpuPipelineDes
     }
     if (desc->vs_code.size == 0 || (desc->vs_code.size % 4u) != 0u ||
         desc->fs_code.size == 0 || (desc->fs_code.size % 4u) != 0u ||
-        (desc->binding_count > 0 && !desc->bindings)) {
+        (desc->binding_count > 0 && !desc->bindings) ||
+        desc->binding_count > kMaxDrawBindingsV2) {
         return kInvalidGpuHandleV2;
     }
     auto* impl = self->impl_;
@@ -2803,22 +3359,19 @@ DongGpuHandleV2 VulkanOpsV2::sCreatePipeline(void* ctx, const DongGpuPipelineDes
         return kInvalidGpuHandleV2;
     }
 
-    std::vector<VkDescriptorSetLayoutBinding> dsl_bindings;
-    dsl_bindings.reserve(desc->binding_count);
+    VkDescriptorSetLayoutBinding dsl_bindings[kMaxDrawBindingsV2]{};
     for (size_t i = 0; i < desc->binding_count; ++i) {
         const auto& b = desc->bindings[i];
-        VkDescriptorSetLayoutBinding db{};
-        db.binding = b.slot;
-        db.descriptorType = toVkDescriptorType(b.kind);
-        db.descriptorCount = 1u;
-        db.stageFlags = toVkStageFlags(b.stage_mask);
-        dsl_bindings.push_back(db);
+        dsl_bindings[i].binding = b.slot;
+        dsl_bindings[i].descriptorType = toVkDescriptorType(b.kind);
+        dsl_bindings[i].descriptorCount = 1u;
+        dsl_bindings[i].stageFlags = toVkStageFlags(b.stage_mask);
     }
 
     VkDescriptorSetLayoutCreateInfo dsl_ci{};
     dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl_ci.bindingCount = static_cast<uint32_t>(dsl_bindings.size());
-    dsl_ci.pBindings = dsl_bindings.data();
+    dsl_ci.bindingCount = static_cast<uint32_t>(desc->binding_count);
+    dsl_ci.pBindings = desc->binding_count > 0 ? dsl_bindings : nullptr;
     if (vkCreateDescriptorSetLayout(impl->device, &dsl_ci, nullptr, &p.dsl) != VK_SUCCESS) {
         impl->destroyPipelineObj(p);
         return kInvalidGpuHandleV2;
@@ -2833,7 +3386,6 @@ DongGpuHandleV2 VulkanOpsV2::sCreatePipeline(void* ctx, const DongGpuPipelineDes
         return kInvalidGpuHandleV2;
     }
 
-    // Slang emits SPIR-V entry point name "main" for single-entry compiles.
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -2868,7 +3420,6 @@ DongGpuHandleV2 VulkanOpsV2::sCreatePipeline(void* ctx, const DongGpuPipelineDes
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-    // Premultiplied alpha: One, InvSrcAlpha, Add (color & alpha).
     VkPipelineColorBlendAttachmentState cba{};
     cba.blendEnable = VK_TRUE;
     cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -2906,7 +3457,7 @@ DongGpuHandleV2 VulkanOpsV2::sCreatePipeline(void* ctx, const DongGpuPipelineDes
     gpci.renderPass = rp;
     gpci.subpass = 0u;
 
-    if (vkCreateGraphicsPipelines(impl->device, VK_NULL_HANDLE, 1u, &gpci, nullptr, &p.pipeline) != VK_SUCCESS) {
+    if (vkCreateGraphicsPipelines(impl->device, impl->pipeline_cache, 1u, &gpci, nullptr, &p.pipeline) != VK_SUCCESS) {
         impl->destroyPipelineObj(p);
         return kInvalidGpuHandleV2;
     }
@@ -2936,14 +3487,38 @@ void VulkanOpsV2::sUploadBufferRegion(void* ctx, DongGpuHandleV2 buf, size_t dst
                                       const void* data, size_t size_bytes) {
     auto* self = static_cast<VulkanOpsV2*>(ctx);
     if (!self || !self->impl_ || !data || size_bytes == 0) return;
-    auto it = self->impl_->buffers.find(buf);
-    if (it == self->impl_->buffers.end() ||
+    auto* impl = self->impl_;
+    auto it = impl->buffers.find(buf);
+    if (it == impl->buffers.end() ||
         dst_offset > it->second.size ||
         size_bytes > it->second.size - dst_offset) {
         return;
     }
-    // GpuDriverV2 ring allocations guarantee dst_offset ranges do not overlap in-flight fences.
-    std::memcpy(static_cast<uint8_t*>(it->second.mapped) + dst_offset, data, size_bytes);
+    auto& b = it->second;
+    if (b.mem.mapped && !b.device_local_only) {
+        std::memcpy(static_cast<uint8_t*>(b.mem.mapped) + dst_offset, data, size_bytes);
+        return;
+    }
+    if (impl->in_render_pass) return;
+    auto* slot = impl->ensureActiveSlot();
+    if (!slot) return;
+
+    VkBuffer staging_buf = VK_NULL_HANDLE;
+    size_t staging_offset = 0u;
+    void* staging_mapped = nullptr;
+    if (!impl->allocateFromSlotArena(*slot, slot->transient_staging, slot->transient_staging_used,
+                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                     size_bytes, 16u, 262144u,
+                                     staging_buf, staging_offset, staging_mapped)) {
+        return;
+    }
+    std::memcpy(staging_mapped, data, size_bytes);
+    VkBufferCopy region{};
+    region.srcOffset = static_cast<VkDeviceSize>(staging_offset);
+    region.dstOffset = static_cast<VkDeviceSize>(dst_offset);
+    region.size = static_cast<VkDeviceSize>(size_bytes);
+    vkCmdCopyBuffer(slot->cmd, staging_buf, b.buffer, 1u, &region);
+    slot->has_pending_buffer_transfers = true;
 }
 
 void VulkanOpsV2::sUploadTextureSubrect(void* ctx, DongGpuHandleV2 tex,
@@ -2952,6 +3527,7 @@ void VulkanOpsV2::sUploadTextureSubrect(void* ctx, DongGpuHandleV2 tex,
     auto* self = static_cast<VulkanOpsV2*>(ctx);
     if (!self || !self->impl_ || !data || w == 0 || h == 0) return;
     auto* impl = self->impl_;
+    if (impl->in_render_pass) return;
     auto it = impl->textures.find(tex);
     if (it == impl->textures.end()) return;
     auto& t = it->second;
@@ -3031,10 +3607,12 @@ void VulkanOpsV2::sCopyTextureSubrect(void* ctx,
                    dt.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1u, &region);
 
-    transitionTracked(slot->cmd, st.image, st.layout,
-                      st.render_target ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      0u, 1u);
+    const VkImageLayout src_restore = st.render_target ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    transitionTracked(slot->cmd, st.image, st.layout, src_restore, 0u, 1u);
+    if (src_restore != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        impl->markTextureDirtyForShaderRead(src_tex, st);
+    }
     transitionTracked(slot->cmd, dt.image, dt.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0u, 1u);
 }
 
@@ -3045,14 +3623,15 @@ void VulkanOpsV2::sEndCopyPass(void* ctx) {
 }
 
 void VulkanOpsV2::sBeginRenderPass(void* ctx, DongGpuHandleV2 target_rt,
-                                   const float clear_color[4], bool clear,
+                                   const float clear_color[4], DongBool clear,
                                    uint32_t width, uint32_t height) {
     auto* self = static_cast<VulkanOpsV2*>(ctx);
     if (!self || !self->impl_ || width == 0 || height == 0) return;
     auto* impl = self->impl_;
     auto it = impl->textures.find(target_rt);
     if (it == impl->textures.end() || !it->second.framebuffer) return;
-    VkRenderPass rp = impl->renderPassFor(it->second.vk_format, clear);
+    const bool do_clear = (clear != DONG_FALSE);
+    VkRenderPass rp = impl->renderPassFor(it->second.vk_format, do_clear);
     if (!rp) return;
     auto* slot = impl->ensureActiveSlot();
     if (!slot) return;
@@ -3062,23 +3641,15 @@ void VulkanOpsV2::sBeginRenderPass(void* ctx, DongGpuHandleV2 target_rt,
     const uint32_t clamped_h = std::min(height, rt.height);
     if (clamped_w == 0 || clamped_h == 0) return;
 
-    if (!clear) {
+    impl->flushPendingBufferTransfers(*slot);
+
+    if (!do_clear) {
         transitionTracked(slot->cmd, rt.image, rt.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0u, 1u);
     }
 
-    // Ensure finished offscreen layer RTs and newly created sampled textures are readable in this pass.
-    for (auto& [h, tex] : impl->textures) {
-        if (h == target_rt) continue;
-        if ((tex.render_target && tex.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
-            (!tex.render_target && tex.layout == VK_IMAGE_LAYOUT_UNDEFINED)) {
-            if (tex.mip_levels > 1u && tex.mipmaps_dirty) {
-                impl->generateMipmaps(slot->cmd, tex);
-            } else {
-                transitionTracked(slot->cmd, tex.image, tex.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                  0u, tex.mip_levels);
-            }
-        }
-    }
+    // O(dirty) transition of only finished offscreen RTs / newly created sampled textures.
+    impl->flushDirtyShaderReadTextures(slot->cmd, target_rt);
+
     VkClearValue cv{};
     if (clear_color) {
         cv.color.float32[0] = clear_color[0];
@@ -3093,16 +3664,17 @@ void VulkanOpsV2::sBeginRenderPass(void* ctx, DongGpuHandleV2 target_rt,
     rpbi.framebuffer = rt.framebuffer;
     rpbi.renderArea.offset = {0, 0};
     rpbi.renderArea.extent = {clamped_w, clamped_h};
-    rpbi.clearValueCount = clear ? 1u : 0u;
-    rpbi.pClearValues = clear ? &cv : nullptr;
+    rpbi.clearValueCount = do_clear ? 1u : 0u;
+    rpbi.pClearValues = do_clear ? &cv : nullptr;
 
     vkCmdBeginRenderPass(slot->cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    slot->bound_graphics_pipeline = VK_NULL_HANDLE;
     rt.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (rt.mip_levels > 1u) {
         rt.mipmaps_dirty = true;
     }
+    impl->markTextureDirtyForShaderRead(target_rt, rt);
 
-    // Vulkan 1.1+ negative viewport height flips Y to match top-down D3D12/Metal/WGSL coords.
     VkViewport vp{};
     vp.x = 0.0f;
     vp.y = static_cast<float>(clamped_h);
@@ -3144,7 +3716,7 @@ void VulkanOpsV2::sSetScissor(void* ctx, const DongGpuScissorV2* scissor) {
 void VulkanOpsV2::sDrawInstanced(void* ctx, const DongGpuDrawDescV2* desc) {
     auto* self = static_cast<VulkanOpsV2*>(ctx);
     if (!self || !self->impl_ || !self->impl_->in_render_pass || !desc) return;
-    if (desc->binding_count > 0 && !desc->bindings) return;
+    if ((desc->binding_count > 0 && !desc->bindings) || desc->binding_count > kMaxDrawBindingsV2) return;
     auto* impl = self->impl_;
     auto pit = impl->pipelines.find(desc->pipeline);
     if (pit == impl->pipelines.end() || !impl->active_slot) return;
@@ -3154,12 +3726,13 @@ void VulkanOpsV2::sDrawInstanced(void* ctx, const DongGpuDrawDescV2* desc) {
     VkDescriptorSet ds = impl->allocateDescSet(*slot, pipe.dsl);
     if (!ds) return;
 
-    std::vector<VkDescriptorBufferInfo> buf_infos;
-    std::vector<VkDescriptorImageInfo> img_infos;
-    std::vector<VkWriteDescriptorSet> writes;
-    buf_infos.reserve(desc->binding_count);
-    img_infos.reserve(desc->binding_count);
-    writes.reserve(desc->binding_count);
+    // Fixed stack-allocated descriptor arrays: zero per-draw heap allocations and stable addresses.
+    VkDescriptorBufferInfo buf_infos[kMaxDrawBindingsV2]{};
+    VkDescriptorImageInfo img_infos[kMaxDrawBindingsV2]{};
+    VkWriteDescriptorSet writes[kMaxDrawBindingsV2]{};
+    size_t buf_count = 0u;
+    size_t img_count = 0u;
+    uint32_t write_count = 0u;
 
     for (size_t i = 0; i < desc->binding_count; ++i) {
         const auto& b = desc->bindings[i];
@@ -3170,41 +3743,52 @@ void VulkanOpsV2::sDrawInstanced(void* ctx, const DongGpuDrawDescV2* desc) {
         w.descriptorCount = 1u;
         w.descriptorType = toVkDescriptorType(b.kind);
 
-        if (b.kind == embedded_shaders::BindingKind::ConstantBuffer ||
-            b.kind == embedded_shaders::BindingKind::Buffer) {
+        if (b.kind == DONG_GPU_BINDING_KIND_CONSTANT_BUFFER ||
+            b.kind == DONG_GPU_BINDING_KIND_BUFFER) {
             auto bit = impl->buffers.find(b.handle);
             if (bit == impl->buffers.end()) return;
-            VkDescriptorBufferInfo bi{};
+            VkDescriptorBufferInfo& bi = buf_infos[buf_count++];
             bi.buffer = bit->second.buffer;
             bi.offset = b.buffer_offset;
             bi.range = (b.buffer_size > 0) ? b.buffer_size : VK_WHOLE_SIZE;
-            buf_infos.push_back(bi);
-            w.pBufferInfo = &buf_infos.back();
-        } else if (b.kind == embedded_shaders::BindingKind::Texture) {
-            if (b.handle == impl->active_rt) return; // guard against RT self-sampling feedback loop
+            w.pBufferInfo = &bi;
+        } else if (b.kind == DONG_GPU_BINDING_KIND_TEXTURE) {
+            if (b.handle == impl->active_rt) return;
             auto tit = impl->textures.find(b.handle);
-            if (tit == impl->textures.end() ||
-                tit->second.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            if (tit == impl->textures.end()) return;
+            if (tit->second.external_image && !tit->second.owns_view && tit->second.external_native_handle != 0u) {
+                if (auto sit = impl->textures.find(static_cast<DongGpuHandleV2>(tit->second.external_native_handle));
+                    sit != impl->textures.end()) {
+                    if (b.handle == impl->active_rt || sit->first == impl->active_rt) return;
+                    tit->second.layout = sit->second.layout;
+                }
+            }
+            if (tit->second.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 return;
             }
-            VkDescriptorImageInfo ii{};
+            VkDescriptorImageInfo& ii = img_infos[img_count++];
             ii.imageView = tit->second.view;
             ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            img_infos.push_back(ii);
-            w.pImageInfo = &img_infos.back();
-        } else if (b.kind == embedded_shaders::BindingKind::Sampler) {
+            w.pImageInfo = &ii;
+        } else if (b.kind == DONG_GPU_BINDING_KIND_SAMPLER) {
             auto sit = impl->samplers.find(b.handle);
             if (sit == impl->samplers.end()) return;
-            VkDescriptorImageInfo ii{};
+            VkDescriptorImageInfo& ii = img_infos[img_count++];
             ii.sampler = sit->second;
-            img_infos.push_back(ii);
-            w.pImageInfo = &img_infos.back();
+            w.pImageInfo = &ii;
+        } else {
+            continue;
         }
-        writes.push_back(w);
+        writes[write_count++] = w;
     }
 
-    vkUpdateDescriptorSets(impl->device, static_cast<uint32_t>(writes.size()), writes.data(), 0u, nullptr);
-    vkCmdBindPipeline(slot->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
+    if (write_count > 0u) {
+        vkUpdateDescriptorSets(impl->device, write_count, writes, 0u, nullptr);
+    }
+    if (slot->bound_graphics_pipeline != pipe.pipeline) {
+        vkCmdBindPipeline(slot->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.pipeline);
+        slot->bound_graphics_pipeline = pipe.pipeline;
+    }
     vkCmdBindDescriptorSets(slot->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe.layout,
                             0u, 1u, &ds, 0u, nullptr);
     vkCmdDraw(slot->cmd, desc->vertex_count, desc->instance_count, 0u, desc->first_instance);
@@ -3215,6 +3799,7 @@ void VulkanOpsV2::sEndRenderPass(void* ctx) {
     if (!self || !self->impl_ || !self->impl_->in_render_pass || !self->impl_->active_slot) return;
     auto* impl = self->impl_;
     vkCmdEndRenderPass(impl->active_slot->cmd);
+    impl->active_slot->bound_graphics_pipeline = VK_NULL_HANDLE;
     impl->in_render_pass = false;
     impl->active_rt = kInvalidGpuHandleV2;
     impl->active_rt_w = 0u;
@@ -3231,6 +3816,7 @@ uint64_t VulkanOpsV2::sSubmitAndSignal(void* ctx) {
     auto slot = std::move(impl->active_slot);
     if (impl->in_render_pass) {
         vkCmdEndRenderPass(slot->cmd);
+        slot->bound_graphics_pipeline = VK_NULL_HANDLE;
         impl->in_render_pass = false;
         impl->active_rt = kInvalidGpuHandleV2;
         impl->active_rt_w = 0u;
@@ -3254,6 +3840,7 @@ uint64_t VulkanOpsV2::sSubmitAndSignal(void* ctx) {
         impl->destroySlot(*slot);
         return impl->last_submitted_fence;
     }
+    ++impl->queue_submit_count;
     ++impl->next_fence;
     impl->last_submitted_fence = fval;
     impl->in_flight_slots.push_back(std::move(slot));
@@ -3277,6 +3864,58 @@ void VulkanOpsV2::sWaitFence(void* ctx, uint64_t fence_value) {
         }
     }
     impl->pollCompletedSlots();
+}
+
+DongBool VulkanOpsV2::sAttachSurface(void* ctx, const DongGpuSurfaceDescV2* desc) {
+    auto* self = static_cast<VulkanOpsV2*>(ctx);
+    if (!self || !desc || desc->struct_size < sizeof(DongGpuSurfaceDescV2)) return DONG_FALSE;
+    self->setVsync(desc->vsync != DONG_FALSE);
+    switch (desc->kind) {
+        case DONG_GPU_SURFACE_WIN32:
+            return self->attachWin32Window(desc->handle_a, desc->handle_b, desc->width, desc->height)
+                       ? DONG_TRUE : DONG_FALSE;
+        case DONG_GPU_SURFACE_XLIB:
+            return self->attachXlibWindow(desc->handle_a,
+                                          static_cast<unsigned long>(reinterpret_cast<uintptr_t>(desc->handle_b)),
+                                          desc->width, desc->height)
+                       ? DONG_TRUE : DONG_FALSE;
+        case DONG_GPU_SURFACE_WAYLAND:
+            return self->attachWaylandWindow(desc->handle_a, desc->handle_b, desc->width, desc->height)
+                       ? DONG_TRUE : DONG_FALSE;
+        case DONG_GPU_SURFACE_ANDROID:
+            return self->attachAndroidWindow(desc->handle_a, desc->width, desc->height)
+                       ? DONG_TRUE : DONG_FALSE;
+        default:
+            return DONG_FALSE;
+    }
+}
+
+DongBool VulkanOpsV2::sResizeSurface(void* ctx, uint32_t width, uint32_t height, float dpi_scale) {
+    (void)dpi_scale;
+    auto* self = static_cast<VulkanOpsV2*>(ctx);
+    if (!self) return DONG_FALSE;
+    return self->resizeSwapchain(width, height) ? DONG_TRUE : DONG_FALSE;
+}
+
+void VulkanOpsV2::sSetSurfaceVsync(void* ctx, DongBool enabled) {
+    auto* self = static_cast<VulkanOpsV2*>(ctx);
+    if (self) self->setVsync(enabled != DONG_FALSE);
+}
+
+DongBool VulkanOpsV2::sPresentSurfaceTexture(void* ctx, DongGpuHandleV2 src_rgba_tex) {
+    auto* self = static_cast<VulkanOpsV2*>(ctx);
+    if (!self) return DONG_FALSE;
+    return self->presentTexture(src_rgba_tex) ? DONG_TRUE : DONG_FALSE;
+}
+
+void VulkanOpsV2::sDetachSurface(void* ctx) {
+    auto* self = static_cast<VulkanOpsV2*>(ctx);
+    if (self) self->detachSwapchain();
+}
+
+DongBool VulkanOpsV2::sHasSurface(const void* ctx) {
+    const auto* self = static_cast<const VulkanOpsV2*>(ctx);
+    return (self && self->hasSwapchain()) ? DONG_TRUE : DONG_FALSE;
 }
 
 } // namespace dong::gpu_backend::v2

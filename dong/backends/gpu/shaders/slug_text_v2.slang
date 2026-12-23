@@ -72,9 +72,17 @@ float clipCoverage4(float2 px, uint clipIdx) {
     if (clipIdx != kNoClipIndex) {
         ClipRectV2 c = uClipRects[clipIdx];
         if (c.rect.z > c.rect.x && c.rect.w > c.rect.y) {
-            float2 halfSize = (c.rect.zw - c.rect.xy) * 0.5;
+            float2 clipSize = max(c.rect.zw - c.rect.xy, float2(1e-5, 1e-5));
+            float2 halfSize = clipSize * 0.5;
             float2 center = c.rect.xy + halfSize;
-            d = sdRoundedBox4(px - center, halfSize, c.radii);
+            bool isEllipClip = (c.radii.x < -0.5);
+            float4 radii = c.radii;
+            if (isEllipClip) {
+                radii.x = -radii.x - 1.0;
+            }
+            float minDim = min(clipSize.x, clipSize.y);
+            float2 eScale = isEllipClip ? float2(minDim / clipSize.x, minDim / clipSize.y) : float2(1.0, 1.0);
+            d = sdRoundedBox4((px - center) * eScale, halfSize * eScale, radii);
             validClip = true;
         }
     }

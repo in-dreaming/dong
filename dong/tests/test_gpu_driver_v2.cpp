@@ -31,7 +31,7 @@ struct MockPipelineInfo {
     bool triangle_strip = false;
     uint32_t vs_magic = 0;
     uint32_t fs_magic = 0;
-    std::vector<BindingDesc> bindings;
+    std::vector<DongGpuShaderBindingDescV2> bindings;
 };
 
 struct MockTextureUpload {
@@ -41,6 +41,17 @@ struct MockTextureUpload {
     uint32_t w = 0;
     uint32_t h = 0;
     size_t row_pitch = 0;
+};
+
+struct MockTextureCopy {
+    DongGpuHandleV2 src_tex = 0;
+    uint32_t src_x = 0;
+    uint32_t src_y = 0;
+    DongGpuHandleV2 dst_tex = 0;
+    uint32_t dst_x = 0;
+    uint32_t dst_y = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
 };
 
 struct MockBufferInfo {
@@ -75,18 +86,22 @@ struct MockGpu {
     uint32_t destroy_texture_count = 0;
 
     std::vector<MockTextureUpload> tex_uploads;
+    std::vector<MockTextureCopy> tex_copies;
     std::vector<DongGpuDrawDescV2> recorded_draws;
     std::vector<std::vector<DongGpuBindingV2>> recorded_bindings;
     std::vector<DongGpuHandleV2> pass_targets;
+    std::vector<std::pair<uint32_t, uint32_t>> pass_sizes;
 
     void resetFrameCounters() {
         copy_pass_count = 0;
         render_pass_count = 0;
         draw_count = 0;
         tex_uploads.clear();
+        tex_copies.clear();
         recorded_draws.clear();
         recorded_bindings.clear();
         pass_targets.clear();
+        pass_sizes.clear();
     }
 };
 
@@ -110,7 +125,7 @@ DongGpuHandleV2 mockCreateTexture(void* ctx, const DongGpuTextureDescV2* desc) {
     auto* g = static_cast<MockGpu*>(ctx);
     CHECK(desc && desc->width > 0 && desc->height > 0);
     DongGpuHandleV2 h = g->next_handle++;
-    g->textures[h] = {desc->width, desc->height, desc->format, desc->render_target};
+    g->textures[h] = {desc->width, desc->height, desc->format, desc->render_target != DONG_FALSE};
     return h;
 }
 
@@ -145,7 +160,7 @@ DongGpuHandleV2 mockCreatePipeline(void* ctx, const DongGpuPipelineDescV2* desc)
     info.name = desc->name ? desc->name : "";
     info.binding_count = desc->binding_count;
     info.blend_mode = desc->blend_mode;
-    info.triangle_strip = desc->triangle_strip;
+    info.triangle_strip = (desc->triangle_strip != DONG_FALSE);
     std::memcpy(&info.vs_magic, desc->vs_code.data, 4);
     std::memcpy(&info.fs_magic, desc->fs_code.data, 4);
     info.bindings.assign(desc->bindings, desc->bindings + desc->binding_count);
@@ -190,6 +205,24 @@ void mockUploadTextureSubrect(void* ctx, DongGpuHandleV2 tex,
     g->tex_uploads.push_back({tex, x, y, w, h, row_pitch_bytes});
 }
 
+void mockCopyTextureSubrect(void* ctx,
+                            DongGpuHandleV2 src_tex, uint32_t src_x, uint32_t src_y,
+                            DongGpuHandleV2 dst_tex, uint32_t dst_x, uint32_t dst_y,
+                            uint32_t w, uint32_t h) {
+    auto* g = static_cast<MockGpu*>(ctx);
+    CHECK(g->in_copy_pass);
+    CHECK(w > 0 && h > 0);
+    if (src_tex != 0) {
+        auto sit = g->textures.find(src_tex);
+        CHECK(sit != g->textures.end());
+        CHECK(src_x + w <= sit->second.w && src_y + h <= sit->second.h);
+    }
+    auto dit = g->textures.find(dst_tex);
+    CHECK(dit != g->textures.end());
+    CHECK(dst_x + w <= dit->second.w && dst_y + h <= dit->second.h);
+    g->tex_copies.push_back({src_tex, src_x, src_y, dst_tex, dst_x, dst_y, w, h});
+}
+
 void mockEndCopyPass(void* ctx) {
     auto* g = static_cast<MockGpu*>(ctx);
     CHECK(g->in_copy_pass);
@@ -197,15 +230,16 @@ void mockEndCopyPass(void* ctx) {
 }
 
 void mockBeginRenderPass(void* ctx, DongGpuHandleV2 target_rt,
-                         const float clear_color[4], bool clear,
+                         const float clear_color[4], DongBool clear,
                          uint32_t width, uint32_t height) {
     auto* g = static_cast<MockGpu*>(ctx);
     CHECK(!g->in_copy_pass && !g->in_render_pass);
     CHECK(width > 0 && height > 0);
-    if (clear) CHECK(clear_color != nullptr);
+    if (clear != DONG_FALSE) CHECK(clear_color != nullptr);
     g->in_render_pass = true;
     ++g->render_pass_count;
     g->pass_targets.push_back(target_rt);
+    g->pass_sizes.emplace_back(width, height);
 }
 
 void mockSetScissor(void* ctx, const DongGpuScissorV2*) {
@@ -220,13 +254,14 @@ void mockDrawInstanced(void* ctx, const DongGpuDrawDescV2* desc) {
     CHECK(g->pipelines.count(desc->pipeline) == 1);
     for (size_t i = 0; i < desc->binding_count; ++i) {
         const auto& b = desc->bindings[i];
-        if (b.kind == BindingKind::ConstantBuffer || b.kind == BindingKind::Buffer) {
+        if (b.kind == DONG_GPU_BINDING_KIND_CONSTANT_BUFFER ||
+            b.kind == DONG_GPU_BINDING_KIND_BUFFER) {
             auto it = g->buffers.find(b.handle);
             CHECK(it != g->buffers.end());
             CHECK(b.buffer_offset + b.buffer_size <= it->second.size);
-        } else if (b.kind == BindingKind::Texture) {
+        } else if (b.kind == DONG_GPU_BINDING_KIND_TEXTURE) {
             CHECK(g->textures.count(b.handle) == 1);
-        } else if (b.kind == BindingKind::Sampler) {
+        } else if (b.kind == DONG_GPU_BINDING_KIND_SAMPLER) {
             CHECK(g->samplers.count(b.handle) == 1);
         }
     }
@@ -278,6 +313,7 @@ DongGpuOpsV2 makeMockOps(MockGpu& g) {
     ops.begin_copy_pass = mockBeginCopyPass;
     ops.upload_buffer_region = mockUploadBufferRegion;
     ops.upload_texture_subrect = mockUploadTextureSubrect;
+    ops.copy_texture_subrect = mockCopyTextureSubrect;
     ops.end_copy_pass = mockEndCopyPass;
     ops.begin_render_pass = mockBeginRenderPass;
     ops.set_scissor = mockSetScissor;
@@ -334,6 +370,14 @@ void buildGameUi2Stream(const GlyphEntryV2& glyph, DisplayListV2& dl, GPUCommand
     compiler.compile(dl, stream);
 }
 
+uint32_t countFilterDraws(const MockGpu& gpu, DongGpuHandleV2 filter_pipe) {
+    uint32_t n = 0;
+    for (const auto& d : gpu.recorded_draws) {
+        if (d.pipeline == filter_pipe) ++n;
+    }
+    return n;
+}
+
 } // namespace
 
 int main() {
@@ -342,45 +386,49 @@ int main() {
     GpuDriverV2Config cfg{};
     cfg.shader_target = ShaderTarget::Spirv;
     cfg.uber_instance_ring_bytes = 4096u; // intentionally small to exercise ring growth & retirement
+    cfg.max_pooled_layer_rts = 4u;
+    cfg.layer_rt_idle_frames_before_evict = 4u;
 
     CHECK(driver.init(makeMockOps(gpu), cfg));
 
-    // 1. Verify precompiled SPIR-V bytecode & exact BindingDesc slots (0 runtime compiler).
+    // 1. Verify precompiled SPIR-V bytecode & exact DongGpuShaderBindingDescV2 slots (0 runtime compiler).
     CHECK(gpu.pipelines.size() == 4);
     bool saw_uber = false;
     bool saw_slug = false;
     bool saw_video = false;
     bool saw_filter = false;
-    for (const auto& [_, p] : gpu.pipelines) {
+    DongGpuHandleV2 filter_pipe_handle = kInvalidGpuHandleV2;
+    for (const auto& [h, p] : gpu.pipelines) {
         CHECK(p.vs_magic == 0x07230203u && p.fs_magic == 0x07230203u);
         CHECK(p.blend_mode == DongGpuBlendModeV2::PremulAlpha);
         CHECK(p.triangle_strip);
         if (p.name == "uber_quad_v2") {
             saw_uber = true;
             CHECK(p.binding_count == 6);
-            CHECK(p.bindings[0].slot == 0 && p.bindings[0].kind == BindingKind::ConstantBuffer);
-            CHECK(p.bindings[1].slot == 1 && p.bindings[1].kind == BindingKind::Buffer);
-            CHECK(p.bindings[2].slot == 2 && p.bindings[2].kind == BindingKind::Buffer);
-            CHECK(p.bindings[3].slot == 3 && p.bindings[3].kind == BindingKind::Buffer);
-            CHECK(p.bindings[4].slot == 4 && p.bindings[4].kind == BindingKind::Texture);
-            CHECK(p.bindings[5].slot == 5 && p.bindings[5].kind == BindingKind::Sampler);
+            CHECK(p.bindings[0].slot == 0 && p.bindings[0].kind == DONG_GPU_BINDING_KIND_CONSTANT_BUFFER);
+            CHECK(p.bindings[1].slot == 1 && p.bindings[1].kind == DONG_GPU_BINDING_KIND_BUFFER);
+            CHECK(p.bindings[2].slot == 2 && p.bindings[2].kind == DONG_GPU_BINDING_KIND_BUFFER);
+            CHECK(p.bindings[3].slot == 3 && p.bindings[3].kind == DONG_GPU_BINDING_KIND_BUFFER);
+            CHECK(p.bindings[4].slot == 4 && p.bindings[4].kind == DONG_GPU_BINDING_KIND_TEXTURE);
+            CHECK(p.bindings[5].slot == 5 && p.bindings[5].kind == DONG_GPU_BINDING_KIND_SAMPLER);
         } else if (p.name == "slug_text_v2") {
             saw_slug = true;
             CHECK(p.binding_count == 5);
-            CHECK(p.bindings[0].slot == 0 && p.bindings[0].kind == BindingKind::ConstantBuffer);
-            CHECK(p.bindings[1].slot == 1 && p.bindings[1].kind == BindingKind::Buffer);
-            CHECK(p.bindings[2].slot == 2 && p.bindings[2].kind == BindingKind::Buffer);
-            CHECK(p.bindings[3].slot == 3 && p.bindings[3].kind == BindingKind::Texture);
-            CHECK(p.bindings[4].slot == 4 && p.bindings[4].kind == BindingKind::Texture);
+            CHECK(p.bindings[0].slot == 0 && p.bindings[0].kind == DONG_GPU_BINDING_KIND_CONSTANT_BUFFER);
+            CHECK(p.bindings[1].slot == 1 && p.bindings[1].kind == DONG_GPU_BINDING_KIND_BUFFER);
+            CHECK(p.bindings[2].slot == 2 && p.bindings[2].kind == DONG_GPU_BINDING_KIND_BUFFER);
+            CHECK(p.bindings[3].slot == 3 && p.bindings[3].kind == DONG_GPU_BINDING_KIND_TEXTURE);
+            CHECK(p.bindings[4].slot == 4 && p.bindings[4].kind == DONG_GPU_BINDING_KIND_TEXTURE);
         } else if (p.name == "video_yuv_v2") {
             saw_video = true;
             CHECK(p.binding_count == 6);
         } else if (p.name == "filter_blur_v2") {
             saw_filter = true;
+            filter_pipe_handle = h;
             CHECK(p.binding_count == 3);
         }
     }
-    CHECK(saw_uber && saw_slug && saw_video && saw_filter);
+    CHECK(saw_uber && saw_slug && saw_video && saw_filter && filter_pipe_handle != kInvalidGpuHandleV2);
 
     // 2. SlugCacheV2 + game_ui2 single render pass & <= 3 instanced draws.
     SlugCacheConfig scfg{};
@@ -406,9 +454,8 @@ int main() {
     CHECK(gpu.render_pass_count == 1);
     CHECK(gpu.draw_count <= 3);
     CHECK(st1.curve_rows_uploaded == cache.curveAllocatedRows() &&
-           st1.band_rows_uploaded == cache.bandAllocatedRows());
+          st1.band_rows_uploaded == cache.bandAllocatedRows());
     CHECK(st1.slug_bytes_uploaded > 0);
-    // Verify texture formats created are RGBA16_FLOAT (curve) and RG16_UINT (band).
     bool saw_curve_fp16 = false, saw_band_rg16u = false;
     for (const auto& [_, t] : gpu.textures) {
         if (t.format == DongGpuTextureFormatV2::RGBA16_FLOAT) saw_curve_fp16 = true;
@@ -440,7 +487,7 @@ int main() {
     CHECK(driver.renderFrame(stream, &cache, 1280, 720));
     const auto st3 = driver.lastFrameStats();
     CHECK(st3.curve_rows_uploaded == 1 && st3.band_rows_uploaded == 1);
-    CHECK(st3.slug_bytes_uploaded == 4096u * 8u + 4096u * 4u); // 48 KiB (< 64 KiB/frame target!)
+    CHECK(st3.slug_bytes_uploaded == 4096u * 8u + 4096u * 4u);
     std::printf("Frame3 (1 new glyph): dirty_curve_rows=%zu dirty_band_rows=%zu slug_bytes=%zu\n",
                 st3.curve_rows_uploaded, st3.band_rows_uploaded, st3.slug_bytes_uploaded);
 
@@ -448,8 +495,6 @@ int main() {
     gpu.auto_complete_fences = false;
     const uint64_t pinned_fence = gpu.completed_fence;
     gpu.resetFrameCounters();
-    // Force uber ring growth beyond 4096 B (40 + 4 = 44 instances * 128 B = 5632 B > 4096 B already grew on frame 1;
-    // render a second huge frame to guarantee growth while fence lags).
     DisplayListV2 big_dl;
     DrawListEmitterV2 big_emit(big_dl);
     for (int i = 0; i < 160; ++i) {
@@ -463,36 +508,130 @@ int main() {
     CHECK(driver.pendingRetiredBufferCount() >= 1);
     CHECK(gpu.completed_fence == pinned_fence);
 
-    // Advance fence past last submission -> next frame reaps retired buffers cleanly!
     gpu.completed_fence = driver.lastSubmittedFence();
     driver.reapCompleted();
     CHECK(driver.pendingRetiredBufferCount() == 0);
     CHECK(driver.lastFrameStats().retired_buffers_reaped >= 1);
 
-    // 6. Layer offscreen RT pool + composite + offscreen frame target.
+    // 6. Tight element-bounds offscreen layer RT (NOT full viewport!) + empty layer culling.
     gpu.auto_complete_fences = true;
     DisplayListV2 layer_dl;
     DrawListEmitterV2 layer_emit(layer_dl);
-    layer_emit.pushLayer(99u, 0.5f, nullptr, {0, 0, 200, 100});
-    layer_emit.emitRect({10, 10, 50, 50}, 0xFF0000FFu);
+    layer_emit.pushLayer(99u, 0.5f, nullptr, {120, 80, 200, 100});
+    layer_emit.emitRect({130, 90, 50, 50}, 0xFF0000FFu);
+    layer_emit.popLayer();
+    // Empty layer with 0 draws must be culled cleanly without allocating an RT!
+    layer_emit.pushLayer(100u, 0.5f, nullptr, {400, 200, 300, 300});
     layer_emit.popLayer();
     GPUCommandStreamV2 layer_stream;
     RenderBatchCompilerV2 layer_compiler;
     layer_compiler.compile(layer_dl, layer_stream);
 
-    DongGpuTextureDescV2 off_desc{640, 480, DongGpuTextureFormatV2::RGBA8_UNORM, true, "test_offscreen"};
+    DongGpuTextureDescV2 off_desc{};
+    off_desc.width = 1280;
+    off_desc.height = 720;
+    off_desc.format = DongGpuTextureFormatV2::RGBA8_UNORM;
+    off_desc.render_target = DONG_TRUE;
+    off_desc.debug_name = "test_offscreen_1280x720";
     DongGpuHandleV2 off_rt = mockCreateTexture(&gpu, &off_desc);
     gpu.resetFrameCounters();
-    CHECK(driver.renderFrameOffscreen(layer_stream, &cache, off_rt, 640, 480));
+    CHECK(driver.renderFrameOffscreen(layer_stream, &cache, off_rt, 1280, 720));
     CHECK(driver.lastFrameStats().layer_composites == 1);
     CHECK(driver.pooledLayerRtCount() == 1);
     CHECK(gpu.pass_targets.front() == off_rt);
+    // Find the offscreen layer pass size -> must be tight (<= 224x128), NOT 1280x720!
+    bool found_tight_layer_pass = false;
+    for (size_t i = 0; i < gpu.pass_targets.size(); ++i) {
+        if (gpu.pass_targets[i] != off_rt) {
+            const auto [pw, ph] = gpu.pass_sizes[i];
+            CHECK(pw <= 224u && ph <= 128u);
+            found_tight_layer_pass = true;
+        }
+    }
+    CHECK(found_tight_layer_pass);
     // Re-render to verify RT pool reuse (count stays 1).
-    CHECK(driver.renderFrameOffscreen(layer_stream, &cache, off_rt, 640, 480));
+    CHECK(driver.renderFrameOffscreen(layer_stream, &cache, off_rt, 1280, 720));
     CHECK(driver.pooledLayerRtCount() == 1);
+
+    // 7. Bounded LRU eviction on layer_rt_pool_ across 20 distinct layer sizes (simulating resizes).
+    uint32_t total_evicted = 0;
+    for (int step = 0; step < 20; ++step) {
+        DisplayListV2 r_dl;
+        DrawListEmitterV2 r_emit(r_dl);
+        const float w = 80.0f + static_cast<float>(step * 20);
+        const float h = 60.0f + static_cast<float>(step * 18);
+        r_emit.pushLayer(200u + static_cast<uint64_t>(step), 0.75f, nullptr, {16.0f, 16.0f, w, h});
+        r_emit.emitRect({16.0f, 16.0f, w, h}, 0x00FF88FFu);
+        r_emit.popLayer();
+        GPUCommandStreamV2 r_stream;
+        layer_compiler.compile(r_dl, r_stream);
+        CHECK(driver.renderFrameOffscreen(r_stream, &cache, off_rt, 1280, 720));
+        total_evicted += driver.lastFrameStats().layer_rts_evicted;
+        CHECK(driver.pooledLayerRtCount() <= cfg.max_pooled_layer_rts);
+    }
+    CHECK(total_evicted >= 15u);
+    std::printf("Layer RT pool LRU: pooled=%zu (cap=%zu) bytes=%zu total_evicted=%u\n",
+                driver.pooledLayerRtCount(), cfg.max_pooled_layer_rts,
+                driver.pooledLayerRtBytes(), total_evicted);
+
+    // 8. backdrop-filter tight subrect copy (zero full-viewport 1280x720 copy for 60x40 widget!).
+    {
+        DisplayListV2 bf_dl;
+        DrawListEmitterV2 bf_emit(bf_dl);
+        bf_emit.emitRect({0, 0, 1280, 720}, 0x223344FFu);
+        FilterEffectV2 bf{};
+        bf.blur_radius = 8.0f;
+        bf_emit.emitBackdropFilter({300, 200, 60, 40}, bf, {8, 8, 8, 8});
+        GPUCommandStreamV2 bf_stream;
+        layer_compiler.compile(bf_dl, bf_stream);
+
+        gpu.resetFrameCounters();
+        CHECK(driver.renderFrameOffscreen(bf_stream, &cache, off_rt, 1280, 720));
+        CHECK(gpu.tex_copies.size() == 1);
+        const MockTextureCopy& tc = gpu.tex_copies[0];
+        CHECK(tc.src_tex == off_rt);
+        CHECK(tc.w <= 144u && tc.h <= 128u);
+        CHECK(tc.src_x > 250u && tc.src_y > 150u);
+        const uint32_t kawase_draws = countFilterDraws(gpu, filter_pipe_handle);
+        CHECK(kawase_draws >= 4u); // Dual-Kawase downsample + upsample pyramid for blur(8px) > 4px
+        std::printf("Backdrop subrect copy: src=(%u,%u) size=%ux%u (viewport 1280x720) kawase_draws=%u\n",
+                    tc.src_x, tc.src_y, tc.w, tc.h, kawase_draws);
+    }
+
+    // 9. Dual-Kawase (blur=16px) vs 13-tap Gaussian (blur=3px) vs Color-Matrix-Only (blur=0px).
+    {
+        auto runFilterMode = [&](float blur_px, bool color_mat) -> uint32_t {
+            DisplayListV2 f_dl;
+            DrawListEmitterV2 f_emit(f_dl);
+            FilterEffectV2 fe{};
+            fe.blur_radius = blur_px;
+            fe.has_color_matrix = color_mat;
+            if (color_mat) {
+                fe.color_row0[0] = 0.5f;
+            }
+            f_emit.pushLayer(500u, 1.0f, nullptr, {40, 40, 120, 90}, &fe);
+            f_emit.emitRect({50, 50, 80, 60}, 0xFFFFFFFFu);
+            f_emit.popLayer();
+            GPUCommandStreamV2 f_stream;
+            layer_compiler.compile(f_dl, f_stream);
+            gpu.resetFrameCounters();
+            CHECK(driver.renderFrameOffscreen(f_stream, &cache, off_rt, 1280, 720));
+            return countFilterDraws(gpu, filter_pipe_handle);
+        };
+
+        const uint32_t draws_cm_only = runFilterMode(0.0f, true);
+        const uint32_t draws_gauss_3px = runFilterMode(3.0f, false);
+        const uint32_t draws_kawase_16px = runFilterMode(16.0f, false);
+        CHECK(draws_cm_only == 1u);
+        CHECK(draws_gauss_3px == 2u);
+        CHECK(draws_kawase_16px == 8u); // 4 downsample + 4 upsample passes for sigma=8 (L=4)
+        std::printf("Filter pass modes: cm_only=%u gauss_3px=%u kawase_16px=%u\n",
+                    draws_cm_only, draws_gauss_3px, draws_kawase_16px);
+    }
+
     mockDestroyTexture(&gpu, off_rt);
 
-    // 7. Shutdown reaps every single GPU resource (0 leaks).
+    // 10. Shutdown reaps every single GPU resource (0 leaks).
     driver.shutdown();
     CHECK(gpu.buffers.empty());
     CHECK(gpu.textures.empty());

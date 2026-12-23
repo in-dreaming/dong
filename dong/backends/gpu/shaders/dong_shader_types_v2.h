@@ -46,6 +46,7 @@ enum {
     DONG_UBER_FLAG_STROKE_DASHED      = 1u << 3, // RoundedRectStroke: dashed stroke pattern
     DONG_UBER_FLAG_STROKE_DOTTED      = 1u << 4, // RoundedRectStroke: circular dotted stroke pattern
     DONG_UBER_FLAG_ELLIPTICAL_RADII   = 1u << 5, // Percentage corner radii: elliptical scaling across rectSize
+    DONG_UBER_FLAG_ELLIPTICAL_CLIP    = 1u << 6, // Percentage clip corner radii: elliptical scaling across clip_rect
 };
 
 // Per-instance payload for uber_quad_v2.slang (StructuredBuffer<UberQuadInstanceV2>).
@@ -187,6 +188,8 @@ DONG_V2_STATIC_ASSERT(offsetof(DongSlugGlyphInstanceV2, clip_index) == 60, "clip
 enum {
     DONG_VIDEO_YUV_FLAG_FLIP_Y           = 1u << 0,
     DONG_VIDEO_YUV_FLAG_ELLIPTICAL_RADII = 1u << 1,
+    DONG_VIDEO_YUV_FLAG_PREMULTIPLIED    = 1u << 2,
+    DONG_VIDEO_YUV_FLAG_ELLIPTICAL_CLIP  = 1u << 3,
 };
 
 // Per-instance payload for video_yuv_v2.slang (StructuredBuffer<VideoYuvInstanceV2>), 128 bytes.
@@ -213,34 +216,39 @@ DongVideoYuvInstanceV2;
 
 DONG_V2_STATIC_ASSERT(sizeof(DongVideoYuvInstanceV2) == 128, "DongVideoYuvInstanceV2 must be 128 bytes");
 
-// Filter & Backdrop-Filter uniforms for filter_blur_v2.slang (cbuffer FilterUniformsV2), 176 bytes.
+// Filter & Backdrop-Filter uniforms for filter_blur_v2.slang (cbuffer FilterUniformsV2), 240 bytes.
 enum {
     DONG_FILTER_FLAG_ELLIPTICAL_RADII = 1u << 0,
     DONG_FILTER_FLAG_APPLY_COLOR_MTX  = 1u << 1,
+    DONG_FILTER_FLAG_ELLIPTICAL_CLIP  = 1u << 2,
+    DONG_FILTER_FLAG_KAWASE_DOWN      = 1u << 3,
+    DONG_FILTER_FLAG_KAWASE_UP        = 1u << 4,
 };
 
 #if defined(_MSC_VER)
 __declspec(align(16))
 #endif
 typedef struct DongFilterUniformsV2 {
-    float viewport[4];       // offset 0:  xy = target size (px), zw = inv target size
-    float rect[4];           // offset 16: destination quad (x, y, w, h) in target px
-    float uv_rect[4];        // offset 32: source texture UV (u0, v0, u1, v1)
-    float radii[4];          // offset 48: destination corner radii (tl, tr, br, bl)
-    float clip_rect[4];      // offset 64: clip rect (x0, y0, x1, y1)
-    float clip_radii[4];     // offset 80: clip corner radii (tl, tr, br, bl)
-    float blur_dir_sigma[4]; // offset 96: xy = blur step in UV per px, z = blur radius px, w = flags
+    float viewport[4];       // offset 0:   xy = target size (px), zw = inv target size
+    float rect[4];           // offset 16:  destination quad (x, y, w, h) in target px
+    float uv_rect[4];        // offset 32:  source texture UV (u0, v0, u1, v1)
+    float radii[4];          // offset 48:  destination corner radii (tl, tr, br, bl)
+    float clip_rect[4];      // offset 64:  clip rect (x0, y0, x1, y1)
+    float clip_radii[4];     // offset 80:  clip corner radii (tl, tr, br, bl)
+    float blur_dir_sigma[4]; // offset 96:  xy = blur step/halfpixel in UV, z = radius/scale, w = flags
     float color_row0[4];     // offset 112: xyz = R weights, w = unused
     float color_row1[4];     // offset 128: xyz = G weights, w = unused
     float color_row2[4];     // offset 144: xyz = B weights, w = unused
     float color_offset[4];   // offset 160: xyz = RGB bias, w = alpha/opacity multiplier
+    float transform[16];     // offset 176: column-major 4x4 parent/view transform matrix
 }
 #if !defined(_MSC_VER)
 __attribute__((aligned(16)))
 #endif
 DongFilterUniformsV2;
 
-DONG_V2_STATIC_ASSERT(sizeof(DongFilterUniformsV2) == 176, "DongFilterUniformsV2 must be 176 bytes");
+DONG_V2_STATIC_ASSERT(sizeof(DongFilterUniformsV2) == 240, "DongFilterUniformsV2 must be 240 bytes");
+DONG_V2_STATIC_ASSERT(offsetof(DongFilterUniformsV2, transform) == 176, "DongFilterUniformsV2 transform offset");
 
 #ifdef __cplusplus
 }
