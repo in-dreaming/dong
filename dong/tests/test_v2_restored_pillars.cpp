@@ -1,9 +1,14 @@
+#include "../backends/gpu/dong_gpu_vk_ops_v2.hpp"
 #include "../include/dong_platform.h"
 #include "../include/dong_render_v2.h"
 #include "../include/dong_tsfg_abi.h"
 #include "../include/dong_video_provider.h"
 #include "../include/dong_view_v2.h"
 #include "../src/core/dong_runtime_v2.hpp"
+#include "../src/render/font_face_registry.hpp"
+#include "../src/render/font_resolver_v2.hpp"
+#include "../src/render/slug/slug_text_system_v2.hpp"
+#include "../src/render/text_layout_core_v2.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -960,6 +965,576 @@ void testLiveReloader() {
     std::filesystem::remove(tmp, ec);
 }
 
+// ============================================================================
+// Helpers for Wave 4 Lavapipe pixel assertions (Tests 9..15)
+// ============================================================================
+std::vector<uint8_t> makeNineSliceBmp30() {
+    constexpr uint32_t w = 30u, h = 30u;
+    const uint32_t row_stride = ((w * 3u + 3u) / 4u) * 4u;
+    const uint32_t pixel_bytes = row_stride * h;
+    const uint32_t file_size = 54u + pixel_bytes;
+    std::vector<uint8_t> buf(file_size, 0u);
+    auto put16 = [&](size_t off, uint16_t v) {
+        buf[off] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto put32 = [&](size_t off, uint32_t v) {
+        buf[off] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+    buf[0] = 'B';
+    buf[1] = 'M';
+    put32(2, file_size);
+    put32(10, 54u);
+    put32(14, 40u);
+    put32(18, w);
+    put32(22, static_cast<uint32_t>(-static_cast<int32_t>(h))); // top-down DIB
+    put16(26, 1u);
+    put16(28, 24u);
+    put32(34, pixel_bytes);
+    for (uint32_t y = 0; y < h; ++y) {
+        const bool y_edge = (y < 10u || y >= 20u);
+        for (uint32_t x = 0; x < w; ++x) {
+            const bool x_edge = (x < 10u || x >= 20u);
+            uint8_t r = 0, g = 220, b = 40; // center = green
+            if (x_edge && y_edge) {
+                r = 255; g = 0; b = 0;      // corner = red
+            } else if (x_edge || y_edge) {
+                r = 0; g = 80; b = 255;     // edge = blue
+            }
+            const size_t off = 54u + static_cast<size_t>(y) * row_stride + static_cast<size_t>(x) * 3u;
+            buf[off + 0] = b;
+            buf[off + 1] = g;
+            buf[off + 2] = r;
+        }
+    }
+    return buf;
+}
+
+struct PillarsVfsData {
+    std::vector<uint8_t> nine_slice_bmp;
+};
+
+int pillarsVfsExists(DongFileSystem* fs, const char* path) {
+    if (!fs || !fs->user_data || !path) return 0;
+    return std::strcmp(path, "vfs://pillars/nine_slice_30.bmp") == 0 ? 1 : 0;
+}
+
+DongFileSystemResult pillarsVfsReadAll(DongFileSystem* fs, const char* path, DongFileData* out_data) {
+    if (!fs || !fs->user_data || !path || !out_data) return DONG_FS_ERR_INVALID_ARG;
+    if (std::strcmp(path, "vfs://pillars/nine_slice_30.bmp") != 0) return DONG_FS_ERR_NOT_FOUND;
+    const auto* d = static_cast<const PillarsVfsData*>(fs->user_data);
+    void* copy = std::malloc(d->nine_slice_bmp.size());
+    if (!copy) return DONG_FS_ERR_IO;
+    std::memcpy(copy, d->nine_slice_bmp.data(), d->nine_slice_bmp.size());
+    out_data->data = copy;
+    out_data->size = d->nine_slice_bmp.size();
+    return DONG_FS_OK;
+}
+
+void pillarsVfsFree(DongFileSystem* /*fs*/, DongFileData* data) {
+    if (data && data->data) {
+        std::free(data->data);
+        data->data = nullptr;
+        data->size = 0;
+    }
+}
+
+const DongFileSystemVTable kPillarsVfsVTable = {
+    &pillarsVfsExists,
+    &pillarsVfsReadAll,
+    &pillarsVfsFree,
+};
+
+const uint8_t* pxAt(const std::vector<uint8_t>& px, uint32_t w, uint32_t x, uint32_t y) {
+    return &px[(static_cast<size_t>(y) * w + x) * 4u];
+}
+
+// ============================================================================
+// Test 9: 9-slice border-image corner / edge / center colors (Lavapipe)
+// ============================================================================
+void testNineSliceBorderImage(DongRenderContextV2* ctx) {
+    std::printf("  [9] Testing 9-slice border-image corner/edge/center pixels (Lavapipe)...\n");
+    DongPlatform* plat = dong_platform_get();
+    DongFileSystem* prev_fs = dong_platform_get_file_system(plat);
+    PillarsVfsData vfs_data{makeNineSliceBmp30()};
+    DongFileSystem vfs{&kPillarsVfsVTable, &vfs_data};
+    dong_platform_set_file_system(plat, &vfs);
+
+    constexpr uint32_t W = 240, H = 180;
+    DongView* view = dong_view_v2_create(W, H);
+    CHECK(dong_render_ctx_v2_attach_view(ctx, view) == DONG_RESULT_OK);
+
+    const char* html =
+        "<!doctype html><html><head><style>"
+        "html,body{margin:0;padding:0;width:240px;height:180px;background:#000;}"
+        ".box{box-sizing:border-box;position:absolute;left:20px;top:20px;width:200px;height:140px;"
+        "  border:20px solid transparent;"
+        "  border-image-source:url('vfs://pillars/nine_slice_30.bmp');"
+        "  border-image-slice:10 fill;border-image-width:20px;border-image-repeat:stretch;}"
+        "</style></head><body><div class='box'></div></body></html>";
+    CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+
+    DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, W, H);
+    const float clear_blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt, clear_blk, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+
+    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4u, 0u);
+    uint32_t rw = 0, rh = 0;
+    CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+
+    const uint8_t* tl = pxAt(px, W, 30, 30);
+    const uint8_t* tr = pxAt(px, W, 210, 30);
+    const uint8_t* bl = pxAt(px, W, 30, 150);
+    const uint8_t* br = pxAt(px, W, 210, 150);
+    const uint8_t* top = pxAt(px, W, 120, 30);
+    const uint8_t* left = pxAt(px, W, 30, 90);
+    const uint8_t* ctr = pxAt(px, W, 120, 90);
+    CHECK_MSG(tl[0] > 220 && tl[1] < 30 && tl[2] < 30, "9-slice TL corner must be red");
+    CHECK_MSG(tr[0] > 220 && tr[1] < 30 && tr[2] < 30, "9-slice TR corner must be red");
+    CHECK_MSG(bl[0] > 220 && bl[1] < 30 && bl[2] < 30, "9-slice BL corner must be red");
+    CHECK_MSG(br[0] > 220 && br[1] < 30 && br[2] < 30, "9-slice BR corner must be red");
+    CHECK_MSG(top[2] > 220 && top[0] < 30, "9-slice top edge must be blue");
+    CHECK_MSG(left[2] > 220 && left[0] < 30, "9-slice left edge must be blue");
+    CHECK_MSG(ctr[1] > 190 && ctr[0] < 30 && ctr[2] < 70, "9-slice center fill must be green");
+
+    dong_render_ctx_v2_destroy_target(ctx, rt);
+    dong_render_ctx_v2_detach_view(ctx, view);
+    dong_view_v2_destroy(view);
+    dong_platform_set_file_system(plat, prev_fs);
+}
+
+// ============================================================================
+// Test 10: position: fixed visual invariance under scroll (Lavapipe)
+// ============================================================================
+void testPositionFixedScrollInvariance(DongRenderContextV2* ctx) {
+    std::printf("  [10] Testing position: fixed visual invariance under scroll (Lavapipe)...\n");
+    constexpr uint32_t W = 300, H = 240;
+    DongView* view = dong_view_v2_create(W, H);
+    CHECK(dong_render_ctx_v2_attach_view(ctx, view) == DONG_RESULT_OK);
+
+    const char* html =
+        "<!doctype html><html><head><style>"
+        "html,body{margin:0;padding:0;width:300px;background:#111;}"
+        "#spacer{position:relative;width:300px;height:1200px;}"
+        "#flow{position:absolute;left:20px;top:90px;width:80px;height:40px;background:#00ff00;}"
+        "#fix{position:fixed;left:20px;top:20px;width:80px;height:40px;background:#ff00ff;}"
+        "</style></head><body>"
+        "<div id='spacer'><div id='flow'></div></div>"
+        "<div id='fix'></div>"
+        "</body></html>";
+    CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+
+    DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, W, H);
+    const float clear_blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt, clear_blk, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+    std::vector<uint8_t> px0(static_cast<size_t>(W) * H * 4u, 0u);
+    uint32_t rw = 0, rh = 0;
+    CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px0.data(), px0.size(), &rw, &rh) == DONG_RESULT_OK);
+
+    const uint8_t* fix0 = pxAt(px0, W, 60, 40);
+    const uint8_t* flow0 = pxAt(px0, W, 60, 110);
+    CHECK(fix0[0] > 230 && fix0[1] < 20 && fix0[2] > 230);
+    CHECK(flow0[1] > 230 && flow0[0] < 20 && flow0[2] < 20);
+
+    // Scroll down 200px (delta_y > 0 moves content up).
+    CHECK(dong_view_v2_send_mouse_wheel(view, 150, 150, 0.0f, 200.0f) == DONG_RESULT_OK);
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt, clear_blk, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+    std::vector<uint8_t> px1(static_cast<size_t>(W) * H * 4u, 0u);
+    CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px1.data(), px1.size(), &rw, &rh) == DONG_RESULT_OK);
+
+    int fix_diff_px = 0;
+    for (uint32_t y = 22; y < 58; ++y) {
+        for (uint32_t x = 22; x < 98; ++x) {
+            const uint8_t* a = pxAt(px0, W, x, y);
+            const uint8_t* b = pxAt(px1, W, x, y);
+            if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) ++fix_diff_px;
+        }
+    }
+    const uint8_t* flow1 = pxAt(px1, W, 60, 110);
+    CHECK_MSG(fix_diff_px == 0, "position: fixed element pixels must be invariant under scroll");
+    CHECK_MSG(flow1[1] < 40, "scrolling down must move normal-flow #flow off-screen");
+
+    dong_render_ctx_v2_destroy_target(ctx, rt);
+    dong_render_ctx_v2_detach_view(ctx, view);
+    dong_view_v2_destroy(view);
+}
+
+// ============================================================================
+// Test 11: Multi-span IFC wrapping with mixed styles (Lavapipe)
+// ============================================================================
+void testMultiSpanIfcWrapping(DongRenderContextV2* ctx) {
+    std::printf("  [11] Testing multi-span IFC wrapping across line breaks (Lavapipe)...\n");
+    constexpr uint32_t W = 200, H = 160;
+    DongView* view = dong_view_v2_create(W, H);
+    CHECK(dong_render_ctx_v2_attach_view(ctx, view) == DONG_RESULT_OK);
+
+    const char* html =
+        "<!doctype html><html><head><style>"
+        "html,body{margin:0;padding:8px;width:200px;height:160px;background:#000;font-family:sans-serif;}"
+        "#wrap{width:140px;font-size:20px;line-height:1.3;}"
+        ".r{color:#ff0000;}"
+        ".g{color:#00ff00;}"
+        ".b{color:#0088ff;}"
+        "</style></head><body>"
+        "<div id='wrap'>"
+        "<span class='r'>RedAlpha </span>"
+        "<span class='g'>GreenBetaGamma </span>"
+        "<span class='b'>BlueDelta</span>"
+        "</div></body></html>";
+    CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+
+    DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, W, H);
+    const float clear_blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt, clear_blk, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+
+    DongNodeHandle wrap = DONG_NODE_HANDLE_INVALID;
+    CHECK(dong_dom_query_id_str(view, sv("wrap"), &wrap) == DONG_RESULT_OK);
+    const auto* wb = view->impl.absBoxFor(wrap);
+    CHECK_MSG(wb && wb->valid && wb->h > 44.0f, "multi-span IFC container must wrap onto multiple lines");
+
+    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4u, 0u);
+    uint32_t rw = 0, rh = 0;
+    CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+
+    double red_y_sum = 0.0, green_y_sum = 0.0, blue_y_sum = 0.0;
+    int red_cnt = 0, green_cnt = 0, blue_cnt = 0;
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const uint8_t* p = pxAt(px, W, x, y);
+            if (p[0] > 160 && p[1] < 60 && p[2] < 60) { red_y_sum += y; ++red_cnt; }
+            else if (p[1] > 160 && p[0] < 60 && p[2] < 60) { green_y_sum += y; ++green_cnt; }
+            else if (p[2] > 160 && p[0] < 60) { blue_y_sum += y; ++blue_cnt; }
+        }
+    }
+    CHECK(red_cnt > 20 && green_cnt > 20 && blue_cnt > 20);
+    const double red_cy = red_cnt ? (red_y_sum / red_cnt) : 0.0;
+    const double blue_cy = blue_cnt ? (blue_y_sum / blue_cnt) : 0.0;
+    CHECK_MSG(blue_cy > red_cy + 18.0, "blue span must wrap below red span across lines");
+    std::printf("      multi-span px: red=%d (cy=%.1f) green=%d blue=%d (cy=%.1f) box_h=%.1f\n",
+                red_cnt, red_cy, green_cnt, blue_cnt, blue_cy, wb ? wb->h : 0.0f);
+
+    dong_render_ctx_v2_destroy_target(ctx, rt);
+    dong_render_ctx_v2_detach_view(ctx, view);
+    dong_view_v2_destroy(view);
+}
+
+// ============================================================================
+// Test 12: Bidi RTL multi-line visual glyph ordering + right-aligned pixels
+// ============================================================================
+void testBidiRtlMultilineOrdering(DongRenderContextV2* ctx) {
+    std::printf("  [12] Testing Bidi RTL multi-line visual glyph ordering (Lavapipe)...\n");
+    using namespace dong::render;
+    using namespace dong::render::slug;
+
+    SlugTextSystemV2 text_sys;
+    FontResolverV2 resolver(text_sys.registry());
+    resolver.ensureSystemFontsScanned();
+
+    // Probe Hebrew U+05D0 ('א') or Arabic U+0645 ('م').
+    const uint32_t probe_cp = 0x05D0u;
+    ResolvedFont rf = resolver.findFallbackForCodepoint(probe_cp, "sans-serif", 400, false);
+    const FontHandle fh = rf.valid() ? text_sys.registerFontFile(rf.path, rf.face_index) : kInvalidFontHandle;
+    if (fh == kInvalidFontHandle) {
+        std::printf("      [SKIP] No Hebrew/RTL font installed on host\n");
+        return;
+    }
+
+    // Two distinct RTL lines separated by spaces to wrap cleanly at max_width=130px.
+    const std::string rtl_text =
+        "\xD7\x90\xD7\x91\xD7\x92\xD7\x93 \xD7\x94\xD7\x95\xD7\x96\xD7\x97 "
+        "\xD7\x98\xD7\x99\xD7\x9B\xD7\x9C \xD7\x9E\xD7\xA0\xD7\xA1\xD7\xA2";
+    InlineSpanInput span{};
+    span.style_run_id = 1;
+    span.utf8_text = rtl_text;
+    span.font_handle = fh;
+    span.color_rgba8 = 0xFFFFFFFFu;
+    span.font_size = 22.0f;
+
+    ParagraphStyle ps{};
+    ps.direction = TextDirectionMode::Rtl;
+    ps.text_align = TextAlignMode::Right;
+    ps.line_height = 1.3f;
+    ps.base_font_size_px = 22.0f;
+
+    ParagraphLayoutCache cache;
+    const uint64_t h = hashParagraphInput(ps, &span, 1);
+    const ParagraphLayout* lay = cache.getOrLayout(
+        h, 130.0f, ps, &span, 1, &SlugTextSystemV2::textShaperCallback, &text_sys);
+    CHECK(lay != nullptr && lay->lines.size() >= 2u);
+    if (lay && lay->lines.size() >= 2u) {
+        for (size_t li = 0; li < lay->lines.size(); ++li) {
+            const auto& ln = lay->lines[li];
+            CHECK(ln.run_count > 0u);
+            // Collect glyphs on this line and check UAX #9 L2 reversal: higher cluster sits left of lower cluster.
+            std::vector<std::pair<uint32_t, float>> cluster_x;
+            for (uint32_t ri = 0; ri < ln.run_count; ++ri) {
+                const auto& r = lay->positioned_runs[ln.run_offset + ri];
+                for (uint32_t gi = 0; gi < r.glyph_count; ++gi) {
+                    const auto& g = lay->positioned_glyphs[r.glyph_offset + gi];
+                    cluster_x.push_back({g.cluster, g.x});
+                }
+            }
+            CHECK(cluster_x.size() >= 2u);
+            if (cluster_x.size() >= 2u) {
+                std::sort(cluster_x.begin(), cluster_x.end(),
+                          [](const auto& a, const auto& b) { return a.first < b.first; });
+                CHECK_MSG(cluster_x.back().second < cluster_x.front().second,
+                          "RTL line glyphs must run right-to-left (higher cluster x < lower cluster x)");
+            }
+        }
+    }
+
+    // Pixel verification via full HTML/CSS render with right-aligned RTL container.
+    constexpr uint32_t W = 260, H = 120;
+    DongView* view = dong_view_v2_create(W, H);
+    CHECK(dong_render_ctx_v2_attach_view(ctx, view) == DONG_RESULT_OK);
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "html,body{margin:0;padding:8px;width:260px;height:120px;background:#000;}"
+        "#rtl{width:240px;direction:rtl;text-align:right;color:#fff;font-size:22px;font-family:sans-serif;}"
+        "</style></head><body><div id='rtl'>\xD7\x90\xD7\x91\xD7\x92\xD7\x93</div></body></html>";
+    CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+
+    DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, W, H);
+    const float clear_blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt, clear_blk, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4u, 0u);
+    uint32_t rw = 0, rh = 0;
+    CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+    int left_cov = 0, right_cov = 0;
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            if (pxAt(px, W, x, y)[0] > 100) {
+                if (x < W / 2u) ++left_cov;
+                else ++right_cov;
+            }
+        }
+    }
+    CHECK_MSG(right_cov > 30 && right_cov > left_cov, "RTL right-aligned text must render on right half");
+    std::printf("      RTL lines=%zu left_cov=%d right_cov=%d\n",
+                lay ? lay->lines.size() : 0u, left_cov, right_cov);
+
+    dong_render_ctx_v2_destroy_target(ctx, rt);
+    dong_render_ctx_v2_detach_view(ctx, view);
+    dong_view_v2_destroy(view);
+}
+
+// ============================================================================
+// Test 13: Variable font wght width & ink coverage delta (Lavapipe)
+// ============================================================================
+void testVariableFontWeightDelta(DongRenderContextV2* ctx) {
+    std::printf("  [13] Testing variable font wght width/coverage delta (Lavapipe)...\n");
+    using namespace dong::render;
+    using namespace dong::render::slug;
+
+    constexpr uint32_t kWghtTag = 0x77676874u; // 'wght'
+    FontFaceRegistry reg;
+    FontResolverV2 res(reg);
+    res.ensureSystemFontsScanned();
+
+    std::string vf_path;
+    uint32_t vf_idx = 0;
+    std::string vf_family;
+    bool vf_is_mono = false;
+    float wght_min = 300.0f, wght_max = 700.0f;
+
+    const auto indexed = res.getIndexedFonts();
+    for (int pass = 0; pass < 2 && vf_path.empty(); ++pass) {
+        const bool require_proportional = (pass == 0);
+        for (const auto& rec : indexed) {
+            if (rec.path.empty()) continue;
+            if (require_proportional && rec.is_monospace) continue;
+            auto face = reg.getOrLoadFace(rec.path, rec.face_index);
+            if (!face || !face->isVariable()) continue;
+            for (const auto& ax : face->variationAxes()) {
+                if (ax.tag == kWghtTag && ax.max_value > ax.min_value + 100.0f) {
+                    vf_path = rec.path;
+                    vf_idx = rec.face_index;
+                    vf_family = rec.family;
+                    vf_is_mono = rec.is_monospace;
+                    wght_min = ax.min_value;
+                    wght_max = ax.max_value;
+                    break;
+                }
+            }
+            if (!vf_path.empty()) break;
+        }
+    }
+
+    if (vf_path.empty()) {
+        std::printf("      [SKIP] No variable font with wght axis installed on host\n");
+        return;
+    }
+
+    // Verify HarfBuzz variation outline/coverage delta using Slug + FontFaceRegistry.
+    auto vf_face = reg.getOrLoadFace(vf_path, vf_idx);
+    CHECK(vf_face != nullptr);
+    uint32_t gid_h = 0;
+    CHECK(FontFaceRegistry::getNominalGlyph(*vf_face, 'H', gid_h));
+    FontVariationParams vp_light{wght_min, 100.0f, false, 48.0f};
+    FontVariationParams vp_bold{wght_max, 100.0f, false, 48.0f};
+    int32_t adv_light = 0, adv_bold = 0;
+    CHECK(FontFaceRegistry::getGlyphAdvance(*vf_face, gid_h, adv_light, &vp_light));
+    CHECK(FontFaceRegistry::getGlyphAdvance(*vf_face, gid_h, adv_bold, &vp_bold));
+    std::vector<QuadraticBezier> c_light, c_bold;
+    BBox b_light{}, b_bold{};
+    CHECK(FontFaceRegistry::getGlyphOutline(*vf_face, gid_h, c_light, &b_light, &vp_light));
+    CHECK(FontFaceRegistry::getGlyphOutline(*vf_face, gid_h, c_bold, &b_bold, &vp_bold));
+
+    // Render light vs bold in HTML/CSS via Lavapipe and compare white-ink coverage pixels.
+    constexpr uint32_t W = 380, H = 160;
+    DongView* view = dong_view_v2_create(W, H);
+    CHECK(dong_render_ctx_v2_attach_view(ctx, view) == DONG_RESULT_OK);
+    char html[768];
+    std::snprintf(
+        html, sizeof(html),
+        "<!doctype html><html><head><style>"
+        "html,body{margin:0;padding:8px;width:380px;height:160px;background:#000;color:#fff;font-family:'%s';}"
+        ".t{font-size:40px;line-height:1.2;}"
+        "#light{font-weight:%d;}"
+        "#bold{font-weight:%d;}"
+        "</style></head><body>"
+        "<div id='light' class='t'>HAMBURG</div>"
+        "<div id='bold' class='t'>HAMBURG</div>"
+        "</body></html>",
+        vf_family.c_str(),
+        static_cast<int>(wght_min),
+        static_cast<int>(wght_max));
+    CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+
+    DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, W, H);
+    const float clear_blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt, clear_blk, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4u, 0u);
+    uint32_t rw = 0, rh = 0;
+    CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+
+    auto inkSum = [&](uint32_t y0, uint32_t y1) -> uint64_t {
+        uint64_t s = 0;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                s += pxAt(px, W, x, y)[0];
+            }
+        }
+        return s;
+    };
+    const uint64_t light_ink = inkSum(8, 56);
+    const uint64_t bold_ink = inkSum(56, 112);
+    CHECK_MSG(bold_ink > light_ink, "bold variable font wght must produce greater ink coverage than light");
+    bool curves_differ = (c_bold.size() != c_light.size());
+    for (size_t i = 0; !curves_differ && i < c_bold.size(); ++i) {
+        if (std::fabs(c_bold[i].p0.x - c_light[i].p0.x) > 1e-4f ||
+            std::fabs(c_bold[i].p1.x - c_light[i].p1.x) > 1e-4f) {
+            curves_differ = true;
+        }
+    }
+    CHECK_MSG(curves_differ, "variable font wght outlines must differ between min and max weight");
+    if (!vf_is_mono) {
+        CHECK(adv_bold != adv_light || std::fabs((b_bold.max_x - b_bold.min_x) - (b_light.max_x - b_light.min_x)) > 1e-3f);
+    }
+    std::printf("      varfont '%s' mono=%d wght=[%.0f..%.0f] adv=(%d,%d) ink=(%llu,%llu)\n",
+                vf_family.c_str(), vf_is_mono ? 1 : 0, wght_min, wght_max, adv_light, adv_bold,
+                static_cast<unsigned long long>(light_ink),
+                static_cast<unsigned long long>(bold_ink));
+
+    dong_render_ctx_v2_destroy_target(ctx, rt);
+    dong_render_ctx_v2_detach_view(ctx, view);
+    dong_view_v2_destroy(view);
+}
+
+// ============================================================================
+// Test 14: Dual-Kawase blur(16px) smoothness via HTML/CSS (Lavapipe)
+// ============================================================================
+void testDualKawaseBlur16Smoothness(DongRenderContextV2* ctx) {
+    std::printf("  [14] Testing Dual-Kawase blur(16px) smoothness via HTML/CSS (Lavapipe)...\n");
+    constexpr uint32_t W = 240, H = 200;
+    DongView* view = dong_view_v2_create(W, H);
+    CHECK(dong_render_ctx_v2_attach_view(ctx, view) == DONG_RESULT_OK);
+
+    const char* html =
+        "<!doctype html><html><head><style>"
+        "html,body{margin:0;padding:0;width:240px;height:200px;background:#000;position:relative;}"
+        ".bar{position:absolute;left:80px;top:40px;width:40px;height:120px;"
+        "  background:#ffffff;filter:blur(16px);}"
+        "</style></head><body><div class='bar'></div></body></html>";
+    CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+
+    DongRenderTargetV2 rt = dong_render_ctx_v2_create_target(ctx, W, H);
+    const float clear_blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt, clear_blk, DONG_TRUE, nullptr) == DONG_RESULT_OK);
+
+    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4u, 0u);
+    uint32_t rw = 0, rh = 0;
+    CHECK(dong_render_ctx_v2_readback_rgba(ctx, rt, px.data(), px.size(), &rw, &rh) == DONG_RESULT_OK);
+
+    const uint8_t ctr = pxAt(px, W, 100, 100)[0];
+    const uint8_t tail16 = pxAt(px, W, 136, 100)[0]; // +16px past right edge x=120
+    CHECK(ctr > 120u);
+    CHECK_MSG(tail16 >= 8u, "Dual-Kawase blur(16px) must preserve smooth non-zero tail at +16px");
+    uint8_t prev = ctr;
+    int non_mono = 0;
+    for (uint32_t x = 101; x <= 155; ++x) {
+        const uint8_t cur = pxAt(px, W, x, 100)[0];
+        if (cur > static_cast<uint8_t>(prev + 2u)) ++non_mono;
+        prev = cur;
+    }
+    CHECK_MSG(non_mono == 0, "blur(16px) falloff must be monotonically non-increasing (zero ghosting)");
+    std::printf("      blur16 ctr=%u tail16=%u non_mono=%d\n", ctr, tail16, non_mono);
+
+    dong_render_ctx_v2_destroy_target(ctx, rt);
+    dong_render_ctx_v2_detach_view(ctx, view);
+    dong_view_v2_destroy(view);
+}
+
+// ============================================================================
+// Test 15: 2-frames-in-flight single-submit GPU telemetry
+// ============================================================================
+void testSingleSubmitTwoFramesInFlight(DongRenderContextV2* ctx) {
+    std::printf("  [15] Testing 2-frames-in-flight single-submit GPU stats (Lavapipe)...\n");
+    auto* vk = static_cast<dong::gpu_backend::v2::VulkanOpsV2*>(dong_render_ctx_v2_get_vulkan_ops(ctx));
+    CHECK(vk != nullptr);
+    if (!vk) return;
+    CHECK(vk->liveCounts().frames_in_flight_limit == 2u);
+
+    constexpr uint32_t W = 256, H = 160;
+    DongView* view = dong_view_v2_create(W, H);
+    CHECK(dong_render_ctx_v2_attach_view(ctx, view) == DONG_RESULT_OK);
+    const char* html =
+        "<!doctype html><html><body style='margin:0;background:#1e293b;color:#f8fafc;padding:12px;'>"
+        "<div style='width:200px;height:60px;background:linear-gradient(90deg,#ef4444,#3b82f6);border-radius:10px;'></div>"
+        "<div style='margin-top:8px;font-size:18px;'>Single Submit</div>"
+        "</body></html>";
+    CHECK(dong_view_v2_load_html(view, sv(html)) == DONG_RESULT_OK);
+
+    DongRenderTargetV2 rt_a = dong_render_ctx_v2_create_target(ctx, W, H);
+    DongRenderTargetV2 rt_b = dong_render_ctx_v2_create_target(ctx, W, H);
+    const float clear_bg[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+    DongRenderFrameStatsV2 st_a{}, st_b{};
+    const uint64_t sub0 = vk->queueSubmitCount();
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt_a, clear_bg, DONG_TRUE, &st_a) == DONG_RESULT_OK);
+    const uint64_t sub1 = vk->queueSubmitCount();
+    CHECK_MSG(sub1 - sub0 == 1u, "frame A must execute in exactly 1 vkQueueSubmit");
+
+    dong_view_v2_mark_dirty(view);
+    CHECK(dong_render_ctx_v2_render_view(ctx, view, rt_b, clear_bg, DONG_TRUE, &st_b) == DONG_RESULT_OK);
+    const uint64_t sub2 = vk->queueSubmitCount();
+    CHECK_MSG(sub2 - sub1 == 1u, "back-to-back frame B must execute in exactly 1 vkQueueSubmit");
+    CHECK(st_a.render_passes >= 1u && st_b.render_passes >= 1u);
+    std::printf("      frames_in_flight=%u submits_A=%llu submits_B=%llu\n",
+                vk->liveCounts().frames_in_flight_limit,
+                static_cast<unsigned long long>(sub1 - sub0),
+                static_cast<unsigned long long>(sub2 - sub1));
+
+    dong_render_ctx_v2_destroy_target(ctx, rt_a);
+    dong_render_ctx_v2_destroy_target(ctx, rt_b);
+    dong_render_ctx_v2_detach_view(ctx, view);
+    dong_view_v2_destroy(view);
+}
+
 } // namespace
 
 int main() {
@@ -981,6 +1556,13 @@ int main() {
         testTextCaretSelectionClipboard();
         testTableLayout();
         testLiveReloader();
+        testNineSliceBorderImage(ctx);
+        testPositionFixedScrollInvariance(ctx);
+        testMultiSpanIfcWrapping(ctx);
+        testBidiRtlMultilineOrdering(ctx);
+        testVariableFontWeightDelta(ctx);
+        testDualKawaseBlur16Smoothness(ctx);
+        testSingleSubmitTwoFramesInFlight(ctx);
         dong_render_ctx_v2_destroy(ctx);
     }
 
