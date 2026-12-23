@@ -1,0 +1,8 @@
+{
+  "name": "test_isolation_a",
+  "version": "1.0.0",
+  "entries": ["src/main.ts"],
+  "entryFile": "src/main.ts",
+  "entryFunction": "main",
+  "reflection": "full"
+}

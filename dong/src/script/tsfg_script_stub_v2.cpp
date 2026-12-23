@@ -107,11 +107,30 @@ DONG_API DongResult dong_script_v2_load_bytecode(DongScriptEngineV2* engine,
     return DONG_RESULT_ERR_NOT_IMPLEMENTED;
 }
 
+DONG_API DongResult dong_script_v2_register_static_modules(const DongStaticTsfgModuleEntry* entries,
+                                                             size_t count) {
+    (void)entries;
+    (void)count;
+    return DONG_RESULT_ERR_NOT_IMPLEMENTED;
+}
+
 DONG_API DongResult dong_script_v2_load_static_module(DongScriptEngineV2* engine,
                                                       const char* module_slug) {
     (void)engine;
     (void)module_slug;
     return DONG_RESULT_ERR_NOT_IMPLEMENTED;
+}
+
+DONG_API uint32_t dong_script_v2_get_module_count(const DongScriptEngineV2* engine) {
+    (void)engine;
+    return 0u;
+}
+
+DONG_API DongScriptTierV2 dong_script_v2_get_loaded_tier(const DongScriptEngineV2* engine,
+                                                         uint32_t module_index) {
+    (void)engine;
+    (void)module_index;
+    return DONG_SCRIPT_TIER_NONE;
 }
 
 DONG_API DongResult dong_script_v2_hot_reload_bytecode(DongScriptEngineV2* engine,
@@ -245,6 +264,10 @@ DONG_API DongResult dong_script_v2_get_last_error(const DongScriptEngineV2* engi
     return DONG_RESULT_ERR_NOT_IMPLEMENTED;
 }
 
+DONG_API void dong_script_v2_clear_last_error(DongScriptEngineV2* engine) {
+    (void)engine;
+}
+
 DONG_API DongResult dong_script_v2_export_profile_json(const DongScriptEngineV2* engine,
                                                        char* out_buf,
                                                        size_t out_cap,
@@ -255,7 +278,12 @@ DONG_API DongResult dong_script_v2_export_profile_json(const DongScriptEngineV2*
     return DONG_RESULT_ERR_NOT_IMPLEMENTED;
 }
 
-DONG_API const void* dong_tsfg_get_static_modules(size_t* out_count) {
+DONG_API void dong_tsfg_set_static_modules(const DongStaticTsfgModuleEntry* entries, size_t count) {
+    (void)entries;
+    (void)count;
+}
+
+DONG_API const DongStaticTsfgModuleEntry* dong_tsfg_get_static_modules(size_t* out_count) {
     if (out_count) *out_count = 0u;
     return nullptr;
 }

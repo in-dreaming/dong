@@ -217,11 +217,31 @@ struct ScopedEngine {
     }
 };
 
+static bool verifyLoadedTiers(const char* mode, const DongScriptEngineV2* script, std::string& out_detail) {
+    const uint32_t count = dong_script_v2_get_module_count(script);
+    if (count == 0u) {
+        out_detail = "no modules loaded";
+        return false;
+    }
+    const DongScriptTierV2 expected =
+        (std::strcmp(mode, "AOT") == 0) ? DONG_SCRIPT_TIER_AOT_DYNAMIC : DONG_SCRIPT_TIER_VM;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const DongScriptTierV2 actual = dong_script_v2_get_loaded_tier(script, i);
+        if (actual != expected) {
+            out_detail = "module[" + std::to_string(i) + "] tier=" + std::to_string(static_cast<int>(actual)) +
+                         " expected=" + std::to_string(static_cast<int>(expected));
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool createHeadlessEngine(const fs::path& resource_root,
                                  const fs::path& html_path,
                                  ScopedEngine& out,
                                  uint32_t width = 800,
-                                 uint32_t height = 600) {
+                                 uint32_t height = 600,
+                                 const char* expected_mode = nullptr) {
     const std::string html = readTextFile(html_path);
     if (html.empty()) {
         std::fprintf(stderr, "  [FAIL] Cannot read HTML file: %s\n", html_path.string().c_str());
@@ -251,6 +271,14 @@ static bool createHeadlessEngine(const fs::path& resource_root,
         std::fprintf(stderr, "  [FAIL] dong_script_v2_load_scripts_from_view failed for %s (%s)\n",
                      html_path.string().c_str(), queryLastTsfgError(out.script).c_str());
         return false;
+    }
+    if (expected_mode != nullptr) {
+        std::string tier_err;
+        if (!verifyLoadedTiers(expected_mode, out.script, tier_err)) {
+            std::fprintf(stderr, "  [FAIL] [%s] Hard tier check failed for %s: %s\n",
+                         expected_mode, html_path.string().c_str(), tier_err.c_str());
+            return false;
+        }
     }
     return true;
 }
@@ -306,7 +334,7 @@ static DongScriptArgV2 argStr(const char* s) noexcept {
 // ---------------------------------------------------------------------------
 static void testFuelAndBoundsTraps(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_fuel_trap.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_fuel_trap.html", eng, 800, 600, mode)) {
         reportResult(mode, "fuel_and_bounds_trap_distinction", false, "engine init failed");
         return;
     }
@@ -379,7 +407,7 @@ static void testFuelAndBoundsTraps(const char* mode, const fs::path& test_dir) {
 // ---------------------------------------------------------------------------
 static void testExceptionIsolation(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_exception_isolation.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_exception_isolation.html", eng, 800, 600, mode)) {
         reportResult(mode, "exception_isolation_and_recovery", false, "engine init failed");
         return;
     }
@@ -414,7 +442,7 @@ static void testExceptionIsolation(const char* mode, const fs::path& test_dir) {
 // ---------------------------------------------------------------------------
 static void testZeroGcDirectDraw(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_zero_gc_direct_draw.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_zero_gc_direct_draw.html", eng, 800, 600, mode)) {
         reportResult(mode, "zero_gc_direct_draw_1000_frames", false, "engine init failed");
         return;
     }
@@ -468,7 +496,7 @@ static void testZeroGcDirectDraw(const char* mode, const fs::path& test_dir) {
 // ---------------------------------------------------------------------------
 static void testReentrantClickAndUnicode(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng, 800, 600, mode)) {
         reportResult(mode, "reentrant_click_and_unicode_utf8", false, "engine init failed");
         return;
     }
@@ -523,6 +551,8 @@ static void testNullArgsAndMultiView(const char* mode, const fs::path& test_dir)
     uint32_t disp_vid = 0;
     const DongResult att_rc = dong_script_v2_attach_view(script, v_disp, "display", &disp_vid);
     const DongResult load_rc = dong_script_v2_load_scripts_from_view(script, v_main);
+    std::string tier_err;
+    const bool tier_ok = (load_rc == DONG_RESULT_OK) && verifyLoadedTiers(mode, script, tier_err);
 
     int64_t null_res = 0;
     DongResult null_rc = dong_script_v2_call(script, "broadcastMessage", nullptr, 2, &null_res);
@@ -550,7 +580,7 @@ static void testNullArgsAndMultiView(const char* mode, const fs::path& test_dir)
     dong_view_v2_destroy(v_main);
 
     const bool ok = (att_rc == DONG_RESULT_OK && disp_vid != 0u &&
-                     load_rc == DONG_RESULT_OK &&
+                     load_rc == DONG_RESULT_OK && tier_ok &&
                      null_rc == DONG_RESULT_ERR_INVALID_ARG &&
                      bc1_rc == DONG_RESULT_OK && msg_count1 == 1 &&
                      bc2_rc == DONG_RESULT_OK && msg_count2 == 2 &&
@@ -568,7 +598,7 @@ static void testNullArgsAndMultiView(const char* mode, const fs::path& test_dir)
 // ---------------------------------------------------------------------------
 static void testPropagationAndSubtreeRemoval(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng, 800, 600, mode)) {
         reportResult(mode, "propagation_and_subtree_teardown", false, "engine init failed");
         return;
     }
@@ -599,7 +629,7 @@ static void testPropagationAndSubtreeRemoval(const char* mode, const fs::path& t
 // ---------------------------------------------------------------------------
 static void testRc2DomMetricsAndMultiArg(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng, 800, 600, mode)) {
         reportResult(mode, "rc2_dom_metrics_and_multi_arg", false, "engine init failed");
         return;
     }
@@ -650,7 +680,7 @@ static void testProfilerChromeTraceExport(const char* mode, const fs::path& test
     std::string detail;
     {
         ScopedEngine eng;
-        if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
+        if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng, 800, 600, mode)) {
             detail = "engine init failed";
         } else {
             (void)eng.tick();
@@ -690,7 +720,7 @@ static void testProfilerChromeTraceExport(const char* mode, const fs::path& test
 // ---------------------------------------------------------------------------
 static void testRc3ScratchWriteAndReset(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_zero_gc_direct_draw.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_zero_gc_direct_draw.html", eng, 800, 600, mode)) {
         reportResult(mode, "rc3_scratch_write_and_reset_1000_frames", false, "engine init failed");
         return;
     }
@@ -739,7 +769,7 @@ static void testRc3ScratchWriteAndReset(const char* mode, const fs::path& test_d
 // ---------------------------------------------------------------------------
 static void testRc3AutoInitParity(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng, 800, 600, mode)) {
         reportResult(mode, "rc3_unified_loader_auto_init_parity", false, "engine init failed");
         return;
     }
@@ -756,7 +786,7 @@ static void testRc3AutoInitParity(const char* mode, const fs::path& test_dir) {
 // ---------------------------------------------------------------------------
 static void testV2HitTestAndLiveStyle(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng, 800, 600, mode)) {
         reportResult(mode, "v2_hit_test_and_live_style", false, "engine init failed");
         return;
     }
@@ -796,7 +826,7 @@ static void testP1RpgHudVirtlistAndZeroGc(const char* mode, const fs::path& test
     }
 
     ScopedEngine eng;
-    if (!createHeadlessEngine(rpg_dir, rpg_dir / "index.html", eng, 800, 600)) {
+    if (!createHeadlessEngine(rpg_dir, rpg_dir / "index.html", eng, 800, 600, mode)) {
         reportResult(mode, "p1_rpg_hud_virtlist_and_zero_gc_1000_frames", false, "engine init failed");
         return;
     }
@@ -887,7 +917,7 @@ static void testP1DevtoolsOverlayModuleSmoke(const char* mode, const fs::path& t
     }
 
     ScopedEngine eng;
-    if (!createHeadlessEngine(dt_dir, dt_dir / "index.html", eng, 800, 600)) {
+    if (!createHeadlessEngine(dt_dir, dt_dir / "index.html", eng, 800, 600, mode)) {
         reportResult(mode, "p1_devtools_overlay_module_smoke", false, "engine init failed");
         return;
     }
@@ -972,7 +1002,7 @@ static void testP3HostEventAndSharedScriptLifetime(const char* mode, const fs::p
     bool host_event_ok = false;
     {
         ScopedEngine eng;
-        if (createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng)) {
+        if (createHeadlessEngine(test_dir, test_dir / "test_reentrant_unicode.html", eng, 800, 600, mode)) {
             DongResult set_rc = dong_script_v2_set_host_event_callback(eng.script, cb, &cap);
             int64_t call_ret = 0;
             DongResult call_rc = dong_script_v2_call(eng.script, "triggerHostEvent", nullptr, 0, &call_ret);
@@ -1028,7 +1058,7 @@ static void testP3HostEventAndSharedScriptLifetime(const char* mode, const fs::p
 // ---------------------------------------------------------------------------
 static void testEcpMixedTierAndDetMath(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_mixed_tier_tpak.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_mixed_tier_tpak.html", eng, 800, 600, mode)) {
         reportResult(mode, "ecp_mixed_tier_and_det_math", false, "engine init failed");
         return;
     }
@@ -1078,7 +1108,7 @@ static void testEcpMixedTierAndDetMath(const char* mode, const fs::path& test_di
 // ---------------------------------------------------------------------------
 static void testEcpSignedTpakLivePatchAndRollback(const char* mode, const fs::path& test_dir) {
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_mixed_tier_tpak.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_mixed_tier_tpak.html", eng, 800, 600, mode)) {
         reportResult(mode, "ecp_signed_tpak_live_patch_and_rollback", false, "engine init failed");
         return;
     }
@@ -1319,6 +1349,8 @@ static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs
             const DongResult root_rc = dong_view_v2_set_resource_root(eng.view, toSv(root_str));
             const DongResult html_rc = dong_view_v2_load_html(eng.view, toSv(html));
             const DongResult load_rc = dong_script_v2_load_scripts_from_view(eng.script, eng.view);
+            std::string alloc_tier_err;
+            const bool alloc_tier_ok = (load_rc == DONG_RESULT_OK) && verifyLoadedTiers(mode, eng.script, alloc_tier_err);
 
             DongScriptArgV2 arg5 = argI32(5);
             int64_t bonus = 0;
@@ -1334,7 +1366,7 @@ static void testEcpHostAllocatorAndQuiescentHotReload(const char* mode, const fs
             const DongResult discard_post_rc = dong_script_v2_discard_pending_hot_reload(eng.script);
 
             setup_and_run_ok = (set_alloc_rc == DONG_RESULT_OK && root_rc == DONG_RESULT_OK &&
-                                html_rc == DONG_RESULT_OK && load_rc == DONG_RESULT_OK &&
+                                html_rc == DONG_RESULT_OK && load_rc == DONG_RESULT_OK && alloc_tier_ok &&
                                 call_rc == DONG_RESULT_OK && bonus == 51 &&
                                 tick1_rc == DONG_RESULT_OK && tick2_rc == DONG_RESULT_OK);
             hot_reload_idle_ok = (pending_before == DONG_FALSE && commit_idle_rc == DONG_RESULT_OK &&
@@ -1392,7 +1424,7 @@ static void testCapabilityDeniedTrapAndDynamicAotCheck(const char* mode, const f
     }
 
     ScopedEngine eng;
-    if (!createHeadlessEngine(test_dir, test_dir / "test_fuel_trap.html", eng)) {
+    if (!createHeadlessEngine(test_dir, test_dir / "test_fuel_trap.html", eng, 800, 600, mode)) {
         reportResult(mode, "capability_denied_trap17_and_dynamic_aot_recovery", false, "engine init failed");
         return;
     }
@@ -1417,6 +1449,385 @@ static void testCapabilityDeniedTrapAndDynamicAotCheck(const char* mode, const f
                  " rec=" + std::to_string((long long)rec));
 }
 
+// ---------------------------------------------------------------------------
+// 19. Wave 2: Two-Module Listener / Timer / rAF / Fetch ID Isolation + Capture
+// ---------------------------------------------------------------------------
+static void testMultiModuleIsolationAndCapturePhase(const char* mode, const fs::path& test_dir) {
+    const std::string html = readTextFile(test_dir / "test_isolation.html");
+    if (html.empty()) {
+        reportResult(mode, "w2_multi_module_isolation_and_capture", false, "cannot read test_isolation.html");
+        return;
+    }
+
+    ScopedEngine eng;
+    eng.view = dong_view_v2_create(800, 600);
+    if (!eng.view) {
+        reportResult(mode, "w2_multi_module_isolation_and_capture", false, "view create failed");
+        return;
+    }
+    const std::string root_str = test_dir.string();
+    (void)dong_view_v2_set_resource_root(eng.view, toSv(root_str));
+    (void)dong_view_v2_load_html(eng.view, toSv(html));
+    eng.script = dong_script_v2_create(eng.view, "main");
+    if (!eng.script) {
+        reportResult(mode, "w2_multi_module_isolation_and_capture", false, "script create failed");
+        return;
+    }
+
+    struct FetchRec {
+        uint32_t req_id = 0u;
+        std::string url;
+    };
+    std::vector<FetchRec> fetches;
+    auto fetch_cb = [](DongScriptEngineV2*, uint32_t, uint32_t req_id, const char* url, void* ud) {
+        auto* vec = static_cast<std::vector<FetchRec>*>(ud);
+        vec->push_back(FetchRec{req_id, url ? url : ""});
+    };
+    (void)dong_script_v2_set_fetch_callback(eng.script, fetch_cb, &fetches);
+
+    const bool is_aot = (std::strcmp(mode, "AOT") == 0);
+    const fs::path mod_a = test_dir / (is_aot ? "test_isolation_a.dll" : "test_isolation_a.tbc");
+    const fs::path mod_b = test_dir / (is_aot ? "test_isolation_b.dll" : "test_isolation_b.tbc");
+    const DongResult la = dong_script_v2_load_module(eng.script, mod_a.string().c_str());
+    const DongResult lb = dong_script_v2_load_module(eng.script, mod_b.string().c_str());
+
+    std::string tier_err;
+    const bool tiers_ok = (la == DONG_RESULT_OK && lb == DONG_RESULT_OK &&
+                           dong_script_v2_get_module_count(eng.script) == 2u &&
+                           verifyLoadedTiers(mode, eng.script, tier_err));
+    if (!tiers_ok) {
+        reportResult(mode, "w2_multi_module_isolation_and_capture", false,
+                     "load/tier failed: " + tier_err + " err=" + queryLastTsfgError(eng.script));
+        return;
+    }
+
+    const bool fetch_ids_distinct = (fetches.size() == 2u && fetches[0].req_id != fetches[1].req_id);
+    if (fetch_ids_distinct) {
+        const char* body_b = "FROM_B";
+        const char* body_a = "FROM_A";
+        (void)dong_script_v2_complete_fetch(
+            eng.script, fetches[1].req_id, 200,
+            reinterpret_cast<const uint8_t*>(body_b), std::strlen(body_b), nullptr);
+        (void)dong_script_v2_complete_fetch(
+            eng.script, fetches[0].req_id, 200,
+            reinterpret_cast<const uint8_t*>(body_a), std::strlen(body_a), nullptr);
+    }
+
+    DongNodeHandle btn_a = DONG_NODE_HANDLE_INVALID;
+    DongNodeHandle btn_b = DONG_NODE_HANDLE_INVALID;
+    DongNodeHandle cap_inner = DONG_NODE_HANDLE_INVALID;
+    (void)dong_dom_query_id_str(eng.view, DongStringView{"btn-a", 5}, &btn_a);
+    (void)dong_dom_query_id_str(eng.view, DongStringView{"btn-b", 5}, &btn_b);
+    (void)dong_dom_query_id_str(eng.view, DongStringView{"cap-inner", 9}, &cap_inner);
+
+    DongUiEvent click_a{};
+    click_a.kind = DONG_EVT_CLICK;
+    click_a.target = btn_a;
+    click_a.flags = DONG_EVT_FLAG_BUBBLES | DONG_EVT_FLAG_CANCELABLE;
+    (void)dong_event_dispatch(eng.view, &click_a, nullptr);
+
+    (void)eng.tick(15.0f);
+    int64_t mid_a = 0, mid_b = 0;
+    (void)dong_script_v2_call(eng.script, "getStateA", nullptr, 0, &mid_a);
+    (void)dong_script_v2_call(eng.script, "getStateB", nullptr, 0, &mid_b);
+
+    DongUiEvent click_b{};
+    click_b.kind = DONG_EVT_CLICK;
+    click_b.target = btn_b;
+    click_b.flags = DONG_EVT_FLAG_BUBBLES | DONG_EVT_FLAG_CANCELABLE;
+    (void)dong_event_dispatch(eng.view, &click_b, nullptr);
+    (void)eng.tick(35.0f);
+
+    DongUiEvent click_cap{};
+    click_cap.kind = DONG_EVT_CLICK;
+    click_cap.target = cap_inner;
+    click_cap.flags = DONG_EVT_FLAG_BUBBLES | DONG_EVT_FLAG_CANCELABLE;
+    (void)dong_event_dispatch(eng.view, &click_cap, nullptr);
+
+    int64_t end_a = 0, end_b = 0, cap_ord = 0;
+    (void)dong_script_v2_call(eng.script, "getStateA", nullptr, 0, &end_a);
+    (void)dong_script_v2_call(eng.script, "getStateB", nullptr, 0, &end_b);
+    (void)dong_script_v2_call(eng.script, "getCaptureOrderA", nullptr, 0, &cap_ord);
+
+    const bool ok = (fetch_ids_distinct &&
+                     mid_a == 1101 && mid_b == 11 &&
+                     end_a == 1101 && end_b == 1111 &&
+                     cap_ord == 123);
+    reportResult(mode, "w2_multi_module_isolation_and_capture", ok,
+                 "midA=" + std::to_string((long long)mid_a) +
+                 " midB=" + std::to_string((long long)mid_b) +
+                 " endA=" + std::to_string((long long)end_a) +
+                 " endB=" + std::to_string((long long)end_b) +
+                 " capOrd=" + std::to_string((long long)cap_ord));
+}
+
+// ---------------------------------------------------------------------------
+// 20. Wave 2: .tpak Live Patch Redirecting Active __dong_on_event & __dong_on_timer
+// ---------------------------------------------------------------------------
+static void testTpakLivePatchLifecycleCallbacks(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_tpak_callbacks.html", eng, 800, 600, mode)) {
+        reportResult(mode, "w2_tpak_live_patch_lifecycle_callbacks", false, "engine init failed");
+        return;
+    }
+
+    std::vector<uint8_t> tpak_bytes;
+    uint8_t pubkey32[32]{};
+    if (!readBinaryFileVec(test_dir / "test_tpak_callbacks_v2.tpak", tpak_bytes) ||
+        !readEd25519Pubkey32(test_dir / "test_tpak_callbacks.pubkey", pubkey32)) {
+        reportResult(mode, "w2_tpak_live_patch_lifecycle_callbacks", false, "missing .tpak/.pubkey fixture");
+        return;
+    }
+
+    std::vector<std::string> emitted;
+    auto host_cb = [](const char* ev, const char* payload, void* ud) {
+        if (ev && std::strcmp(ev, "tpak_cb") == 0) {
+            static_cast<std::vector<std::string>*>(ud)->emplace_back(payload ? payload : "");
+        }
+    };
+    (void)dong_script_v2_set_host_event_callback(eng.script, host_cb, &emitted);
+
+    DongNodeHandle btn = DONG_NODE_HANDLE_INVALID;
+    (void)dong_dom_query_id_str(eng.view, DongStringView{"tpak-btn", 8}, &btn);
+    DongUiEvent click_ev{};
+    click_ev.kind = DONG_EVT_CLICK;
+    click_ev.target = btn;
+    click_ev.flags = DONG_EVT_FLAG_BUBBLES | DONG_EVT_FLAG_CANCELABLE;
+
+    uint8_t base_act = 0u;
+    (void)dong_event_dispatch(eng.view, &click_ev, &base_act);
+    (void)dong_script_v2_call(eng.script, "scheduleTestTimer", nullptr, 0, nullptr);
+    (void)eng.tick(10.0f);
+    int64_t base_counts = 0;
+    (void)dong_script_v2_call(eng.script, "getBaseCounts", nullptr, 0, &base_counts);
+    const bool base_ok = (emitted.size() == 2u && emitted[0] == "event_base" && emitted[1] == "timer_base" &&
+                          base_act == 0u && base_counts == 101);
+
+    emitted.clear();
+    const DongResult pin_rc = dong_script_v2_set_tpak_public_key(eng.script, pubkey32);
+    uint64_t epoch = 0u;
+    const DongResult mount_rc = dong_script_v2_mount_tpak(eng.script, tpak_bytes.data(), tpak_bytes.size(), &epoch);
+    uint8_t patched_act = 0u;
+    (void)dong_event_dispatch(eng.view, &click_ev, &patched_act);
+    (void)dong_script_v2_call(eng.script, "scheduleTestTimer", nullptr, 0, nullptr);
+    (void)eng.tick(10.0f);
+    int64_t counts_during_patch = 0;
+    (void)dong_script_v2_call(eng.script, "getBaseCounts", nullptr, 0, &counts_during_patch);
+    const bool patch_ok = (pin_rc == DONG_RESULT_OK && mount_rc == DONG_RESULT_OK && epoch == 1u &&
+                           emitted.size() == 2u && emitted[0] == "event_patched" &&
+                           emitted[1].rfind("timer_patched:", 0) == 0 &&
+                           (patched_act & (DONG_EVT_ACTION_PREVENT_DEFAULT | DONG_EVT_ACTION_STOP_PROPAGATION)) ==
+                               (DONG_EVT_ACTION_PREVENT_DEFAULT | DONG_EVT_ACTION_STOP_PROPAGATION) &&
+                           counts_during_patch == 101);
+
+    emitted.clear();
+    const DongResult rb_rc = dong_script_v2_rollback_tpak(eng.script, nullptr);
+    uint8_t rb_act = 0u;
+    (void)dong_event_dispatch(eng.view, &click_ev, &rb_act);
+    (void)dong_script_v2_call(eng.script, "scheduleTestTimer", nullptr, 0, nullptr);
+    (void)eng.tick(10.0f);
+    int64_t counts_after_rb = 0;
+    (void)dong_script_v2_call(eng.script, "getBaseCounts", nullptr, 0, &counts_after_rb);
+    const bool rb_ok = (rb_rc == DONG_RESULT_OK && emitted.size() == 2u &&
+                        emitted[0] == "event_base" && emitted[1] == "timer_base" &&
+                        rb_act == 0u && counts_after_rb == 202);
+
+    reportResult(mode, "w2_tpak_live_patch_lifecycle_callbacks", base_ok && patch_ok && rb_ok,
+                 "base=" + std::to_string(base_ok ? 1 : 0) +
+                 " patch=" + std::to_string(patch_ok ? 1 : 0) +
+                 " rb=" + std::to_string(rb_ok ? 1 : 0) +
+                 " act=" + std::to_string(patched_act));
+}
+
+// ---------------------------------------------------------------------------
+// 21. Wave 2: Sticky Trap Code Retained Across flushAllModuleCmds()
+// ---------------------------------------------------------------------------
+static void testStickyTrapAfterFlush(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_fuel_trap.html", eng, 800, 600, mode)) {
+        reportResult(mode, "w2_sticky_trap_after_flush", false, "engine init failed");
+        return;
+    }
+
+    (void)dong_script_v2_call(eng.script, "scheduleBoundsTrapTimer", nullptr, 0, nullptr);
+    (void)eng.tick(16.0f);
+    const int32_t timer_trap = dong_script_v2_get_last_trap(eng.script);
+    DongTsfgTrapInfoV2 timer_info{};
+    const bool timer_has_info = (dong_script_v2_get_last_trap_info(eng.script, &timer_info) == DONG_TRUE);
+
+    dong_script_v2_clear_last_error(eng.script);
+    const int32_t after_clear = dong_script_v2_get_last_trap(eng.script);
+
+    (void)dong_script_v2_call(eng.script, "bindBoundsTrapClick", nullptr, 0, nullptr);
+    DongNodeHandle phase = DONG_NODE_HANDLE_INVALID;
+    (void)dong_dom_query_id_str(eng.view, DongStringView{"phase", 5}, &phase);
+    DongUiEvent click_ev{};
+    click_ev.kind = DONG_EVT_CLICK;
+    click_ev.target = phase;
+    click_ev.flags = DONG_EVT_FLAG_BUBBLES | DONG_EVT_FLAG_CANCELABLE;
+    (void)dong_event_dispatch(eng.view, &click_ev, nullptr);
+    const int32_t ev_trap = dong_script_v2_get_last_trap(eng.script);
+
+    dong_script_v2_clear_last_error(eng.script);
+    int64_t rec = 0;
+    const DongResult rec_rc = dong_script_v2_call(eng.script, "verifyPostTrapRecovery", nullptr, 0, &rec);
+
+    const bool ok = (timer_trap == kTsfgTrapBounds && timer_has_info &&
+                     after_clear == kTsfgTrapNone &&
+                     ev_trap == kTsfgTrapBounds &&
+                     rec_rc == DONG_RESULT_OK && rec == 1);
+    reportResult(mode, "w2_sticky_trap_after_flush", ok,
+                 "timerTrap=" + std::to_string(timer_trap) +
+                 " afterClear=" + std::to_string(after_clear) +
+                 " evTrap=" + std::to_string(ev_trap));
+}
+
+// ---------------------------------------------------------------------------
+// 22. Wave 2: >65,535-Byte Mutation + Traversal + ComputedStyle + SceneGraph
+// ---------------------------------------------------------------------------
+static void testLargeMutationAndExtendedUiApis(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_dom_mutation.html", eng, 800, 600, mode)) {
+        reportResult(mode, "w2_large_mutation_and_extended_ui_apis", false, "engine init failed");
+        return;
+    }
+
+    constexpr int32_t kLargeLen = 70000;
+    DongScriptArgV2 len_arg = argI32(kLargeLen);
+    int64_t large_ret = 0;
+    const DongResult large_rc = dong_script_v2_call(eng.script, "verifyLargeMutation", &len_arg, 1, &large_ret);
+
+    DongNodeHandle box = DONG_NODE_HANDLE_INVALID;
+    DongAtomId data_big_atom = DONG_ATOM_INVALID;
+    DongStringView attr_sv{};
+    const bool cpp_readback_ok =
+        (dong_dom_query_id_str(eng.view, DongStringView{"target-box", 10}, &box) == DONG_RESULT_OK &&
+         dong_atom_intern(eng.view, DongStringView{"data-big", 8}, &data_big_atom) == DONG_RESULT_OK &&
+         dong_dom_get_attr(eng.view, box, data_big_atom, &attr_sv) == DONG_RESULT_OK &&
+         attr_sv.len == static_cast<size_t>(kLargeLen) &&
+         std::memcmp(attr_sv.ptr + attr_sv.len - 4u, "END!", 4u) == 0);
+
+    int64_t ext_mask = 0;
+    const DongResult ext_rc = dong_script_v2_call(eng.script, "verifyExtendedUiApis", nullptr, 0, &ext_mask);
+
+    const bool ok = (large_rc == DONG_RESULT_OK && large_ret == kLargeLen && cpp_readback_ok &&
+                     ext_rc == DONG_RESULT_OK && ext_mask == 7);
+    reportResult(mode, "w2_large_mutation_and_extended_ui_apis", ok,
+                 "largeBytes=" + std::to_string((long long)large_ret) +
+                 " cppAttrLen=" + std::to_string((unsigned long long)attr_sv.len) +
+                 " extMask=" + std::to_string((long long)ext_mask) + "/7");
+}
+
+// ---------------------------------------------------------------------------
+// 23. Wave 2: VirtualList PageUp / PageDown via Real DongUiEvent
+// ---------------------------------------------------------------------------
+static void testVirtualListPageKeys(const char* mode, const fs::path& test_dir) {
+    ScopedEngine eng;
+    if (!createHeadlessEngine(test_dir, test_dir / "test_virtlist_keys.html", eng, 400, 300, mode)) {
+        reportResult(mode, "w2_virtlist_page_up_down_keys", false, "engine init failed");
+        return;
+    }
+    (void)eng.tick();
+
+    DongNodeHandle list = DONG_NODE_HANDLE_INVALID;
+    (void)dong_dom_query_id_str(eng.view, DongStringView{"list", 4}, &list);
+
+    auto sendKey = [&](DongKeyCode kc) {
+        DongUiEvent ev{};
+        ev.kind = DONG_EVT_KEY_DOWN;
+        ev.target = list;
+        ev.key_code = kc;
+        ev.flags = DONG_EVT_FLAG_BUBBLES | DONG_EVT_FLAG_CANCELABLE;
+        (void)dong_event_dispatch(eng.view, &ev, nullptr);
+    };
+
+    sendKey(DONG_KEY_PAGE_DOWN);
+    int64_t idx1 = -1;
+    (void)dong_script_v2_call(eng.script, "getFocusedIndex", nullptr, 0, &idx1);
+    sendKey(DONG_KEY_PAGE_DOWN);
+    int64_t idx2 = -1, top2 = -1;
+    (void)dong_script_v2_call(eng.script, "getFocusedIndex", nullptr, 0, &idx2);
+    (void)dong_script_v2_call(eng.script, "getScrollTopInt", nullptr, 0, &top2);
+    sendKey(DONG_KEY_PAGE_UP);
+    int64_t idx3 = -1;
+    (void)dong_script_v2_call(eng.script, "getFocusedIndex", nullptr, 0, &idx3);
+
+    const bool ok = (idx1 == 5 && idx2 == 10 && top2 > 0 && idx3 == 5);
+    reportResult(mode, "w2_virtlist_page_up_down_keys", ok,
+                 "idx1=" + std::to_string((long long)idx1) +
+                 " idx2=" + std::to_string((long long)idx2) +
+                 " top2=" + std::to_string((long long)top2) +
+                 " idx3=" + std::to_string((long long)idx3));
+}
+
+// ---------------------------------------------------------------------------
+// 24. Wave 2: Self-Hosted DevTools Live Target-View Style Editor
+// ---------------------------------------------------------------------------
+static void testDevtoolsLiveStyleEditor(const char* mode, const fs::path& test_dir) {
+    const fs::path dt_dir = resolveDataSubdir(test_dir, "devtools", "index.html");
+    if (dt_dir.empty()) {
+        reportResult(mode, "w2_devtools_live_style_editor", false, "cannot locate data/devtools/index.html");
+        return;
+    }
+
+    DongView* target_view = dong_view_v2_create(400, 300);
+    DongView* dt_view = dong_view_v2_create(800, 600);
+    if (!target_view || !dt_view) {
+        if (dt_view) dong_view_v2_destroy(dt_view);
+        if (target_view) dong_view_v2_destroy(target_view);
+        reportResult(mode, "w2_devtools_live_style_editor", false, "view create failed");
+        return;
+    }
+
+    const std::string target_html = "<!DOCTYPE html><html><body><div id='hero' style='color:#ffffff;'>Hero</div></body></html>";
+    (void)dong_view_v2_load_html(target_view, toSv(target_html));
+    const std::string dt_root = dt_dir.string();
+    const std::string dt_html = readTextFile(dt_dir / "index.html");
+    (void)dong_view_v2_set_resource_root(dt_view, toSv(dt_root));
+    (void)dong_view_v2_load_html(dt_view, toSv(dt_html));
+
+    DongScriptEngineV2* script = dong_script_v2_create(dt_view, "devtools");
+    uint32_t target_vid = 0u;
+    (void)dong_script_v2_attach_view(script, target_view, "target", &target_vid);
+    const DongResult load_rc = dong_script_v2_load_scripts_from_view(script, dt_view);
+    std::string tier_err;
+    const bool tier_ok = (load_rc == DONG_RESULT_OK) && verifyLoadedTiers(mode, script, tier_err);
+
+    DongNodeHandle hero = DONG_NODE_HANDLE_INVALID;
+    (void)dong_dom_query_id_str(target_view, DongStringView{"hero", 4}, &hero);
+    const std::string node_json =
+        "{\"nodeId\":" + std::to_string(hero.index) +
+        ",\"nodeGen\":" + std::to_string(hero.generation) +
+        ",\"tag\":\"div\",\"id\":\"hero\",\"className\":\"\","
+        "\"textPreview\":\"Hero\",\"childCount\":0,"
+        "\"box\":{\"x\":0,\"y\":0,\"width\":100,\"height\":40,"
+        "\"padding\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0},"
+        "\"border\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0},"
+        "\"margin\":{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}},"
+        "\"computedStyle\":{\"display\":\"block\"}}";
+
+    DongScriptArgV2 tv_arg = argStr("target");
+    DongScriptArgV2 json_arg = argStr(node_json.c_str());
+    DongScriptArgV2 style_args[2] = {argStr("background-color"), argStr("#123456")};
+    int64_t applied = 0;
+    const DongResult r1 = dong_script_v2_call(script, "setTargetViewName", &tv_arg, 1, nullptr);
+    const DongResult r2 = dong_script_v2_call(script, "updateInspectedNode", &json_arg, 1, nullptr);
+    const DongResult r3 = dong_script_v2_call(script, "applyStyleOverrideToTarget", style_args, 2, &applied);
+    const DongResult r4 = dong_script_v2_call(script, "__devtools_pending_style_node_id", nullptr, 0, nullptr);
+    const DongResult lay_rc = dong_view_v2_layout(target_view);
+
+    dong_script_v2_destroy(script);
+    dong_view_v2_destroy(dt_view);
+    dong_view_v2_destroy(target_view);
+
+    const bool ok = (tier_ok && r1 == DONG_RESULT_OK && r2 == DONG_RESULT_OK &&
+                     r3 == DONG_RESULT_OK && applied == 1 && r4 == DONG_RESULT_OK &&
+                     lay_rc == DONG_RESULT_OK);
+    reportResult(mode, "w2_devtools_live_style_editor", ok,
+                 "tierOk=" + std::to_string(tier_ok ? 1 : 0) +
+                 " applied=" + std::to_string((long long)applied));
+}
+
 static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, const fs::path& test_dir) {
     std::printf("\n=== Running Dong v2 tsfg Unit Tests (%s, DONG_TSFG_PREFER_AOT=%s) ===\n", mode_label, prefer_aot_val);
     setEnvVar("DONG_TSFG_PREFER_AOT", prefer_aot_val);
@@ -1439,6 +1850,12 @@ static void runSuiteForMode(const char* mode_label, const char* prefer_aot_val, 
     testEcpSignedTpakLivePatchAndRollback(mode_label, test_dir);
     testEcpHostAllocatorAndQuiescentHotReload(mode_label, test_dir);
     testCapabilityDeniedTrapAndDynamicAotCheck(mode_label, test_dir);
+    testMultiModuleIsolationAndCapturePhase(mode_label, test_dir);
+    testTpakLivePatchLifecycleCallbacks(mode_label, test_dir);
+    testStickyTrapAfterFlush(mode_label, test_dir);
+    testLargeMutationAndExtendedUiApis(mode_label, test_dir);
+    testVirtualListPageKeys(mode_label, test_dir);
+    testDevtoolsLiveStyleEditor(mode_label, test_dir);
 }
 
 } // namespace

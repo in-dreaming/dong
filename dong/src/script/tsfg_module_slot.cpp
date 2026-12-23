@@ -42,8 +42,6 @@ namespace dong::script {
 
 namespace {
 
-constexpr uint32_t kMaxPatchRedirectSlots = 256u;
-
 void copyCString(char* dst, size_t dst_cap, const char* src) {
     if (!dst || dst_cap == 0) return;
     if (!src) {
@@ -317,6 +315,9 @@ void TsfgModuleSlot::unload() {
         tsfg_engine_unload_module(engine_, module_);
         module_ = nullptr;
     }
+    aot_redirect_table_ = nullptr;
+    aot_redirect_descs_ = nullptr;
+    aot_redirect_count_ = 0u;
     vm_redirect_slot_by_name_.clear();
     vm_redirect_descriptors_.clear();
     vm_redirect_table_.clear();
@@ -325,6 +326,10 @@ void TsfgModuleSlot::unload() {
     engine_ = nullptr;
     name_.clear();
     source_path_.clear();
+    clearLastDiagnostics();
+}
+
+void TsfgModuleSlot::clearLastDiagnostics() noexcept {
     last_trap_code_ = TSFG_TRAP_NONE;
     last_had_exception_ = false;
     has_last_trap_info_ = false;
@@ -332,9 +337,58 @@ void TsfgModuleSlot::unload() {
     last_error_.clear();
 }
 
-void TsfgModuleSlot::bindAotPatchRedirectTable(const std::string& dll_path) {
+DongScriptTierV2 TsfgModuleSlot::publicTier() const noexcept {
+    switch (tier_) {
+        case TsfgModuleTier::BytecodeVm:    return DONG_SCRIPT_TIER_VM;
+        case TsfgModuleTier::AotSharedHost: return DONG_SCRIPT_TIER_AOT_DYNAMIC;
+        case TsfgModuleTier::AotStatic:     return DONG_SCRIPT_TIER_AOT_STATIC;
+        default:                            return DONG_SCRIPT_TIER_NONE;
+    }
+}
+
+bool TsfgModuleSlot::hasRedirectTableData() const noexcept {
+    if (tier_ == TsfgModuleTier::AotSharedHost) {
+        return aot_redirect_table_ != nullptr && aot_redirect_descs_ != nullptr && aot_redirect_count_ > 0u;
+    }
+    if (tier_ == TsfgModuleTier::BytecodeVm) {
+        return !vm_redirect_table_.empty() &&
+               vm_redirect_table_.size() == vm_redirect_descriptors_.size();
+    }
+    return false;
+}
+
+bool TsfgModuleSlot::activateRedirectTable(bool force) {
+    if (!engine_ || tier_ == TsfgModuleTier::AotStatic) return false;
+    if (bound_redirect_table_ && !force) return true;
+
+    void** table_ptr = nullptr;
+    const TsfgPatchRedirectEntry* descs_ptr = nullptr;
+    uint32_t count = 0u;
+    if (tier_ == TsfgModuleTier::AotSharedHost) {
+        table_ptr = aot_redirect_table_;
+        descs_ptr = aot_redirect_descs_;
+        count = aot_redirect_count_;
+    } else if (tier_ == TsfgModuleTier::BytecodeVm && !vm_redirect_table_.empty()) {
+        table_ptr = vm_redirect_table_.data();
+        descs_ptr = vm_redirect_descriptors_.data();
+        count = static_cast<uint32_t>(vm_redirect_table_.size());
+    }
+    if (!table_ptr || !descs_ptr || count == 0u) return false;
+
+    const int32_t rc = tsfg_engine_bind_patch_redirect_table(engine_, table_ptr, descs_ptr, count);
+    if (rc == TSFG_TPAK_OK) {
+        bound_redirect_table_ = true;
+        return true;
+    }
+    DONG_LOG_WARN("[tsfg] tsfg_engine_bind_patch_redirect_table failed (rc=%d, slots=%u) for '%s'",
+                  rc, count, name_.c_str());
+    return false;
+}
+
+void TsfgModuleSlot::captureAotPatchRedirectTable(const std::string& dll_path, bool activate_now) {
 #if DONG_TSFG_NO_DYNAMIC_AOT
     (void)dll_path;
+    (void)activate_now;
     return;
 #else
     if (!engine_ || dll_path.empty()) return;
@@ -395,37 +449,26 @@ void TsfgModuleSlot::bindAotPatchRedirectTable(const std::string& dll_path) {
         table_len = get_table_len();
         descs_ptr = get_descs_ptr();
     }
-    // Always release the temporary RTLD_NOLOAD reference; tsfg_engine_load_hot_library_ex
-    // retains the library until tsfg_engine_unload_module.
     dlclose(hmod);
 #endif
 
     if (table_ptr && descs_ptr && table_len > 0u) {
-        if (table_len > kMaxPatchRedirectSlots) {
-            DONG_LOG_WARN("[tsfg] AOT module '%s' has %u redirect slots (> %u limit); skipping redirect table binding",
-                          name_.c_str(), table_len, kMaxPatchRedirectSlots);
-            return;
-        }
-        const int32_t rc = tsfg_engine_bind_patch_redirect_table(
-            engine_, table_ptr, descs_ptr, table_len);
-        if (rc == TSFG_TPAK_OK) {
-            bound_redirect_table_ = true;
+        aot_redirect_table_ = table_ptr;
+        aot_redirect_descs_ = descs_ptr;
+        aot_redirect_count_ = table_len;
+        if (activate_now && activateRedirectTable(/*force=*/true)) {
             DONG_LOG_INFO("[tsfg] Bound AOT PatchRedirectTable (%u slots) for '%s'",
                           table_len, name_.c_str());
-        } else {
-            DONG_LOG_WARN("[tsfg] tsfg_engine_bind_patch_redirect_table failed (rc=%d, slots=%u) for '%s'",
-                          rc, table_len, name_.c_str());
         }
     }
 #endif
 }
 
-void TsfgModuleSlot::bindVmPatchRedirectTable(const uint8_t* bytes, size_t len) {
+void TsfgModuleSlot::captureVmPatchRedirectTable(const uint8_t* bytes, size_t len, bool activate_now) {
     if (!engine_ || !bytes || len == 0u) return;
 
     std::vector<TbcExportDesc> parsed;
-    if (!parseTbcExportDescriptors(bytes, len, parsed)) return;
-    if (parsed.empty() || parsed.size() > kMaxPatchRedirectSlots) return;
+    if (!parseTbcExportDescriptors(bytes, len, parsed) || parsed.empty()) return;
 
     const uint32_t count = static_cast<uint32_t>(parsed.size());
     vm_redirect_names_.clear();
@@ -447,17 +490,11 @@ void TsfgModuleSlot::bindVmPatchRedirectTable(const uint8_t* bytes, size_t len) 
         vm_redirect_descriptors_.push_back(ent);
     }
 
-    const int32_t rc = tsfg_engine_bind_patch_redirect_table(
-        engine_, vm_redirect_table_.data(), vm_redirect_descriptors_.data(), count);
-    if (rc == TSFG_TPAK_OK) {
-        bound_redirect_table_ = true;
-        DONG_LOG_INFO("[tsfg] Bound VM PatchRedirectTable (%u slots) for '%s'",
-                      count, name_.c_str());
-    } else {
-        vm_redirect_slot_by_name_.clear();
-        vm_redirect_descriptors_.clear();
-        vm_redirect_table_.clear();
-        vm_redirect_names_.clear();
+    if (activate_now) {
+        if (activateRedirectTable(/*force=*/true)) {
+            DONG_LOG_INFO("[tsfg] Bound VM PatchRedirectTable (%u slots) for '%s'",
+                          count, name_.c_str());
+        }
     }
 }
 
@@ -531,9 +568,7 @@ bool TsfgModuleSlot::loadBytecode(TsfgEngineHandle engine,
     module_ = mh;
     tier_ = TsfgModuleTier::BytecodeVm;
     (void)exports_.bind(engine_, module_);
-    if (bind_redirect_table) {
-        bindVmPatchRedirectTable(bytes, len);
-    }
+    captureVmPatchRedirectTable(bytes, len, bind_redirect_table);
 
     DONG_LOG_INFO("[tsfg] Loaded VM bytecode module '%s' (%zu bytes, %u/%u typed __dong_* exports, autoInit=%d)",
                   name_.c_str(), len, exports_.bound_count, gen::DongScriptExports::kExportCount,
@@ -569,9 +604,17 @@ bool TsfgModuleSlot::runModuleInit() {
     return true;
 }
 
-void TsfgModuleSlot::bindVmRedirectTable(const uint8_t* bytes, size_t len) {
-    if (tier_ != TsfgModuleTier::BytecodeVm || bound_redirect_table_) return;
-    bindVmPatchRedirectTable(bytes, len);
+void TsfgModuleSlot::bindVmRedirectTable(const uint8_t* bytes, size_t len, bool activate_now) {
+    if (tier_ != TsfgModuleTier::BytecodeVm) return;
+    if (vm_redirect_table_.empty()) {
+        captureVmPatchRedirectTable(bytes, len, activate_now);
+    } else if (activate_now) {
+        (void)activateRedirectTable(/*force=*/true);
+    }
+}
+
+void TsfgModuleSlot::transferRedirectFrom(TsfgModuleSlot& other) {
+    other.clearRedirectOwnership();
 }
 
 bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
@@ -605,9 +648,7 @@ bool TsfgModuleSlot::loadAotLibrary(TsfgEngineHandle engine,
         module_ = mh;
         tier_ = TsfgModuleTier::AotSharedHost;
         (void)exports_.bind(engine_, module_);
-        if (bind_redirect_table) {
-            bindAotPatchRedirectTable(dll_path);
-        }
+        captureAotPatchRedirectTable(dll_path, bind_redirect_table);
 
         DONG_LOG_INFO("[tsfg] Loaded AOT shared-host module '%s' from '%s' (%u/%u typed __dong_* exports)",
                       name_.c_str(), dll_path.c_str(), exports_.bound_count, gen::DongScriptExports::kExportCount);
@@ -685,14 +726,9 @@ bool TsfgModuleSlot::loadStaticModule(TsfgEngineHandle engine,
     const TsfgPatchRedirectEntry* descs_ptr =
         entry.get_redirect_descriptors_ptr ? entry.get_redirect_descriptors_ptr() : nullptr;
     if (table_ptr != nullptr && descs_ptr != nullptr && table_len > 0u) {
-        if (table_len > kMaxPatchRedirectSlots) {
-            DONG_LOG_WARN("[tsfg] Static AOT module '%s' has %u redirect slots (> %u limit); skipping redirect table binding",
-                          entry.slug, table_len, kMaxPatchRedirectSlots);
-        } else {
-            bind.patch_redirect_table = table_ptr;
-            bind.patch_redirect_descs = descs_ptr;
-            bind.patch_redirect_count = table_len;
-        }
+        bind.patch_redirect_table = table_ptr;
+        bind.patch_redirect_descs = descs_ptr;
+        bind.patch_redirect_count = table_len;
     }
 
     const uint8_t* companion_ptr =
@@ -837,6 +873,7 @@ bool TsfgModuleSlot::callExport(const std::string& export_name,
             void* patched_ptr = loadRedirectSlotAcquire(&vm_redirect_table_[it->second]);
             if (patched_ptr != nullptr) {
                 if (is_top_level) {
+                    tsfg_rt_clear_trap_if_idle(engine_);
                     tsfg_rt_reset_call(engine_, default_fuel_budget_, default_max_depth_);
                 }
                 TsfgHotNativeFn patched_fn = nullptr;

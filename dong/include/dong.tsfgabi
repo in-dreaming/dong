@@ -5,21 +5,27 @@
   "note": "Draft canonical JSON schema aligned with xuelongling/tsfg docs/tsfg-architecture.md (Memory Model & Zig ABI, ADR 0003/0007). xuelongling/tsfg contracts/registry.json is currently empty and does not yet define a frozen .tsfgabi syntax.",
   "targets": [
     "x86_64-pc-linux-gnu",
-    "x86_64-pc-windows-msvc"
+    "x86_64-pc-windows-msvc",
+    "x86_64-w64-windows-gnu",
+    "aarch64-apple-darwin",
+    "aarch64-apple-ios",
+    "aarch64-linux-android",
+    "wasm32-wasip1",
+    "wasm32-unknown-unknown"
   ],
   "headers": [
     "dong_dom_abi.h",
     "dong_tsfg_abi.h"
   ],
   "schema_hash_algorithm": "fnv1a-64",
-  "schema_hash": "0x5573A77C6A2F3493",
-  "schema_sha256": "f3378dec16847edacc0207d6446ad48b3f38f00d756ca4d23ddd8375035c887c",
+  "schema_hash": "0x19099AE5896FD006",
+  "schema_sha256": "a949494bc318d8bbc003b6a3c479c1f104b6c5c508fbb699d7250659b05802f9",
   "contract_family": "dong.tsfg.ui",
   "contract_version": "0.1.0-dev.0",
   "abi_version": 1,
   "calling_convention": "c",
   "endianness": "little",
-  "pointer_size": 8,
+  "pointer_size": "target",
   "scalars": {
     "u8": {
       "size": 1,
@@ -62,8 +68,16 @@
       "kind": "signed"
     },
     "usize": {
-      "size": 8,
-      "align": 8,
+      "size": "target",
+      "align": "target",
+      "size_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      },
       "kind": "unsigned"
     },
     "f32": {
@@ -1048,7 +1062,14 @@
         "DONG_MUT_STYLE_SET_CLASS_ATOMS": 24,
         "DONG_MUT_STYLE_ADD_CLASS_ATOM": 25,
         "DONG_MUT_STYLE_REMOVE_CLASS_ATOM": 26,
-        "DONG_MUT_STYLE_SET_RAW_VALUE": 27
+        "DONG_MUT_STYLE_SET_RAW_VALUE": 27,
+        "DONG_MUT_SET_ELEMENT_TEXT": 11,
+        "DONG_MUT_SET_VALUE": 12,
+        "DONG_MUT_SET_INNER_HTML": 13,
+        "DONG_MUT_SET_BOOL_STATE": 14,
+        "DONG_MUT_DOM_ACTION": 15,
+        "DONG_MUT_STYLE_TOGGLE_CLASS_ATOM": 28,
+        "DONG_MUT_SET_SCROLL": 29
       }
     },
     "DongUiEventKindValue": {
@@ -1281,7 +1302,8 @@
         "DONG_SCENE_PROP_FONT_WEIGHT": 27,
         "DONG_SCENE_PROP_TEXT_ALIGN": 28,
         "DONG_SCENE_PROP_IMAGE_SRC": 29,
-        "DONG_SCENE_PROP_VISIBLE": 32
+        "DONG_SCENE_PROP_VISIBLE": 32,
+        "DONG_SCENE_PROP_ROTATION": 15
       }
     },
     "DongQuadMaterialValue": {
@@ -1303,6 +1325,24 @@
         "DONG_QUAD_FLAG_PIXELATED": 2,
         "DONG_QUAD_FLAG_INSET": 4,
         "DONG_QUAD_FLAG_SCREEN_ABS": 8
+      }
+    },
+    "DongBoolStateId": {
+      "underlying_type": "u32",
+      "values": {
+        "DONG_BOOL_STATE_CHECKED": 0,
+        "DONG_BOOL_STATE_DISABLED": 1
+      }
+    },
+    "DongDomActionId": {
+      "underlying_type": "u32",
+      "values": {
+        "DONG_DOM_ACTION_FOCUS": 0,
+        "DONG_DOM_ACTION_BLUR": 1,
+        "DONG_DOM_ACTION_CLICK": 2,
+        "DONG_DOM_ACTION_DIALOG_SHOW": 3,
+        "DONG_DOM_ACTION_DIALOG_SHOW_MODAL": 4,
+        "DONG_DOM_ACTION_DIALOG_CLOSE": 5
       }
     }
   },
@@ -1351,360 +1391,904 @@
     },
     "DongStringView": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const u8",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_u8": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut u8",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_u8": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const u8",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_char": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut u8",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_char": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const u8",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_i32": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut i32",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_i32": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const i32",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_u32": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut u32",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_u32": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const u32",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_f32": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut f32",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_f32": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const f32",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_AtomId": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut DongAtomId",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_AtomId": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const DongAtomId",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_NodeHandle": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut DongNodeHandle",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_NodeHandle": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const DongNodeHandle",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongSpan_StringView": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut DongStringView",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_StringView": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const DongStringView",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongDomSlice32": {
       "kind": "struct",
@@ -1737,6 +2321,13 @@
           "type": "f32",
           "offset": 0,
           "size": 4,
+          "align": 4
+        },
+        {
+          "name": "f32x2",
+          "type": "f32[2]",
+          "offset": 0,
+          "size": 8,
           "align": 4
         },
         {
@@ -1827,80 +2418,200 @@
     },
     "DongSpan_DomMutation": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut DongDomMutation",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_DomMutation": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const DongDomMutation",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongDomMutationBatch": {
       "kind": "struct",
-      "size": 64,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "mutations",
           "type": "DongReadSpan_DomMutation",
-          "offset": 0,
-          "size": 16,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 8,
+            "8": 16
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "string_data",
           "type": "DongReadSpan_u8",
-          "offset": 16,
-          "size": 16,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 8,
+            "8": 16
+          },
+          "size_by_pointer_width": {
+            "4": 8,
+            "8": 16
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "atom_data",
           "type": "DongReadSpan_AtomId",
-          "offset": 32,
-          "size": 16,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 16,
+            "8": 32
+          },
+          "size_by_pointer_width": {
+            "4": 8,
+            "8": 16
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "out_handles",
           "type": "DongSpan_NodeHandle",
-          "offset": 48,
-          "size": 16,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 24,
+            "8": 48
+          },
+          "size_by_pointer_width": {
+            "4": 8,
+            "8": 16
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 32,
+        "8": 64
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongUiEvent": {
       "kind": "struct",
@@ -2037,45 +2748,109 @@
     },
     "DongSpan_UiEvent": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut DongUiEvent",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_UiEvent": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const DongUiEvent",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongQuadInstance": {
       "kind": "struct",
@@ -2142,45 +2917,109 @@
     },
     "DongSpan_QuadInstance": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*mut DongQuadInstance",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     },
     "DongReadSpan_QuadInstance": {
       "kind": "struct",
-      "size": 16,
-      "align": 8,
+      "size": "target",
+      "align": "target",
       "fields": [
         {
           "name": "ptr",
           "type": "*const DongQuadInstance",
-          "offset": 0,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 0,
+            "8": 0
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         },
         {
           "name": "len",
           "type": "usize",
-          "offset": 8,
-          "size": 8,
-          "align": 8
+          "offset": "target",
+          "size": "target",
+          "align": "target",
+          "offset_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "size_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          },
+          "align_by_pointer_width": {
+            "4": 4,
+            "8": 8
+          }
         }
-      ]
+      ],
+      "size_by_pointer_width": {
+        "4": 8,
+        "8": 16
+      },
+      "align_by_pointer_width": {
+        "4": 4,
+        "8": 8
+      }
     }
   },
   "callbacks": {
@@ -3239,5 +4078,17 @@
         }
       ]
     }
-  ]
+  ],
+  "target_layouts": {
+    "lp64_llp64": {
+      "pointer_size": 8,
+      "usize_size": 8,
+      "usize_align": 8
+    },
+    "ilp32_wasm32": {
+      "pointer_size": 4,
+      "usize_size": 4,
+      "usize_align": 4
+    }
+  }
 }

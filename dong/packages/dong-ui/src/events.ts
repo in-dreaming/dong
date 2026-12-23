@@ -2,6 +2,9 @@
 // Closure-based UI event, timer, requestAnimationFrame, frame tick, and fetch dispatchers.
 
 import {
+  DONG_EV_MASK_BUBBLE,
+  DONG_EV_MASK_CAPTURE,
+  DONG_EV_MASK_TARGET,
   DONG_EV_MOD_ALT,
   DONG_EV_MOD_CTRL,
   DONG_EV_MOD_META,
@@ -157,11 +160,15 @@ export function addEventListenerForNode(
   nodeId: u64,
   eventType: string,
   handler: UiEventHandler,
+  capture: bool = false,
 ): () => void {
   const id: u32 = gNextListenerId;
   gNextListenerId = gNextListenerId + 1;
   gListeners.set(id, handler);
-  hostListen(viewId, nodeId, eventType, id);
+  const phaseMask: u32 = capture
+    ? DONG_EV_MASK_CAPTURE
+    : (DONG_EV_MASK_TARGET | DONG_EV_MASK_BUBBLE);
+  hostListen(viewId, nodeId, eventType, id, phaseMask);
   return (): void => {
     if (gListeners.has(id)) {
       gListeners.delete(id);

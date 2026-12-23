@@ -563,6 +563,100 @@ DONG_API DongResult dong_dom_apply_mutations(DongView* view,
             case DONG_MUT_CLEAR_CHILDREN:
                 r = dong_dom_clear_children(view, target);
                 break;
+            case DONG_MUT_SET_ELEMENT_TEXT: {
+                std::string_view sv;
+                if (!sliceBytes(batch->string_data, m.payload.slice, &sv)) {
+                    r = DONG_RESULT_ERR_OUT_OF_BOUNDS;
+                    break;
+                }
+                r = view->impl.setElementTextContent(target, sv);
+                break;
+            }
+            case DONG_MUT_SET_VALUE: {
+                std::string_view sv;
+                if (!sliceBytes(batch->string_data, m.payload.slice, &sv)) {
+                    r = DONG_RESULT_ERR_OUT_OF_BOUNDS;
+                    break;
+                }
+                r = view->impl.arena().setAttr(
+                    target, static_cast<DongAtomId>(dong::dom::BuiltinAtom::Value), sv);
+                if (r == DONG_RESULT_OK) {
+                    view->impl.markLayoutDirty();
+                }
+                break;
+            }
+            case DONG_MUT_SET_INNER_HTML: {
+                std::string_view sv;
+                if (!sliceBytes(batch->string_data, m.payload.slice, &sv)) {
+                    r = DONG_RESULT_ERR_OUT_OF_BOUNDS;
+                    break;
+                }
+                r = view->impl.setInnerHtml(target, sv);
+                break;
+            }
+            case DONG_MUT_SET_BOOL_STATE: {
+                const bool enabled = (m.payload.u32 != 0u);
+                if (m.atom == DONG_BOOL_STATE_CHECKED) {
+                    r = view->impl.arena().setStateFlag(target, dong::dom::kElemStateChecked, enabled);
+                } else if (m.atom == DONG_BOOL_STATE_DISABLED) {
+                    r = view->impl.arena().setStateFlag(target, dong::dom::kElemStateDisabled, enabled);
+                } else {
+                    r = DONG_RESULT_ERR_INVALID_ARG;
+                }
+                if (r == DONG_RESULT_OK) {
+                    view->impl.markStylesDirty();
+                }
+                break;
+            }
+            case DONG_MUT_DOM_ACTION: {
+                const DongResult vr = view->impl.arena().validateHandle(target);
+                if (vr != DONG_RESULT_OK) {
+                    r = vr;
+                    break;
+                }
+                switch (m.atom) {
+                case DONG_DOM_ACTION_FOCUS:
+                    r = view->impl.setFocus(target);
+                    break;
+                case DONG_DOM_ACTION_BLUR:
+                    if (view->impl.focusedNode().index == target.index &&
+                        view->impl.focusedNode().generation == target.generation) {
+                        r = view->impl.setFocus(DONG_NODE_HANDLE_INVALID);
+                    }
+                    break;
+                case DONG_DOM_ACTION_CLICK: {
+                    DongUiEvent ev{};
+                    ev.kind = DONG_EVT_CLICK;
+                    ev.target = target;
+                    ev.flags = DONG_EVT_FLAG_BUBBLES | DONG_EVT_FLAG_CANCELABLE;
+                    r = view->impl.dispatchEvent(ev, nullptr);
+                    break;
+                }
+                case DONG_DOM_ACTION_DIALOG_SHOW:
+                    r = view->impl.arena().setStateFlag(target, dong::dom::kElemStateOpen, true);
+                    if (r == DONG_RESULT_OK) view->impl.markStylesDirty();
+                    break;
+                case DONG_DOM_ACTION_DIALOG_SHOW_MODAL:
+                    r = view->impl.arena().setStateFlag(target, dong::dom::kElemStateOpen, true);
+                    if (r == DONG_RESULT_OK) {
+                        r = view->impl.setModalDialog(target);
+                        view->impl.markStylesDirty();
+                    }
+                    break;
+                case DONG_DOM_ACTION_DIALOG_CLOSE:
+                    r = view->impl.arena().setStateFlag(target, dong::dom::kElemStateOpen, false);
+                    if (view->impl.modalDialog().index == target.index &&
+                        view->impl.modalDialog().generation == target.generation) {
+                        (void)view->impl.setModalDialog(DONG_NODE_HANDLE_INVALID);
+                    }
+                    if (r == DONG_RESULT_OK) view->impl.markStylesDirty();
+                    break;
+                default:
+                    r = DONG_RESULT_ERR_INVALID_ARG;
+                    break;
+                }
+                break;
+            }
             case DONG_MUT_STYLE_SET_PX:
                 r = dong_style_set_px(view, target, m.prop_id, m.payload.f32);
                 break;
@@ -606,6 +700,28 @@ DONG_API DongResult dong_dom_apply_mutations(DongView* view,
             case DONG_MUT_STYLE_REMOVE_CLASS_ATOM:
                 r = dong_style_remove_class_atom(view, target, m.atom);
                 break;
+            case DONG_MUT_STYLE_TOGGLE_CLASS_ATOM: {
+                const DongResult vr = view->impl.arena().validateHandle(target);
+                if (vr != DONG_RESULT_OK) {
+                    r = vr;
+                    break;
+                }
+                if (view->impl.arena().hasClass(target, m.atom)) {
+                    r = dong_style_remove_class_atom(view, target, m.atom);
+                } else {
+                    r = dong_style_add_class_atom(view, target, m.atom);
+                }
+                break;
+            }
+            case DONG_MUT_SET_SCROLL: {
+                const DongResult vr = view->impl.arena().validateHandle(target);
+                if (vr != DONG_RESULT_OK) {
+                    r = vr;
+                    break;
+                }
+                view->impl.setScrollOffset(target.index, m.payload.f32x2[1], m.payload.f32x2[0]);
+                break;
+            }
             case DONG_MUT_STYLE_SET_RAW_VALUE: {
                 std::string_view sv;
                 if (!sliceBytes(batch->string_data, m.payload.slice, &sv)) {

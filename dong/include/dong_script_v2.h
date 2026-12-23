@@ -19,6 +19,14 @@ extern "C" {
 #endif
 
 typedef struct DongScriptEngineV2 DongScriptEngineV2;
+typedef struct DongStaticTsfgModuleEntry DongStaticTsfgModuleEntry;
+
+typedef enum DongScriptTierV2 {
+    DONG_SCRIPT_TIER_NONE        = 0,
+    DONG_SCRIPT_TIER_VM          = 1,
+    DONG_SCRIPT_TIER_AOT_DYNAMIC = 2,
+    DONG_SCRIPT_TIER_AOT_STATIC  = 3,
+} DongScriptTierV2;
 
 typedef enum DongScriptArgTypeV2 {
     DONG_SCRIPT_ARG_NONE   = 0,
@@ -139,8 +147,13 @@ DONG_API DongResult dong_script_v2_load_bytecode(DongScriptEngineV2* engine,
                                                  const char* module_name,
                                                  const uint8_t* ptr,
                                                  size_t len);
+DONG_API DongResult dong_script_v2_register_static_modules(const DongStaticTsfgModuleEntry* entries,
+                                                             size_t count);
 DONG_API DongResult dong_script_v2_load_static_module(DongScriptEngineV2* engine,
                                                       const char* module_slug);
+DONG_API uint32_t dong_script_v2_get_module_count(const DongScriptEngineV2* engine);
+DONG_API DongScriptTierV2 dong_script_v2_get_loaded_tier(const DongScriptEngineV2* engine,
+                                                         uint32_t module_index);
 DONG_API DongResult dong_script_v2_hot_reload_bytecode(DongScriptEngineV2* engine,
                                                        const char* module_name,
                                                        const uint8_t* ptr,
@@ -191,6 +204,7 @@ DONG_API DongResult dong_script_v2_get_last_error(const DongScriptEngineV2* engi
                                                   char* out_buf,
                                                   size_t out_cap,
                                                   size_t* out_len);
+DONG_API void dong_script_v2_clear_last_error(DongScriptEngineV2* engine);
 DONG_API DongResult dong_script_v2_export_profile_json(const DongScriptEngineV2* engine,
                                                        char* out_buf,
                                                        size_t out_cap,

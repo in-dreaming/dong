@@ -30,7 +30,7 @@ extern "C" {
  * ============================================================================ */
 
 #define DONG_TSFG_ABI_VERSION     1u
-#define DONG_TSFG_ABI_SCHEMA_HASH UINT64_C(0x5573A77C6A2F3493) /* FNV-1a-64 of canonical dong.tsfgabi */
+#define DONG_TSFG_ABI_SCHEMA_HASH UINT64_C(0x19099AE5896FD006) /* FNV-1a-64 of canonical dong.tsfgabi */
 
 /* ============================================================================
  * Version / contract verification / atom interning
@@ -176,15 +176,20 @@ enum DongDomMutationOpValue {
     DONG_MUT_CREATE_ELEMENT         = 1,  /* target=parent(or 0), node=temp slot(or 0), atom=tag */
     DONG_MUT_CREATE_TEXT            = 2,  /* target=parent(or 0), node=temp slot(or 0), payload.slice=utf8 */
     DONG_MUT_DESTROY_NODE           = 3,  /* target=node */
-    DONG_MUT_SET_TEXT               = 4,  /* target=node, payload.slice=utf8 */
+    DONG_MUT_SET_TEXT               = 4,  /* target=text node, payload.slice=utf8 */
     DONG_MUT_SET_ATTR               = 5,  /* target=node, atom=name, payload.slice=utf8 */
     DONG_MUT_REMOVE_ATTR            = 6,  /* target=node, atom=name */
     DONG_MUT_APPEND_CHILD           = 7,  /* target=parent, node=child */
     DONG_MUT_INSERT_BEFORE          = 8,  /* target=parent, node=child, payload.handle=ref_child */
     DONG_MUT_REMOVE                 = 9,  /* target=node */
     DONG_MUT_CLEAR_CHILDREN         = 10, /* target=parent */
+    DONG_MUT_SET_ELEMENT_TEXT       = 11, /* target=element, payload.slice=utf8 */
+    DONG_MUT_SET_VALUE              = 12, /* target=element, payload.slice=utf8 */
+    DONG_MUT_SET_INNER_HTML         = 13, /* target=element, payload.slice=utf8 */
+    DONG_MUT_SET_BOOL_STATE         = 14, /* target=element, atom=DongBoolStateId, payload.u32=0/1 */
+    DONG_MUT_DOM_ACTION             = 15, /* target=element, atom=DongDomActionId */
 
-    /* Typed style operations (16..31) */
+    /* Typed style & scroll operations (16..31) */
     DONG_MUT_STYLE_SET_PX           = 16, /* target=node, prop_id, payload.f32 */
     DONG_MUT_STYLE_SET_PERCENT      = 17, /* target=node, prop_id, payload.f32 */
     DONG_MUT_STYLE_SET_F32          = 18, /* target=node, prop_id, payload.f32 */
@@ -196,7 +201,23 @@ enum DongDomMutationOpValue {
     DONG_MUT_STYLE_SET_CLASS_ATOMS  = 24, /* target=node, payload.slice={atom_offset, count} */
     DONG_MUT_STYLE_ADD_CLASS_ATOM   = 25, /* target=node, atom=class_atom */
     DONG_MUT_STYLE_REMOVE_CLASS_ATOM = 26, /* target=node, atom=class_atom */
-    DONG_MUT_STYLE_SET_RAW_VALUE    = 27  /* target=node, prop_id, payload.slice=utf8 */
+    DONG_MUT_STYLE_SET_RAW_VALUE    = 27, /* target=node, prop_id, payload.slice=utf8 */
+    DONG_MUT_STYLE_TOGGLE_CLASS_ATOM = 28, /* target=node, atom=class_atom */
+    DONG_MUT_SET_SCROLL             = 29  /* target=node, payload.f32x2={scroll_top, scroll_left} */
+};
+
+enum DongBoolStateId {
+    DONG_BOOL_STATE_CHECKED  = 0,
+    DONG_BOOL_STATE_DISABLED = 1
+};
+
+enum DongDomActionId {
+    DONG_DOM_ACTION_FOCUS              = 0,
+    DONG_DOM_ACTION_BLUR               = 1,
+    DONG_DOM_ACTION_CLICK              = 2,
+    DONG_DOM_ACTION_DIALOG_SHOW        = 3,
+    DONG_DOM_ACTION_DIALOG_SHOW_MODAL  = 4,
+    DONG_DOM_ACTION_DIALOG_CLOSE       = 5
 };
 
 /** Relative byte/element slice into DongDomMutationBatch companion buffers. */
@@ -208,6 +229,7 @@ typedef struct DongDomSlice32 {
 /** 8-byte tagged-by-op payload for DongDomMutation. */
 typedef union DongDomMutationPayload {
     float f32;
+    float f32x2[2];
     int32_t i32;
     uint32_t u32;
     DongNodeHandle handle;
@@ -560,6 +582,7 @@ enum DongScenePropIdValue {
     DONG_SCENE_PROP_OPACITY             = 12,
     DONG_SCENE_PROP_FONT_SIZE           = 13,
     DONG_SCENE_PROP_LINE_HEIGHT         = 14,
+    DONG_SCENE_PROP_ROTATION            = 15,
 
     /* Color properties (16..23) */
     DONG_SCENE_PROP_BACKGROUND_COLOR    = 16,

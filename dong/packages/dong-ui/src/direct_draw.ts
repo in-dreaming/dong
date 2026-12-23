@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: MIT
-// Zero-GC Direct Draw batching API using ScratchByteWriter, Vec2f, and ScratchSpan<u8>.
+// Zero-GC Direct Draw batching API using ScratchByteWriter, Vec2f, and ScratchSpan<u8>,
+// flushing straight into `dong_direct_draw_clear` / `dong_direct_draw_quads_layered`.
 
 import {
   CMD_OVERLAY_CIRCLE,
   CMD_OVERLAY_CLEAR,
   CMD_OVERLAY_RECT,
   CMD_OVERLAY_TEXT,
-  cmdOverlayCircle,
-  cmdOverlayClear,
-  cmdOverlayRect,
-  cmdOverlayText,
   hostDefaultViewId,
+  hostDirectDrawClear,
+  hostDirectDrawQuadsLayered,
   hostFlushCmds,
   hostFlushScratch,
 } from "./host";
 
-/** Pack 8-bit channels into 0xRRGGBBAA wire format matching tsfg_cmd_protocol.h. */
+/** Pack 8-bit channels into 0xRRGGBBAA format matching dong_tsfg_abi.h. */
 @no_alloc
 @no_gc
 @no_host_io
@@ -119,7 +118,6 @@ export function ddWriteTextBytes(
 
 /**
  * Zero-GC ASCII integer renderer (e.g. floating damage numbers "-42", "+15", HUD counters).
- * Formats decimal digits in a ValueArena ScratchSpan<u8> and emits CMD_OVERLAY_TEXT with 0 GC allocs.
  */
 @no_alloc
 @no_gc
@@ -209,12 +207,27 @@ export function ddWriteText(
 
 /**
  * Zero-copy, zero-GC Direct Draw flush from a ValueArena ScratchSpan<u8>.
- * Decodes directly in C++ without copying into a managed `u8[]` array.
  */
 @no_alloc
 @no_gc
 export function ddFlushScratch(viewId: u32, buf: ReadScratchSpan<u8>, byteLen: u32): u32 {
   return hostFlushScratch(viewId, buf, byteLen);
+}
+
+/**
+ * Zero-copy, zero-GC submission of packed 64-byte DongQuadInstance records directly
+ * into `dong_direct_draw_quads_layered`.
+ */
+@no_alloc
+@no_gc
+export function ddFlushQuadsLayered(
+  viewId: u32,
+  layerZ: i32,
+  clipId: u32,
+  quadBytes: ReadScratchSpan<u8>,
+  quadCount: u32,
+): u32 {
+  return hostDirectDrawQuadsLayered(viewId, layerZ, clipId, quadBytes, quadCount);
 }
 
 export class DirectDraw {
@@ -225,32 +238,62 @@ export class DirectDraw {
   }
 
   clear(): DirectDraw {
-    cmdOverlayClear(this.viewId);
+    hostDirectDrawClear(this.viewId);
     return this;
   }
 
   rect(x: f32, y: f32, width: f32, height: f32, radius: f32, rgba: u32): DirectDraw {
-    cmdOverlayRect(this.viewId, x, y, width, height, radius, rgba);
+    const vid: u32 = this.viewId;
+    withScratch((arena: ScratchArena): void => {
+      const scratch: ScratchSpan<u8> = arena.allocSpan<u8>(64);
+      let written: u32 = 0;
+      {
+        const w: ScratchByteWriter = scratchByteWriter(scratch);
+        ddWriteRect(w, x, y, width, height, radius, rgba);
+        written = w.offset;
+      }
+      hostFlushScratch(vid, scratch, written);
+    });
     return this;
   }
 
   rectVec(pos: Vec2f, size: Vec2f, radius: f32, rgba: u32): DirectDraw {
-    cmdOverlayRect(this.viewId, pos.x, pos.y, size.x, size.y, radius, rgba);
-    return this;
+    return this.rect(pos.x, pos.y, size.x, size.y, radius, rgba);
   }
 
   circle(cx: f32, cy: f32, radius: f32, rgba: u32): DirectDraw {
-    cmdOverlayCircle(this.viewId, cx, cy, radius, rgba);
+    const vid: u32 = this.viewId;
+    withScratch((arena: ScratchArena): void => {
+      const scratch: ScratchSpan<u8> = arena.allocSpan<u8>(64);
+      let written: u32 = 0;
+      {
+        const w: ScratchByteWriter = scratchByteWriter(scratch);
+        ddWriteCircle(w, cx, cy, radius, rgba);
+        written = w.offset;
+      }
+      hostFlushScratch(vid, scratch, written);
+    });
     return this;
   }
 
   circleVec(center: Vec2f, radius: f32, rgba: u32): DirectDraw {
-    cmdOverlayCircle(this.viewId, center.x, center.y, radius, rgba);
-    return this;
+    return this.circle(center.x, center.y, radius, rgba);
   }
 
   text(x: f32, y: f32, fontSize: f32, rgba: u32, text: string): DirectDraw {
-    cmdOverlayText(this.viewId, x, y, fontSize, rgba, text);
+    const vid: u32 = this.viewId;
+    withScratch((arena: ScratchArena): void => {
+      const need: u32 = toU32(stringView(text).byteLength) + 32;
+      const cap: u32 = need > 128 ? need : 128;
+      const scratch: ScratchSpan<u8> = arena.allocSpan<u8>(cap);
+      let written: u32 = 0;
+      {
+        const w: ScratchByteWriter = scratchByteWriter(scratch);
+        ddWriteText(w, x, y, fontSize, rgba, text);
+        written = w.offset;
+      }
+      hostFlushScratch(vid, scratch, written);
+    });
     return this;
   }
 
@@ -260,6 +303,15 @@ export class DirectDraw {
 
   flushScratch(buf: ReadScratchSpan<u8>, byteLen: u32): u32 {
     return hostFlushScratch(this.viewId, buf, byteLen);
+  }
+
+  flushQuadsLayered(
+    layerZ: i32,
+    clipId: u32,
+    quadBytes: ReadScratchSpan<u8>,
+    quadCount: u32,
+  ): u32 {
+    return hostDirectDrawQuadsLayered(this.viewId, layerZ, clipId, quadBytes, quadCount);
   }
 }
 

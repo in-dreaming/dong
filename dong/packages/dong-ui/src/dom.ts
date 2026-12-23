@@ -8,11 +8,8 @@ import {
   DONG_BOOL_PROP_DISABLED,
   DONG_BOOL_PROP_HAS_ATTR,
   DONG_BOOL_PROP_MATCHES,
-  DONG_BOOL_SET_CHECKED,
-  DONG_BOOL_SET_DISABLED,
-  DONG_CLASS_OP_ADD,
-  DONG_CLASS_OP_REMOVE,
-  DONG_CLASS_OP_TOGGLE,
+  DONG_BOOL_STATE_CHECKED,
+  DONG_BOOL_STATE_DISABLED,
   DONG_DOM_ACTION_BLUR,
   DONG_DOM_ACTION_CLICK,
   DONG_DOM_ACTION_DIALOG_CLOSE,
@@ -44,7 +41,10 @@ import {
   DONG_STR_PROP_VALUE,
   cmdDomAction,
   cmdDomAppend,
-  cmdDomClassOp,
+  cmdDomClassAdd,
+  cmdDomClassRemove,
+  cmdDomClassToggle,
+  cmdDomClearChildren,
   cmdDomInsertBefore,
   cmdDomRemove,
   cmdDomRemoveAttr,
@@ -53,8 +53,16 @@ import {
   cmdDomSetBool,
   cmdDomSetInnerHTML,
   cmdDomSetStyle,
+  cmdDomSetStyleAuto,
+  cmdDomSetStyleColor,
+  cmdDomSetStyleEnum,
+  cmdDomSetStyleF32,
+  cmdDomSetStyleI32,
+  cmdDomSetStylePercent,
+  cmdDomSetStylePx,
   cmdDomSetText,
   cmdDomSetValue,
+  cmdDomUnsetStyle,
   hostClearCmds,
   hostCloneNode,
   hostCreateElement,
@@ -64,7 +72,10 @@ import {
   hostFlushCmds,
   hostGetBoolProp,
   hostGetById,
+  hostGetFirstChild,
   hostGetMetric,
+  hostGetNextSibling,
+  hostGetParent,
   hostGetStrProp,
   hostGetView,
   hostMeasureText,
@@ -108,7 +119,7 @@ export class Element {
     this.nodeId = nodeId;
   }
 
-  // --- Batched Write Operations (Channel 2) ---
+  // --- Batched DongDomMutation Write Operations ---
 
   setText(text: string): Element {
     cmdDomSetText(this.viewId, this.nodeId, text);
@@ -125,6 +136,46 @@ export class Element {
     return this;
   }
 
+  setStylePx(propId: u16, px: f32): Element {
+    cmdDomSetStylePx(this.viewId, this.nodeId, propId, px);
+    return this;
+  }
+
+  setStylePercent(propId: u16, pct: f32): Element {
+    cmdDomSetStylePercent(this.viewId, this.nodeId, propId, pct);
+    return this;
+  }
+
+  setStyleF32(propId: u16, val: f32): Element {
+    cmdDomSetStyleF32(this.viewId, this.nodeId, propId, val);
+    return this;
+  }
+
+  setStyleI32(propId: u16, val: i32): Element {
+    cmdDomSetStyleI32(this.viewId, this.nodeId, propId, val);
+    return this;
+  }
+
+  setStyleColor(propId: u16, rgba8: u32): Element {
+    cmdDomSetStyleColor(this.viewId, this.nodeId, propId, rgba8);
+    return this;
+  }
+
+  setStyleEnum(propId: u16, enumVal: u16): Element {
+    cmdDomSetStyleEnum(this.viewId, this.nodeId, propId, enumVal);
+    return this;
+  }
+
+  setStyleAuto(propId: u16): Element {
+    cmdDomSetStyleAuto(this.viewId, this.nodeId, propId);
+    return this;
+  }
+
+  unsetStyle(propId: u16): Element {
+    cmdDomUnsetStyle(this.viewId, this.nodeId, propId);
+    return this;
+  }
+
   setAttr(name: string, value: string): Element {
     cmdDomSetAttr(this.viewId, this.nodeId, name, value);
     return this;
@@ -136,27 +187,27 @@ export class Element {
   }
 
   addClass(cls: string): Element {
-    cmdDomClassOp(this.viewId, this.nodeId, DONG_CLASS_OP_ADD, cls);
+    cmdDomClassAdd(this.viewId, this.nodeId, cls);
     return this;
   }
 
   removeClass(cls: string): Element {
-    cmdDomClassOp(this.viewId, this.nodeId, DONG_CLASS_OP_REMOVE, cls);
+    cmdDomClassRemove(this.viewId, this.nodeId, cls);
     return this;
   }
 
   toggleClass(cls: string): Element {
-    cmdDomClassOp(this.viewId, this.nodeId, DONG_CLASS_OP_TOGGLE, cls);
+    cmdDomClassToggle(this.viewId, this.nodeId, cls);
     return this;
   }
 
   setChecked(checked: bool): Element {
-    cmdDomSetBool(this.viewId, this.nodeId, DONG_BOOL_SET_CHECKED, checked);
+    cmdDomSetBool(this.viewId, this.nodeId, DONG_BOOL_STATE_CHECKED, checked);
     return this;
   }
 
   setDisabled(disabled: bool): Element {
-    cmdDomSetBool(this.viewId, this.nodeId, DONG_BOOL_SET_DISABLED, disabled);
+    cmdDomSetBool(this.viewId, this.nodeId, DONG_BOOL_STATE_DISABLED, disabled);
     return this;
   }
 
@@ -173,6 +224,11 @@ export class Element {
   insertBefore(newChild: Element, refChild: Element | null): Element {
     const refId: u64 = refChild !== null ? refChild.nodeId : 0;
     cmdDomInsertBefore(this.viewId, this.nodeId, newChild.nodeId, refId);
+    return this;
+  }
+
+  clearChildren(): Element {
+    cmdDomClearChildren(this.viewId, this.nodeId);
     return this;
   }
 
@@ -209,7 +265,34 @@ export class Element {
     cmdDomAction(this.viewId, this.nodeId, DONG_DOM_ACTION_DIALOG_CLOSE);
   }
 
-  // --- Synchronous Read Operations (Channel 1 Direct Host FFI) ---
+  // --- Tree Traversal Operations ---
+
+  parent(): Element | null {
+    const id: u64 = hostGetParent(this.viewId, this.nodeId);
+    return id !== 0 ? new Element(this.viewId, id) : null;
+  }
+
+  firstChild(): Element | null {
+    const id: u64 = hostGetFirstChild(this.viewId, this.nodeId);
+    return id !== 0 ? new Element(this.viewId, id) : null;
+  }
+
+  nextSibling(): Element | null {
+    const id: u64 = hostGetNextSibling(this.viewId, this.nodeId);
+    return id !== 0 ? new Element(this.viewId, id) : null;
+  }
+
+  children(): Element[] {
+    const out: Element[] = [];
+    let cur: u64 = hostGetFirstChild(this.viewId, this.nodeId);
+    while (cur !== 0) {
+      out.push(new Element(this.viewId, cur));
+      cur = hostGetNextSibling(this.viewId, cur);
+    }
+    return out;
+  }
+
+  // --- Synchronous Read Operations ---
 
   getText(): string {
     return hostGetStrProp(this.viewId, this.nodeId, DONG_STR_PROP_TEXT_CONTENT, "");
@@ -346,8 +429,12 @@ export class Element {
 
   // --- Closure Event Registration ---
 
-  on(eventType: string, handler: UiEventHandler): () => void {
-    return addEventListenerForNode(this.viewId, this.nodeId, eventType, handler);
+  on(eventType: string, handler: UiEventHandler, capture: bool = false): () => void {
+    return addEventListenerForNode(this.viewId, this.nodeId, eventType, handler, capture);
+  }
+
+  onCapture(eventType: string, handler: UiEventHandler): () => void {
+    return addEventListenerForNode(this.viewId, this.nodeId, eventType, handler, true);
   }
 }
 
@@ -392,6 +479,10 @@ export class Document {
 
   createTextNode(text: string): Element {
     return new Element(this.viewId, hostCreateTextNode(this.viewId, text));
+  }
+
+  on(eventType: string, handler: UiEventHandler, capture: bool = false): () => void {
+    return addEventListenerForNode(this.viewId, 0, eventType, handler, capture);
   }
 
   setTimeout(handler: TimerHandler, delayMs: f64): u32 {

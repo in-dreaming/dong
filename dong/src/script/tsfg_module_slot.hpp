@@ -46,6 +46,8 @@ public:
     TsfgModuleSlot& operator=(const TsfgModuleSlot&) = delete;
 
     // Load a `.tbc` bytecode module from memory (optionally deferring `$moduleInit` and redirect table binding).
+    // Always parses & stores per-slot redirect descriptors so per-module PatchRedirectTable can be
+    // activated across multi-module engines.
     bool loadBytecode(TsfgEngineHandle engine,
                       const std::string& module_name,
                       const uint8_t* bytes,
@@ -56,8 +58,11 @@ public:
     // Run `$moduleInit` on a module previously loaded with `auto_init = false`.
     bool runModuleInit();
 
-    // Bind synthetic VM PatchRedirectTable after swapping in a hot-reloaded bytecode module.
-    void bindVmRedirectTable(const uint8_t* bytes, size_t len);
+    // Prepare / activate this slot's PatchRedirectTable on the engine (dynamic capacity, no 256 cap).
+    void bindVmRedirectTable(const uint8_t* bytes, size_t len, bool activate_now = true);
+    bool activateRedirectTable(bool force = false);
+    bool hasRedirectTableData() const noexcept;
+    void transferRedirectFrom(TsfgModuleSlot& other);
 
     // Load an AOT shared-host `.dll`/`.so` via `tsfg_engine_load_hot_library_ex(..., TSFG_LOAD_AUTO_INIT)`.
     bool loadAotLibrary(TsfgEngineHandle engine,
@@ -71,6 +76,9 @@ public:
 
     void unload();
 
+    void setModuleId(uint64_t id) noexcept { module_id_ = id; }
+    uint64_t moduleId() const noexcept { return module_id_; }
+
     void setDefaultCallBudget(uint64_t fuel, uint32_t max_depth) {
         default_fuel_budget_ = fuel;
         default_max_depth_ = max_depth;
@@ -80,6 +88,7 @@ public:
     bool hasBoundRedirectTable() const { return bound_redirect_table_; }
     void clearRedirectOwnership() { bound_redirect_table_ = false; }
     TsfgModuleTier tier() const { return tier_; }
+    DongScriptTierV2 publicTier() const noexcept;
     const std::string& name() const { return name_; }
     const std::string& sourcePath() const { return source_path_; }
 
@@ -102,6 +111,7 @@ public:
                     bool is_top_level = true);
 
     // Last recorded trap/exception diagnostic from this module.
+    void clearLastDiagnostics() noexcept;
     int32_t lastTrapCode() const { return last_trap_code_; }
     bool lastHadException() const { return last_had_exception_; }
     bool hasLastTrapInfo() const { return has_last_trap_info_; }
@@ -110,11 +120,12 @@ public:
 
 private:
     void recordLoadFailureDiagnostics(TsfgEngineHandle engine, const char* tier_tag);
-    void bindAotPatchRedirectTable(const std::string& dll_path);
-    void bindVmPatchRedirectTable(const uint8_t* bytes, size_t len);
+    void captureAotPatchRedirectTable(const std::string& dll_path, bool activate_now);
+    void captureVmPatchRedirectTable(const uint8_t* bytes, size_t len, bool activate_now);
 
     TsfgEngineHandle engine_ = nullptr;
     TsfgModuleHandle module_ = nullptr;
+    uint64_t module_id_ = 0u;
     TsfgModuleTier tier_ = TsfgModuleTier::None;
     bool bound_redirect_table_ = false;
     uint64_t default_fuel_budget_ = 500000u;
@@ -123,8 +134,12 @@ private:
     std::string name_;
     std::string source_path_;
 
-    // VM `.tbc` synthetic PatchRedirectTable backing (enables identical `.tpak` slot
-    // validation, live-patch redirect, and rollback in VM mode alongside AOT release-patchable).
+    // AOT shared-host PatchRedirectTable pointers (owned by loaded DLL/SO until unload).
+    void** aot_redirect_table_ = nullptr;
+    const TsfgPatchRedirectEntry* aot_redirect_descs_ = nullptr;
+    uint32_t aot_redirect_count_ = 0u;
+
+    // VM `.tbc` synthetic PatchRedirectTable backing (dynamic capacity, no 256 cap).
     std::vector<std::string> vm_redirect_names_;
     std::vector<void*> vm_redirect_table_;
     std::vector<TsfgPatchRedirectEntry> vm_redirect_descriptors_;
