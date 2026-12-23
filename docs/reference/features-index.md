@@ -1,454 +1,58 @@
-# Dong 重要特性一览
-
-## 渲染架构
-
-### Scene Graph 模式
-
-跳过 DOM/CSS/Yoga 全流程，HTML 编译为扁平场景节点，O(1) 属性更新 + AABB hit-test。适用于游戏 UI（所有元素 `position: absolute` + 显式像素坐标）。
-
-- 启用：`<meta name="dong-render-mode" content="scene">`
-- JS API：`dong.scene.find(name)`, `dong.scene.set(id, prop, val)`, `dong.scene.on(id, event, fn)`
-- 实现：`src/dom/scene_compiler.cpp`, `src/render/scene_graph.cpp`, `src/script/js_scene_bindings.cpp`
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_scene_compiler.html` | Scene Compiler 基本编译 |
-| `test_scene_graph.html` | Scene Graph 渲染 + JS 交互 |
-| `game_ui2.html` | 完整游戏 UI (gamelikeui/) |
-
-### 双模渲染 (Retained + Immediate)
-
-DOM retained mode (结构化 UI) 与 overlay immediate mode (高频动态内容) 共享同一 GPU 管线。
-
-- Immediate API：`dong.drawRect()`, `dong.drawCircle()`, `dong.renderText()`, `dong.clearOverlay()`
-- 实现：`src/render/overlay_draw.hpp`, `src/script/js_text_layout_bindings.cpp`
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_dual_mode.html` | 静态 DOM 框架 + 动态 overlay (粒子 + 文字流 + 障碍物) |
-| `test_dual_mode_domonly.html` | DOM-only 基线对照 |
-
-### GPU 性能优化
-
-- **Uber Quad 合批**：多个 rect/rounded/shadow 合并为一次 GPU instanced draw call
-- **Display List skip-if-clean**：DOM 未变时复用缓存的 display list
-- **Present-only 快速路径**：静态帧仅 blit intermediate → swapchain（~15x 提升）
-- **局部重绘 (Partial Repaint)**：paint-only 样式变更仅重绘受影响子树
-- 环境变量：`DONG_GPU_STATS=1`, `DONG_FORCE_FULL_REPAINT=1`
-- 实现：`src/core/engine_view.cpp`, `backends/sdl/sdl_gpu_driver_execute.cpp`
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_partial_repaint.html` | 局部重绘验证 |
-
-### GlobalShared (多 View 资源共享)
-
-同进程多 View 共享 GlyphAtlas，23 屏幕场景节省 ~936MB GPU 内存。
-
-- C API：`include/dong_global_shared.h`
-- 实现：`src/core/global_shared.cpp`
-
-### 9-Slice GPU 渲染
-
-`border-image` 属性通过 9-slice shader 单次 draw call 渲染，四角不变形、中间拉伸。
-
-- 实现：`backends/sdl/shaders/nineslice_fs.hlsl`, `src/render/painter.cpp`
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_nineslice_basic.html` | 基本 9-slice 渲染 |
-
-### CSS Mask
-
-- **快速路径**：conic-gradient mask + solid background 单 pass 合成
-- **通用路径**：isolated layer + multiply blend 合成任意 mask
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_mask_conic_cooldown.html` | conic mask 快速路径 |
-| `test_mask_general.html` | 通用 mask 路径 |
-
----
-
-## 3D / 世界空间 API
-
-### World Text Billboard
-
-3D 世界空间文字渲染，支持距离衰减 alpha。
-
-- C API：`include/dong_world_text.h`
-- 实现：`src/render/world_text.cpp`
-
-### World Decal
-
-3D 投影贴花（地面标记等）。
-
-- C API：`include/dong_decal.h` (`dong_decal_create`, `dong_decal_set_position`)
-
-### World Overlay
-
-世界空间中嵌入的 HTML overlay（如 3D 场景中的 UI 面板）。
-
-- C API：`dong_world_overlay_create()`, `dong_world_overlay_load_html()`
-
-### 3D Scene + HTML Screens
-
-多个 HTML 渲染表面在 3D 场景中排列，支持第一人称摄像机漫游。
-
-| Case | 说明 |
-|:-----|:-----|
-| `3d_screens_simple/main.c` | 3D Gallery (Preact + tests + emoji) |
-
----
-
-## 资源打包 (.dpkg)
-
-GPU 友好的资源包格式，支持字体/图片/HTML 打包为单文件，运行时一次加载。
-
-- 打包工具：`python scripts/tools/pack_resources.py --font-file x.ttf -o out.dpkg`
-- C API：`dong_resource_pack_load("file.dpkg")`, `dong_resource_pack_get_entry()`
-- 实现：`include/dong_resource_pack.h`
-
----
-
-## 向量动画 (Lottie / Rive)
-
-### Lottie
-
-JSON 动画格式加载与播放。
-
-- C API：`dong_vector_load_file(engine, DONG_VECTOR_LOTTIE, "anim.json")`
-- 播放：`dong_vector_play()`, `dong_vector_tick(va, dt)`
-
-### Rive
-
-Rive 二进制格式 + State Machine 驱动。
-
-- C API：`dong_vector_load(engine, DONG_VECTOR_RIVE, data, len)`
-- State Machine：`dong_vector_rive_play_state_machine(va, "Walk")`
-
----
-
-## dong-ui 组件库
-
-纯 CSS 游戏 UI 组件库，含三套主题。
-
-- 主题：`data-theme="cyberpunk"` (默认暗色), `"medieval"` (暖棕), `"clean"` (浅色)
-- 组件：Button, Card, Badge, Progress, Tabs, Menu, Modal, Toast, Tooltip...
-- 实现：`examples/data/dong-ui/dong-ui.css`
-
-| Case | 说明 |
-|:-----|:-----|
-| `dong-ui/demo.html` | 全组件 showcase |
-
----
-
-## 开发者工具
-
-### DevTools (F12)
-
-内嵌 DOM 树 inspector overlay，支持节点高亮选中。
-
-- 快捷键：F12 打开/关闭
-- 实现：`src/devtools/`
-
-### Live Reload (--watch)
-
-文件修改后 ≤500ms 自动重载 HTML。
-
-- CLI：`dong_app --html test.html --watch`
-- 实现：`src/core/hot_reload.cpp`
-
-### Profiler
-
-Chrome Trace 格式性能分析。
-
-- 环境变量：`DONG_PROFILER=1`, `DONG_PROFILER_OUTPUT=trace.json`
-- 性能基准：`python scripts/tools/perf_baseline.py`
-
-### JS Benchmark
-
-QuickJS 引擎微基准测试套件。
-
-- 工具：`python scripts/tools/js_bench.py`
-- 12 项基准（DOM ops, event dispatch, style recalc 等）
-
----
-
-## CSS 布局特性
-
-### CSS Grid
-
-支持 `fr`/`px`/`%`/`auto`/`repeat()`/`gap`/`grid-column`/`grid-row` 等现代 Grid 布局。
-
-- 实现：`src/layout/grid_layout.cpp`
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_grid_basic.html` | 基本 Grid 布局 |
-
-### position: sticky
-
-布局时占位 + 渲染时视觉调整，支持嵌套 sticky、containing block 夹紧。
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_sticky_scroll_top.html` | 顶部吸附 |
-| `test_sticky_scroll_bottom.html` | 底部吸附 |
-| `test_sticky_parent_clamp.html` | 父容器夹紧 |
-| `test_sticky_nested.html` | 嵌套 sticky |
-
-### position: fixed
-
-视口语义定位，滚动时固定不动。
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_position_fixed.html` | header/footer/FAB 固定 |
-
-### aspect-ratio
-
-Pre-layout 维度解析 (Yoga 之前)，支持 min/max 约束、replaced elements、flex 约束模式。
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_aspect_ratio_width_auto_height.html` | width + auto height |
-| `test_aspect_ratio_min_max.html` | min/max 约束交互 |
-| `test_aspect_ratio_flex.html` | flex 容器中的 aspect-ratio |
-
-### display: contents / flow-root
-
-- `contents`：Yoga 树手术，子节点附着到祖父节点
-- `flow-root`：BFC margin collapse 阻断
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_display_contents_layout.html` | contents 布局 |
-| `test_flow_root_margin_collapse.html` | flow-root margin collapse |
-
----
-
-## CSS 样式特性
-
-### 列表样式 & ::marker
-
-支持 disc/circle/square/decimal/alpha/roman，`list-style-position: outside|inside`，`::marker` 独立样式。
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_list_markers_basic.html` | 基本标记渲染 |
-| `test_list_style_types.html` | 各类型标记 |
-| `test_marker_pseudo.html` | ::marker 伪元素样式 |
-| `test_list_nested.html` | 嵌套列表计数器 |
-
-### Gradient
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_conic_from_at.html` | conic-gradient 渲染 |
-| `gradient_test.html` | linear-gradient |
-
-### 其他 CSS
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_text_overflow_ellipsis.html` | text-overflow: ellipsis |
-| `test_border_radius_percent.html` | 百分比圆角 |
-| `text_shadow_test.html` | 文本阴影 |
-| `transform_test.html` | CSS transform |
-| `test_css_layer_basic.html` | @layer 层叠层 |
-| `test_css_supports.html` | @supports 查询 |
-| `test_logical_properties.html` | 逻辑属性 (inline/block) |
-| `test_oklab_color.html` | oklab() 颜色 |
-| `test_oklch_color.html` | oklch() 颜色 |
-| `test_color_mix.html` | color-mix() |
-| `test_css_hyphens_soft_hyphen.html` | 连字符断词 |
-
----
-
-## 表单元素
-
-### `<select>` 下拉列表
-
-点击展开/收起、选项选择、键盘导航 (Arrow/Enter/Escape)、`change` 事件、JS API。
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_select_keyboard.html` | 键盘导航 |
-| `test_form_element_bindings.html` | 表单绑定 |
-| `test_textarea_element_bindings.html` | textarea 绑定 |
-
-### `<input>` / `<textarea>`
-
-光标定位、文本选择、编辑、maxlength、placeholder、readonly/disabled。
-
-### 其他表单
-
-disabled 元素不可交互（事件拦截 + 60% opacity），autofocus 自动聚焦。
-
----
-
-## DOM / JavaScript
-
-### 关键 API
-
-| API | 说明 |
-|:-----|:-----|
-| `queueMicrotask` | React Fiber scheduler 必需 |
-| `MessageChannel` / `MessagePort` | React scheduler 通信 |
-| `localStorage` / `sessionStorage` | 内存实现 |
-| `CustomEvent` | detail 属性支持 |
-| `createDocumentFragment` | Fragment-aware appendChild |
-| `performance.now()` | 高精度时间 |
-| `crypto.randomUUID()` | UUID 生成 |
-| `requestIdleCallback` | 空闲回调 |
-| `Element.animate()` | Web Animations API |
-| `Fetch API` | JSON 请求 |
-| `DOMParser` | HTML 解析 |
-| `MutationObserver` | DOM 变更观察 |
-
-### ContentEditable
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_contenteditable_basic.html` | 基本编辑 |
-| `test_contenteditable_features.html` | 综合功能 |
-
----
-
-## 游戏引擎集成
-
-### `<host-view>` 自定义元素
-
-HTML 中的游戏引擎渲染占位符，游戏在该区域渲染自己的内容（小地图、3D 角色等）。
-
-- 属性：`data-host-view-id="N"`
-- 继承 opacity/transform
-- C API：`dong_drawlist_get_commands()` 中 `DONG_DRAW_CMD_HOST_VIEW`
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_host_view.html` | host-view 占位渲染 |
-
-### DongDrawList C ABI
-
-Display list 导出为 C 结构供游戏引擎消费。
-
-- C API：`include/dong_drawlist.h`
-- 命令类型：rect, image, text, rounded_rect, shadow, gradient, host_view
-
-### 手柄空间导航
-
-D-pad/摇杆驱动焦点移动，支持 `data-nav-trap` 容器限定和 CSS `nav-*` 显式覆盖。
-
-- C API：`dong_engine_send_gamepad_nav()`
-- 实现：`src/dom/spatial_navigation.cpp`
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_spatial_nav_grid.html` | 网格导航 |
-| `test_spatial_nav_explicit.html` | nav-* 覆盖 |
-| `test_gamepad_full_flow.html` | nav-trap 完整流程 |
-
-### IME 输入
-
-支持中文/日文 IME composition 事件。
-
----
-
-## 文本渲染
-
-### 双文本渲染器 (MSDF + Slug)
-
-- **MSDF**：Multi-Channel Signed Distance Field，atlas-based，任意缩放清晰
-- **Slug**：分析覆盖率算法 (Eric Lengyel)，GPU 片段着色器内解析贝塞尔曲线
-- 环境变量：`DONG_TEXT_RENDERER=slug|msdf|auto`
-- 实现：`src/render/slug/`, `backends/sdl/shaders/slug_text_fs.hlsl`
-
-### Color Emoji
-
-支持全彩 emoji 渲染（COLR v0/v1、CBDT/CBLC、sbix），通过 `FT_LOAD_COLOR` 位图光栅化。
-
-- shader 分支：`text_fs.hlsl` 中 `precomputedRange <= 0` 触发颜色位图直接输出
-- 性能：非颜色字体 O(1) 快速拒绝
-- 实现：`src/render/glyph_atlas.cpp` (`addColorGlyph`)
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_colr_emoji.html` | 多尺寸彩色 emoji + 混合文本 |
-| `test_colr_v0_emoji.html` | COLR 层分解测试 |
-
-### Text Shape Pre-warming
-
-paint 前预热文字 shaping cache，减少首帧延迟。
-
-### 文字流 & 排版
-
-| Case | 说明 |
-|:-----|:-----|
-| `test_text_flow.html` | 障碍物绕排文字 |
-| `chinese_font_large_test.html` | 中文大字号 |
-| `test_font_weight_100_900.html` | 100-900 字重 |
-
----
-
-## 多线程
-
-### Thread-safe Text Shaping
-
-TextShaper cache 线程安全，支持后台 worker 线程预填充 shape cache。
-
-- 实现：`src/render/text_shaper.cpp` (mutex-protected cache)
-
----
-
-## TypeScript 类型定义
-
-`dong.d.ts` 提供完整 IDE 自动补全支持。
-
----
-
-## HDR 输出
-
-swapchain 支持 HDR 模式 (10-bit color, scRGB)。
-
-- 配置：`enable_hdr=1`
-- 需要 HDR 显示器
-
----
-
-## 运行方式
-
-```bash
-cd dong/zig-out/bin
-
-# Scene Graph 游戏 UI
-dong_app.exe --html data\gamelikeui\game_ui2.html
-
-# 双模渲染
-dong_app.exe --html data\tests\test_dual_mode.html
-
-# Color Emoji
-dong_app.exe --html data\tests\test_colr_emoji.html
-
-# Live Reload
-dong_app.exe --html data\tests\test_colr_emoji.html --watch
-
-# 3D Gallery
-3d_screens_simple.exe
-
-# headless 渲染
-html_render_test.exe <html_file> [output.bmp] [width] [height]
-
-# 资源打包
-python scripts/tools/pack_resources.py --font-file font.ttf -o bundle.dpkg
-
-# 性能基准
-python scripts/tools/perf_baseline.py
-
-# JS Benchmark
-python scripts/tools/js_bench.py
-
-# 批量渲染所有测试
-zig build render-all-tests
-```
+# Dong v2 特性索引
+
+本文档列出 Dong v2 当前已落地且有源码与测试覆盖的核心能力。
+
+## 1. 核心 DOM / CSS / 布局
+
+| 领域 | 能力 | 源码路径 |
+|------|------|----------|
+| HTML 解析与 Arena | MiniHTML 流式解析、代际句柄 `DOMArena`（32 B `NodeHeader`、48 B `ElementData`） | `src/dom/html/`, `src/dom/dom_arena.{hpp,cpp}` |
+| CSS 引擎 | 251 项 `DONG_PROP_*`（含 65+ 新增属性）、CoW `ComputedStyleCore`（`<= 160 B`）、全局关键字（`initial`/`inherit`/`unset`/`revert`）、Bloom 选择器（`:not()`/`:is()`/`:where()`/`:nth-child()`/`:nth-of-type()`/`:empty`/`:focus-visible`）、`@media not` / `prefers-color-scheme` / `prefers-reduced-motion` | `src/dom/css/style_v2.{hpp,cpp}`, `style_parser_v2.cpp`, `style_selectors_v2.cpp` |
+| 增量级联与动画 | `kNodeFlagDirtyStyle`/`Layout`/`Paint`、`InlineStyleStore` 回收、`@keyframes` / `animation*` / `transition*` | `src/core/dong_runtime_v2.cpp`, `src/dom/css/animation_v2.{hpp,cpp}` |
+| 布局引擎 | Taffy 0.17 Rust FFI 持久化 `DongTaffyNode`：Flexbox、CSS Grid（`rem`/`em`/`vw`/`vh`/`var()`、`grid-template-areas`）、原生 `<table>`（`<caption>`/`<col>`/`colspan`/`rowspan`/`border-collapse: collapse`）、`aspect-ratio`、`display: contents`、`position: sticky`、`position: fixed` 视口固定与裁剪豁免 | `deps/taffy_ffi/`, `src/core/dong_layout_taffy_v2.cpp` |
+| 表单与交互 | `<select>` 滚动弹窗与 `<optgroup>`、`<dialog>` + `::backdrop`、`<details>`/`<summary>`、Radio 互斥、`<label>` 转发、Tab/D-pad 导航、多行 `<textarea>` 光标与选区、IME composition C API、可取消 `BEFORE_INPUT`/`TEXT_INPUT` | `src/core/dong_forms_events_v2.cpp`, `dong_hit_test_v2.cpp` |
+
+## 2. 文本、字体与 Emoji
+
+| 领域 | 能力 | 源码路径 |
+|------|------|----------|
+| 多段 IFC 与 Bidi | Multi-span IFC、`inline-block` 基线对齐、Unicode UAX #9 Bidi（深度 0 至 125） | `src/render/text_layout_core_v2.{hpp,cpp}` |
+| 字体与回退 | HarfBuzz 可变字体轴、`cmap_pages` 68x64 位覆盖位图（`U+0000` 至 `U+10FFFF`）、内嵌 14,672 B DejaVu Sans 2.37 兜底字体 | `src/render/font_face_registry.cpp`, `font_resolver_v2.{hpp,cpp}`, `embedded_fallback_font.cpp` |
+| 彩色 Emoji | 软件 COLRv1 `hb_paint_funcs_t` 光栅化 + COLRv0 + CBDT/sbix PNG | `src/render/color_emoji_atlas_v2.{hpp,cpp}` |
+| Slug 矢量文本 | 解析式贝塞尔覆盖率着色、`SlugCacheV2` 帧锁定与动态扩容、CPU 二次贝塞尔回退栅格化器 | `src/render/slug/`, `src/render/bezier_glyph_rasterizer.{hpp,cpp}` |
+
+## 3. 统一渲染前端、GPU HAL 与多后端
+
+| 领域 | 能力 | 源码路径 |
+|------|------|----------|
+| 统一绘制前端 | `SharedPaintFrontendV2` 统一控件、列表标记、弹窗、文本、SceneGraph、DirectDraw | `src/render/shared_paint_frontend_v2.{hpp,cpp}` |
+| C11 GPU HAL | `dong_gpu_ops_v2.h`（192 B `DongGpuOpsV2`、56 B `DongGpuSurfaceOpsV2`、72 B `DongGpuExternalTextureDescV2`） | `include/dong_gpu_ops_v2.h`, `backends/gpu/gpu_driver_v2.{hpp,cpp}` |
+| 原生 GPU 后端 | Vulkan 1.2+（2 帧在飞单次提交）、Native Metal（`CAMetalLayer`/`IOSurface` 零 MoltenVK）、WebGPU（`WGPUSurface`） | `backends/gpu/dong_gpu_{vk,mtl,wgpu}_ops_v2.*` |
+| Slang 着色器与特效 | 离线预编译 SPIR-V/MSL/WGSL、9-slice `border-image*`、Dual-Kawase `filter`/`backdrop-filter` 模糊、平面 YUV 视频、3D 屏幕合成 | `backends/gpu/shaders/*_v2.slang`, `scripts/precompile_slang_shaders.py` |
+| DrawList ABI v3 | `sizeof(DongDrawCmdV2) == 288`（`NINE_SLICE`/`VIDEO_FRAME`/`BACKDROP_FILTER`、椭圆圆角、虚线/点线边框、颜色矩阵） | `include/dong_drawlist_v2.h`, `src/render/host_drawlist_v2.{hpp,cpp}` |
+
+## 4. 原生音视频 v2
+
+| 领域 | 能力 | 源码路径 |
+|------|------|----------|
+| `<video>` ABI v2 | 168 B `DongVideoDecoderVTable`、`open_memory` VFS 沙箱契约、音频提取回调、Win32 MF / Apple `AVAssetReader` / Android `dlopen` `AMediaCodec` / Linux `dlopen` GStreamer 1.0 | `include/dong_video_provider.h`, `src/media/video_*` |
+| Audio Sink v2 | WASAPI / CoreAudio / Linux `dlopen` Pulse 与 ALSA / Android `dlopen` AAudio / Wasm、宿主混音回调、Audio Master Clock A/V 同步 | `include/dong_audio_sink_v2.h`, `src/media/audio_sink_v2.{hpp,cpp}` |
+
+## 5. 脚本、跨端宿主与 AppCore
+
+| 领域 | 能力 | 源码路径 |
+|------|------|----------|
+| `tsfg v1.0.0-rc.8` | 零封送 `dong_tsfg_abi.h`（32 B `DongDomMutation`、64 B `DongUiEvent`、64 B `DongQuadInstance`）、Per-slot 模块隔离、静态 AOT 注册、签名 `.tpak` 热更新与回滚 | `include/dong_tsfg_abi.h`, `include/dong_script_v2.h`, `src/script/` |
+| `@dong/web` 与 `@dong/minigame` | 单 `.wasm` Reactor、WebGL2 + Canvas2D 回退；小游戏模块化 `src-mod/*` + `tools/build.mjs`，实测 `13,610 B` brotli（`< 15 KB` 目标，门禁 `< 18,500 B`）与 `30,987 B` raw（`< 31 KB` 门禁） | `src/web/dong_web_exports_v2.cpp`, `packages/dong-web/`, `packages/dong-minigame/` |
+| Godot 4.3+ GDExtension | `DongContextSingleton`、`DongViewControl`、`DongScreen3D`、池化材质、GPU 渐变/毛玻璃着色器、IME/剪贴板/HTTP/光标 | `integrations/godot/`, [godot.md](../guide/integrations/godot.md) |
+| AppCore v2 | Win32/X11/macOS/无头窗口、HiDPI、原生 IME/剪贴板、全屏、手柄导航、严格 VFS、动态 `Scene3D` 多屏展廊 | `appcore/` |
+
+## 6. 测试与验证矩阵
+
+| 套件 / 工具 | 命令 | 说明 |
+|-------------|------|------|
+| `test-v2` | `zig build test-v2 -Doptimize=ReleaseFast` | 当前注册 22 项（1 Taffy + 16 单元 + 5 Vulkan）；Wave 4 新增 `test_appcore_v2`、`test_media_av_v2`、`test_fuzz_resilience_v2` 后共 25 项 |
+| `tsfg` 单元测试 | `zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast` | 48 项（24 VM + 24 `AOT_DYNAMIC`） |
+| Web / 小游戏测试 | `node packages/dong-web/test/run_tests.mjs`、`node packages/dong-minigame/test/run_tests.mjs`、`node tests/web/dong-wasm-e2e.test.mjs` | Host、Renderer、体积门禁与 Wasm E2E |
+| 构建矩阵校验 | `python scripts/verify_build_matrix.py` | Native ReleaseFast、`-Dtsfg=false`、Web `-Dtsfg=false`/default 及交叉目标校验 |
+| 黄金像素回归（Wave 4） | `scripts/run_golden_regression.py` | 与非空白基线做 RMSE 对比 |

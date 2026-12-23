@@ -4,7 +4,7 @@
 >
 > 本文档为方向性草案，**Core 团队短期不会投入工程实现**。Phase 1 仅交付 `DongDrawList` C ABI（见 [路线图](../../roadmap.md) P1-1），具体的 Unity adapter 由有需求的客户 / 社区 / 内部业务团队驱动。
 >
-> 上游设计来自 [引擎适配设计（内部）](../../../docs/developer/ideal/引擎适配.md)；本文档把其中"Unity 部分"具体化、ABI 草案化。
+> 上游设计来自 `引擎适配设计（内部）` (removed legacy reference `../../../docs/developer/ideal/引擎适配.md`)；本文档把其中"Unity 部分"具体化、ABI 草案化。
 >
 > 状态：v0 草案 2026-04-17。
 

@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-6 — HDR 输出（基础）
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-6
-> 既有占位：[`docs/developer/design/hdr.md`](../ideal/hdr.md)
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-6
+> 既有占位：[`docs/developer/design/hdr.md`](../design/hdr.md)
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -26,9 +29,9 @@
 |---|---|
 | swapchain 格式 | sRGB BGRA8（`backends/sdl/sdl_window.cpp` / `sdl_gpu_driver_init.cpp`） |
 | Shader 输出 | 8-bit unorm，sRGB encoding 由 swapchain 完成 |
-| CSS 颜色空间 | sRGB（[`html_css_dom_草案.md`](../specific/html_css_dom_草案.md) § 3.16） |
+| CSS 颜色空间 | sRGB（[`html_css_dom_草案.md`](../../reference/css-subset.md) § 3.16） |
 | Color space metadata | 无 |
-| HDR 占位文档 | [`docs/developer/design/hdr.md`](../ideal/hdr.md)（仅链接） |
+| HDR 占位文档 | [`docs/developer/design/hdr.md`](../design/hdr.md)（仅链接） |
 
 ---
 
@@ -92,7 +95,7 @@ int dong_engine_query_hdr_capabilities(dong_engine_t* eng,
 
 #### 3.3.1 颜色空间
 
-CSS Color Module Level 4 已经规定了 `color()`、`oklch()`、`oklab()`、`color-mix()` 等线性 / 感知均匀颜色函数（[`gap_analysis.md`](../specific/html_css_dom_gap_analysis.md) § 3.5）。
+CSS Color Module Level 4 已经规定了 `color()`、`oklch()`、`oklab()`、`color-mix()` 等线性 / 感知均匀颜色函数（[`gap_analysis.md`](../gap-analysis.md) § 3.5）。
 
 dong 内部把所有颜色统一存为 **sRGB Linear FP32**：
 
@@ -209,7 +212,7 @@ HDR 模式下 SDR 颜色（boost = 1.0）显示器上**亮度等于 SDR 参考�
 | **S3 — swapchain 格式切换 + shader 变体** | 显式 `set_output_color_space(SCRGB)` 后 swapchain 改 FP16；像素无回归（boost = 1） |
 | **S4 — `--hdr-boost` 解析与传递** | 高亮元素亮度可超 SDR |
 | **S5 — Display 切换事件 + 自动 fallback** | 拔插 HDR 显示器时不崩 |
-| **S6 — `oklch` / `oklab` / `color(display-p3 ...)` 解析** | 与 P0-8 / [`gap_analysis.md`](../specific/html_css_dom_gap_analysis.md) § 3.5 协同 |
+| **S6 — `oklch` / `oklab` / `color(display-p3 ...)` 解析** | 与 P0-8 / [`gap_analysis.md`](../gap-analysis.md) § 3.5 协同 |
 | **S7 — DrawList ABI v1.1 hdr boost 命令** | 与 P1-1 联动 |
 
 ---

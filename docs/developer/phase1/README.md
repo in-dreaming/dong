@@ -1,8 +1,11 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # Phase 1 方案集
 
 > Phase 1 主线：让 dong "可被宿主嵌入、可被团队上量"。聚焦点：**可嵌入性 + 工程化 / 开发体验**。
 >
-> 上游决策：[`docs/overview/positioning.md`](../positioning.md) · 三阶段路线：[`docs/roadmap.md`](../roadmap.md) · 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md)
+> 上游决策：[`docs/overview/positioning.md`](../../overview/positioning.md) · 三阶段路线：[`docs/roadmap.md`](../../roadmap.md) · 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md)
 >
 > 时间窗口：3–9 个月（Phase 0 完成之后）。
 >
@@ -68,7 +71,7 @@ Buffer
 
 ---
 
-## 3. Phase 1 完成判定（与 [`roadmap.md`](../roadmap.md) § 2.2 对齐）
+## 3. Phase 1 完成判定（与 [`roadmap.md`](../../roadmap.md) § 2.2 对齐）
 
 - [ ] 三平台用纯 dong（无 SDL window）能演示宿主消费 `DongDrawList` 翻译为自己 mesh / draw 命令，UI 像素与 SDL backend 一致（容差 < 1%）。
 - [ ] `<host-view>` 嵌入 demo：HTML 内插入"被宿主控制的 minimap quad"，HTML 滚动 / clip / opacity 都正确传递。
@@ -103,7 +106,7 @@ Buffer
 |---|---|
 | **Phase 0 → Phase 1** | Phase 0 性能 + 交互稳定下来后，Phase 1 才能谈"嵌入宿主"和"上量给团队"。P0-6 是 P1-3 / P1-8 的前置。 |
 | **Phase 1 → Phase 2** | P1-1（DrawList ABI）+ P1-2（host-view）是 Phase 2 World Space UI primitives 的底层基础；P1-7 决策若切 JS 引擎则在 Phase 2 落地；P1-8 实验若达标则 P2-9 默认开启。 |
-| **`integration_ue.md` / `integration_unity.md`** | 长期低优先级；Phase 1 仅交付 ABI，**adapter 工程实现不在 Phase 1 范围**（[`positioning.md`](../positioning.md) § 8、[`roadmap.md`](../roadmap.md) § 7）。 |
+| **`integration_ue.md` / `integration_unity.md`** | 长期低优先级；Phase 1 仅交付 ABI，**adapter 工程实现不在 Phase 1 范围**（[`positioning.md`](../../overview/positioning.md) § 8、[`roadmap.md`](../../roadmap.md) § 7）。 |
 
 ---
 
@@ -111,16 +114,16 @@ Buffer
 
 | 文档 | 与本目录关系 |
 |---|---|
-| [`docs/overview/positioning.md`](../positioning.md) | 上位决策；本目录方案不得违背 |
-| [`docs/roadmap.md`](../roadmap.md) | Phase 1 概览来自此 |
-| [`docs/developer/perf-budget.md`](../perf_budget.md) | 验证规则的指标依据 |
+| [`docs/overview/positioning.md`](../../overview/positioning.md) | 上位决策；本目录方案不得违背 |
+| [`docs/roadmap.md`](../../roadmap.md) | Phase 1 概览来自此 |
+| [`docs/developer/perf-budget.md`](../perf-budget.md) | 验证规则的指标依据 |
 | [`docs/developer/phase0/README.md`](../phase0/README.md) | 多数 Phase 1 任务是 Phase 0 的延续 / 进阶 |
-| [`docs/developer/design/引擎适配.md`](../ideal/引擎适配.md) | P1-1 / P1-2 的设计原案 |
-| [`docs/developer/design/hdr.md`](../ideal/hdr.md) | P1-6 占位文档；本任务完成后替换 |
-| [`docs/developer/arch/react-reconciler-spec.md`](../arch/react.md) | P1-7 / P1-9 React 生态依据 |
-| [`docs/developer/arch/text-rendering-spec.md`](../arch/arch_font.md) | P1-8 shaping 异步的依据 |
-| [`docs/developer/gap-analysis.md`](../specific/html_css_dom_gap_analysis.md) | P1-9 来源清单 |
-| [`docs/guide/integrations/unreal-engine.md`](../integration_ue.md) [`integration_unity.md`](../integration_unity.md) | P1-1 / P1-2 完成后状态可对接（adapter 仍低优先级） |
+| ``docs/developer/design/引擎适配.md`` (removed legacy reference `../ideal/引擎适配.md`) | P1-1 / P1-2 的设计原案 |
+| [`docs/developer/design/hdr.md`](../design/hdr.md) | P1-6 占位文档；本任务完成后替换 |
+| [`docs/developer/arch/react-reconciler-spec.md`](../arch/react-reconciler-spec.md) | P1-7 / P1-9 React 生态依据 |
+| [`docs/developer/arch/text-rendering-spec.md`](../arch/text-rendering-spec.md) | P1-8 shaping 异步的依据 |
+| [`docs/developer/gap-analysis.md`](../gap-analysis.md) | P1-9 来源清单 |
+| [`docs/guide/integrations/unreal-engine.md`](../../guide/integrations/unreal-engine.md) [`integration_unity.md`](../../guide/integrations/unity.md) | P1-1 / P1-2 完成后状态可对接（adapter 仍低优先级） |
 
 ---
 

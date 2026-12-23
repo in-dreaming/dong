@@ -5,10 +5,10 @@
 ## 前置条件
 
 - [Zig](https://ziglang.org/) 0.16（零 CMake、零 Visual Studio 依赖）
-- Python 3.10+（用于 `tsfg` SDK 拉取、`@dong/ui` 编译与离线 Slang 预编译）
-- Vulkan SDK（`$VULKAN_SDK`，提供 Vulkan 头文件与离线 `slangc`；Linux 可安装 `libvulkan-dev` 与 `mesa-vulkan-drivers`）
-- Node.js 22+（仅 Web / 小游戏开发服务器与 JS 模块检查需要）
-- Rust 工具链（仅在修改 `dong/deps/taffy_ffi/src/lib.rs` 或缺少预编译静态库时需要）
+- Python 3.10+（用于 `tsfg` SDK 拉取、`@dong/ui` 编译、离线 Slang 预编译、`verify_build_matrix.py` 与 `zig build web` brotli 压缩）
+- Vulkan SDK（`$VULKAN_SDK`，提供 Vulkan 头文件与离线 `slangc`；无头软件测试可使用 Mesa Lavapipe `VK_ICD_FILENAMES=<path>/lvp_icd.x86_64.json`）
+- Node.js 22+（Web / 小游戏测试与本地开发服务器）
+- Rust 工具链 `cargo`（仅在修改 `dong/deps/taffy_ffi/src/lib.rs` 或为未预置平台交叉编译 Taffy 时需要）
 
 ## 初始化与构建
 
@@ -61,32 +61,30 @@ zig build tsfg-ui -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable
 | `dong_app --html zig-out/bin/data/tsfg-rpg-hud/index.html` | RPG HUD 综合示例 |
 | `minimal_dong_demo` | AppCore v2 最小独立应用 |
 
-## 单元测试
+## 单元测试与构建矩阵验证
 
 ```bash
 cd dong
 
-# 全部 21 项 Dong v2 核心 / 渲染 / Vulkan / Taffy C-ABI 单元测试
+# 22 项已注册 Dong v2 测试（Wave 4 新增 AppCore / Media / Fuzz 后共 25 项）
 zig build test-v2 -Doptimize=ReleaseFast
 
-# 全部 36 项 tsfg VM + AOT 单元测试
-zig build run-tsfg-unit-tests -Doptimize=ReleaseFast
+# 48 项 tsfg VM + AOT_DYNAMIC 单元测试
+zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast
 
-# 验证无 tsfg 精简核心构建
+# 验证无 tsfg 精简核心与完整自动化构建矩阵
 zig build -Dtsfg=false -Doptimize=ReleaseFast dong-core
+python scripts/verify_build_matrix.py
 ```
 
-Linux 无头环境可通过 Mesa Lavapipe 运行 Vulkan 测试：
-
-```bash
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json zig build test-v2 -Doptimize=ReleaseFast
-```
-
-## Web / 小游戏单 `.wasm` 构建
+## Web / 小游戏单 `.wasm` 构建与测试
 
 ```bash
 cd dong
 zig build web
+node packages/dong-web/test/run_tests.mjs
+node packages/dong-minigame/test/run_tests.mjs
+node tests/web/dong-wasm-e2e.test.mjs
 node examples/web/browser-demo/dev-server.mjs --port 8080
 ```
 
@@ -94,5 +92,6 @@ node examples/web/browser-demo/dev-server.mjs --port 8080
 
 - [从源码构建](./build-from-source.md) — 构建选项、交叉编译与着色器预编译
 - [架构概览](../architecture/overview.md) — Dong v2 库分层与公开 C ABI
-- [渲染管线](../architecture/render-pipeline.md) — `DisplayItemV2`、`RenderBatchCompilerV2` 与 Uber Quad
-- [文本渲染](../architecture/text-rendering.md) — HarfBuzz + Slug GPU 矢量文本
+- [渲染管线与 GPU HAL](../architecture/render-pipeline.md) — `SharedPaintFrontendV2`、`dong_gpu_ops_v2.h` 与 DrawList ABI v3
+- [文本渲染](../architecture/text-rendering.md) — UAX #9 Bidi、可变字体、COLRv1 与 Slug
+- [Godot 4.3+ 集成指南](../guide/integrations/godot.md) — `DongViewControl` 与 `DongScreen3D`

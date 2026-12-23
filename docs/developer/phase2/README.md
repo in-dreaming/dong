@@ -1,8 +1,11 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # Phase 2 方案集
 
 > Phase 2 主线：让 dong "成为游戏 UI 的可选事实标准之一"。聚焦点：**3D 一等公民 + 生态与组件库 + 持续优化**。
 >
-> 上游决策：[`docs/overview/positioning.md`](../positioning.md) · 三阶段路线：[`docs/roadmap.md`](../roadmap.md) · 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md)
+> 上游决策：[`docs/overview/positioning.md`](../../overview/positioning.md) · 三阶段路线：[`docs/roadmap.md`](../../roadmap.md) · 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md)
 >
 > 时间窗口：9–18 个月（Phase 1 完成之后）。
 >
@@ -68,9 +71,9 @@ Buffer
 
 ---
 
-## 3. Phase 2 完成判定（与 [`roadmap.md`](../roadmap.md) § 3.2 对齐）
+## 3. Phase 2 完成判定（与 [`roadmap.md`](../../roadmap.md) § 3.2 对齐）
 
-- [ ] World Space 3 个 primitive 都有可跑 demo，且 perf budget 达标（[`perf_budget.md`](../perf_budget.md) § 3.5）。
+- [ ] World Space 3 个 primitive 都有可跑 demo，且 perf budget 达标（[`perf_budget.md`](../perf-budget.md) § 3.5）。
 - [ ] `dong-ui` 在 npm 上可装；`npm create dong-app` 起手 ≤ 1 分钟。
 - [ ] dong-editor 至少能完成"编辑一个 game_ui2 类页面"的全流程（拖控件 / 改属性 / 预览 / 保存）。
 - [ ] Lottie / Rive 各跑通一个真实设计稿。
@@ -112,15 +115,15 @@ Buffer
 
 | 文档 | 与本目录关系 |
 |---|---|
-| [`docs/overview/positioning.md`](../positioning.md) | 上位决策；本目录方案不得违背 |
-| [`docs/roadmap.md`](../roadmap.md) | Phase 2 概览来自此 |
-| [`docs/developer/perf-budget.md`](../perf_budget.md) | 验证规则的指标依据 |
+| [`docs/overview/positioning.md`](../../overview/positioning.md) | 上位决策；本目录方案不得违背 |
+| [`docs/roadmap.md`](../../roadmap.md) | Phase 2 概览来自此 |
+| [`docs/developer/perf-budget.md`](../perf-budget.md) | 验证规则的指标依据 |
 | [`docs/developer/phase0/README.md`](../phase0/README.md) | 前置 |
 | [`docs/developer/phase1/README.md`](../phase1/README.md) | 前置 |
-| [`docs/developer/arch/text-rendering-spec.md`](../arch/arch_font.md) | P2-4 Lottie/Rive 复用 Slug pipeline 的依据 |
-| [`docs/developer/design/frame.md`](../ideal/frame.md) | P2-5 dong-ui 灵感来源；任务完成后替换 |
-| [`docs/developer/gap-analysis.md`](../specific/html_css_dom_gap_analysis.md) | P2-10 来源 |
-| [`docs/guide/integrations/unreal-engine.md`](../integration_ue.md) [`integration_unity.md`](../integration_unity.md) | World Space primitives + npm 包后宿主集成更顺；adapter 仍长期低优先级 |
+| [`docs/developer/arch/text-rendering-spec.md`](../arch/text-rendering-spec.md) | P2-4 Lottie/Rive 复用 Slug pipeline 的依据 |
+| [`docs/developer/design/frame.md`](../design/frame.md) | P2-5 dong-ui 灵感来源；任务完成后替换 |
+| [`docs/developer/gap-analysis.md`](../gap-analysis.md) | P2-10 来源 |
+| [`docs/guide/integrations/unreal-engine.md`](../../guide/integrations/unreal-engine.md) [`integration_unity.md`](../../guide/integrations/unity.md) | World Space primitives + npm 包后宿主集成更顺；adapter 仍长期低优先级 |
 
 ---
 

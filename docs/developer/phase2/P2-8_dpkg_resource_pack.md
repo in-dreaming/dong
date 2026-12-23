@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P2-8 — GPU 资源打包 `.dpkg`
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 2 P2-8
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 5（启动 < 200 ms）
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 2 P2-8
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 5（启动 < 200 ms）
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -26,7 +29,7 @@
 | 图片 | 按需 decode 上传 |
 | Shader | 启动编译 HLSL（DXC）；移动端有 SPIRV 预编译脚本 |
 | React/Preact bundle | esbuild 输出 .js + 启动时 eval |
-| 总启动延迟 | ~600 ms（典型场景）/ React 含 ≤ 1500 ms（[`perf_budget.md`](../perf_budget.md) § 5）|
+| 总启动延迟 | ~600 ms（典型场景）/ React 含 ≤ 1500 ms（[`perf_budget.md`](../perf-budget.md) § 5）|
 
 ---
 
@@ -213,7 +216,7 @@ v1 仅做"覆盖"语义；v2 评估增量算法（bsdiff 等）。
 | 项 | 阈值 |
 |---|---|
 | `dpkg-pack` 跑通典型 dong project（含字体 + 5 张 image + 2 shader + 1 bundle） | 必须 |
-| `.dpkg` 文件 mmap 后 dong_app 加载并渲染首帧 ≤ 200 ms（[`perf_budget.md`](../perf_budget.md) § 5 Hard） | 必须 |
+| `.dpkg` 文件 mmap 后 dong_app 加载并渲染首帧 ≤ 200 ms（[`perf_budget.md`](../perf-budget.md) § 5 Hard） | 必须 |
 | 同一 HTML 内容用 .dpkg 加载 vs 文件系统加载像素一致 | < 1% diff |
 | sha256 校验失败拒绝加载 + console.error | 必须 |
 | 文件系统 fallback：pack 中找不到 id 时走 fs | 必须 |

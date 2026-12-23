@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-3 — DevTools v1（嵌入式 Inspector）
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-3
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 3.6（DevTools 打开延迟）
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-3
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 3.6（DevTools 打开延迟）
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -218,7 +221,7 @@ DevTools 关闭时**零开销**（无 callback 注册、无 perf counter 拉取�
 - main view 多一次 `paintOverlay`：< 0.05 ms
 - DevTools view 自身渲染：< 4 ms（Preact + 简单 UI）
 - perf sample 拉取：< 0.05 ms / 250ms
-- 总额外 budget：~5 ms（与 [`perf_budget.md`](../perf_budget.md) S6 兼容）
+- 总额外 budget：~5 ms（与 [`perf_budget.md`](../perf-budget.md) S6 兼容）
 
 ---
 

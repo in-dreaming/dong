@@ -1,71 +1,66 @@
-# 环境变量
+# 环境变量（Dong v2）
 
-Dong 通过 `DONG_*` 环境变量配置运行时行为。
+以下列出 Dong v2 源码（`src/`、`backends/`、`appcore/`、`examples/`）实际读取的全部 `DONG_*` 环境变量。
 
 ## 日志
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `DONG_LOG_LEVEL` | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO` |
-| `DONG_LOG_TO_STDOUT` | `1` 输出到 stdout | stderr |
+| `DONG_LOG_LEVEL` | `ERROR` / `WARN` / `INFO` / `DEBUG`（`src/core/log.h`） | `INFO` |
+| `DONG_LOG_TO_STDOUT` | `1` 时输出至 stdout（`src/core/log.h`、`src/core/platform.c`） | stderr |
 
-## 脚本引擎（tsfg）
-
-| 变量 | 说明 | 默认 |
-|------|------|------|
-| `DONG_TSFG_PREFER_AOT` | `1` 优先加载当前平台 AOT 原生库（`.dll`/`.so`/`.dylib`），未找到时回退 `.tbc` | `0`（VM `.tbc`） |
-| `DONG_TSFG_FUEL` | 单次 tsfg 脚本调用的 Semantic Fuel 预算上限（防死循环） | `100000` |
-| `DONG_TSFG_MAX_DEPTH` | 单次 tsfg 脚本调用的最大调用栈深度 | `64` |
-| `DONG_LIVE_RELOAD` | `1` 开启开发期 HTML 与 `.tbc` 模块热重载（等价 `DONG_HOT_RELOAD=1`） | 关 |
-
-## 文本渲染
+## 脚本引擎与热重载
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `DONG_TEXT_RENDERER` | `slug` / `msdf` / `auto` | `auto` |
+| `DONG_TSFG_PREFER_AOT` | `1` 时优先加载当前平台 AOT 动态库（`.dll`/`.so`/`.dylib`），未找到时回退至 `.tbc`（`src/script/tsfg_script_engine_v2.cpp`） | `0`（VM `.tbc`） |
+| `DONG_LIVE_RELOAD` | `1` 时启用 AppCore 开发期实时重载（`appcore/src/app_v2.cpp`） | 关 |
 
-## GPU / 渲染
+## AppCore、无头运行与调试转储
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `DONG_GPU_STATS` | `1` 每帧输出 GPU 统计 | 关 |
-| `DONG_FORCE_FULL_REPAINT` | `1` 强制全量重绘 | 关 |
-| `DONG_ATLAS_FORMAT` | `BC7` / `ASTC` 压缩纹理图集 | RGBA8 |
+| `DONG_HEADLESS` | `1` 时无窗口无头运行（`appcore/src/app_v2.cpp`） | 关 |
+| `DONG_PREFER_SOFTWARE` | `1` 时优先选用软件 Vulkan 设备，如 Mesa Lavapipe（`appcore/src/app_v2.cpp`） | 关 |
+| `DONG_AUTO_QUIT` | 达到指定帧数或条件后自动退出（`appcore/src/app_v2.cpp`、`examples/3d_screens_simple/main.c`、`examples/dong_app_gpu/main.c`） | 关 |
+| `DONG_DUMP_FRAME` | 指定退出前截帧输出路径（`appcore/src/app_v2.cpp`） | 关 |
+| `DONG_DATA_ROOT` | 覆盖 `3d_screens_simple` 数据目录路径（`examples/3d_screens_simple/main.c`） | 自动探测 exe 相邻 `data/` |
+| `DONG_GPU_DUMP_WORLD_DIR` | 3D 屏幕纹理定期转储输出目录（`appcore/src/scene3d_v2.cpp`） | 关 |
+| `DONG_GPU_DUMP_WORLD_EVERY` | 3D 屏幕纹理转储间隔帧数（`appcore/src/scene3d_v2.cpp`） | 关 |
 
 ## Profiler
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `DONG_PROFILER` | `1` 启用 Chrome Trace（并同步开启 `tsfg_engine_enable_profiling`） | 关 |
-| `DONG_PROFILER_OUTPUT` | Trace 输出路径 | `trace.json` |
+| `DONG_PROFILER` | `1` 时启用 Chrome Trace 并同步启用 `tsfg` 性能追踪（`src/core/profiler.cpp`、`src/script/tsfg_script_engine_v2.cpp`） | 关 |
+| `DONG_PROFILER_OUTPUT` | Chrome Trace JSON 输出路径（`src/core/profiler.cpp`） | `trace.json` |
 
-## 3D Scene
-
-| 变量 | 说明 | 默认 |
-|------|------|------|
-| `DONG_SCENE3D_OVERLAY_TICK_HZ` | 使用 overlay API 的 screen 刷新率 | `30` |
-
-## 调试
+## 常用构建与图形环境
 
 | 变量 | 说明 |
 |------|------|
-| `DONG_DEBUG_EVENT_BRIDGE` | 事件桥调试日志 |
-| `DONG_DEBUG_VIDEO` | 视频播放调试日志 |
+| `VULKAN_SDK` / `VK_SDK_PATH` | Vulkan 头文件、`vulkan-1.lib` 与 `slangc` 查找根目录 |
+| `VK_ICD_FILENAMES` | 指定软件或目标 Vulkan ICD JSON（如 Mesa Lavapipe） |
+| `PYTHON` | 覆盖 `zig build` 与 `scripts/verify_build_matrix.py` 使用的 Python 3 解释器路径 |
+| `SLANGC` | 覆盖 `scripts/precompile_slang_shaders.py` 使用的 `slangc` 路径 |
+| `TSFG_SDK_CACHE_DIR` | 离线缓存目录，供 `scripts/download_tsfg_sdk.py` 复用 |
 
-Windows 设置示例：
+## 设置示例
 
-```cmd
-set DONG_LOG_LEVEL=DEBUG
-set DONG_GPU_STATS=1
-set DONG_TSFG_PREFER_AOT=1
-set DONG_LIVE_RELOAD=1
+PowerShell 5.1：
+
+```powershell
+$env:DONG_LOG_LEVEL = "DEBUG"
+$env:DONG_PREFER_SOFTWARE = "1"
+$env:DONG_TSFG_PREFER_AOT = "1"
+$env:DONG_LIVE_RELOAD = "1"
 ```
 
 Linux / macOS：
 
 ```bash
 export DONG_LOG_LEVEL=DEBUG
-export DONG_GPU_STATS=1
+export DONG_PREFER_SOFTWARE=1
 export DONG_TSFG_PREFER_AOT=1
 export DONG_LIVE_RELOAD=1
 ```
@@ -73,5 +68,5 @@ export DONG_LIVE_RELOAD=1
 ## 相关文档
 
 - [脚本 API 参考](./js-api.md)
+- [调试指南](../guide/debugging.md)
 - [快速开始](../getting-started/quickstart.md)
-- [贡献指南](../../CONTRIBUTING.md) § 日志与调试

@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-7 — JS 引擎 Benchmark 报告
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-7
-> 决策上文：[`docs/overview/positioning.md`](../positioning.md) § 8（"JS 引擎暂不换"，本任务产出报告后再决策）
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-7
+> 决策上文：[`docs/overview/positioning.md`](../../overview/positioning.md) § 8（"JS 引擎暂不换"，本任务产出报告后再决策）
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -13,7 +16,7 @@
 
 - 在 dong 真实场景下对比 QuickJS / QuickJS-NG / Hermes 的性能与体积。
 - 输出 `docs/developer/reports/js_engine_bench_2026Q3.md`（或当时月份）。
-- 报告结论同步到 [`docs/overview/positioning.md`](../positioning.md) § 8 决策记录。
+- 报告结论同步到 [`docs/overview/positioning.md`](../../overview/positioning.md) § 8 决策记录。
 
 不是为了换引擎；是为了**得到换或不换的依据**。结论可能是"继续 QuickJS"。
 
@@ -22,7 +25,7 @@
 ## 2. 现状
 
 - JS 引擎：QuickJS（经典版本，源码在 `dong/third_party/quickjs/`）。
-- React/Preact 已实测：bundle eval 100–500 ms（[`docs/developer/arch/react-reconciler-spec.md`](../arch/react.md) § 8）。
+- React/Preact 已实测：bundle eval 100–500 ms（[`docs/developer/arch/react-reconciler-spec.md`](../arch/react-reconciler-spec.md) § 8）。
 - reconciler diff 在大型 UI 偶尔卡顿。
 - QuickJS 优势：易嵌入 / 体积小（~600KB）/ MIT 协议 / 无 JIT 安全风险；劣势：解释器，~10–50× 慢于 V8。
 

@@ -1,8 +1,11 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P0-1 — Uber Quad Pipeline 落地
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 0 P0-1
-> 设计原案：[`docs/architecture/render-pipeline.md`](../arch/render_pipeline.md)
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 3.1
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 0 P0-1
+> 设计原案：[`docs/architecture/render-pipeline.md`](../../architecture/render-pipeline.md)
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 3.1
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -16,7 +19,7 @@
 - **同 batch 内合并 instances**，一条 GPU draw call 画 N 个 quad。
 - **保留 text / image / video YUV / isolated layer** 的独立路径（短期不动）。
 
-最终效果：典型 UI 场景 GPU draw call 减少 ~50%，达到 [`perf_budget.md`](../perf_budget.md) S1 的 Soft 目标（`game_ui2` ≤ 30 draw, `test_select_keyboard` ≤ 50 draw）。
+最终效果：典型 UI 场景 GPU draw call 减少 ~50%，达到 [`perf_budget.md`](../perf-budget.md) S1 的 Soft 目标（`game_ui2` ≤ 30 draw, `test_select_keyboard` ≤ 50 draw）。
 
 ---
 

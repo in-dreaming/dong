@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P2-2 — `dong_decal_t`：UI 贴花投影到世界几何
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 2 P2-2
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 3.5 S5
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 2 P2-2
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 3.5 S5
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -231,7 +234,7 @@ present
 
 | 项 | 阈值 |
 |---|---|
-| 100 个 decal 同帧 | ≥ 60 FPS（[`perf_budget.md`](../perf_budget.md) § 3.5） |
+| 100 个 decal 同帧 | ≥ 60 FPS（[`perf_budget.md`](../perf-budget.md) § 3.5） |
 | 反投影像素与"基准 mesh decal 实现"一致（demo 对照） | 像素 diff < 2% |
 | Angle fade 在 90° 平面相邻处自然过渡（无锯齿） | 像素 |
 | 距离 fade 端到端无闪烁 | 必须 |

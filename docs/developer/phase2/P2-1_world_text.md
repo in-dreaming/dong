@@ -1,8 +1,11 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P2-1 — `dong_world_text_t`：世界空间 Billboard 文字
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 2 P2-1
-> 定位依据：[`docs/overview/positioning.md`](../positioning.md) § 5.2 World Space UI primitives
-> 性能门槛：[`docs/developer/perf-budget.md`](../perf_budget.md) § 3.5 S5
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 2 P2-1
+> 定位依据：[`docs/overview/positioning.md`](../../overview/positioning.md) § 5.2 World Space UI primitives
+> 性能门槛：[`docs/developer/perf-budget.md`](../perf-budget.md) § 3.5 S5
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -25,7 +28,7 @@ dong 提供"世界空间文字"一等公民 API，**复用 Slug 字体 + GlobalS
 | 项 | 现状 |
 |---|---|
 | 2D 文字（Slug / MSDF） | ✅，全 view 已支持 |
-| `dong.renderText()` Direct Draw | ✅，单 view 屏幕空间（[`docs/developer/arch/text-rendering-spec.md`](../arch/arch_font.md) § 9） |
+| `dong.renderText()` Direct Draw | ✅，单 view 屏幕空间（[`docs/developer/arch/text-rendering-spec.md`](../arch/text-rendering-spec.md) § 9） |
 | GlobalShared GlyphAtlas | ✅，多 view 共享 |
 | 世界空间 / 3D 接口 | ❌（`dong_scene3d_*` 自带 demo 相机但定位为 demo / 工具） |
 | Billboard 顶点 / instanced 路径 | ❌ |
@@ -237,7 +240,7 @@ GlobalShared GlyphAtlas 已经支持多 view；WorldText 直接挂 GlobalShared 
 
 | 项 | 阈值 |
 |---|---|
-| 500 同帧 WorldText（伤害浮字 demo） | ≥ 144 FPS（[`perf_budget.md`](../perf_budget.md) § 3.5） |
+| 500 同帧 WorldText（伤害浮字 demo） | ≥ 144 FPS（[`perf_budget.md`](../perf-budget.md) § 3.5） |
 | 30 名字版 + 5 个 3D 终端 | ≥ 60 FPS |
 | `depth_test=1` 时被 3D 几何正确遮挡（demo 中放一个大 cube） | 像素验证 |
 | `depth_test=0` 时始终最前 | 必须 |

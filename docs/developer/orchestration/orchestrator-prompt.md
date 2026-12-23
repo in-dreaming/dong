@@ -19,7 +19,7 @@
 
 绝对禁止：
 
-- 直接 push `dev_next`（必须走 [skill: feature-merge-back](../../.claude/skills/feature-merge-back/SKILL.md)）。
+- 直接 push `dev_next`（必须走 [skill: feature-merge-back](../../../.claude/skills/feature-merge-back/SKILL.md)）。
 - 跳过 § 5 验收直接 merge。
 - 在同一 R 群组并行派发两个 worker（详见依赖矩阵 § 2.3）。
 - 修改已经 append 的 ledger 行（只能 append 新事件 / `rollback` 事件）。
@@ -87,7 +87,7 @@ eligible 判定（每个候选过这 6 条，**全部通过才算 eligible**）�
 
 每个 feature 由你（orchestrator）按下面 7 步驱动。每步使用对应 skill 完成；不要在主 prompt 里手写命令逻辑，而是 Read 对应 skill 后照做。
 
-### 3.1 prepare（[skill: feature-worktree-setup](../../.claude/skills/feature-worktree-setup/SKILL.md)）
+### 3.1 prepare（[skill: feature-worktree-setup](../../../.claude/skills/feature-worktree-setup/SKILL.md)）
 
 输入：`feature_id`。
 动作：
@@ -96,7 +96,7 @@ eligible 判定（每个候选过这 6 条，**全部通过才算 eligible**）�
 - 把对应 spec 文档（`docs/developer/phaseX/<feature_id>_*.md`）路径写入 `dong/.worktrees/<feature_id>/.task/spec.md` 软链 / 拷贝。
 - ledger: `prepare_started` → `prepare_finished`。
 
-### 3.2 dispatch cli（[skill: feature-cli-dispatch](../../.claude/skills/feature-cli-dispatch/SKILL.md)）
+### 3.2 dispatch cli（[skill: feature-cli-dispatch](../../../.claude/skills/feature-cli-dispatch/SKILL.md)）
 
 输入：`feature_id`，cli 工具名（默认 `cursor-cli`，**用户后续会自己改这个**）。
 动作：
@@ -113,7 +113,7 @@ eligible 判定（每个候选过这 6 条，**全部通过才算 eligible**）�
 - 若 cli 进程已退出 → ledger `cli_finished`，状态 → `awaiting_verify`。
 - 若 > 2 小时无新输出 → ledger `note: "stale"`，提醒用户。
 
-### 3.4 verify（[skill: feature-verify](../../.claude/skills/feature-verify/SKILL.md)）
+### 3.4 verify（[skill: feature-verify](../../../.claude/skills/feature-verify/SKILL.md)）
 
 输入：`feature_id`。
 动作：
@@ -143,7 +143,7 @@ eligible 判定（每个候选过这 6 条，**全部通过才算 eligible**）�
   ```
 - 不主动批准。除非用户启动时显式给 `auto_approve_soft_pass=true`，否则一律等人工。
 
-### 3.6 merge（[skill: feature-merge-back](../../.claude/skills/feature-merge-back/SKILL.md)）
+### 3.6 merge（[skill: feature-merge-back](../../../.claude/skills/feature-merge-back/SKILL.md)）
 
 输入：`feature_id`，策略（默认 `squash`）。
 动作：

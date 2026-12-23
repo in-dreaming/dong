@@ -1,7 +1,10 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P1-1 — `DongDrawList` C ABI v1
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 1 P1-1
-> 设计原案：[`docs/developer/design/引擎适配.md`](../ideal/引擎适配.md)（路线 A）
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 1 P1-1
+> 设计原案：``docs/developer/design/引擎适配.md`` (removed legacy reference `../ideal/引擎适配.md`)（路线 A）
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -15,7 +18,7 @@
 
 - 宿主引擎（UE / Unity / 自研）能直接消费 dong 的绘制输出，**不需要 RT**，不依赖 SDL，也不需要包含 dong 内部头文件。
 - 把"游戏内 web-like UI"和"宿主原生 UI 的 batcher"合并到同一条 paint 序列。
-- 给 [P1-2 `<host-view>` 嵌入](./P1-2_host_view_embed.md)、[`integration_ue.md`](../integration_ue.md)、[`integration_unity.md`](../integration_unity.md) 提供前置基础。
+- 给 [P1-2 `<host-view>` 嵌入](./P1-2_host_view_embed.md)、[`integration_ue.md`](../../guide/integrations/unreal-engine.md)、[`integration_unity.md`](../../guide/integrations/unity.md) 提供前置基础。
 
 ---
 

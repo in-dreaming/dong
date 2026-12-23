@@ -15,7 +15,7 @@
 | 想看依赖图、wave 调度 | [`dependency-matrix.md`](./dependency-matrix.md) |
 | 想跑起来：把哪段 prompt 灌给主 agent | [`orchestrator-prompt.md`](./orchestrator-prompt.md) — **整段复制为 system prompt** |
 | 想知道 ledger 长什么样 | [`state-ledger-schema.md`](./state-ledger-schema.md) |
-| 想替换 cli 工具 | 改 `dong/.orchestration/config.json` + 看 [skill: feature-cli-dispatch](../../.claude/skills/feature-cli-dispatch/SKILL.md) |
+| 想替换 cli 工具 | 改 `dong/.orchestration/config.json` + 看 [skill: feature-cli-dispatch](../../../.claude/skills/feature-cli-dispatch/SKILL.md) |
 
 ---
 
@@ -87,12 +87,12 @@ dong/
 
 | skill | 触发时机 | 关键产物 |
 |---|---|---|
-| [parallel-wave-orchestrator](../../.claude/skills/parallel-wave-orchestrator/SKILL.md) | 每次 tick | 调度决定 + 报告 |
-| [orchestration-state-ledger](../../.claude/skills/orchestration-state-ledger/SKILL.md) | 任何状态读写 | ledger 行 / snapshot |
-| [feature-worktree-setup](../../.claude/skills/feature-worktree-setup/SKILL.md) | 首次派发一个 feature | `.worktrees/<id>` + `feat/<id>-<slug>` 分支 |
-| [feature-cli-dispatch](../../.claude/skills/feature-cli-dispatch/SKILL.md) | worktree 已就绪 | cli 后台进程 + lock 文件 |
-| [feature-verify](../../.claude/skills/feature-verify/SKILL.md) | cli 自报完成 | `verify_<ts>.json` + 判定 |
-| [feature-merge-back](../../.claude/skills/feature-merge-back/SKILL.md) | review_approved | dev_next 上一个新 commit |
+| [parallel-wave-orchestrator](../../../.claude/skills/parallel-wave-orchestrator/SKILL.md) | 每次 tick | 调度决定 + 报告 |
+| [orchestration-state-ledger](../../../.claude/skills/orchestration-state-ledger/SKILL.md) | 任何状态读写 | ledger 行 / snapshot |
+| [feature-worktree-setup](../../../.claude/skills/feature-worktree-setup/SKILL.md) | 首次派发一个 feature | `.worktrees/<id>` + `feat/<id>-<slug>` 分支 |
+| [feature-cli-dispatch](../../../.claude/skills/feature-cli-dispatch/SKILL.md) | worktree 已就绪 | cli 后台进程 + lock 文件 |
+| [feature-verify](../../../.claude/skills/feature-verify/SKILL.md) | cli 自报完成 | `verify_<ts>.json` + 判定 |
+| [feature-merge-back](../../../.claude/skills/feature-merge-back/SKILL.md) | review_approved | dev_next 上一个新 commit |
 
 ---
 

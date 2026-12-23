@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Design Record**: This pre-Wave-2 design document references `tsfg_cmd_protocol.h`, which has been deleted and replaced by the zero-marshal C11/C++20 contract [dong_tsfg_abi.h](../../../dong/include/dong_tsfg_abi.h) and [js-api.md](../../reference/js-api.md).
+
 # 脚本引擎重构设计：全面切换至 tsfg（单一引擎架构）
 
 > 状态：Design v3 (RC3 Upgrade) / 2026-12-10
@@ -94,7 +97,7 @@ dong/third_party/tsfg_sdk/
 
 ### 3.2 `dong/scripts/download_tsfg_sdk.py` 规格
 
-脚本对标 [`dong/scripts/download_dxc.py`](../../../dong/scripts/download_dxc.py)，使用 Python 3 标准库实现（零第三方 pip 依赖）：
+脚本对标 ``dong/scripts/download_dxc.py`` (removed legacy reference `../../../dong/scripts/download_dxc.py`)，使用 Python 3 标准库实现（零第三方 pip 依赖）：
 
 ```bash
 python scripts/download_tsfg_sdk.py \

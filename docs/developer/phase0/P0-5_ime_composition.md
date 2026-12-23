@@ -1,6 +1,9 @@
+> [!NOTE]
+> **Historical Archive (Pre-Remediation Record)**: This document predates the Dong v2 Wave 1-4 unified architecture (Taffy 0.17, `SharedPaintFrontendV2`, `dong_gpu_ops_v2.h`, `DongDrawListV2` ABI v3, `dong_tsfg_abi.h`, `dong_video_provider.h` v2, and `dong_audio_sink_v2.h`). For current specifications, see [architecture/overview.md](../../architecture/overview.md) and [reference/features-index.md](../../reference/features-index.md).
+
 # P0-5 — IME Composition 三件套
 
-> 上游：[`docs/roadmap.md`](../roadmap.md) Phase 0 P0-5
+> 上游：[`docs/roadmap.md`](../../roadmap.md) Phase 0 P0-5
 >
 > 状态：方案 v1 / 2026-04-17
 
@@ -21,7 +24,7 @@
 
 | 项 | 状态 |
 |---|---|
-| `compositionstart/update/end` 事件 | ❌（[`gap_analysis.md`](../specific/html_css_dom_gap_analysis.md) § 4.5 P1） |
+| `compositionstart/update/end` 事件 | ❌（[`gap_analysis.md`](../gap-analysis.md) § 4.5 P1） |
 | SDL `SDL_TextEditingEvent` | 已收到（见 `dong/backends/sdl/sdl_input_adapter.cpp`），但仅简单 forward 为 `dong_engine_send_text_editing` |
 | `dong_engine_send_text_editing` | 已存在；但仅 overlay 用，未触发 DOM 事件 |
 | Caret rect 上报给系统 IME | ❌（IME 候选窗固定在窗口左上） |

@@ -1,102 +1,60 @@
 # 渲染模式
 
-Dong 提供三种渲染模式，共享 GPU pipeline 与字体系统。
+Dong v2 提供三种渲染模式，全部汇入统一的 **`SharedPaintFrontendV2`**，共享字体系统、图集、`dong_gpu_ops_v2.h` HAL 与 `DongDrawListV2` ABI v3。
 
 ## DOM 模式（默认）
 
-完整 DOM / CSS / Yoga / 事件冒泡路径。适用于 editor、复杂业务面板、React/Preact 应用。
+完整 MiniHTML / `DOMArena` / `StyleV2` / 持久化 Taffy 0.17 布局 / 单遍 Capture→Target→Bubble 事件路径。适用于游戏编辑器、设置面板、背包商城与表单应用。
 
 ```html
 <!-- 默认，可省略 -->
 <meta name="dong-render-mode" content="dom">
 ```
 
-**示例**：`data/preact-counter/index.html`、`data/tests/test_sticky_scroll_top.html`
+**示例**：`tsfg-counter/index.html`、`tsfg-todo/index.html`、`tsfg-rpg-hud/index.html`
 
 ## Scene Graph 模式
 
-跳过 CSS 选择器匹配 / Yoga / 事件冒泡。HTML 编译为扁平场景节点，O(1) 属性更新 + AABB hit-test。
-
-**要求**：所有元素 `position: absolute` + 显式像素坐标。
+跳过 CSS 选择器重算与 Taffy 布局重算，将节点编译为扁平保留场景节点，通过 `dong_scene_*`（`include/dong_tsfg_abi.h`）执行 O(1) 属性更新。
 
 ```html
 <meta name="dong-render-mode" content="scene">
 ```
 
-**JS API**：
+在 `@dong/ui` 中直接通过强类型绑定调用：
 
-```javascript
-dong.scene.find(name)
-dong.scene.set(id, prop, val)
-dong.scene.on(id, event, fn)
-```
+- `getSceneGraph()`、`addBox` / `addText` / `addImage`
+- `SceneNode.setTransform` / `setColor` / `setVisible` / `remove`
+- 零封送批量 C ABI：`dong_scene_create_node`、`dong_scene_set_f32`、`dong_scene_set_color`、`dong_scene_set_text`、`dong_scene_set_bool`
 
-| Case | 说明 |
-|------|------|
-| `tests/test_scene_compiler.html` | Scene Compiler 基本编译 |
-| `tests/test_scene_graph.html` | 渲染 + JS 交互 |
-| `gamelikeui/game_ui2.html` | 完整游戏 UI |
+## Direct Draw（即时模式）
 
-实现：`src/dom/scene_compiler.cpp`、`src/render/scene_graph.cpp`
+无 DOM 节点，直接向 `DisplayListV2` 提交 pointer-free 的 64 B `DongQuadInstance` 实例化四边形记录，可与 DOM 或 Scene Graph **同屏叠加**。
 
-## Direct Draw（Overlay / Immediate）
+- C ABI：`dong_direct_draw_clear`、`dong_direct_draw_quads`、`dong_direct_draw_quads_layered`（支持 `SOLID`、`ROUNDED`、`SHADOW`、`TEXTURED`、`ROUNDED4`、`SDF_GLYPH` 材质及 `ADDITIVE`、`PIXELATED`、`INSET`、`SCREEN_ABS` 标志）
+- `@dong/ui` 零 GC 热循环：`getDirectDraw()`、`ddWriteClear`、`ddWriteRect`、`ddWriteCircle`、`ddWriteText` 搭配 `withScratch` 与 `ScratchByteWriter`（VM 与 AOT 均 0 次 GC 分配）
 
-无 DOM 节点，纯绘制命令注入 DisplayList。可与 DOM 或 Scene Graph **叠加**。
-
-```javascript
-dong.clearOverlay()
-dong.drawRect(x, y, w, h, color)
-dong.drawCircle(cx, cy, r, color)
-dong.renderText(text, x, y, options)
-```
-
-| Case | 说明 |
-|------|------|
-| `tests/test_dual_mode.html` | DOM 框架 + overlay 粒子/文字流 |
-| `pretext/test_text_flow_dynamic.html` | 动态文字绕排 |
-
-实现：`src/render/overlay_draw.hpp`、`src/script/js_text_layout_bindings.cpp`
+**示例**：`tsfg-game-hud/index.html`、`tsfg-rpg-hud/index.html`
 
 ## 模式选择指南
 
 | 需求 | 推荐模式 |
 |------|----------|
-| React/Preact 应用、表单、复杂 CSS | DOM |
-| 固定布局游戏 HUD（格子、技能栏） | Scene Graph |
-| 高频动态文字/粒子/debug  overlay | Direct Draw |
-| DOM 框架 + 动态浮字 | DOM + Direct Draw |
+| 游戏编辑器、复杂表单、完整 CSS 布局 | DOM |
+| 高密度固定布局游戏 HUD（格子、技能栏） | Scene Graph |
+| 高频伤害浮字、粒子、雷达标点、调试 Overlay | Direct Draw |
+| DOM 框架 + 实时动态战斗浮字 | DOM + Direct Draw |
 
-## GPU 性能特性
+## 性能与增量特性
 
-- **Uber Quad 合批**：rect/round/shadow 合并为 instanced draw
-- **Display List skip-if-clean**：DOM 未变时复用缓存
-- **Present-only 快速路径**：静态帧仅 blit（~15x 提升）
-- **局部重绘**：paint-only 变更仅重绘子树
-
-调试：`DONG_GPU_STATS=1`、`DONG_FORCE_FULL_REPAINT=1`
-
-详见 [渲染管线优化](../architecture/render-pipeline.md)。
-
-## 多 View 资源共享
-
-同进程多 View 共享 GlyphAtlas（`dong_global_shared.h`），23 屏幕场景可节省大量 GPU 内存。
-
-## 3D 场景中的 HTML 屏幕
-
-`3d_screens_simple` 示例展示多个 HTML 表面排列在 3D 场景中，支持第一人称漫游。
-
-使用 overlay API 的 screen 会以更高频率刷新（默认 30Hz，可通过 `DONG_SCENE3D_OVERLAY_TICK_HZ` 调整）。
-
-## 世界空间 API（C）
-
-| API | 用途 |
-|-----|------|
-| `dong_world_text.h` | 3D billboard 文字 |
-| `dong_decal.h` | 投影贴花 |
-| `dong_world_overlay.h` | 世界空间 HTML overlay |
+- **增量脏标记管线**：`kNodeFlagDirtyStyle` / `kNodeFlagDirtyLayout` / `kNodeFlagDirtyPaint` 搭配持久化 `DongTaffyNode`，静态帧或局部属性变更避免整树重建。
+- **空间不相交合批（`RenderBatchCompilerV2`）**：合并连续同管线 `GPUCommandV2`（32 B），降低 Draw Call 与管线切换。
+- **2 帧在飞单次提交（Vulkan）**：`kVulkanFramesInFlightV2 = 2u`，每帧仅一次 `vkQueueSubmit`。
+- **3D 多屏 HTML 展廊**：`appcore` v2（`3d_screens_simple`）通过原生 `dong_scene3d_*` 渲染多张动态 3D HTML 屏幕，支持 Mipmap、各向异性采样、射线拾取与 2D HUD Overlay。
 
 ## 相关文档
 
-- [定位与边界](../overview/positioning.md) § 三轨定档
-- [JavaScript API](../reference/js-api.md)
+- [渲染管线与 GPU HAL](../architecture/render-pipeline.md)
 - [架构概览](../architecture/overview.md)
+- [脚本 API 参考](../reference/js-api.md)
+- [Godot 4.3+ 集成指南](./integrations/godot.md)

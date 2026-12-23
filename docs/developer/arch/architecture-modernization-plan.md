@@ -13,10 +13,10 @@
 经源码级排查，存在**两层原因**：
 1. **工程遗留污染（主因，立即可清）**：
    - `build.zig` 与 `CMakeLists.txt` 默认后端仍停留在 `sdl`（`backends/sdl` + `SDL_shadercross` + `.hlsl` + `DXC` + `spirv-cross`）。
-   - 即便显式开启 `-Dbackend=gpu`（走 Slang），根 [`CMakeLists.txt`](../../../dong/CMakeLists.txt) 定义的静态库 `dong_render` 仍**无条件编入了 `SDL_shadercross.c`（带 `SDL_SHADERCROSS_DXC`）和 `DongGtc.cmake`（依赖 `SDL_GPU` 的 HLSL 编译器）**，而 `dong_gpu_backend`、`dong_appcore` 及所有 GPU 示例都链接了 `dong_render`，迫使 `CMakeLists.txt:820-946` 在纯 Slang GPU 构建中也强行链接 `dxcompiler` / `spirv-cross-c-shared` 并拷贝 `dxcompiler.dll` + `dxil.dll`。
+   - 即便显式开启 `-Dbackend=gpu`（走 Slang），根 ``CMakeLists.txt`` (removed legacy reference `../../../dong/CMakeLists.txt`) 定义的静态库 `dong_render` 仍**无条件编入了 `SDL_shadercross.c`（带 `SDL_SHADERCROSS_DXC`）和 `DongGtc.cmake`（依赖 `SDL_GPU` 的 HLSL 编译器）**，而 `dong_gpu_backend`、`dong_appcore` 及所有 GPU 示例都链接了 `dong_render`，迫使 `CMakeLists.txt:820-946` 在纯 Slang GPU 构建中也强行链接 `dxcompiler` / `spirv-cross-c-shared` 并拷贝 `dxcompiler.dll` + `dxil.dll`。
 2. **Slang 在 D3D12 下的运行时编译机制（需靠构建期离线预编译根除）**：
    - Slang 编译器针对 **Vulkan (`SPIR-V`)、Metal (`MSL`)、WebGPU (`WGSL`)** 拥有原生代码生成器，**完全不需要 DXC**。
-   - 但在 **Windows D3D12 (`DXIL` SM 6.x)** 目标下，若在**运行时**调用 Slang 编译 `.slang` 源码（当前 [`gpu_pipeline_registry.cpp`](../../../dong/backends/gpu/gpu_pipeline_registry.cpp) 的做法），Slang 内部仍需动态加载 `dxcompiler.dll` + `dxil.dll` 完成 HLSL→DXIL 生成与容器签名；且运行时携带 `slang-compiler` 动态库本身也高达 ~30 MB。
+   - 但在 **Windows D3D12 (`DXIL` SM 6.x)** 目标下，若在**运行时**调用 Slang 编译 `.slang` 源码（当前 ``gpu_pipeline_registry.cpp`` (removed legacy reference `../../../dong/backends/gpu/gpu_pipeline_registry.cpp`) 的做法），Slang 内部仍需动态加载 `dxcompiler.dll` + `dxil.dll` 完成 HLSL→DXIL 生成与容器签名；且运行时携带 `slang-compiler` 动态库本身也高达 ~30 MB。
    - **根治方案**：彻底退役 `backends/sdl` 与 `SDL_shadercross`；将 Dong 固定的 UI/3D/GTC `.slang` 着色器改为**构建期离线预编译（`slangc` 产出 `SPIR-V` / 已签名 `DXIL` / `MSL` / `WGSL` 字节码包）**，运行时直接加载预编译字节码——**发布包内编译器体积降至 `0 KB`（零 `dxcompiler.dll`、零 `dxil.dll`、零 `spirv-cross`、零运行时 `slang-compiler`）**。
 
 #### Q2：既然业务与 UI 脚本统一采用 `tsfg`，为什么完全不需要 `QuickJS`？
@@ -69,7 +69,7 @@
     - 提供完整构建与运行步骤：`zig build`、`examples`、`appcore`、`dong-core`、`test-v2`、`run-3d-simple`、`run-dong-app`、`run-minimal`、`run-html-test`、`render-all-tests`。
 
 - [x] **M0-3 全局开启 `-fno-exceptions -fno-rtti -fvisibility=hidden` 与 Release 死代码剥离**
-  - **涉及路径**：[`dong/src/vector/vector_animation.hpp`](../../../dong/src/vector/vector_animation.hpp)、[`dong/src/vector/vector_api.cpp`](../../../dong/src/vector/vector_api.cpp)、[`dong/src/core/num_parse.hpp`](../../../dong/src/core/num_parse.hpp)、[`dong/exports.map`](../../../dong/exports.map)、[`dong/build.zig`](../../../dong/build.zig)。
+  - **涉及路径**：``dong/src/vector/vector_animation.hpp`` (removed legacy reference `../../../dong/src/vector/vector_animation.hpp`)、``dong/src/vector/vector_api.cpp`` (removed legacy reference `../../../dong/src/vector/vector_api.cpp`)、[`dong/src/core/num_parse.hpp`](../../../dong/src/core/num_parse.hpp)、[`dong/exports.map`](../../../dong/exports.map)、[`dong/build.zig`](../../../dong/build.zig)。
   - **实测结果**：
     - `dong/src/` 内 `dynamic_cast`/`try`/`catch`/`throw`/`std::sto*`/`<regex>` 命中数为 **0**；`-std=c++20 -fno-exceptions -fno-rtti` 零警告通过。
     - `dong/exports.map` 与 `build.zig` 开启 `-fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables`、`link_gc_sections`、`link_z_defs`、`strip`；`nm -D --defined-only zig-out/lib/libdong.so` 精确导出 **118 个** C ABI 符号（零 `dong_taffy_*`/`hb_*`/`stbi_*`/C++ 符号）。
