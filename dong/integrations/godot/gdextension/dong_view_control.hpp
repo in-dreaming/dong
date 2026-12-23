@@ -7,6 +7,7 @@
 
 #include <godot_cpp/classes/control.hpp>
 #include <godot_cpp/classes/input_event.hpp>
+#include <godot_cpp/classes/input_event_key.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
@@ -100,6 +101,11 @@ public:
     void inject_mouse_move(const godot::Vector2& local_pos);
     void inject_mouse_button(int32_t button_index, bool pressed, const godot::Vector2& local_pos);
     void inject_mouse_wheel(float delta_x, float delta_y);
+    void inject_key_event(const godot::Ref<godot::InputEventKey>& key_event);
+
+    // Install/uninstall Godot DisplayServer clipboard & HTTPClient platform bridges.
+    static void install_platform_bridges();
+    static void uninstall_platform_bridges();
 
     DongView* raw_view() const { return view_; }
     std::shared_ptr<SharedScriptHolder> shared_script() const { return script_holder_; }
@@ -112,7 +118,10 @@ private:
     void destroy_engine();
     void sync_viewport_size();
     float compute_dpi_scale() const;
-    void tick_and_build_drawlist(float dt_ms);
+    void tick_and_build_drawlist(double dt_seconds);
+    void sync_ime_state();
+    void update_cursor_shape(const godot::Vector2& local_pos);
+    bool dispatch_key_input(const godot::Ref<godot::InputEventKey>& ke);
 
     static void on_host_event_trampoline(const char* event_name, const char* payload_utf8, void* user_data);
     static uint32_t map_godot_key(int64_t keycode);
@@ -129,6 +138,9 @@ private:
     int32_t last_mouse_x_ = 0;
     int32_t last_mouse_y_ = 0;
     float current_dpi_scale_ = 1.0f;
+    bool ime_active_ = false;
+    int32_t active_ime_codepoints_ = 0;
+    godot::Vector2 last_ime_pos_ = godot::Vector2(-1.0f, -1.0f);
 
     godot::String html_path_;
     godot::String inline_html_;

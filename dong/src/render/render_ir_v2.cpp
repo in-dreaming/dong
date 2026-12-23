@@ -392,10 +392,10 @@ void DrawListEmitterV2::pushClipRect(RectF rect) {
     target_.items.push_back(item);
 }
 
-void DrawListEmitterV2::pushClipRoundedRect(RectF rect, const CornerRadiiV2& radii) {
+void DrawListEmitterV2::pushClipRoundedRect(RectF rect, const CornerRadiiV2& radii, uint8_t extra_flags) {
     DisplayItemV2 item{};
     item.kind = DisplayItemKindV2::PushClipRoundedRect;
-    item.flags = kItemFlagNone;
+    item.flags = extra_flags;
     item.scroll_slot = currentScrollSlot();
     item.color_rgba8 = 0u;
     item.bounds = rect;
@@ -484,6 +484,8 @@ void GPUCommandStreamV2::reset() noexcept {
     gradient_stops.clear();
     nine_slices.clear();
     clips.clear();
+    clip_flags.clear();
+    layer_bounds.clear();
     transforms.clear();
     video_instances.clear();
     filters.clear();
@@ -827,6 +829,7 @@ void RenderBatchCompilerV2::flushOpenBatches(const DisplayListV2& list,
                             gpu_clip.radii[3] = c.radii.bl;
                             c.slug_clip_index = static_cast<uint32_t>(out.clips.size());
                             out.clips.push_back(gpu_clip);
+                            out.clip_flags.push_back(c.elliptical ? kItemFlagEllipticalRadii : kItemFlagNone);
                         }
                         clip_idx = c.slug_clip_index;
                     }
@@ -935,6 +938,8 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                 const CornerRadiiV2 cr = (item.kind == DisplayItemKindV2::PushClipRoundedRect)
                                              ? fetchRadii(list, item.data.clip.radii_index)
                                              : CornerRadiiV2{};
+                const bool cr_ellip = (item.kind == DisplayItemKindV2::PushClipRoundedRect) &&
+                                      ((item.flags & kItemFlagEllipticalRadii) != 0u);
                 ActiveClip next{};
                 next.active = true;
                 next.x0 = cx0;
@@ -942,6 +947,7 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                 next.x1 = cx1;
                 next.y1 = cy1;
                 next.radii = cr;
+                next.elliptical = cr_ellip;
                 if (!clip_stack_.empty()) {
                     const ActiveClip& parent = clip_stack_.back();
                     if (parent.empty) {
@@ -953,6 +959,7 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                         next.y1 = std::min(next.y1, parent.y1);
                         next.radii = intersectClipRadii(parent, cx0, cy0, cx1, cy1, cr,
                                                         next.x0, next.y0, next.x1, next.y1);
+                        next.elliptical = parent.elliptical || cr_ellip;
                     }
                 }
                 if (isEmptyRect(next.x0, next.y0, next.x1, next.y1)) {
@@ -964,6 +971,7 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                 if (options.emit_scissor_commands) {
                     GPUCommandV2 cmd{};
                     cmd.kind = GPUCommandKindV2::PushScissor;
+                    cmd.flags = next.elliptical ? kItemFlagEllipticalRadii : kItemFlagNone;
                     cmd.data.rect = {next.x0, next.y0, next.x1, next.y1};
                     out.commands.push_back(cmd);
                 }
@@ -1014,6 +1022,7 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                                 gpu_clip.radii[3] = c.radii.bl;
                                 c.slug_clip_index = static_cast<uint32_t>(out.clips.size());
                                 out.clips.push_back(gpu_clip);
+                                out.clip_flags.push_back(c.elliptical ? kItemFlagEllipticalRadii : kItemFlagNone);
                             }
                             parent_clip_idx = c.slug_clip_index;
                         }
@@ -1035,6 +1044,17 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                     out.filters.push_back(list.filters[item.data.layer.filter_index]);
                 }
 
+                uint32_t bounds_idx_1based = 0u;
+                if (item.bounds.w > 0.0f && item.bounds.h > 0.0f) {
+                    out.layer_bounds.push_back(RectF{
+                        item.bounds.x + sc.dx,
+                        item.bounds.y + sc.dy,
+                        item.bounds.w,
+                        item.bounds.h,
+                    });
+                    bounds_idx_1based = static_cast<uint32_t>(out.layer_bounds.size());
+                }
+
                 GPUCommandV2 cmd{};
                 cmd.kind = GPUCommandKindV2::BeginLayer;
                 cmd.reserved = gpu_filter_idx;
@@ -1042,7 +1062,7 @@ void RenderBatchCompilerV2::compile(const DisplayListV2& list, GPUCommandStreamV
                 cmd.resource_id = gpu_tx_idx;
                 cmd.data.layer.layer_id = item.data.layer.layer_id;
                 cmd.data.layer.opacity = item.data.layer.opacity;
-                cmd.data.layer.pad = 0u;
+                cmd.data.layer.pad = bounds_idx_1based;
                 out.commands.push_back(cmd);
                 break;
             }

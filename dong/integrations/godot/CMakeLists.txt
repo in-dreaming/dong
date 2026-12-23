@@ -37,7 +37,11 @@ set(DONG_GODOT_SOURCES
 
 add_library(dong_godot SHARED ${DONG_GODOT_SOURCES})
 
-target_compile_definitions(dong_godot PRIVATE DONG_STATIC)
+option(DONG_LINK_SHARED "Link against Dong v2 shared import library (dong.lib / dong.dll) instead of static archives on Windows. Recommended when mixing MSVC-built godot-cpp with GNU-built dong.dll across the C ABI boundary." OFF)
+
+if(NOT DONG_LINK_SHARED)
+    target_compile_definitions(dong_godot PRIVATE DONG_STATIC)
+endif()
 target_include_directories(dong_godot PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/gdextension"
     "${DONG_ROOT}/include"
@@ -73,6 +77,8 @@ else()
             endif()
         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
             set(_godot_tsfg_rt_id "macos-arm64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+            set(_godot_tsfg_rt_id "macos-x64")
         endif()
     elseif(UNIX)
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
@@ -108,20 +114,32 @@ else()
 endif()
 
 if(WIN32)
-    set(DONG_CORE_LIBS
-        "${DONG_CORE_ARCHIVE}"
-        "${DONG_HB_ARCHIVE}"
-        "${DONG_TAFFY_ARCHIVE}"
-        "${DONG_GODOT_TSFG_RUNTIME_LIB}"
-        bcrypt
-        ntdll
-        winhttp
-        user32
-        gdi32
-        ole32
-        shell32
-        advapi32
-    )
+    # Note: Zig 0.16 defaults to x86_64-windows-gnu. Mixing GNU static C++ archives
+    # with MSVC-compiled godot-cpp hits C++ runtime/ABI mismatches; either compile
+    # dong-core with -Dtarget=x86_64-windows-msvc or enable -DDONG_LINK_SHARED=ON
+    # to link strictly across Dong's C ABI via dong.dll import library.
+    if(DONG_LINK_SHARED)
+        set(DONG_CORE_LIBS
+            "${DONG_LIB_DIR}/dong.lib"
+            ws2_32
+        )
+    else()
+        set(DONG_CORE_LIBS
+            "${DONG_CORE_ARCHIVE}"
+            "${DONG_HB_ARCHIVE}"
+            "${DONG_TAFFY_ARCHIVE}"
+            "${DONG_GODOT_TSFG_RUNTIME_LIB}"
+            bcrypt
+            ntdll
+            winhttp
+            ws2_32
+            user32
+            gdi32
+            ole32
+            shell32
+            advapi32
+        )
+    endif()
 elseif(APPLE)
     set(DONG_CORE_LIBS
         "${DONG_CORE_ARCHIVE}"

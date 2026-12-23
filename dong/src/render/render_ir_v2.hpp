@@ -348,7 +348,7 @@ public:
                       const DongSlugGlyphInstanceV2* glyphs, uint32_t glyph_count);
 
     void pushClipRect(RectF rect);
-    void pushClipRoundedRect(RectF rect, const CornerRadiiV2& radii);
+    void pushClipRoundedRect(RectF rect, const CornerRadiiV2& radii, uint8_t extra_flags = 0u);
     void popClip();
 
     void pushLayer(uint64_t layer_id, float opacity,
@@ -429,6 +429,8 @@ struct GPUCommandStreamV2 {
     std::vector<DongGradientStopV2> gradient_stops;
     std::vector<DongNineSliceParamsV2> nine_slices;
     std::vector<DongClipRectV2> clips;
+    std::vector<uint8_t> clip_flags; // Parallel to clips[] (DisplayItemFlagsV2, e.g. kItemFlagEllipticalRadii)
+    std::vector<RectF> layer_bounds; // Tight scrolled bounds indexed by BeginLayer::data.layer.pad - 1
     std::vector<Mat4V2> transforms;
     std::vector<DongVideoYuvInstanceV2> video_instances;
     std::vector<FilterEffectV2> filters;
@@ -485,6 +487,7 @@ private:
         uint32_t slug_clip_index = DONG_NO_CLIP_INDEX;
         bool active = false;
         bool empty = false;
+        bool elliptical = false;
     };
 
     struct Aabb {

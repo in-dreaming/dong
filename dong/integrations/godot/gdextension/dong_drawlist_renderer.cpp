@@ -16,9 +16,7 @@
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
-#include <godot_cpp/variant/packed_int32_array.hpp>
-#include <godot_cpp/variant/packed_vector2_array.hpp>
-#include <godot_cpp/variant/quaternion.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/transform2d.hpp>
 #include <godot_cpp/variant/vector2.hpp>
@@ -28,63 +26,129 @@ namespace dong::godot_ext {
 
 namespace {
 
+constexpr int32_t kMaxShaderStops = 16;
+
 constexpr const char* kRoundedRectShaderCode = R"GD(
 shader_type canvas_item;
+uniform vec2 box_origin = vec2(0.0, 0.0);
 uniform vec2 box_size = vec2(100.0, 40.0);
-uniform vec4 corner_radii = vec4(4.0, 4.0, 4.0, 4.0); // TL, TR, BR, BL
+uniform vec4 corner_radii = vec4(0.0, 0.0, 0.0, 0.0); // TL, TR, BR, BL
+uniform int is_elliptical = 0;
 uniform float stroke_width = 0.0;
 uniform int border_style = 0; // 0=solid, 1=dashed, 2=dotted
+uniform int clip_enabled = 0;
+uniform vec4 clip_rect = vec4(0.0, 0.0, 0.0, 0.0); // x, y, w, h
+uniform vec4 clip_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int clip_elliptical = 0;
 
-float sd_round_box(vec2 p, vec2 b, vec4 r) {
-    vec2 rr = (p.x > 0.0) ? ((p.y > 0.0) ? vec2(r.z) : vec2(r.y))
-                          : ((p.y > 0.0) ? vec2(r.w) : vec2(r.x));
-    float rad = clamp(rr.x, 0.0, min(b.x, b.y));
+float sd_round_box_ex(vec2 p, vec2 b, vec4 r, int elliptical) {
+    float rad = (p.x > 0.0) ? ((p.y > 0.0) ? r.z : r.y)
+                            : ((p.y > 0.0) ? r.w : r.x);
+    rad = clamp(rad, 0.0, min(b.x, b.y));
+    if (elliptical != 0 && rad > 0.001) {
+        vec2 er = clamp(vec2(rad * (b.x / max(min(b.x, b.y), 0.001)),
+                             rad * (b.y / max(min(b.x, b.y), 0.001))),
+                        vec2(0.001), b);
+        vec2 q = abs(p) - b + er;
+        vec2 qe = max(q, vec2(0.0)) / er;
+        float k0 = length(qe);
+        float k1 = length(qe / er);
+        return (k0 < 1e-5) ? min(max(q.x, q.y), 0.0) : (k0 * (k0 - 1.0) / max(k1, 1e-5));
+    }
     vec2 q = abs(p) - b + vec2(rad);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - rad;
+}
+
+float eval_clip_alpha(vec2 doc_pos) {
+    if (clip_enabled == 0) return 1.0;
+    vec2 cb = max(clip_rect.zw * 0.5, vec2(0.001));
+    vec2 cp = doc_pos - (clip_rect.xy + cb);
+    float cd = sd_round_box_ex(cp, cb, clip_radii, clip_elliptical);
+    float caa = max(abs(dFdx(cd)) + abs(dFdy(cd)), 0.75);
+    return 1.0 - smoothstep(-caa * 0.5, caa * 0.5, cd);
 }
 
 void fragment() {
     vec2 half_size = max(box_size * 0.5, vec2(0.001));
     vec2 p = (UV - 0.5) * box_size;
-    float dist = sd_round_box(p, half_size, corner_radii);
-    float aa = max(fwidth(dist), 0.75);
+    float dist = sd_round_box_ex(p, half_size, corner_radii, is_elliptical);
+    float aa = max(abs(dFdx(dist)) + abs(dFdy(dist)), 0.75);
     float outer_alpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
     float alpha = outer_alpha;
     if (stroke_width > 0.0) {
         float inner_alpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist + stroke_width);
         alpha = clamp(outer_alpha - inner_alpha, 0.0, 1.0);
         if (border_style == 1 || border_style == 2) {
-            float perim = (abs(p.x) / max(half_size.x, 1.0) > abs(p.y) / max(half_size.y, 1.0)) ? p.y : p.x;
-            float period = (border_style == 1) ? max(stroke_width * 4.0, 6.0) : max(stroke_width * 2.0, 3.0);
-            float phase = fract((perim + 1000.0) / period);
-            if (phase > 0.55) alpha = 0.0;
+            bool on_vertical = (abs(p.x) / max(half_size.x, 1.0)) > (abs(p.y) / max(half_size.y, 1.0));
+            float along = on_vertical ? p.y : p.x;
+            float across = on_vertical ? (abs(p.x) - (half_size.x - stroke_width * 0.5))
+                                       : (abs(p.y) - (half_size.y - stroke_width * 0.5));
+            if (border_style == 1) {
+                float period = max(stroke_width * 4.0, 6.0);
+                float phase = fract((along + 1000.0) / period);
+                if (phase > 0.55) alpha = 0.0;
+            } else {
+                float period = max(stroke_width * 2.0, 3.0);
+                float local_along = (fract((along + 1000.0) / period) - 0.5) * period;
+                float dot_r = max(stroke_width * 0.5, 0.5);
+                float d_dot = length(vec2(local_along, across)) - dot_r;
+                alpha *= 1.0 - smoothstep(-0.75, 0.75, d_dot);
+            }
         }
     }
+    vec2 doc_pos = box_origin + UV * box_size;
+    alpha *= eval_clip_alpha(doc_pos);
     COLOR = vec4(COLOR.rgb, COLOR.a * alpha);
 }
 )GD";
 
 constexpr const char* kShadowShaderCode = R"GD(
 shader_type canvas_item;
+uniform vec2 box_origin = vec2(0.0, 0.0);
 uniform vec2 box_size = vec2(100.0, 40.0);
-uniform vec4 corner_radii = vec4(4.0, 4.0, 4.0, 4.0);
+uniform vec2 quad_origin = vec2(0.0, 0.0);
+uniform vec2 quad_size = vec2(100.0, 40.0);
+uniform vec4 corner_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int is_elliptical = 0;
 uniform float blur_radius = 8.0;
 uniform int is_inset = 0;
+uniform int clip_enabled = 0;
+uniform vec4 clip_rect = vec4(0.0, 0.0, 0.0, 0.0);
+uniform vec4 clip_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int clip_elliptical = 0;
 
-float sd_round_box(vec2 p, vec2 b, vec4 r) {
-    vec2 rr = (p.x > 0.0) ? ((p.y > 0.0) ? vec2(r.z) : vec2(r.y))
-                          : ((p.y > 0.0) ? vec2(r.w) : vec2(r.x));
-    float rad = clamp(rr.x, 0.0, min(b.x, b.y));
+float sd_round_box_ex(vec2 p, vec2 b, vec4 r, int elliptical) {
+    float rad = (p.x > 0.0) ? ((p.y > 0.0) ? r.z : r.y)
+                            : ((p.y > 0.0) ? r.w : r.x);
+    rad = clamp(rad, 0.0, min(b.x, b.y));
+    if (elliptical != 0 && rad > 0.001) {
+        vec2 er = clamp(vec2(rad * (b.x / max(min(b.x, b.y), 0.001)),
+                             rad * (b.y / max(min(b.x, b.y), 0.001))),
+                        vec2(0.001), b);
+        vec2 q = abs(p) - b + er;
+        vec2 qe = max(q, vec2(0.0)) / er;
+        float k0 = length(qe);
+        float k1 = length(qe / er);
+        return (k0 < 1e-5) ? min(max(q.x, q.y), 0.0) : (k0 * (k0 - 1.0) / max(k1, 1e-5));
+    }
     vec2 q = abs(p) - b + vec2(rad);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - rad;
 }
 
+float eval_clip_alpha(vec2 doc_pos) {
+    if (clip_enabled == 0) return 1.0;
+    vec2 cb = max(clip_rect.zw * 0.5, vec2(0.001));
+    vec2 cp = doc_pos - (clip_rect.xy + cb);
+    float cd = sd_round_box_ex(cp, cb, clip_radii, clip_elliptical);
+    float caa = max(abs(dFdx(cd)) + abs(dFdy(cd)), 0.75);
+    return 1.0 - smoothstep(-caa * 0.5, caa * 0.5, cd);
+}
+
 void fragment() {
-    float pad = (is_inset != 0) ? 0.0 : max(blur_radius * 2.0, 1.0);
-    vec2 total_size = box_size + vec2(pad * 2.0);
-    vec2 p = (UV - 0.5) * total_size;
+    vec2 doc_pos = quad_origin + UV * quad_size;
     vec2 half_size = max(box_size * 0.5, vec2(0.001));
-    float dist = sd_round_box(p, half_size, corner_radii);
+    vec2 p = doc_pos - (box_origin + half_size);
+    float dist = sd_round_box_ex(p, half_size, corner_radii, is_elliptical);
     float sigma = max(blur_radius * 0.6, 0.5);
     float alpha = 0.0;
     if (is_inset != 0) {
@@ -94,7 +158,241 @@ void fragment() {
     } else {
         alpha = 1.0 - smoothstep(-sigma, sigma * 2.0, dist);
     }
+    alpha *= eval_clip_alpha(doc_pos);
     COLOR = vec4(COLOR.rgb, COLOR.a * alpha);
+}
+)GD";
+
+constexpr const char* kGradientShaderCode = R"GD(
+shader_type canvas_item;
+uniform vec2 box_origin = vec2(0.0, 0.0);
+uniform vec2 box_size = vec2(100.0, 40.0);
+uniform vec4 corner_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int is_elliptical = 0;
+uniform int grad_type = 0; // 0=linear, 1=radial, 2=conic
+uniform int repeating = 0;
+uniform float gradient_angle_rad = 0.0;
+uniform vec2 grad_center = vec2(0.5, 0.5);
+uniform vec2 grad_radii = vec2(0.5, 0.5);
+uniform int stop_count = 2;
+uniform vec4 stop_colors[16];
+uniform float stop_positions[16];
+uniform int clip_enabled = 0;
+uniform vec4 clip_rect = vec4(0.0, 0.0, 0.0, 0.0);
+uniform vec4 clip_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int clip_elliptical = 0;
+
+float sd_round_box_ex(vec2 p, vec2 b, vec4 r, int elliptical) {
+    float rad = (p.x > 0.0) ? ((p.y > 0.0) ? r.z : r.y)
+                            : ((p.y > 0.0) ? r.w : r.x);
+    rad = clamp(rad, 0.0, min(b.x, b.y));
+    if (elliptical != 0 && rad > 0.001) {
+        vec2 er = clamp(vec2(rad * (b.x / max(min(b.x, b.y), 0.001)),
+                             rad * (b.y / max(min(b.x, b.y), 0.001))),
+                        vec2(0.001), b);
+        vec2 q = abs(p) - b + er;
+        vec2 qe = max(q, vec2(0.0)) / er;
+        float k0 = length(qe);
+        float k1 = length(qe / er);
+        return (k0 < 1e-5) ? min(max(q.x, q.y), 0.0) : (k0 * (k0 - 1.0) / max(k1, 1e-5));
+    }
+    vec2 q = abs(p) - b + vec2(rad);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - rad;
+}
+
+float eval_clip_alpha(vec2 doc_pos) {
+    if (clip_enabled == 0) return 1.0;
+    vec2 cb = max(clip_rect.zw * 0.5, vec2(0.001));
+    vec2 cp = doc_pos - (clip_rect.xy + cb);
+    float cd = sd_round_box_ex(cp, cb, clip_radii, clip_elliptical);
+    float caa = max(abs(dFdx(cd)) + abs(dFdy(cd)), 0.75);
+    return 1.0 - smoothstep(-caa * 0.5, caa * 0.5, cd);
+}
+
+vec4 sample_stops(float t) {
+    if (stop_count <= 0) return vec4(0.0);
+    if (stop_count == 1) return stop_colors[0];
+    int last_i = min(stop_count - 1, 15);
+    float first_p = stop_positions[0];
+    float last_p = stop_positions[last_i];
+    if (repeating != 0) {
+        float span = last_p - first_p;
+        if (span > 1e-4) {
+            float m = mod(t - first_p, span);
+            if (m < 0.0) m += span;
+            t = first_p + m;
+        }
+    }
+    if (t <= first_p) return stop_colors[0];
+    if (t >= last_p) return stop_colors[last_i];
+    vec4 res = stop_colors[last_i];
+    for (int i = 0; i < 15; ++i) {
+        if (i >= last_i) break;
+        float p0 = stop_positions[i];
+        float p1 = stop_positions[i + 1];
+        if (t >= p0 && t <= p1) {
+            float f = clamp((t - p0) / max(p1 - p0, 1e-5), 0.0, 1.0);
+            res = mix(stop_colors[i], stop_colors[i + 1], f);
+            break;
+        }
+    }
+    return res;
+}
+
+void fragment() {
+    float t = 0.0;
+    if (grad_type == 0) {
+        vec2 dir = vec2(sin(gradient_angle_rad), -cos(gradient_angle_rad));
+        float half_proj = 0.5 * (abs(dir.x) * box_size.x + abs(dir.y) * box_size.y);
+        vec2 lp = (UV - 0.5) * box_size;
+        t = (dot(lp, dir) + half_proj) / max(half_proj * 2.0, 1e-4);
+    } else if (grad_type == 1) {
+        vec2 d = (UV - grad_center) / max(grad_radii, vec2(1e-4));
+        t = length(d);
+    } else {
+        vec2 d = UV - grad_center;
+        float ang = atan(d.y, d.x) - (gradient_angle_rad - 1.57079632679);
+        t = fract(ang / 6.28318530718);
+    }
+    vec4 grad = sample_stops(t);
+    vec2 half_size = max(box_size * 0.5, vec2(0.001));
+    vec2 p = (UV - 0.5) * box_size;
+    float dist = sd_round_box_ex(p, half_size, corner_radii, is_elliptical);
+    float aa = max(abs(dFdx(dist)) + abs(dFdy(dist)), 0.75);
+    float mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
+    vec2 doc_pos = box_origin + UV * box_size;
+    mask *= eval_clip_alpha(doc_pos);
+    COLOR = vec4(grad.rgb * COLOR.rgb, grad.a * COLOR.a * mask);
+}
+)GD";
+
+constexpr const char* kImageShaderCode = R"GD(
+shader_type canvas_item;
+uniform vec2 box_origin = vec2(0.0, 0.0);
+uniform vec2 box_size = vec2(100.0, 100.0);
+uniform vec4 corner_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int is_elliptical = 0;
+uniform vec4 uv_rect = vec4(0.0, 0.0, 1.0, 1.0);
+uniform int clip_enabled = 0;
+uniform vec4 clip_rect = vec4(0.0, 0.0, 0.0, 0.0);
+uniform vec4 clip_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int clip_elliptical = 0;
+uniform int has_color_matrix = 0;
+uniform vec4 mtx_row0 = vec4(1.0, 0.0, 0.0, 0.0);
+uniform vec4 mtx_row1 = vec4(0.0, 1.0, 0.0, 0.0);
+uniform vec4 mtx_row2 = vec4(0.0, 0.0, 1.0, 0.0);
+uniform vec4 mtx_offset = vec4(0.0, 0.0, 0.0, 1.0);
+
+float sd_round_box_ex(vec2 p, vec2 b, vec4 r, int elliptical) {
+    float rad = (p.x > 0.0) ? ((p.y > 0.0) ? r.z : r.y)
+                            : ((p.y > 0.0) ? r.w : r.x);
+    rad = clamp(rad, 0.0, min(b.x, b.y));
+    if (elliptical != 0 && rad > 0.001) {
+        vec2 er = clamp(vec2(rad * (b.x / max(min(b.x, b.y), 0.001)),
+                             rad * (b.y / max(min(b.x, b.y), 0.001))),
+                        vec2(0.001), b);
+        vec2 q = abs(p) - b + er;
+        vec2 qe = max(q, vec2(0.0)) / er;
+        float k0 = length(qe);
+        float k1 = length(qe / er);
+        return (k0 < 1e-5) ? min(max(q.x, q.y), 0.0) : (k0 * (k0 - 1.0) / max(k1, 1e-5));
+    }
+    vec2 q = abs(p) - b + vec2(rad);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - rad;
+}
+
+float eval_clip_alpha(vec2 doc_pos) {
+    if (clip_enabled == 0) return 1.0;
+    vec2 cb = max(clip_rect.zw * 0.5, vec2(0.001));
+    vec2 cp = doc_pos - (clip_rect.xy + cb);
+    float cd = sd_round_box_ex(cp, cb, clip_radii, clip_elliptical);
+    float caa = max(abs(dFdx(cd)) + abs(dFdy(cd)), 0.75);
+    return 1.0 - smoothstep(-caa * 0.5, caa * 0.5, cd);
+}
+
+void fragment() {
+    vec2 sub_uv = mix(uv_rect.xy, uv_rect.zw, UV);
+    vec4 texel = texture(TEXTURE, sub_uv);
+    if (has_color_matrix != 0) {
+        vec3 rgb = vec3(dot(texel, mtx_row0) + mtx_offset.x,
+                        dot(texel, mtx_row1) + mtx_offset.y,
+                        dot(texel, mtx_row2) + mtx_offset.z);
+        texel.rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+        texel.a = clamp(texel.a * mtx_offset.w, 0.0, 1.0);
+    }
+    vec2 half_size = max(box_size * 0.5, vec2(0.001));
+    vec2 p = (UV - 0.5) * box_size;
+    float dist = sd_round_box_ex(p, half_size, corner_radii, is_elliptical);
+    float aa = max(abs(dFdx(dist)) + abs(dFdy(dist)), 0.75);
+    float mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
+    vec2 doc_pos = box_origin + UV * box_size;
+    mask *= eval_clip_alpha(doc_pos);
+    COLOR = vec4(texel.rgb * COLOR.rgb, texel.a * COLOR.a * mask);
+}
+)GD";
+
+constexpr const char* kBackdropFilterShaderCode = R"GD(
+shader_type canvas_item;
+uniform sampler2D screen_tex : hint_screen_texture, filter_linear_mipmap;
+uniform vec2 box_origin = vec2(0.0, 0.0);
+uniform vec2 box_size = vec2(100.0, 40.0);
+uniform vec4 corner_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int is_elliptical = 0;
+uniform float blur_radius = 8.0;
+uniform float filter_opacity = 1.0;
+uniform int clip_enabled = 0;
+uniform vec4 clip_rect = vec4(0.0, 0.0, 0.0, 0.0);
+uniform vec4 clip_radii = vec4(0.0, 0.0, 0.0, 0.0);
+uniform int clip_elliptical = 0;
+
+float sd_round_box_ex(vec2 p, vec2 b, vec4 r, int elliptical) {
+    float rad = (p.x > 0.0) ? ((p.y > 0.0) ? r.z : r.y)
+                            : ((p.y > 0.0) ? r.w : r.x);
+    rad = clamp(rad, 0.0, min(b.x, b.y));
+    if (elliptical != 0 && rad > 0.001) {
+        vec2 er = clamp(vec2(rad * (b.x / max(min(b.x, b.y), 0.001)),
+                             rad * (b.y / max(min(b.x, b.y), 0.001))),
+                        vec2(0.001), b);
+        vec2 q = abs(p) - b + er;
+        vec2 qe = max(q, vec2(0.0)) / er;
+        float k0 = length(qe);
+        float k1 = length(qe / er);
+        return (k0 < 1e-5) ? min(max(q.x, q.y), 0.0) : (k0 * (k0 - 1.0) / max(k1, 1e-5));
+    }
+    vec2 q = abs(p) - b + vec2(rad);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - rad;
+}
+
+float eval_clip_alpha(vec2 doc_pos) {
+    if (clip_enabled == 0) return 1.0;
+    vec2 cb = max(clip_rect.zw * 0.5, vec2(0.001));
+    vec2 cp = doc_pos - (clip_rect.xy + cb);
+    float cd = sd_round_box_ex(cp, cb, clip_radii, clip_elliptical);
+    float caa = max(abs(dFdx(cd)) + abs(dFdy(cd)), 0.75);
+    return 1.0 - smoothstep(-caa * 0.5, caa * 0.5, cd);
+}
+
+void fragment() {
+    vec2 half_size = max(box_size * 0.5, vec2(0.001));
+    vec2 p = (UV - 0.5) * box_size;
+    float dist = sd_round_box_ex(p, half_size, corner_radii, is_elliptical);
+    float aa = max(abs(dFdx(dist)) + abs(dFdy(dist)), 0.75);
+    float mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dist);
+    vec2 doc_pos = box_origin + UV * box_size;
+    mask *= eval_clip_alpha(doc_pos);
+
+    vec2 px = SCREEN_PIXEL_SIZE * max(blur_radius * 0.5, 0.0);
+    vec3 bg = texture(screen_tex, SCREEN_UV).rgb * 0.25;
+    bg += texture(screen_tex, SCREEN_UV + vec2(px.x, 0.0)).rgb * 0.125;
+    bg += texture(screen_tex, SCREEN_UV - vec2(px.x, 0.0)).rgb * 0.125;
+    bg += texture(screen_tex, SCREEN_UV + vec2(0.0, px.y)).rgb * 0.125;
+    bg += texture(screen_tex, SCREEN_UV - vec2(0.0, px.y)).rgb * 0.125;
+    bg += texture(screen_tex, SCREEN_UV + vec2(px.x, px.y) * 0.7071).rgb * 0.0625;
+    bg += texture(screen_tex, SCREEN_UV + vec2(-px.x, px.y) * 0.7071).rgb * 0.0625;
+    bg += texture(screen_tex, SCREEN_UV + vec2(px.x, -px.y) * 0.7071).rgb * 0.0625;
+    bg += texture(screen_tex, SCREEN_UV + vec2(-px.x, -px.y) * 0.7071).rgb * 0.0625;
+    vec3 out_rgb = mix(bg, COLOR.rgb, clamp(COLOR.a, 0.0, 1.0));
+    COLOR = vec4(out_rgb, clamp(filter_opacity, 0.0, 1.0) * mask);
 }
 )GD";
 
@@ -126,36 +424,6 @@ inline float max_radius(const float radii[4], float inv_scale) {
     return std::max({radii[0], radii[1], radii[2], radii[3], 0.0f}) * inv_scale;
 }
 
-godot::Color sample_gradient_stops(const DongDrawGradientStopV2* stops,
-                                   uint32_t count,
-                                   float t,
-                                   bool repeating) {
-    if (!stops || count == 0u) return godot::Color(0.0f, 0.0f, 0.0f, 0.0f);
-    if (count == 1u) return to_godot_color(stops[0].color);
-    if (repeating) {
-        const float first = stops[0].position;
-        const float last = stops[count - 1u].position;
-        const float span = last - first;
-        if (span > 1e-4f) {
-            float m = std::fmod(t - first, span);
-            if (m < 0.0f) m += span;
-            t = first + m;
-        }
-    }
-    if (t <= stops[0].position) return to_godot_color(stops[0].color);
-    if (t >= stops[count - 1u].position) return to_godot_color(stops[count - 1u].color);
-    for (uint32_t i = 0u; i + 1u < count; ++i) {
-        const float p0 = stops[i].position;
-        const float p1 = stops[i + 1u].position;
-        if (t >= p0 && t <= p1) {
-            const float span = std::max(1e-5f, p1 - p0);
-            const float f = std::clamp((t - p0) / span, 0.0f, 1.0f);
-            return to_godot_color(stops[i].color).lerp(to_godot_color(stops[i + 1u].color), f);
-        }
-    }
-    return to_godot_color(stops[count - 1u].color);
-}
-
 bool decode_image_bytes(const godot::PackedByteArray& bytes, godot::Ref<godot::Image>& out_img) {
     if (bytes.size() < 4) return false;
     godot::Ref<godot::Image> img;
@@ -185,12 +453,6 @@ bool decode_image_bytes(const godot::PackedByteArray& bytes, godot::Ref<godot::I
     return true;
 }
 
-uint64_t make_raster_glyph_key(uint32_t font_id, uint32_t glyph_id, uint32_t px_bucket) {
-    return (static_cast<uint64_t>(font_id & 0xFFFFu) << 48u) |
-           (static_cast<uint64_t>(px_bucket & 0xFFFFu) << 32u) |
-           static_cast<uint64_t>(glyph_id);
-}
-
 } // namespace
 
 DongDrawListRenderer::~DongDrawListRenderer() {
@@ -208,13 +470,29 @@ void DongDrawListRenderer::clear() {
     }
     child_item_pool_.clear();
     child_pool_cursor_ = 0u;
+    clip_stack_.clear();
     texture_cache_.clear();
     font_cache_.clear();
     raster_glyph_cache_.clear();
     raster_scratch_.clear();
-    frame_materials_.clear();
+
+    rounded_rect_mats_.clear();
+    shadow_mats_.clear();
+    gradient_mats_.clear();
+    image_mats_.clear();
+    backdrop_mats_.clear();
+    rounded_rect_mat_cursor_ = 0u;
+    shadow_mat_cursor_ = 0u;
+    gradient_mat_cursor_ = 0u;
+    image_mat_cursor_ = 0u;
+    backdrop_mat_cursor_ = 0u;
+
     rounded_rect_shader_.unref();
     shadow_shader_.unref();
+    gradient_shader_.unref();
+    image_shader_.unref();
+    backdrop_filter_shader_.unref();
+    additive_material_.unref();
     fallback_font_.unref();
     last_command_count_ = 0u;
 }
@@ -228,10 +506,69 @@ void DongDrawListRenderer::ensure_shaders() {
         shadow_shader_.instantiate();
         shadow_shader_->set_code(kShadowShaderCode);
     }
+    if (!gradient_shader_.is_valid()) {
+        gradient_shader_.instantiate();
+        gradient_shader_->set_code(kGradientShaderCode);
+    }
+    if (!image_shader_.is_valid()) {
+        image_shader_.instantiate();
+        image_shader_->set_code(kImageShaderCode);
+    }
+    if (!backdrop_filter_shader_.is_valid()) {
+        backdrop_filter_shader_.instantiate();
+        backdrop_filter_shader_->set_code(kBackdropFilterShaderCode);
+    }
+    if (!additive_material_.is_valid()) {
+        additive_material_.instantiate();
+        additive_material_->set_blend_mode(godot::CanvasItemMaterial::BLEND_MODE_ADD);
+    }
     if (!fallback_font_.is_valid()) {
         if (godot::ThemeDB* theme_db = godot::ThemeDB::get_singleton()) {
             fallback_font_ = theme_db->get_fallback_font();
         }
+    }
+}
+
+godot::Ref<godot::ShaderMaterial> DongDrawListRenderer::acquire_material(
+    std::vector<godot::Ref<godot::ShaderMaterial>>& pool,
+    size_t& cursor,
+    const godot::Ref<godot::Shader>& shader
+) {
+    if (cursor < pool.size() && pool[cursor].is_valid()) {
+        return pool[cursor++];
+    }
+    godot::Ref<godot::ShaderMaterial> mat;
+    mat.instantiate();
+    mat->set_shader(shader);
+    if (cursor < pool.size()) {
+        pool[cursor] = mat;
+    } else {
+        pool.push_back(mat);
+    }
+    ++cursor;
+    return mat;
+}
+
+const DongDrawListRenderer::ClipState* DongDrawListRenderer::active_rounded_clip() const noexcept {
+    for (auto it = clip_stack_.rbegin(); it != clip_stack_.rend(); ++it) {
+        if (it->has_radii) return &(*it);
+    }
+    return nullptr;
+}
+
+void DongDrawListRenderer::apply_clip_uniforms(const godot::Ref<godot::ShaderMaterial>& mat,
+                                               const godot::Rect2& box_rect) const {
+    mat->set_shader_parameter("box_origin", box_rect.position);
+    mat->set_shader_parameter("box_size", box_rect.size);
+    const ClipState* clip = active_rounded_clip();
+    if (clip) {
+        mat->set_shader_parameter("clip_enabled", 1);
+        mat->set_shader_parameter("clip_rect", godot::Vector4(
+            clip->rect.position.x, clip->rect.position.y, clip->rect.size.x, clip->rect.size.y));
+        mat->set_shader_parameter("clip_radii", clip->radii);
+        mat->set_shader_parameter("clip_elliptical", clip->elliptical ? 1 : 0);
+    } else {
+        mat->set_shader_parameter("clip_enabled", 0);
     }
 }
 
@@ -257,6 +594,7 @@ godot::RID DongDrawListRenderer::acquire_child_canvas_item(godot::RID parent_rid
     rs->canvas_item_set_transform(rid, godot::Transform2D());
     rs->canvas_item_set_modulate(rid, godot::Color(1.0f, 1.0f, 1.0f, 1.0f));
     rs->canvas_item_set_material(rid, godot::RID());
+    rs->canvas_item_set_default_texture_filter(rid, godot::RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_DEFAULT);
     return rid;
 }
 
@@ -375,7 +713,7 @@ const DongDrawListRenderer::CachedRasterGlyph* DongDrawListRenderer::resolve_ras
     uint32_t px_size_bucket
 ) {
     if (!host_ctx || font_id == 0u) return nullptr;
-    const uint64_t key = make_raster_glyph_key(font_id, glyph_id, px_size_bucket);
+    const RasterGlyphKey key{font_id, glyph_id, px_size_bucket};
     auto it = raster_glyph_cache_.find(key);
     if (it != raster_glyph_cache_.end()) {
         return it->second.texture.is_valid() ? &it->second : nullptr;
@@ -432,6 +770,24 @@ const DongDrawListRenderer::CachedRasterGlyph* DongDrawListRenderer::resolve_ras
     return inserted->second.texture.is_valid() ? &inserted->second : nullptr;
 }
 
+void DongDrawListRenderer::draw_solid_rect(
+    LayerFrame& frame,
+    const DongDrawCmdV2& cmd,
+    float inv_scale
+) {
+    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
+    if (!rs) return;
+    const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
+    if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
+
+    const bool additive = (cmd.flags & DONG_DRAW_V2_FLAG_ADDITIVE) != 0u;
+    if (active_rounded_clip() != nullptr || additive) {
+        draw_rounded_rect(frame, cmd, inv_scale);
+        return;
+    }
+    rs->canvas_item_add_rect(ensure_leaf(frame), rect, to_godot_color(cmd.color));
+}
+
 void DongDrawListRenderer::draw_rounded_rect(
     LayerFrame& frame,
     const DongDrawCmdV2& cmd,
@@ -447,23 +803,29 @@ void DongDrawListRenderer::draw_rounded_rect(
     const float stroke = cmd.stroke_width * inv_scale;
     const int32_t bstyle = (cmd.flags & DONG_DRAW_V2_FLAG_BORDER_DASHED) ? 1
                          : (cmd.flags & DONG_DRAW_V2_FLAG_BORDER_DOTTED) ? 2 : 0;
+    const bool additive = (cmd.flags & DONG_DRAW_V2_FLAG_ADDITIVE) != 0u;
+    const bool has_rclip = active_rounded_clip() != nullptr;
 
-    if (max_r <= 0.25f && stroke <= 0.0f && bstyle == 0) {
+    if (max_r <= 0.25f && stroke <= 0.0f && bstyle == 0 && !has_rclip && !additive) {
         rs->canvas_item_add_rect(ensure_leaf(frame), rect, color);
         return;
     }
 
     ensure_shaders();
     godot::RID child = acquire_ordered_child(frame);
-    godot::Ref<godot::ShaderMaterial> mat;
-    mat.instantiate();
-    mat->set_shader(rounded_rect_shader_);
-    mat->set_shader_parameter("box_size", rect.size);
+    if (max_r <= 0.25f && stroke <= 0.0f && bstyle == 0 && !has_rclip && additive) {
+        rs->canvas_item_set_material(child, additive_material_->get_rid());
+        rs->canvas_item_add_rect(child, rect, color);
+        return;
+    }
+
+    godot::Ref<godot::ShaderMaterial> mat =
+        acquire_material(rounded_rect_mats_, rounded_rect_mat_cursor_, rounded_rect_shader_);
+    apply_clip_uniforms(mat, rect);
     mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+    mat->set_shader_parameter("is_elliptical", (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) ? 1 : 0);
     mat->set_shader_parameter("stroke_width", stroke);
     mat->set_shader_parameter("border_style", bstyle);
-    frame_materials_.push_back(mat);
-
     rs->canvas_item_set_material(child, mat->get_rid());
     rs->canvas_item_add_rect(child, rect, color);
 }
@@ -489,23 +851,24 @@ void DongDrawListRenderer::draw_shadow(
 
     ensure_shaders();
     godot::RID child = acquire_ordered_child(frame);
-    godot::Ref<godot::ShaderMaterial> mat;
-    mat.instantiate();
-    mat->set_shader(shadow_shader_);
-    mat->set_shader_parameter("box_size", base.size);
+    godot::Ref<godot::ShaderMaterial> mat =
+        acquire_material(shadow_mats_, shadow_mat_cursor_, shadow_shader_);
+    apply_clip_uniforms(mat, base);
+    mat->set_shader_parameter("quad_origin", quad.position);
+    mat->set_shader_parameter("quad_size", quad.size);
     mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+    mat->set_shader_parameter("is_elliptical", (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) ? 1 : 0);
     mat->set_shader_parameter("blur_radius", blur);
     mat->set_shader_parameter("is_inset", is_inset ? 1 : 0);
-    frame_materials_.push_back(mat);
-
     rs->canvas_item_set_material(child, mat->get_rid());
     rs->canvas_item_add_rect(child, quad, to_godot_color(cmd.color));
 }
 
-void DongDrawListRenderer::draw_linear_gradient(
+void DongDrawListRenderer::draw_gradient(
     LayerFrame& frame,
     const DongDrawListV2& list,
     const DongDrawCmdV2& cmd,
+    int32_t grad_type,
     float inv_scale
 ) {
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
@@ -517,8 +880,6 @@ void DongDrawListRenderer::draw_linear_gradient(
                            (cmd.stop_offset + cmd.stop_count <= list.stop_count);
     const DongDrawGradientStopV2* stops = has_stops ? (list.stops + cmd.stop_offset) : nullptr;
     const uint32_t stop_count = has_stops ? cmd.stop_count : 0u;
-    const bool repeating = (cmd.flags & DONG_DRAW_V2_FLAG_REPEATING) != 0u;
-
     if (!stops || stop_count <= 1u) {
         DongDrawCmdV2 solid = cmd;
         if (stops && stop_count == 1u) solid.color = stops[0].color;
@@ -527,258 +888,123 @@ void DongDrawListRenderer::draw_linear_gradient(
         return;
     }
 
-    const float rad = cmd.gradient_angle * (3.14159265358979323846f / 180.0f);
-    const godot::Vector2 dir(std::sin(rad), -std::cos(rad));
-    const godot::Vector2 center = rect.position + rect.size * 0.5f;
-    const float half_proj = 0.5f * (std::abs(dir.x) * rect.size.x + std::abs(dir.y) * rect.size.y);
-    const float denom = std::max(1e-4f, half_proj * 2.0f);
-
-    const uint32_t grid = std::clamp<uint32_t>(stop_count * 4u, 8u, 32u);
-    godot::PackedVector2Array pts;
-    godot::PackedVector2Array uvs;
+    ensure_shaders();
     godot::PackedColorArray cols;
-    godot::PackedInt32Array indices;
-    const int64_t vert_count = static_cast<int64_t>((grid + 1u) * (grid + 1u));
-    pts.resize(vert_count);
-    uvs.resize(vert_count);
-    cols.resize(vert_count);
+    godot::PackedFloat32Array poss;
+    cols.resize(kMaxShaderStops);
+    poss.resize(kMaxShaderStops);
 
-    for (uint32_t iy = 0u; iy <= grid; ++iy) {
-        const float fy = static_cast<float>(iy) / static_cast<float>(grid);
-        for (uint32_t ix = 0u; ix <= grid; ++ix) {
-            const float fx = static_cast<float>(ix) / static_cast<float>(grid);
-            const godot::Vector2 p(rect.position.x + fx * rect.size.x,
-                                   rect.position.y + fy * rect.size.y);
-            const float proj = (p - center).dot(dir) + half_proj;
-            const float t = std::clamp(proj / denom, 0.0f, 1.0f);
-            const int64_t idx = static_cast<int64_t>(iy * (grid + 1u) + ix);
-            pts.set(idx, p);
-            uvs.set(idx, godot::Vector2(fx, fy));
-            cols.set(idx, sample_gradient_stops(stops, stop_count, t, repeating));
+    const int32_t upload_count = std::min<int32_t>(static_cast<int32_t>(stop_count), kMaxShaderStops);
+    for (int32_t i = 0; i < upload_count; ++i) {
+        uint32_t src_idx = static_cast<uint32_t>(i);
+        if (static_cast<int32_t>(stop_count) > kMaxShaderStops) {
+            src_idx = static_cast<uint32_t>(
+                std::lround((static_cast<double>(i) * (stop_count - 1u)) / (kMaxShaderStops - 1)));
         }
+        cols.set(i, to_godot_color(stops[src_idx].color));
+        poss.set(i, stops[src_idx].position);
+    }
+    const godot::Color tail_c = cols[upload_count - 1];
+    const float tail_p = poss[upload_count - 1];
+    for (int32_t i = upload_count; i < kMaxShaderStops; ++i) {
+        cols.set(i, tail_c);
+        poss.set(i, tail_p);
     }
 
-    indices.resize(static_cast<int64_t>(grid * grid * 6u));
-    int64_t wi = 0;
-    for (uint32_t iy = 0u; iy < grid; ++iy) {
-        for (uint32_t ix = 0u; ix < grid; ++ix) {
-            const int32_t v00 = static_cast<int32_t>(iy * (grid + 1u) + ix);
-            const int32_t v10 = v00 + 1;
-            const int32_t v01 = v00 + static_cast<int32_t>(grid + 1u);
-            const int32_t v11 = v01 + 1;
-            indices.set(wi++, v00);
-            indices.set(wi++, v10);
-            indices.set(wi++, v11);
-            indices.set(wi++, v00);
-            indices.set(wi++, v11);
-            indices.set(wi++, v01);
-        }
-    }
+    godot::RID child = acquire_ordered_child(frame);
+    godot::Ref<godot::ShaderMaterial> mat =
+        acquire_material(gradient_mats_, gradient_mat_cursor_, gradient_shader_);
+    apply_clip_uniforms(mat, rect);
+    mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+    mat->set_shader_parameter("is_elliptical", (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) ? 1 : 0);
+    mat->set_shader_parameter("grad_type", grad_type);
+    mat->set_shader_parameter("repeating", (cmd.flags & DONG_DRAW_V2_FLAG_REPEATING) ? 1 : 0);
+    mat->set_shader_parameter("gradient_angle_rad", cmd.gradient_angle * (3.14159265358979323846f / 180.0f));
+    mat->set_shader_parameter("grad_center", godot::Vector2(cmd.grad_cx, cmd.grad_cy));
+    mat->set_shader_parameter("grad_radii", godot::Vector2(
+        std::max(1e-4f, cmd.grad_rx), std::max(1e-4f, cmd.grad_ry)));
+    mat->set_shader_parameter("stop_count", upload_count);
+    mat->set_shader_parameter("stop_colors", cols);
+    mat->set_shader_parameter("stop_positions", poss);
 
-    godot::RID target;
-    if (max_radius(cmd.radii, inv_scale) > 0.25f) {
-        ensure_shaders();
-        target = acquire_ordered_child(frame);
-        godot::Ref<godot::ShaderMaterial> mat;
-        mat.instantiate();
-        mat->set_shader(rounded_rect_shader_);
-        mat->set_shader_parameter("box_size", rect.size);
-        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
-        mat->set_shader_parameter("stroke_width", 0.0f);
-        mat->set_shader_parameter("border_style", 0);
-        frame_materials_.push_back(mat);
-        rs->canvas_item_set_material(target, mat->get_rid());
-    } else {
-        target = ensure_leaf(frame);
-    }
-
-    rs->canvas_item_add_triangle_array(target, indices, pts, cols, uvs);
-}
-
-void DongDrawListRenderer::draw_radial_gradient(
-    LayerFrame& frame,
-    const DongDrawListV2& list,
-    const DongDrawCmdV2& cmd,
-    float inv_scale
-) {
-    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
-    if (!rs) return;
-    const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
-    if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
-
-    const bool has_stops = list.stops && cmd.stop_count > 0u &&
-                           (cmd.stop_offset + cmd.stop_count <= list.stop_count);
-    const DongDrawGradientStopV2* stops = has_stops ? (list.stops + cmd.stop_offset) : nullptr;
-    const uint32_t stop_count = has_stops ? cmd.stop_count : 0u;
-    const bool repeating = (cmd.flags & DONG_DRAW_V2_FLAG_REPEATING) != 0u;
-
-    if (!stops || stop_count <= 1u) {
-        DongDrawCmdV2 solid = cmd;
-        if (stops && stop_count == 1u) solid.color = stops[0].color;
-        solid.stroke_width = 0.0f;
-        draw_rounded_rect(frame, solid, inv_scale);
-        return;
-    }
-
-    const float cx = cmd.grad_cx;
-    const float cy = cmd.grad_cy;
-    const float rx = std::max(1e-4f, cmd.grad_rx);
-    const float ry = std::max(1e-4f, cmd.grad_ry);
-    const uint32_t grid = std::clamp<uint32_t>(stop_count * 5u, 16u, 36u);
-    const int64_t vert_count = static_cast<int64_t>((grid + 1u) * (grid + 1u));
-
-    godot::PackedVector2Array pts;
-    godot::PackedVector2Array uvs;
-    godot::PackedColorArray cols;
-    godot::PackedInt32Array indices;
-    pts.resize(vert_count);
-    uvs.resize(vert_count);
-    cols.resize(vert_count);
-
-    for (uint32_t iy = 0u; iy <= grid; ++iy) {
-        const float fy = static_cast<float>(iy) / static_cast<float>(grid);
-        for (uint32_t ix = 0u; ix <= grid; ++ix) {
-            const float fx = static_cast<float>(ix) / static_cast<float>(grid);
-            const float dx = (fx - cx) / rx;
-            const float dy = (fy - cy) / ry;
-            const float t = std::sqrt(dx * dx + dy * dy);
-            const int64_t idx = static_cast<int64_t>(iy * (grid + 1u) + ix);
-            pts.set(idx, godot::Vector2(rect.position.x + fx * rect.size.x,
-                                        rect.position.y + fy * rect.size.y));
-            uvs.set(idx, godot::Vector2(fx, fy));
-            cols.set(idx, sample_gradient_stops(stops, stop_count, t, repeating));
-        }
-    }
-
-    indices.resize(static_cast<int64_t>(grid * grid * 6u));
-    int64_t wi = 0;
-    for (uint32_t iy = 0u; iy < grid; ++iy) {
-        for (uint32_t ix = 0u; ix < grid; ++ix) {
-            const int32_t v00 = static_cast<int32_t>(iy * (grid + 1u) + ix);
-            const int32_t v10 = v00 + 1;
-            const int32_t v01 = v00 + static_cast<int32_t>(grid + 1u);
-            const int32_t v11 = v01 + 1;
-            indices.set(wi++, v00);
-            indices.set(wi++, v10);
-            indices.set(wi++, v11);
-            indices.set(wi++, v00);
-            indices.set(wi++, v11);
-            indices.set(wi++, v01);
-        }
-    }
-
-    godot::RID target;
-    if (max_radius(cmd.radii, inv_scale) > 0.25f) {
-        ensure_shaders();
-        target = acquire_ordered_child(frame);
-        godot::Ref<godot::ShaderMaterial> mat;
-        mat.instantiate();
-        mat->set_shader(rounded_rect_shader_);
-        mat->set_shader_parameter("box_size", rect.size);
-        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
-        mat->set_shader_parameter("stroke_width", 0.0f);
-        mat->set_shader_parameter("border_style", 0);
-        frame_materials_.push_back(mat);
-        rs->canvas_item_set_material(target, mat->get_rid());
-    } else {
-        target = ensure_leaf(frame);
-    }
-
-    rs->canvas_item_add_triangle_array(target, indices, pts, cols, uvs);
-}
-
-void DongDrawListRenderer::draw_conic_gradient(
-    LayerFrame& frame,
-    const DongDrawListV2& list,
-    const DongDrawCmdV2& cmd,
-    float inv_scale
-) {
-    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
-    if (!rs) return;
-    const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
-    if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
-
-    const bool has_stops = list.stops && cmd.stop_count > 0u &&
-                           (cmd.stop_offset + cmd.stop_count <= list.stop_count);
-    const DongDrawGradientStopV2* stops = has_stops ? (list.stops + cmd.stop_offset) : nullptr;
-    const uint32_t stop_count = has_stops ? cmd.stop_count : 0u;
-    const bool repeating = (cmd.flags & DONG_DRAW_V2_FLAG_REPEATING) != 0u;
-
-    if (!stops || stop_count <= 1u) {
-        DongDrawCmdV2 solid = cmd;
-        if (stops && stop_count == 1u) solid.color = stops[0].color;
-        solid.stroke_width = 0.0f;
-        draw_rounded_rect(frame, solid, inv_scale);
-        return;
-    }
-
-    godot::RID clipped = acquire_ordered_child(frame);
-    rs->canvas_item_set_clip(clipped, true);
-    rs->canvas_item_set_custom_rect(clipped, true, rect);
-
-    if (max_radius(cmd.radii, inv_scale) > 0.25f) {
-        ensure_shaders();
-        godot::Ref<godot::ShaderMaterial> mat;
-        mat.instantiate();
-        mat->set_shader(rounded_rect_shader_);
-        mat->set_shader_parameter("box_size", rect.size);
-        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
-        mat->set_shader_parameter("stroke_width", 0.0f);
-        mat->set_shader_parameter("border_style", 0);
-        frame_materials_.push_back(mat);
-        rs->canvas_item_set_material(clipped, mat->get_rid());
-    }
-
-    const godot::Vector2 center(rect.position.x + rect.size.x * cmd.grad_cx,
-                                rect.position.y + rect.size.y * cmd.grad_cy);
-    const float rad_max = std::hypot(rect.size.x, rect.size.y);
-    const uint32_t slices = 64u;
-    const float start_rad = (cmd.gradient_angle - 90.0f) * (3.14159265358979323846f / 180.0f);
-    const float inv_w = 1.0f / std::max(1e-4f, rect.size.x);
-    const float inv_h = 1.0f / std::max(1e-4f, rect.size.y);
-
-    godot::PackedVector2Array pts;
-    godot::PackedVector2Array uvs;
-    godot::PackedColorArray cols;
-    godot::PackedInt32Array indices;
-    const int64_t vert_count = static_cast<int64_t>(slices * 3u);
-    pts.resize(vert_count);
-    uvs.resize(vert_count);
-    cols.resize(vert_count);
-    indices.resize(vert_count);
-
-    for (uint32_t i = 0u; i < slices; ++i) {
-        const float t0 = static_cast<float>(i) / static_cast<float>(slices);
-        const float t1 = static_cast<float>(i + 1u) / static_cast<float>(slices);
-        const float t_mid = 0.5f * (t0 + t1);
-        const float a0 = start_rad + t0 * 6.28318530717958647692f;
-        const float a1 = start_rad + t1 * 6.28318530717958647692f;
-
-        const godot::Vector2 p1 = center + godot::Vector2(std::cos(a0), std::sin(a0)) * rad_max;
-        const godot::Vector2 p2 = center + godot::Vector2(std::cos(a1), std::sin(a1)) * rad_max;
-
-        const int64_t base = static_cast<int64_t>(i * 3u);
-        pts.set(base + 0, center);
-        pts.set(base + 1, p1);
-        pts.set(base + 2, p2);
-
-        uvs.set(base + 0, godot::Vector2(cmd.grad_cx, cmd.grad_cy));
-        uvs.set(base + 1, godot::Vector2((p1.x - rect.position.x) * inv_w, (p1.y - rect.position.y) * inv_h));
-        uvs.set(base + 2, godot::Vector2((p2.x - rect.position.x) * inv_w, (p2.y - rect.position.y) * inv_h));
-
-        cols.set(base + 0, sample_gradient_stops(stops, stop_count, t_mid, repeating));
-        cols.set(base + 1, sample_gradient_stops(stops, stop_count, t0, repeating));
-        cols.set(base + 2, sample_gradient_stops(stops, stop_count, t1, repeating));
-
-        indices.set(base + 0, static_cast<int32_t>(base + 0));
-        indices.set(base + 1, static_cast<int32_t>(base + 1));
-        indices.set(base + 2, static_cast<int32_t>(base + 2));
-    }
-
-    rs->canvas_item_add_triangle_array(clipped, indices, pts, cols, uvs);
+    rs->canvas_item_set_material(child, mat->get_rid());
+    rs->canvas_item_add_rect(child, rect, godot::Color(1.0f, 1.0f, 1.0f, std::clamp(cmd.opacity, 0.0f, 1.0f)));
 }
 
 void DongDrawListRenderer::draw_image(
+    LayerFrame& frame,
+    DongHostContextV2* host_ctx,
+    const DongDrawCmdV2& cmd,
+    float inv_scale
+) {
+    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
+    if (!rs) return;
+    const godot::Rect2 dst = to_godot_rect(cmd.rect, inv_scale);
+    if (dst.size.x <= 0.0f || dst.size.y <= 0.0f) return;
+
+    godot::Ref<godot::ImageTexture> tex = resolve_texture(host_ctx, cmd.image_id);
+    if (!tex.is_valid()) return;
+
+    const float u0 = cmd.uv[0];
+    const float v0 = cmd.uv[1];
+    const float u1 = (cmd.uv[2] > cmd.uv[0]) ? cmd.uv[2] : 1.0f;
+    const float v1 = (cmd.uv[3] > cmd.uv[1]) ? cmd.uv[3] : 1.0f;
+    godot::Color tint = (cmd.color.a > 0.0f) ? to_godot_color(cmd.color) : godot::Color(1.0f, 1.0f, 1.0f, 1.0f);
+    tint.a *= std::clamp(cmd.opacity, 0.0f, 1.0f);
+
+    const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
+    const bool additive = (cmd.flags & DONG_DRAW_V2_FLAG_ADDITIVE) != 0u;
+    const bool has_mtx = (cmd.flags & DONG_DRAW_V2_FLAG_COLOR_MATRIX) != 0u;
+    const bool has_radii = max_radius(cmd.radii, inv_scale) > 0.25f;
+    const bool has_rclip = active_rounded_clip() != nullptr;
+
+    if (!pixelated && !additive && !has_mtx && !has_radii && !has_rclip) {
+        const float tw = static_cast<float>(tex->get_width());
+        const float th = static_cast<float>(tex->get_height());
+        const godot::Rect2 src(u0 * tw, v0 * th, (u1 - u0) * tw, (v1 - v0) * th);
+        rs->canvas_item_add_texture_rect_region(ensure_leaf(frame), dst, tex->get_rid(), src, tint);
+        return;
+    }
+
+    ensure_shaders();
+    godot::RID child = acquire_ordered_child(frame);
+    if (pixelated) {
+        rs->canvas_item_set_default_texture_filter(
+            child, godot::RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_NEAREST);
+    }
+
+    if (has_mtx || has_radii || has_rclip) {
+        godot::Ref<godot::ShaderMaterial> mat =
+            acquire_material(image_mats_, image_mat_cursor_, image_shader_);
+        apply_clip_uniforms(mat, dst);
+        mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+        mat->set_shader_parameter("is_elliptical", (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) ? 1 : 0);
+        mat->set_shader_parameter("uv_rect", godot::Vector4(u0, v0, u1, v1));
+        mat->set_shader_parameter("has_color_matrix", has_mtx ? 1 : 0);
+        if (has_mtx) {
+            mat->set_shader_parameter("mtx_row0", godot::Vector4(
+                cmd.filter_color_mtx[0], cmd.filter_color_mtx[1], cmd.filter_color_mtx[2], cmd.filter_color_mtx[3]));
+            mat->set_shader_parameter("mtx_row1", godot::Vector4(
+                cmd.filter_color_mtx[4], cmd.filter_color_mtx[5], cmd.filter_color_mtx[6], cmd.filter_color_mtx[7]));
+            mat->set_shader_parameter("mtx_row2", godot::Vector4(
+                cmd.filter_color_mtx[8], cmd.filter_color_mtx[9], cmd.filter_color_mtx[10], cmd.filter_color_mtx[11]));
+            mat->set_shader_parameter("mtx_offset", godot::Vector4(
+                cmd.filter_color_mtx[12], cmd.filter_color_mtx[13], cmd.filter_color_mtx[14], cmd.filter_color_mtx[15]));
+        }
+        rs->canvas_item_set_material(child, mat->get_rid());
+        rs->canvas_item_add_texture_rect(child, dst, tex->get_rid(), false, tint);
+    } else {
+        if (additive) {
+            rs->canvas_item_set_material(child, additive_material_->get_rid());
+        }
+        const float tw = static_cast<float>(tex->get_width());
+        const float th = static_cast<float>(tex->get_height());
+        const godot::Rect2 src(u0 * tw, v0 * th, (u1 - u0) * tw, (v1 - v0) * th);
+        rs->canvas_item_add_texture_rect_region(child, dst, tex->get_rid(), src, tint);
+    }
+}
+
+void DongDrawListRenderer::draw_nine_slice(
     LayerFrame& frame,
     DongHostContextV2* host_ctx,
     const DongDrawCmdV2& cmd,
@@ -798,10 +1024,93 @@ void DongDrawListRenderer::draw_image(
     const float v0 = cmd.uv[1];
     const float u1 = (cmd.uv[2] > cmd.uv[0]) ? cmd.uv[2] : 1.0f;
     const float v1 = (cmd.uv[3] > cmd.uv[1]) ? cmd.uv[3] : 1.0f;
-    const godot::Rect2 src(u0 * tw, v0 * th, (u1 - u0) * tw, (v1 - v0) * th);
+    const float src_x = u0 * tw;
+    const float src_y = v0 * th;
+    const float src_w = std::max(1.0f, (u1 - u0) * tw);
+    const float src_h = std::max(1.0f, (v1 - v0) * th);
+
+    // nine_slice_uv / nine_slice_border order: [top, right, bottom, left].
+    const float st = std::clamp(cmd.nine_slice_uv[0], 0.0f, 0.5f) * src_h;
+    const float sr = std::clamp(cmd.nine_slice_uv[1], 0.0f, 0.5f) * src_w;
+    const float sb = std::clamp(cmd.nine_slice_uv[2], 0.0f, 0.5f) * src_h;
+    const float sl = std::clamp(cmd.nine_slice_uv[3], 0.0f, 0.5f) * src_w;
+
+    const float dt = std::clamp(cmd.nine_slice_border[0] * inv_scale, 0.0f, dst.size.y * 0.5f);
+    const float dr = std::clamp(cmd.nine_slice_border[1] * inv_scale, 0.0f, dst.size.x * 0.5f);
+    const float db = std::clamp(cmd.nine_slice_border[2] * inv_scale, 0.0f, dst.size.y * 0.5f);
+    const float dl = std::clamp(cmd.nine_slice_border[3] * inv_scale, 0.0f, dst.size.x * 0.5f);
+
     godot::Color tint = (cmd.color.a > 0.0f) ? to_godot_color(cmd.color) : godot::Color(1.0f, 1.0f, 1.0f, 1.0f);
     tint.a *= std::clamp(cmd.opacity, 0.0f, 1.0f);
-    rs->canvas_item_add_texture_rect_region(ensure_leaf(frame), dst, tex->get_rid(), src, tint);
+
+    const bool pixelated = (cmd.flags & DONG_DRAW_V2_FLAG_PIXELATED) != 0u;
+    godot::RID target = pixelated ? acquire_ordered_child(frame) : ensure_leaf(frame);
+    if (pixelated) {
+        rs->canvas_item_set_default_texture_filter(
+            target, godot::RenderingServer::CANVAS_ITEM_TEXTURE_FILTER_NEAREST);
+    }
+
+    const bool uniform_margins = std::abs(sl - dl) < 0.25f && std::abs(st - dt) < 0.25f &&
+                                 std::abs(sr - dr) < 0.25f && std::abs(sb - db) < 0.25f;
+    if (uniform_margins) {
+        rs->canvas_item_add_nine_patch(
+            target,
+            dst,
+            godot::Rect2(src_x, src_y, src_w, src_h),
+            tex->get_rid(),
+            godot::Vector2(sl, st),
+            godot::Vector2(sr, sb),
+            godot::RenderingServer::NINE_PATCH_STRETCH,
+            godot::RenderingServer::NINE_PATCH_STRETCH,
+            true,
+            tint);
+        return;
+    }
+
+    const float sx[4] = {src_x, src_x + sl, src_x + src_w - sr, src_x + src_w};
+    const float sy[4] = {src_y, src_y + st, src_y + src_h - sb, src_y + src_h};
+    const float dx[4] = {dst.position.x, dst.position.x + dl, dst.position.x + dst.size.x - dr, dst.position.x + dst.size.x};
+    const float dy[4] = {dst.position.y, dst.position.y + dt, dst.position.y + dst.size.y - db, dst.position.y + dst.size.y};
+
+    for (int ry = 0; ry < 3; ++ry) {
+        const float dh = dy[ry + 1] - dy[ry];
+        const float sh = sy[ry + 1] - sy[ry];
+        if (dh <= 0.01f || sh <= 0.01f) continue;
+        for (int rx = 0; rx < 3; ++rx) {
+            const float dw = dx[rx + 1] - dx[rx];
+            const float sw = sx[rx + 1] - sx[rx];
+            if (dw <= 0.01f || sw <= 0.01f) continue;
+            rs->canvas_item_add_texture_rect_region(
+                target,
+                godot::Rect2(dx[rx], dy[ry], dw, dh),
+                tex->get_rid(),
+                godot::Rect2(sx[rx], sy[ry], sw, sh),
+                tint);
+        }
+    }
+}
+
+void DongDrawListRenderer::draw_backdrop_filter(
+    LayerFrame& frame,
+    const DongDrawCmdV2& cmd,
+    float inv_scale
+) {
+    godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
+    if (!rs) return;
+    const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
+    if (rect.size.x <= 0.0f || rect.size.y <= 0.0f) return;
+
+    ensure_shaders();
+    godot::RID child = acquire_ordered_child(frame);
+    godot::Ref<godot::ShaderMaterial> mat =
+        acquire_material(backdrop_mats_, backdrop_mat_cursor_, backdrop_filter_shader_);
+    apply_clip_uniforms(mat, rect);
+    mat->set_shader_parameter("corner_radii", to_godot_radii(cmd.radii, inv_scale));
+    mat->set_shader_parameter("is_elliptical", (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) ? 1 : 0);
+    mat->set_shader_parameter("blur_radius", std::max(0.0f, cmd.filter_blur * inv_scale));
+    mat->set_shader_parameter("filter_opacity", std::clamp(cmd.filter_opacity, 0.0f, 1.0f));
+    rs->canvas_item_set_material(child, mat->get_rid());
+    rs->canvas_item_add_rect(child, rect, to_godot_color(cmd.color));
 }
 
 void DongDrawListRenderer::draw_text(
@@ -859,8 +1168,6 @@ void DongDrawListRenderer::draw_text(
         const bool is_color_emoji = (g.flags & DONG_GLYPH_V2_COLOR_EMOJI) != 0u;
         const bool is_host_cp = (g.flags & DONG_GLYPH_V2_HOST_CODEPOINT) != 0u;
 
-        // Prefer Dong's pure HarfBuzz-lean analytical Bezier / COLRv0 / CBDT rasterizer
-        // for color emoji or memory-registered fonts (where no OS FontFile path exists).
         if (rs && (is_color_emoji || (!cached_font_rid.is_valid() && !is_host_cp))) {
             if (const CachedRasterGlyph* rg = resolve_raster_glyph(host_ctx, g.font_id, g.glyph_id, px_bucket)) {
                 const godot::Rect2 dst(
@@ -895,7 +1202,12 @@ void DongDrawListRenderer::render(
 ) {
     last_command_count_ = 0u;
     child_pool_cursor_ = 0u;
-    frame_materials_.clear();
+    rounded_rect_mat_cursor_ = 0u;
+    shadow_mat_cursor_ = 0u;
+    gradient_mat_cursor_ = 0u;
+    image_mat_cursor_ = 0u;
+    backdrop_mat_cursor_ = 0u;
+    clip_stack_.clear();
 
     godot::RenderingServer* rs = godot::RenderingServer::get_singleton();
     if (!rs || !root_canvas_item.is_valid() || !host_ctx || !view) {
@@ -914,20 +1226,16 @@ void DongDrawListRenderer::render(
 
     std::vector<LayerFrame> stack;
     stack.reserve(16u);
-    stack.push_back(LayerFrame{root_canvas_item, godot::RID(), false});
+    stack.push_back(LayerFrame{root_canvas_item, godot::RID(), false, 0u});
 
     for (uint32_t i = 0u; i < list.command_count; ++i) {
         const DongDrawCmdV2& cmd = list.commands[i];
         LayerFrame& top = stack.back();
 
         switch (cmd.type) {
-            case DONG_DRAW_V2_RECT: {
-                const godot::Rect2 rect = to_godot_rect(cmd.rect, inv_scale);
-                if (rect.size.x > 0.0f && rect.size.y > 0.0f) {
-                    rs->canvas_item_add_rect(ensure_leaf(top), rect, to_godot_color(cmd.color));
-                }
+            case DONG_DRAW_V2_RECT:
+                draw_solid_rect(top, cmd, inv_scale);
                 break;
-            }
             case DONG_DRAW_V2_ROUNDED_RECT:
                 draw_rounded_rect(top, cmd, inv_scale);
                 break;
@@ -935,16 +1243,23 @@ void DongDrawListRenderer::render(
                 draw_shadow(top, cmd, inv_scale);
                 break;
             case DONG_DRAW_V2_LINEAR_GRADIENT:
-                draw_linear_gradient(top, list, cmd, inv_scale);
+                draw_gradient(top, list, cmd, 0, inv_scale);
                 break;
             case DONG_DRAW_V2_RADIAL_GRADIENT:
-                draw_radial_gradient(top, list, cmd, inv_scale);
+                draw_gradient(top, list, cmd, 1, inv_scale);
                 break;
             case DONG_DRAW_V2_CONIC_GRADIENT:
-                draw_conic_gradient(top, list, cmd, inv_scale);
+                draw_gradient(top, list, cmd, 2, inv_scale);
                 break;
             case DONG_DRAW_V2_IMAGE:
+            case DONG_DRAW_V2_VIDEO_FRAME:
                 draw_image(top, host_ctx, cmd, inv_scale);
+                break;
+            case DONG_DRAW_V2_NINE_SLICE:
+                draw_nine_slice(top, host_ctx, cmd, inv_scale);
+                break;
+            case DONG_DRAW_V2_BACKDROP_FILTER:
+                draw_backdrop_filter(top, cmd, inv_scale);
                 break;
             case DONG_DRAW_V2_TEXT:
                 draw_text(top, host_ctx, list, cmd, inv_scale);
@@ -954,17 +1269,27 @@ void DongDrawListRenderer::render(
                 godot::RID child = acquire_ordered_child(top);
                 rs->canvas_item_set_clip(child, true);
                 rs->canvas_item_set_custom_rect(child, true, clip_rect);
-                stack.push_back(LayerFrame{child, godot::RID(), true});
+                ClipState cs{};
+                cs.rect = clip_rect;
+                cs.radii = to_godot_radii(cmd.radii, inv_scale);
+                cs.elliptical = (cmd.flags & DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII) != 0u;
+                cs.has_radii = max_radius(cmd.radii, inv_scale) > 0.25f;
+                clip_stack_.push_back(cs);
+                stack.push_back(LayerFrame{child, godot::RID(), true, clip_stack_.size()});
                 break;
             }
             case DONG_DRAW_V2_CLIP_POP:
                 if (stack.size() > 1u && stack.back().is_clip) {
                     stack.pop_back();
+                    if (!clip_stack_.empty()) clip_stack_.pop_back();
                 }
                 break;
             case DONG_DRAW_V2_LAYER_PUSH: {
                 godot::RID child = acquire_ordered_child(top);
-                const float op = std::clamp(cmd.opacity, 0.0f, 1.0f);
+                float op = std::clamp(cmd.opacity, 0.0f, 1.0f);
+                if ((cmd.flags & DONG_DRAW_V2_FLAG_HAS_FILTER) != 0u) {
+                    op *= std::clamp(cmd.filter_opacity, 0.0f, 1.0f);
+                }
                 rs->canvas_item_set_modulate(child, godot::Color(1.0f, 1.0f, 1.0f, op));
                 if ((cmd.flags & DONG_DRAW_V2_FLAG_HAS_TRANSFORM) != 0u) {
                     godot::Transform2D xform(
@@ -973,7 +1298,7 @@ void DongDrawListRenderer::render(
                         godot::Vector2(cmd.transform[4] * inv_scale, cmd.transform[5] * inv_scale));
                     rs->canvas_item_set_transform(child, xform);
                 }
-                stack.push_back(LayerFrame{child, godot::RID(), false});
+                stack.push_back(LayerFrame{child, godot::RID(), false, clip_stack_.size()});
                 break;
             }
             case DONG_DRAW_V2_LAYER_POP:

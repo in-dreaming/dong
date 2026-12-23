@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <string>
 
 struct DongHostContextV2 {
@@ -24,113 +23,6 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kRadToDeg = 180.0f / kPi;
 constexpr float kInv255 = 1.0f / 255.0f;
-
-char asciiLower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool eqCI(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (asciiLower(a[i]) != asciiLower(b[i])) return false;
-    }
-    return true;
-}
-
-uint16_t mapFontWeight(uint8_t fw) noexcept {
-    switch (fw) {
-        case DONG_FONT_WEIGHT_100:    return 100u;
-        case DONG_FONT_WEIGHT_200:    return 200u;
-        case DONG_FONT_WEIGHT_300:    return 300u;
-        case DONG_FONT_WEIGHT_400:
-        case DONG_FONT_WEIGHT_NORMAL: return 400u;
-        case DONG_FONT_WEIGHT_500:    return 500u;
-        case DONG_FONT_WEIGHT_600:    return 600u;
-        case DONG_FONT_WEIGHT_700:
-        case DONG_FONT_WEIGHT_BOLD:   return 700u;
-        case DONG_FONT_WEIGHT_800:    return 800u;
-        case DONG_FONT_WEIGHT_900:    return 900u;
-        default:                      return 400u;
-    }
-}
-
-WhiteSpaceMode mapWhiteSpace(uint8_t ws) noexcept {
-    switch (ws) {
-        case DONG_WHITE_SPACE_NOWRAP:   return WhiteSpaceMode::Nowrap;
-        case DONG_WHITE_SPACE_PRE:      return WhiteSpaceMode::Pre;
-        case DONG_WHITE_SPACE_PRE_WRAP: return WhiteSpaceMode::PreWrap;
-        case DONG_WHITE_SPACE_PRE_LINE: return WhiteSpaceMode::PreLine;
-        default:                        return WhiteSpaceMode::Normal;
-    }
-}
-
-WordBreakMode mapWordBreak(uint8_t wb) noexcept {
-    switch (wb) {
-        case DONG_WORD_BREAK_BREAK_ALL: return WordBreakMode::BreakAll;
-        case DONG_WORD_BREAK_KEEP_ALL:  return WordBreakMode::KeepAll;
-        default:                        return WordBreakMode::Normal;
-    }
-}
-
-TextAlignMode mapTextAlign(uint8_t ta) noexcept {
-    switch (ta) {
-        case DONG_TEXT_ALIGN_CENTER:  return TextAlignMode::Center;
-        case DONG_TEXT_ALIGN_RIGHT:   return TextAlignMode::Right;
-        case DONG_TEXT_ALIGN_JUSTIFY: return TextAlignMode::Justify;
-        default:                      return TextAlignMode::Left;
-    }
-}
-
-TextOverflowMode mapTextOverflow(uint8_t to) noexcept {
-    return (to == DONG_TEXT_OVERFLOW_ELLIPSIS) ? TextOverflowMode::Ellipsis : TextOverflowMode::Clip;
-}
-
-TextTransformMode mapTextTransform(uint8_t tt) noexcept {
-    switch (tt) {
-        case DONG_TEXT_TRANSFORM_UPPERCASE:  return TextTransformMode::Uppercase;
-        case DONG_TEXT_TRANSFORM_LOWERCASE:  return TextTransformMode::Lowercase;
-        case DONG_TEXT_TRANSFORM_CAPITALIZE: return TextTransformMode::Capitalize;
-        default:                             return TextTransformMode::None;
-    }
-}
-
-OverflowWrapMode mapOverflowWrap(uint8_t ow) noexcept {
-    switch (ow) {
-        case DONG_OVERFLOW_WRAP_BREAK_WORD: return OverflowWrapMode::BreakWord;
-        case DONG_OVERFLOW_WRAP_ANYWHERE:   return OverflowWrapMode::Anywhere;
-        default:                            return OverflowWrapMode::Normal;
-    }
-}
-
-VerticalAlignMode mapVerticalAlign(uint8_t va) noexcept {
-    switch (va) {
-        case DONG_VERTICAL_ALIGN_TOP:
-        case DONG_VERTICAL_ALIGN_TEXT_TOP:    return VerticalAlignMode::Top;
-        case DONG_VERTICAL_ALIGN_MIDDLE:      return VerticalAlignMode::Middle;
-        case DONG_VERTICAL_ALIGN_BOTTOM:
-        case DONG_VERTICAL_ALIGN_TEXT_BOTTOM: return VerticalAlignMode::Bottom;
-        case DONG_VERTICAL_ALIGN_SUB:         return VerticalAlignMode::Sub;
-        case DONG_VERTICAL_ALIGN_SUPER:       return VerticalAlignMode::Super;
-        default:                              return VerticalAlignMode::Baseline;
-    }
-}
-
-uint32_t premulColor(uint32_t straight_rgba8) noexcept {
-    const uint8_t r = static_cast<uint8_t>((straight_rgba8 >> 24u) & 0xFFu);
-    const uint8_t g = static_cast<uint8_t>((straight_rgba8 >> 16u) & 0xFFu);
-    const uint8_t b = static_cast<uint8_t>((straight_rgba8 >> 8u) & 0xFFu);
-    const uint8_t a = static_cast<uint8_t>(straight_rgba8 & 0xFFu);
-    return packRgba8Premul(r, g, b, a);
-}
-
-uint32_t premulWithOpacity(uint32_t straight_rgba8, float opacity) noexcept {
-    const uint8_t r = static_cast<uint8_t>((straight_rgba8 >> 24u) & 0xFFu);
-    const uint8_t g = static_cast<uint8_t>((straight_rgba8 >> 16u) & 0xFFu);
-    const uint8_t b = static_cast<uint8_t>((straight_rgba8 >> 8u) & 0xFFu);
-    const float a_f = static_cast<float>(straight_rgba8 & 0xFFu) * std::clamp(opacity, 0.0f, 1.0f);
-    const uint8_t a = static_cast<uint8_t>(std::clamp(std::lround(a_f), 0l, 255l));
-    return packRgba8Premul(r, g, b, a);
-}
 
 DongDrawColorV2 unpremulRgba8ToColor(uint32_t premul_rgba8) noexcept {
     const uint8_t pr = static_cast<uint8_t>((premul_rgba8 >> 24u) & 0xFFu);
@@ -165,24 +57,6 @@ DongDrawColorV2 straightRgba8ToColor(uint32_t rgba8) noexcept {
     };
 }
 
-std::string_view extractImageUrlPath(std::string_view raw) noexcept {
-    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
-    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
-    if (raw.size() >= 5 && eqCI(raw.substr(0, 4), "url(") && raw.back() == ')') {
-        raw.remove_prefix(4);
-        raw.remove_suffix(1);
-        while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
-        while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
-    }
-    if (raw.size() >= 2 &&
-        ((raw.front() == '"' && raw.back() == '"') ||
-         (raw.front() == '\'' && raw.back() == '\''))) {
-        raw.remove_prefix(1);
-        raw.remove_suffix(1);
-    }
-    return raw;
-}
-
 uint32_t decodeUtf8Next(std::string_view s, size_t& pos) noexcept {
     if (pos >= s.size()) return 0u;
     const uint8_t b0 = static_cast<uint8_t>(s[pos]);
@@ -212,6 +86,50 @@ uint32_t decodeUtf8Next(std::string_view s, size_t& pos) noexcept {
     }
     ++pos;
     return 0xFFFDu;
+}
+
+bool isEmojiPresentationCodepoint(uint32_t cp) noexcept {
+    return (cp >= 0x1F000u && cp <= 0x1F2FFu) ||
+           (cp >= 0x1F300u && cp <= 0x1FAFFu) ||
+           (cp >= 0x231Au && cp <= 0x23FAu) ||
+           (cp >= 0x2600u && cp <= 0x27BFu) ||
+           (cp >= 0x25AAu && cp <= 0x25FEu) ||
+           (cp >= 0x2B05u && cp <= 0x2B55u) ||
+           cp == 0x203Cu || cp == 0x2049u || cp == 0x2122u || cp == 0x2139u ||
+           (cp >= 0x2194u && cp <= 0x21AAu) ||
+           cp == 0x3030u || cp == 0x303Du || cp == 0x3297u || cp == 0x3299u ||
+           cp == 0x200Du || cp == 0xFE0Fu;
+}
+
+bool isRegionalIndicator(uint32_t cp) noexcept {
+    return cp >= 0x1F1E6u && cp <= 0x1F1FFu;
+}
+
+bool isSkinToneModifier(uint32_t cp) noexcept {
+    return cp >= 0x1F3FBu && cp <= 0x1F3FFu;
+}
+
+void writeIdentityColorMatrix(float out[16]) noexcept {
+    std::memset(out, 0, sizeof(float) * 16u);
+    out[0] = 1.0f;
+    out[5] = 1.0f;
+    out[10] = 1.0f;
+    out[15] = 1.0f;
+}
+
+void applyFilterEffectToCmd(const FilterEffectV2& fe, DongDrawCmdV2& cmd) noexcept {
+    cmd.flags |= DONG_DRAW_V2_FLAG_HAS_FILTER;
+    cmd.filter_blur = fe.blur_radius;
+    cmd.filter_opacity = fe.color_offset[3];
+    if (fe.has_color_matrix) {
+        cmd.flags |= DONG_DRAW_V2_FLAG_COLOR_MATRIX;
+        for (int i = 0; i < 4; ++i) {
+            cmd.filter_color_mtx[0 + i] = fe.color_row0[i];
+            cmd.filter_color_mtx[4 + i] = fe.color_row1[i];
+            cmd.filter_color_mtx[8 + i] = fe.color_row2[i];
+            cmd.filter_color_mtx[12 + i] = fe.color_offset[i];
+        }
+    }
 }
 
 bool readFileViaPlatformOrDisk(const std::string& path, std::vector<uint8_t>& out_bytes) {
@@ -251,6 +169,12 @@ bool readFileViaPlatformOrDisk(const std::string& path, std::vector<uint8_t>& ou
 #endif
 }
 
+struct HostBackendCtx {
+    HostDrawListContextV2* self = nullptr;
+    DongView* view = nullptr;
+    void* vstate_raw = nullptr;
+};
+
 } // namespace
 
 // ============================================================================
@@ -259,7 +183,7 @@ bool readFileViaPlatformOrDisk(const std::string& path, std::vector<uint8_t>& ou
 
 HostDrawListContextV2::HostDrawListContextV2()
     : font_resolver_(font_registry_) {
-    font_slots_.push_back(FontSlot{});     // Reserve 0 = invalid
+    font_slots_.push_back(FontSlot{});       // Reserve 0 = invalid
     texture_slots_.push_back(TextureSlot{}); // Reserve 0 = invalid
 }
 
@@ -267,9 +191,16 @@ HostDrawListContextV2::~HostDrawListContextV2() {
     for (auto& kv : view_states_) {
         if (kv.first) {
             const_cast<DongView*>(kv.first)->impl.setMeasureCallback(nullptr, nullptr);
+            const_cast<DongView*>(kv.first)->impl.setBaselineCallback(nullptr, nullptr);
         }
     }
     view_states_.clear();
+}
+
+void HostDrawListContextV2::setTextureCacheLimits(size_t max_bytes, size_t max_slots) noexcept {
+    max_texture_bytes_ = max_bytes;
+    max_texture_slots_ = max_slots;
+    evictTexturesIfNeeded(0u);
 }
 
 DongResult HostDrawListContextV2::setTextProvider(const DongHostTextProviderV2* provider) {
@@ -281,8 +212,7 @@ DongResult HostDrawListContextV2::setTextProvider(const DongHostTextProviderV2* 
         has_text_provider_ = false;
     }
     for (auto& kv : view_states_) {
-        kv.second->text_cache.clear();
-        kv.second->text_node_keys.clear();
+        kv.second->text_state.clearAll();
         const_cast<DongView*>(kv.first)->impl.markLayoutDirty();
     }
     return DONG_RESULT_OK;
@@ -298,10 +228,9 @@ DongResult HostDrawListContextV2::registerMemoryFont(const char* family,
     const uint16_t w = (weight >= 100 && weight <= 900) ? static_cast<uint16_t>(weight) : 0u;
     const size_t added = font_resolver_.addCustomFontMemory(fam, data, len, w, italic != 0);
     if (added == 0u) return DONG_RESULT_ERR_INVALID_ARG;
-    default_font_id_ = 0u; // Re-resolve default now that a real font is present
+    default_font_id_ = 0u;
     for (auto& kv : view_states_) {
-        kv.second->text_cache.clear();
-        kv.second->text_node_keys.clear();
+        kv.second->text_state.clearAll();
         const_cast<DongView*>(kv.first)->impl.markLayoutDirty();
     }
     return DONG_RESULT_OK;
@@ -362,17 +291,10 @@ uint32_t HostDrawListContextV2::ensureDefaultFontId() {
     return 0u;
 }
 
-uint32_t HostDrawListContextV2::resolveFontId(const dom::ComputedStyleCore& st,
-                                              const dom::AtomTable& atoms) {
-    const uint16_t weight = mapFontWeight(st.font_weight);
-    const bool italic = (st.font_style == DONG_FONT_STYLE_ITALIC ||
-                         st.font_style == DONG_FONT_STYLE_OBLIQUE);
-    std::string_view fam = "sans-serif";
-    if (st.font_family_atom != 0u) {
-        const std::string_view resolved_name = atoms.resolve(st.font_family_atom);
-        if (!resolved_name.empty()) fam = resolved_name;
-    }
-
+uint32_t HostDrawListContextV2::resolveFontIdByFamily(std::string_view family,
+                                                      uint16_t weight,
+                                                      bool italic) {
+    const std::string_view fam = family.empty() ? std::string_view("sans-serif") : family;
     const ResolvedFont rf = font_resolver_.resolve(fam, weight, italic, true);
     if (rf.valid()) {
         const uint32_t fid = internFontFace(rf.path, rf.face_index);
@@ -384,19 +306,72 @@ uint32_t HostDrawListContextV2::resolveFontId(const dom::ComputedStyleCore& st,
     return ensureDefaultFontId();
 }
 
+uint32_t HostDrawListContextV2::resolveFontId(const dom::ComputedStyleCore& st,
+                                              const dom::AtomTable& atoms) {
+    const uint16_t weight = shared_paint::mapFontWeight(st.font_weight);
+    const bool italic = (st.font_style == DONG_FONT_STYLE_ITALIC ||
+                         st.font_style == DONG_FONT_STYLE_OBLIQUE);
+    std::string_view fam = "sans-serif";
+    if (st.font_family_atom != DONG_ATOM_INVALID) {
+        const std::string_view resolved_name = atoms.resolve(st.font_family_atom);
+        if (!resolved_name.empty()) fam = resolved_name;
+    }
+    return resolveFontIdByFamily(fam, weight, italic);
+}
+
+void HostDrawListContextV2::evictTexturesIfNeeded(size_t incoming_bytes) {
+    auto needEvict = [&]() noexcept -> bool {
+        if (live_texture_count_ == 0u) return false;
+        const bool over_slots = (max_texture_slots_ > 0u) && (live_texture_count_ >= max_texture_slots_) &&
+                                (incoming_bytes > 0u || live_texture_count_ > max_texture_slots_);
+        const bool over_bytes = (max_texture_bytes_ > 0u) &&
+                                (texture_bytes_used_ + incoming_bytes > max_texture_bytes_);
+        return over_slots || over_bytes;
+    };
+
+    while (needEvict()) {
+        uint32_t victim_id = 0u;
+        uint64_t oldest_tick = UINT64_MAX;
+        for (size_t i = 1u; i < texture_slots_.size(); ++i) {
+            const TextureSlot& ts = texture_slots_[i];
+            if (!ts.alive) continue;
+            // Never evict a texture referenced in the current active frame.
+            if (current_frame_id_ != 0u && ts.last_frame_id == current_frame_id_) continue;
+            if (ts.last_used_tick < oldest_tick) {
+                oldest_tick = ts.last_used_tick;
+                victim_id = ts.image_id;
+            }
+        }
+        if (victim_id == 0u) break;
+        TextureSlot& victim = texture_slots_[victim_id];
+        image_key_to_id_.erase(victim.source_path);
+        const size_t freed = victim.rgba_pixels.size();
+        texture_bytes_used_ = (texture_bytes_used_ >= freed) ? (texture_bytes_used_ - freed) : 0u;
+        std::vector<uint8_t>().swap(victim.rgba_pixels);
+        victim.source_path.clear();
+        victim.width = 0u;
+        victim.height = 0u;
+        victim.alive = false;
+        victim.last_used_tick = 0u;
+        victim.last_frame_id = 0u;
+        if (live_texture_count_ > 0u) --live_texture_count_;
+        free_texture_slots_.push_back(victim_id);
+    }
+}
+
 uint32_t HostDrawListContextV2::loadOrInternImage(DongView* view,
                                                   std::string_view raw_url,
                                                   uint32_t& out_w,
                                                   uint32_t& out_h) {
     out_w = 0u;
     out_h = 0u;
-    const std::string_view path_sv = extractImageUrlPath(raw_url);
+    const std::string_view path_sv = shared_paint::extractImageUrlPath(raw_url);
     if (path_sv.empty()) return 0u;
 
     std::string resolved_key(path_sv);
     const bool is_http = (path_sv.size() >= 7u &&
-                          (eqCI(path_sv.substr(0, 7), "http://") ||
-                           eqCI(path_sv.substr(0, 8), "https://")));
+                          (shared_paint::eqCI(path_sv.substr(0u, 7u), "http://") ||
+                           shared_paint::eqCI(path_sv.substr(0u, 8u), "https://")));
     if (!is_http && view && !view->impl.resourceRoot().empty()) {
         const bool is_abs = (!path_sv.empty() && (path_sv[0] == '/' || path_sv[0] == '\\')) ||
                             (path_sv.size() >= 2u && path_sv[1] == ':');
@@ -411,16 +386,20 @@ uint32_t HostDrawListContextV2::loadOrInternImage(DongView* view,
     }
 
     if (auto it = image_key_to_id_.find(resolved_key); it != image_key_to_id_.end()) {
-        const TextureSlot& ts = texture_slots_[it->second];
-        out_w = ts.width;
-        out_h = ts.height;
-        return ts.image_id;
+        TextureSlot& ts = texture_slots_[it->second];
+        if (ts.alive) {
+            ts.last_used_tick = ++texture_use_tick_;
+            ts.last_frame_id = current_frame_id_;
+            out_w = ts.width;
+            out_h = ts.height;
+            return ts.image_id;
+        }
+        image_key_to_id_.erase(it);
     }
 
-    TextureSlot slot{};
-    slot.image_id = static_cast<uint32_t>(texture_slots_.size());
-    slot.source_path = resolved_key;
-
+    std::vector<uint8_t> decoded_pixels;
+    uint32_t decoded_w = 0u;
+    uint32_t decoded_h = 0u;
     if (!is_http) {
         std::vector<uint8_t> encoded;
         if (readFileViaPlatformOrDisk(resolved_key, encoded) && !encoded.empty()) {
@@ -428,10 +407,10 @@ uint32_t HostDrawListContextV2::loadOrInternImage(DongView* view,
             uint8_t* rgba = dong::render::stbiLoadFromMemory(
                 encoded.data(), encoded.size(), &w, &h, &comp, 4);
             if (rgba && w > 0 && h > 0) {
-                slot.width = static_cast<uint32_t>(w);
-                slot.height = static_cast<uint32_t>(h);
+                decoded_w = static_cast<uint32_t>(w);
+                decoded_h = static_cast<uint32_t>(h);
                 const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-                slot.rgba_pixels.assign(rgba, rgba + bytes);
+                decoded_pixels.assign(rgba, rgba + bytes);
                 dong::render::stbiImageFree(rgba);
             } else if (rgba) {
                 dong::render::stbiImageFree(rgba);
@@ -439,11 +418,34 @@ uint32_t HostDrawListContextV2::loadOrInternImage(DongView* view,
         }
     }
 
+    const size_t incoming_bytes = decoded_pixels.size();
+    evictTexturesIfNeeded(incoming_bytes);
+
+    uint32_t id = 0u;
+    if (!free_texture_slots_.empty()) {
+        id = free_texture_slots_.back();
+        free_texture_slots_.pop_back();
+    } else {
+        id = static_cast<uint32_t>(texture_slots_.size());
+        texture_slots_.push_back(TextureSlot{});
+    }
+
+    TextureSlot& slot = texture_slots_[id];
+    slot.image_id = id;
+    slot.alive = true;
+    slot.source_path = resolved_key;
+    slot.width = decoded_w;
+    slot.height = decoded_h;
+    slot.rgba_pixels = std::move(decoded_pixels);
+    slot.last_used_tick = ++texture_use_tick_;
+    slot.last_frame_id = current_frame_id_;
+
+    texture_bytes_used_ += slot.rgba_pixels.size();
+    ++live_texture_count_;
+    image_key_to_id_.emplace(resolved_key, id);
+
     out_w = slot.width;
     out_h = slot.height;
-    const uint32_t id = slot.image_id;
-    texture_slots_.push_back(std::move(slot));
-    image_key_to_id_.emplace(resolved_key, id);
     return id;
 }
 
@@ -459,83 +461,144 @@ bool HostDrawListContextV2::textShaperCallback(void* user_data,
     if (fid == 0u || fid >= self->font_slots_.size()) return false;
     const FontSlot& slot = self->font_slots_[fid];
 
-    // Path A: Native/Memory HarfBuzz face shaping (with per-codepoint fallback).
+    // Path A: Native/Memory HarfBuzz face shaping with cluster-grouped ZWJ/flag/skin-tone fallback.
     if (!slot.is_host_provider && slot.face) {
-        std::vector<RegistryShapedGlyph> shaped;
-        if (!FontFaceRegistry::shapeUtf8(*slot.face, utf8_slice, shaped)) {
-            return false;
+        const FontFaceEntry& primary = *slot.face;
+        const bool primary_is_color = primary.metrics().has_color_png ||
+                                      primary.metrics().has_color_layers ||
+                                      primary.metrics().has_color_paint;
+
+        struct CpSpan {
+            uint32_t cp = 0u;
+            size_t start = 0u;
+            size_t end = 0u;
+        };
+        std::vector<CpSpan> cps;
+        cps.reserve(utf8_slice.size());
+        size_t pos = 0u;
+        while (pos < utf8_slice.size()) {
+            const size_t cp_start = pos;
+            const uint32_t cp = decodeUtf8Next(utf8_slice, pos);
+            cps.push_back(CpSpan{cp, cp_start, pos});
         }
-        const FontFaceMetrics& fm = slot.face->metrics();
-        out_glyphs.reserve(shaped.size());
-        for (size_t i = 0; i < shaped.size(); ++i) {
-            const auto& sg = shaped[i];
-            if (sg.glyph_id != 0u) {
-                ShapedGlyphV2 g{};
-                g.glyph_id = sg.glyph_id;
-                g.cluster = sg.cluster;
-                g.x_advance = static_cast<float>(sg.x_advance);
-                g.x_offset = static_cast<float>(sg.x_offset);
-                g.y_offset = static_cast<float>(sg.y_offset);
-                g.font_handle = fid;
-                g.units_per_em = fm.units_per_em > 0u ? fm.units_per_em : 1000u;
-                g.ascender = fm.ascender;
-                g.descender = fm.descender;
-                g.line_gap = fm.line_gap;
-                out_glyphs.push_back(g);
-                continue;
+
+        // Itemize runs while keeping ZWJ sequences, flag RI pairs, skin-tone modifiers, keycaps & VS16 intact.
+        struct Run {
+            uint32_t font_id = 0u;
+            bool is_host = false;
+            size_t start = 0u;
+            size_t end = 0u;
+        };
+        std::vector<Run> runs;
+        size_t ci = 0u;
+        while (ci < cps.size()) {
+            size_t cj = ci + 1u;
+            const uint32_t base_cp = cps[ci].cp;
+            bool has_vs15 = false;
+            bool has_vs16 = false;
+            bool has_zwj = false;
+            bool has_emoji_mod = false;
+            bool is_ri_pair = false;
+
+            if (isRegionalIndicator(base_cp) && cj < cps.size() && isRegionalIndicator(cps[cj].cp)) {
+                is_ri_pair = true;
+                ++cj;
+            }
+            while (cj < cps.size()) {
+                const uint32_t m = cps[cj].cp;
+                if (isSkinToneModifier(m) || m == 0x20E3u || (m >= 0xE0020u && m <= 0xE007Fu)) {
+                    has_emoji_mod = true;
+                    ++cj;
+                } else if (m == 0xFE0Fu) {
+                    has_vs16 = true;
+                    ++cj;
+                } else if (m == 0xFE0Eu) {
+                    has_vs15 = true;
+                    ++cj;
+                } else if (m == 0x200Du && cj + 1u < cps.size()) {
+                    has_zwj = true;
+                    cj += 2u;
+                } else {
+                    break;
+                }
             }
 
-            // Missing glyph (.notdef): decode cluster codepoint and find fallback font or host provider.
-            size_t cp_pos = std::min<size_t>(sg.cluster, utf8_slice.size());
-            const uint32_t cp = decodeUtf8Next(utf8_slice, cp_pos);
-            if (cp == 0u) continue;
+            const size_t cluster_start = cps[ci].start;
+            const size_t cluster_end = cps[cj - 1u].end;
+            ci = cj;
 
-            const ResolvedFont fb = self->font_resolver_.findFallbackForCodepoint(
-                cp, "sans-serif", params.font_weight, params.italic, true);
-            if (fb.valid()) {
-                const uint32_t fb_fid = self->internFontFace(fb.path, fb.face_index);
-                if (fb_fid != 0u && fb_fid < self->font_slots_.size() && self->font_slots_[fb_fid].face) {
-                    const auto& fb_entry = *self->font_slots_[fb_fid].face;
-                    uint32_t fb_gid = 0u;
-                    if (FontFaceRegistry::getNominalGlyph(fb_entry, cp, fb_gid) && fb_gid != 0u) {
-                        int32_t adv = 0;
-                        (void)FontFaceRegistry::getGlyphAdvance(fb_entry, fb_gid, adv);
-                        const FontFaceMetrics& fbm = fb_entry.metrics();
-                        ShapedGlyphV2 g{};
-                        g.glyph_id = fb_gid;
-                        g.cluster = sg.cluster;
-                        g.x_advance = static_cast<float>(adv);
-                        g.font_handle = fb_fid;
-                        g.units_per_em = fbm.units_per_em > 0u ? fbm.units_per_em : 1000u;
-                        g.ascender = fbm.ascender;
-                        g.descender = fbm.descender;
-                        g.line_gap = fbm.line_gap;
-                        out_glyphs.push_back(g);
-                        continue;
+            uint32_t chosen_fid = fid;
+            bool chosen_is_host = false;
+
+            uint32_t gid = 0u;
+            const bool primary_has =
+                FontFaceRegistry::getNominalGlyph(primary, base_cp, gid) && gid != 0u;
+            const bool prefer_color = !has_vs15 && !primary_is_color &&
+                                      (has_vs16 || has_zwj || has_emoji_mod || is_ri_pair ||
+                                       isEmojiPresentationCodepoint(base_cp));
+
+            if (!primary_has || prefer_color) {
+                const char* pref_family = prefer_color ? "emoji" : "sans-serif";
+                const size_t pref_len = prefer_color ? 5u : 10u;
+                const bool host_claims =
+                    self->has_text_provider_ && self->text_provider_.measure_text &&
+                    self->text_provider_.can_handle_codepoint &&
+                    self->text_provider_.can_handle_codepoint(
+                        self->text_provider_.user_data, base_cp, pref_family, pref_len) != 0;
+                if (host_claims) {
+                    chosen_fid = self->internHostFont(
+                        pref_family, static_cast<int32_t>(params.font_weight), params.italic ? 1 : 0);
+                    chosen_is_host = true;
+                } else {
+                    const ResolvedFont fb = self->font_resolver_.findFallbackForCodepoint(
+                        base_cp, pref_family, params.font_weight, params.italic, true);
+                    if (fb.valid()) {
+                        const uint32_t fb_fid = self->internFontFace(fb.path, fb.face_index);
+                        if (fb_fid != 0u && fb_fid < self->font_slots_.size() &&
+                            self->font_slots_[fb_fid].face) {
+                            uint32_t fgid = 0u;
+                            if (FontFaceRegistry::getNominalGlyph(*self->font_slots_[fb_fid].face, base_cp, fgid) &&
+                                fgid != 0u) {
+                                chosen_fid = fb_fid;
+                            }
+                        }
+                    }
+                    if (chosen_fid == fid && !primary_has && self->has_text_provider_ &&
+                        self->text_provider_.measure_text) {
+                        chosen_fid = self->internHostFont(
+                            "sans-serif", static_cast<int32_t>(params.font_weight), params.italic ? 1 : 0);
+                        chosen_is_host = true;
                     }
                 }
             }
 
-            if (self->has_text_provider_ && self->text_provider_.measure_text) {
-                const uint32_t host_fid = self->internHostFont(
-                    "sans-serif", static_cast<int32_t>(params.font_weight), params.italic ? 1 : 0);
-                const size_t cp_end = cp_pos;
-                const size_t cp_start = std::min<size_t>(sg.cluster, cp_end);
-                const std::string_view ch_sv = utf8_slice.substr(cp_start, cp_end - cp_start);
-                float metrics[4] = {params.font_size * 0.6f, params.font_size * 0.8f,
-                                    params.font_size * 0.2f, params.font_size * 1.2f};
+            if (!runs.empty() && runs.back().font_id == chosen_fid && runs.back().is_host == chosen_is_host) {
+                runs.back().end = cluster_end;
+            } else {
+                runs.push_back(Run{chosen_fid, chosen_is_host, cluster_start, cluster_end});
+            }
+        }
+
+        std::vector<RegistryShapedGlyph> shaped;
+        for (const Run& r : runs) {
+            const std::string_view sub = utf8_slice.substr(r.start, r.end - r.start);
+            if (r.is_host && self->has_text_provider_ && self->text_provider_.measure_text) {
+                const float fsz = params.font_size > 0.0f ? params.font_size : 16.0f;
+                float metrics[4] = {fsz * 0.6f, fsz * 0.8f, fsz * 0.2f, fsz * 1.2f};
                 (void)self->text_provider_.measure_text(
                     self->text_provider_.user_data,
-                    ch_sv.data(), ch_sv.size(),
+                    sub.data(), sub.size(),
                     "sans-serif", 10u,
                     static_cast<int32_t>(params.font_weight), params.italic ? 1 : 0,
-                    params.font_size, metrics);
+                    fsz, metrics);
+                size_t cp_pos = 0u;
+                const uint32_t first_cp = decodeUtf8Next(sub, cp_pos);
                 ShapedGlyphV2 g{};
-                g.glyph_id = cp;
-                g.cluster = sg.cluster;
+                g.glyph_id = first_cp;
+                g.cluster = static_cast<uint32_t>(r.start);
                 g.x_advance = metrics[0];
-                g.font_handle = host_fid;
-                g.units_per_em = 0u; // Already in px
+                g.font_handle = r.font_id;
+                g.units_per_em = 0u;
                 g.ascender = metrics[1];
                 g.descender = -std::fabs(metrics[2]);
                 g.line_gap = std::max(0.0f, metrics[3] - (metrics[1] + std::fabs(metrics[2])));
@@ -543,17 +606,29 @@ bool HostDrawListContextV2::textShaperCallback(void* user_data,
                 continue;
             }
 
-            // Preserve original .notdef glyph if no fallback exists.
-            ShapedGlyphV2 g{};
-            g.glyph_id = sg.glyph_id;
-            g.cluster = sg.cluster;
-            g.x_advance = static_cast<float>(sg.x_advance);
-            g.font_handle = fid;
-            g.units_per_em = fm.units_per_em > 0u ? fm.units_per_em : 1000u;
-            g.ascender = fm.ascender;
-            g.descender = fm.descender;
-            g.line_gap = fm.line_gap;
-            out_glyphs.push_back(g);
+            if (r.font_id == 0u || r.font_id >= self->font_slots_.size() || !self->font_slots_[r.font_id].face) {
+                continue;
+            }
+            const FontFaceEntry& fe = *self->font_slots_[r.font_id].face;
+            const FontFaceMetrics& fm = fe.metrics();
+            shaped.clear();
+            if (!FontFaceRegistry::shapeUtf8(fe, sub, shaped)) {
+                return false;
+            }
+            for (const auto& sg : shaped) {
+                ShapedGlyphV2 g{};
+                g.glyph_id = sg.glyph_id;
+                g.cluster = static_cast<uint32_t>(r.start) + sg.cluster;
+                g.x_advance = static_cast<float>(sg.x_advance);
+                g.x_offset = static_cast<float>(sg.x_offset);
+                g.y_offset = static_cast<float>(sg.y_offset);
+                g.font_handle = r.font_id;
+                g.units_per_em = fm.units_per_em > 0u ? fm.units_per_em : 1000u;
+                g.ascender = fm.ascender;
+                g.descender = fm.descender;
+                g.line_gap = fm.line_gap;
+                out_glyphs.push_back(g);
+            }
         }
         return true;
     }
@@ -566,11 +641,25 @@ bool HostDrawListContextV2::textShaperCallback(void* user_data,
             const size_t start = pos;
             const uint32_t cp = decodeUtf8Next(utf8_slice, pos);
             if (cp == 0u) break;
-            const std::string_view ch_sv = utf8_slice.substr(start, pos - start);
+            // Group ZWJ / RI / VS16 / skin-tone sequences for single Canvas2D cluster measurement.
+            while (pos < utf8_slice.size()) {
+                size_t peek = pos;
+                const uint32_t next_cp = decodeUtf8Next(utf8_slice, peek);
+                if (isSkinToneModifier(next_cp) || next_cp == 0xFE0Fu || next_cp == 0x20E3u ||
+                    (isRegionalIndicator(cp) && isRegionalIndicator(next_cp))) {
+                    pos = peek;
+                } else if (next_cp == 0x200Du && peek < utf8_slice.size()) {
+                    (void)decodeUtf8Next(utf8_slice, peek);
+                    pos = peek;
+                } else {
+                    break;
+                }
+            }
+            const std::string_view cluster_sv = utf8_slice.substr(start, pos - start);
             float metrics[4] = {fsz * 0.55f, fsz * 0.82f, fsz * 0.22f, fsz * 1.2f};
             (void)self->text_provider_.measure_text(
                 self->text_provider_.user_data,
-                ch_sv.data(), ch_sv.size(),
+                cluster_sv.data(), cluster_sv.size(),
                 slot.host_family.c_str(), slot.host_family.size(),
                 slot.host_weight, slot.host_italic, fsz, metrics);
             ShapedGlyphV2 g{};
@@ -608,146 +697,88 @@ bool HostDrawListContextV2::textShaperCallback(void* user_data,
     return true;
 }
 
+SharedPaintBackend HostDrawListContextV2::makeBackend(DongView* view, ViewDrawState* vstate) {
+    // Caller must keep a HostBackendCtx alive for the duration of the synchronous call stack.
+    static_assert(sizeof(FontHandle) >= sizeof(uint32_t));
+    SharedPaintBackend b{};
+    b.shaper = &HostDrawListContextV2::textShaperCallback;
+    b.shaper_user_data = this;
+    b.user_data = nullptr; // Filled by caller with HostBackendCtx*
+    b.resolve_font = [](void* ud, const dom::ComputedStyleCore& st, const dom::AtomTable& atoms) -> FontHandle {
+        return static_cast<HostBackendCtx*>(ud)->self->resolveFontId(st, atoms);
+    };
+    b.resolve_font_by_family = [](void* ud, std::string_view fam, uint16_t w, bool italic) -> FontHandle {
+        return static_cast<HostBackendCtx*>(ud)->self->resolveFontIdByFamily(fam, w, italic);
+    };
+    b.default_font = [](void* ud) -> FontHandle {
+        return static_cast<HostBackendCtx*>(ud)->self->ensureDefaultFontId();
+    };
+    b.resolve_image = [](void* ud, std::string_view url, uint32_t& out_id,
+                         UvRectV2& out_uv, uint32_t& out_w, uint32_t& out_h, bool& out_premul) -> bool {
+        auto* ctx = static_cast<HostBackendCtx*>(ud);
+        out_id = ctx->self->loadOrInternImage(ctx->view, url, out_w, out_h);
+        out_uv = UvRectV2{0.0f, 0.0f, 1.0f, 1.0f};
+        out_premul = false;
+        return out_id != 0u;
+    };
+    b.emit_paragraph_run = [](void* ud, const ParagraphLayout& lay, const PositionedGlyphRun& run,
+                              float ox, float oy, uint32_t& out_atlas_id,
+                              std::vector<DongSlugGlyphInstanceV2>& out_inst,
+                              bool /*collect_emojis*/, bool is_shadow) -> bool {
+        auto* ctx = static_cast<HostBackendCtx*>(ud);
+        auto* vs = static_cast<ViewDrawState*>(ctx->vstate_raw);
+        uint32_t run_id = 0u;
+        RectF bounds{};
+        ctx->self->stageParagraphTextRun(*vs, lay, run, ox, oy, run_id, bounds);
+        if (run_id == 0u) return false;
+        if (is_shadow) {
+            vs->staged_shadow_queue.push_back(run_id);
+        } else if (!vs->staged_shadow_queue.empty()) {
+            PendingTextRun& fg = vs->pending_text_runs[run_id - 1u];
+            fg.shadow_offset = static_cast<uint32_t>(vs->shadow_run_refs.size());
+            fg.shadow_count = static_cast<uint32_t>(vs->staged_shadow_queue.size());
+            vs->shadow_run_refs.insert(vs->shadow_run_refs.end(),
+                                       vs->staged_shadow_queue.begin(),
+                                       vs->staged_shadow_queue.end());
+            vs->staged_shadow_queue.clear();
+        }
+        out_atlas_id = run_id;
+        DongSlugGlyphInstanceV2 sent{};
+        sent.rect[0] = bounds.x;
+        sent.rect[1] = bounds.y;
+        sent.rect[2] = bounds.w;
+        sent.rect[3] = bounds.h;
+        out_inst.push_back(sent);
+        return true;
+    };
+    (void)view;
+    (void)vstate;
+    return b;
+}
+
 void HostDrawListContextV2::measureCallback(void* user_data,
                                             DongView* view,
                                             DongNodeHandle node,
                                             float known_w,
                                             float known_h,
                                             float avail_w,
-                                            float /*avail_h*/,
+                                            float avail_h,
                                             uint32_t w_kind,
-                                            uint32_t /*h_kind*/,
+                                            uint32_t h_kind,
                                             float* out_width,
                                             float* out_height) {
-    *out_width = 0.0f;
-    *out_height = 0.0f;
     auto* self = static_cast<HostDrawListContextV2*>(user_data);
     if (!self || !view) return;
-
-    const auto& arena = view->impl.arena();
-    const DongNodeKind kind = arena.nodeKind(node);
-
-    // 1) Replaced <img> elements.
-    if (kind == DONG_NODE_ELEMENT) {
-        const dom::ElementData* e = arena.getElement(node);
-        if (e && e->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Img)) {
-            std::string_view src_v;
-            float nat_w = 0.0f;
-            float nat_h = 0.0f;
-            if (arena.getAttr(node, static_cast<DongAtomId>(dom::BuiltinAtom::Src), &src_v) == DONG_RESULT_OK &&
-                !src_v.empty()) {
-                uint32_t iw = 0u, ih = 0u;
-                (void)self->loadOrInternImage(view, src_v, iw, ih);
-                nat_w = static_cast<float>(iw);
-                nat_h = static_cast<float>(ih);
-            }
-            const bool has_kw = !std::isnan(known_w);
-            const bool has_kh = !std::isnan(known_h);
-            if (has_kw && has_kh) {
-                *out_width = known_w;
-                *out_height = known_h;
-            } else if (has_kw && nat_w > 0.0f && nat_h > 0.0f) {
-                *out_width = known_w;
-                *out_height = known_w * (nat_h / nat_w);
-            } else if (has_kh && nat_w > 0.0f && nat_h > 0.0f) {
-                *out_width = known_h * (nat_w / nat_h);
-                *out_height = known_h;
-            } else {
-                *out_width = nat_w;
-                *out_height = nat_h;
-            }
-        }
-        return;
-    }
-
-    // 2) Text leaf shaping & IFC line wrapping.
-    if (kind != DONG_NODE_TEXT) return;
-    std::string_view text;
-    if (arena.getText(node, &text) != DONG_RESULT_OK || text.empty()) return;
-
     auto vs_it = self->view_states_.find(view);
     if (vs_it == self->view_states_.end() || !vs_it->second) return;
     ViewDrawState& vstate = *vs_it->second;
 
-    const DongNodeHandle parent = arena.parent(node);
-    const dom::ComputedStyleCore* pstyle = arena.isAlive(parent) ? view->impl.styleFor(parent) : nullptr;
-    const dom::ComputedStyleCore default_st{};
-    const dom::ComputedStyleCore& st = pstyle ? *pstyle : default_st;
-
-    const float font_size = (st.font_size > 0.0f) ? st.font_size : 16.0f;
-    const uint32_t fid = self->resolveFontId(st, arena.atoms());
-    if (fid == 0u) return;
-
-    InlineSpanInput span{};
-    span.style_run_id = node.index;
-    span.utf8_text = text;
-    span.font_handle = fid;
-    span.color_rgba8 = st.color.rgba8;
-    span.font_size = font_size;
-    span.font_weight = mapFontWeight(st.font_weight);
-    span.italic = (st.font_style == DONG_FONT_STYLE_ITALIC || st.font_style == DONG_FONT_STYLE_OBLIQUE);
-
-    ParagraphStyle pcfg{};
-    pcfg.white_space = mapWhiteSpace(st.white_space);
-    pcfg.word_break = mapWordBreak(st.word_break);
-    pcfg.text_align = mapTextAlign(st.text_align);
-    pcfg.text_overflow = mapTextOverflow(st.text_overflow);
-    pcfg.base_font_size_px = font_size;
-    pcfg.fallback_font_handle = self->ensureDefaultFontId();
-    pcfg.ellipsis_color_rgba8 = st.color.rgba8;
-    if (!st.hasDefaultRare()) {
-        const auto& sr = st.rare();
-        span.letter_spacing_px = sr.letter_spacing;
-        span.word_spacing_px = sr.word_spacing;
-        span.text_transform = mapTextTransform(sr.text_transform);
-        span.vertical_align = mapVerticalAlign(sr.vertical_align);
-        pcfg.overflow_wrap = mapOverflowWrap(sr.overflow_wrap);
-        pcfg.text_indent_px = sr.text_indent;
-    }
-
-    if (st.flags & dom::kStyleFlagHasLineHeight) {
-        if (st.line_height.isPx()) {
-            pcfg.line_height = std::max(1.0f, st.line_height.value());
-            pcfg.line_height_is_px = true;
-        } else if (st.line_height.unit() == dom::LengthUnit::Unitless) {
-            pcfg.line_height = std::max(0.5f, st.line_height.value());
-            pcfg.line_height_is_px = false;
-        } else if (st.line_height.isPercent()) {
-            pcfg.line_height = std::max(0.5f, st.line_height.value() * 0.01f);
-            pcfg.line_height_is_px = false;
-        } else if (st.line_height.unit() == dom::LengthUnit::Em) {
-            pcfg.line_height = std::max(0.5f, st.line_height.value());
-            pcfg.line_height_is_px = false;
-        } else if (st.line_height.unit() == dom::LengthUnit::Rem) {
-            pcfg.line_height = std::max(1.0f, st.line_height.value() * view->impl.rootFontSize());
-            pcfg.line_height_is_px = true;
-        }
-    }
-
-    const InlineSpanInput spans[1] = {span};
-    const uint64_t content_hash = hashParagraphInput(pcfg, spans, 1u);
-    const IntrinsicWidths iw = vstate.text_cache.measureIntrinsic(
-        content_hash, pcfg, spans, 1u, &HostDrawListContextV2::textShaperCallback, self);
-
-    float target_w = iw.max_content_width;
-    if (!std::isnan(known_w)) {
-        target_w = std::max(0.0f, known_w);
-    } else if (w_kind == DONG_TAFFY_AVAILABLE_DEFINITE) {
-        target_w = std::max(0.0f, avail_w);
-    } else if (w_kind == DONG_TAFFY_AVAILABLE_MIN_CONTENT) {
-        target_w = iw.min_content_width;
-    }
-
-    const ParagraphLayout* pl = vstate.text_cache.getOrLayout(
-        content_hash, target_w, pcfg, spans, 1u, &HostDrawListContextV2::textShaperCallback, self);
-    if (!pl) return;
-
-    vstate.text_node_keys[node.index] = {content_hash, target_w};
-    vstate.text_baseline_by_slot[node.index] =
-        pl->lines.empty() ? pl->content_height : pl->lines[0].baseline_y;
-
-    *out_width = !std::isnan(known_w) ? known_w : std::ceil(pl->content_width);
-    *out_height = !std::isnan(known_h) ? known_h : std::ceil(pl->content_height);
+    HostBackendCtx hctx{self, view, &vstate};
+    SharedPaintBackend backend = self->makeBackend(view, &vstate);
+    backend.user_data = &hctx;
+    SharedPaintFrontendV2::measureNode(backend, vstate.text_state, view, node,
+                                       known_w, known_h, avail_w, avail_h,
+                                       w_kind, h_kind, out_width, out_height);
 }
 
 float HostDrawListContextV2::baselineCallback(void* user_data,
@@ -759,17 +790,12 @@ float HostDrawListContextV2::baselineCallback(void* user_data,
     if (!self || !view) return -1.0f;
     auto it = self->view_states_.find(view);
     if (it == self->view_states_.end() || !it->second) return -1.0f;
-    if (auto bit = it->second->text_baseline_by_slot.find(node.index);
-        bit != it->second->text_baseline_by_slot.end()) {
-        return bit->second;
-    }
-    return measured_h;
+    return SharedPaintFrontendV2::lookupBaseline(it->second->text_state, node, measured_h);
 }
 
 DongResult HostDrawListContextV2::attachView(DongView* view) {
     if (!view) return DONG_RESULT_ERR_INVALID_ARG;
-    auto it = view_states_.find(view);
-    if (it == view_states_.end()) {
+    if (view_states_.find(view) == view_states_.end()) {
         view_states_.emplace(view, std::make_unique<ViewDrawState>());
     }
     view->impl.setMeasureCallback(&HostDrawListContextV2::measureCallback, this);
@@ -789,8 +815,7 @@ DongResult HostDrawListContextV2::detachView(DongView* view) {
 void HostDrawListContextV2::invalidateView(DongView* view) {
     if (!view) return;
     if (auto it = view_states_.find(view); it != view_states_.end() && it->second) {
-        it->second->text_cache.clear();
-        it->second->text_node_keys.clear();
+        it->second->text_state.clearAll();
     }
     view->impl.markLayoutDirty();
 }
@@ -837,9 +862,11 @@ void HostDrawListContextV2::stageParagraphTextRun(ViewDrawState& vstate,
             dg.pen_y = (pg.y - run.baseline_y) * px_to_fu;
             dg.units_per_em = upem;
             dg.flags = DONG_GLYPH_V2_NONE;
-            if (fs.face && (fs.face->metrics().has_color_layers || fs.face->metrics().has_color_png)) {
+            if (fs.face && (fs.face->metrics().has_color_layers ||
+                            fs.face->metrics().has_color_png ||
+                            fs.face->metrics().has_color_paint)) {
                 const ColorGlyphInfo ci = FontFaceRegistry::detectColorGlyph(*fs.face, pg.glyph_id, 0u);
-                if (ci.has_layers || ci.has_png) {
+                if (ci.has_layers || ci.has_png || ci.has_paint) {
                     dg.flags |= DONG_GLYPH_V2_COLOR_EMOJI;
                 }
             }
@@ -856,7 +883,7 @@ void HostDrawListContextV2::stageParagraphTextRun(ViewDrawState& vstate,
     pr.glyph_offset = g_start;
     pr.glyph_count = g_count;
     vstate.pending_text_runs.push_back(pr);
-    out_run_id = static_cast<uint32_t>(vstate.pending_text_runs.size()); // 1-based
+    out_run_id = static_cast<uint32_t>(vstate.pending_text_runs.size());
 
     out_bounds = RectF{
         base_x,
@@ -864,223 +891,6 @@ void HostDrawListContextV2::stageParagraphTextRun(ViewDrawState& vstate,
         std::max(1.0f, run.advance_width),
         std::max(1.0f, pr.font_size * 1.2f),
     };
-}
-
-void HostDrawListContextV2::emitCanvasBackground(const dong::core::DongViewV2& view_impl,
-                                                 uint32_t vp_w,
-                                                 uint32_t vp_h,
-                                                 DrawListEmitterV2& emitter) const {
-    const auto& arena = view_impl.arena();
-    const DongNodeHandle html_h = view_impl.rootHandle();
-    if (!arena.isAlive(html_h)) return;
-
-    auto hasBg = [](const dom::ComputedStyleCore* st) -> bool {
-        if (!st) return false;
-        if (!st->background_color.isTransparent()) return true;
-        if (!st->hasDefaultRare() && st->rare().gradient_kind != dom::GradientKind::None &&
-            !st->rare().gradient_stops.empty()) {
-            return true;
-        }
-        return false;
-    };
-
-    const dom::ComputedStyleCore* canvas_st = view_impl.styleFor(html_h);
-    if (!hasBg(canvas_st)) {
-        for (DongNodeHandle ch = arena.firstChild(html_h); arena.isAlive(ch); ch = arena.nextSibling(ch)) {
-            const dom::ElementData* ce = arena.getElement(ch);
-            if (ce && ce->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Body)) {
-                const dom::ComputedStyleCore* bs = view_impl.styleFor(ch);
-                if (hasBg(bs)) canvas_st = bs;
-                break;
-            }
-        }
-    }
-    if (!canvas_st) return;
-
-    const RectF vp_rect{0.0f, 0.0f, static_cast<float>(vp_w), static_cast<float>(vp_h)};
-    if (!canvas_st->background_color.isTransparent()) {
-        emitter.emitRect(vp_rect, premulColor(canvas_st->background_color.rgba8));
-    }
-    if (!canvas_st->hasDefaultRare() && canvas_st->rare().gradient_kind != dom::GradientKind::None &&
-        !canvas_st->rare().gradient_stops.empty()) {
-        const auto& rare = canvas_st->rare();
-        auto emitLayer = [&](dom::GradientKind kind, uint8_t repeating, float angle_deg,
-                             float cx, float cy, float rx, float ry,
-                             const std::vector<dom::GradientStopRecord>& raw_stops) {
-            if (raw_stops.empty()) return;
-            std::vector<DongGradientStopV2> stops;
-            stops.reserve(raw_stops.size());
-            for (const auto& s : raw_stops) {
-                DongGradientStopV2 gs{};
-                gs.pos = s.position;
-                const DongDrawColorV2 c = straightRgba8ToColor(s.color.rgba8);
-                gs.color[0] = c.r; gs.color[1] = c.g; gs.color[2] = c.b; gs.color[3] = c.a;
-                stops.push_back(gs);
-            }
-            const uint8_t flags = static_cast<uint8_t>(
-                kItemFlagGradStopStraight | (repeating ? kItemFlagRepeating : 0u));
-            if (kind == dom::GradientKind::Linear) {
-                emitter.emitLinearGradient(vp_rect, {}, angle_deg * (kPi / 180.0f),
-                                           stops.data(), static_cast<uint32_t>(stops.size()), flags);
-            } else if (kind == dom::GradientKind::Radial) {
-                emitter.emitRadialGradient(vp_rect, {}, cx, cy, rx, ry,
-                                           stops.data(), static_cast<uint32_t>(stops.size()), flags);
-            } else if (kind == dom::GradientKind::Conic) {
-                emitter.emitConicGradient(vp_rect, {}, angle_deg * (kPi / 180.0f), cx, cy,
-                                          stops.data(), static_cast<uint32_t>(stops.size()), flags);
-            }
-        };
-        for (size_t gi = rare.extra_bg_gradients.size(); gi > 0u; --gi) {
-            const auto& eg = rare.extra_bg_gradients[gi - 1u];
-            emitLayer(eg.kind, eg.repeating, eg.angle_deg, eg.cx, eg.cy, eg.rx, eg.ry, eg.stops);
-        }
-        emitLayer(rare.gradient_kind, rare.gradient_repeating, rare.gradient_angle_deg,
-                  rare.gradient_cx, rare.gradient_cy, rare.gradient_rx, rare.gradient_ry,
-                  rare.gradient_stops);
-    }
-}
-
-void HostDrawListContextV2::emitSceneGraph(const dong::core::DongViewV2& view_impl,
-                                           ViewDrawState& vstate,
-                                           DrawListEmitterV2& emitter) {
-    const auto& nodes = view_impl.sceneNodes();
-    if (nodes.size() <= 1u) return;
-
-    const uint32_t def_fid = ensureDefaultFontId();
-    auto walk = [&](auto& self_fn, uint32_t slot, float parent_x, float parent_y, float parent_op) -> void {
-        if (slot == 0u || slot >= nodes.size()) return;
-        const auto& n = nodes[slot];
-        if (!n.alive || !n.visible) return;
-        const float ax = parent_x + n.x;
-        const float ay = parent_y + n.y;
-        const float op = std::clamp(parent_op * n.opacity, 0.0f, 1.0f);
-        if (op <= 0.0f) return;
-
-        if (n.width > 0.0f && n.height > 0.0f) {
-            const RectF rect{ax, ay, n.width, n.height};
-            if ((n.background_color & 0xFFu) > 0u) {
-                const uint32_t col = premulWithOpacity(n.background_color, op);
-                if (n.border_radius > 0.0f) {
-                    emitter.emitRoundedRect(rect, col,
-                                            {n.border_radius, n.border_radius, n.border_radius, n.border_radius},
-                                            0.0f);
-                } else {
-                    emitter.emitRect(rect, col);
-                }
-            }
-            if (n.border_width > 0.0f && (n.border_color & 0xFFu) > 0u) {
-                emitter.emitRoundedRect(rect, premulWithOpacity(n.border_color, op),
-                                        {n.border_radius, n.border_radius, n.border_radius, n.border_radius},
-                                        n.border_width);
-            }
-        }
-        if (!n.text.empty() && def_fid != 0u) {
-            const float fsz = n.font_size > 0.0f ? n.font_size : 16.0f;
-            InlineSpanInput span{};
-            span.utf8_text = n.text;
-            span.font_handle = def_fid;
-            span.color_rgba8 = n.text_color;
-            span.font_size = fsz;
-            ParagraphStyle ps{};
-            ps.base_font_size_px = fsz;
-            ps.fallback_font_handle = def_fid;
-            const InlineSpanInput spans[1] = {span};
-            PreparedParagraph prep{};
-            if (prepareParagraph(ps, spans, 1u, &HostDrawListContextV2::textShaperCallback, this, prep)) {
-                ParagraphLayout layout{};
-                layoutParagraph(prep, n.width > 0.0f ? n.width : 10000.0f, layout);
-                for (const auto& run : layout.positioned_runs) {
-                    if (run.glyph_count == 0u) continue;
-                    uint32_t run_id = 0u;
-                    RectF bounds{};
-                    stageParagraphTextRun(vstate, layout, run, ax, ay, run_id, bounds);
-                    DongSlugGlyphInstanceV2 sentinel{};
-                    sentinel.rect[0] = bounds.x;
-                    sentinel.rect[1] = bounds.y;
-                    sentinel.rect[2] = bounds.w;
-                    sentinel.rect[3] = bounds.h;
-                    emitter.emitGlyphRun(bounds, run_id, &sentinel, 1u);
-                }
-            }
-        }
-        for (uint32_t ch : n.children) {
-            self_fn(self_fn, ch, ax, ay, op);
-        }
-    };
-
-    for (uint32_t i = 1u; i < nodes.size(); ++i) {
-        if (nodes[i].alive && nodes[i].parent_slot == 0u) {
-            walk(walk, i, 0.0f, 0.0f, 1.0f);
-        }
-    }
-}
-
-void HostDrawListContextV2::emitDirectDrawQuads(const dong::core::DongViewV2& view_impl,
-                                                DrawListEmitterV2& emitter) const {
-    const auto& quads = view_impl.directDrawQuadBuffer();
-    if (quads.empty()) return;
-    for (const DongQuadInstance& q : quads) {
-        const RectF rect{q.rect[0], q.rect[1], q.rect[2], q.rect[3]};
-        if (rect.w <= 0.0f || rect.h <= 0.0f) continue;
-        switch (q.material) {
-            case DONG_QUAD_MAT_SOLID:
-                emitter.emitRect(rect, q.color);
-                break;
-            case DONG_QUAD_MAT_ROUNDED:
-                emitter.emitRoundedRect(rect, q.color,
-                                        {q.params[0], q.params[0], q.params[0], q.params[0]},
-                                        q.params[1]);
-                break;
-            case DONG_QUAD_MAT_SHADOW:
-                emitter.emitShadow(rect, q.color,
-                                   {q.params[0], q.params[0], q.params[0], q.params[0]},
-                                   q.params[1], q.params[2], 0.0f, 0.0f, false);
-                break;
-            default:
-                emitter.emitRect(rect, q.color);
-                break;
-        }
-    }
-}
-
-void HostDrawListContextV2::emitDirectDrawTexts(const dong::core::DongViewV2& view_impl,
-                                                ViewDrawState& vstate,
-                                                DrawListEmitterV2& emitter) {
-    const auto& texts = view_impl.directDrawTexts();
-    if (texts.empty()) return;
-    const uint32_t def_fid = ensureDefaultFontId();
-    if (def_fid == 0u) return;
-
-    for (const auto& item : texts) {
-        if (item.text.empty()) continue;
-        InlineSpanInput span{};
-        span.utf8_text = item.text;
-        span.font_handle = def_fid;
-        span.color_rgba8 = item.color_rgba8;
-        span.font_size = item.font_size;
-        ParagraphStyle ps{};
-        ps.base_font_size_px = item.font_size;
-        ps.fallback_font_handle = def_fid;
-        const InlineSpanInput spans[1] = {span};
-        PreparedParagraph prep{};
-        if (!prepareParagraph(ps, spans, 1u, &HostDrawListContextV2::textShaperCallback, this, prep)) {
-            continue;
-        }
-        ParagraphLayout layout{};
-        layoutParagraph(prep, 10000.0f, layout);
-        for (const auto& run : layout.positioned_runs) {
-            if (run.glyph_count == 0u) continue;
-            uint32_t run_id = 0u;
-            RectF bounds{};
-            stageParagraphTextRun(vstate, layout, run, item.x, item.y, run_id, bounds);
-            DongSlugGlyphInstanceV2 sentinel{};
-            sentinel.rect[0] = bounds.x;
-            sentinel.rect[1] = bounds.y;
-            sentinel.rect[2] = bounds.w;
-            sentinel.rect[3] = bounds.h;
-            emitter.emitGlyphRun(bounds, run_id, &sentinel, 1u);
-        }
-    }
 }
 
 void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
@@ -1093,7 +903,6 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
     out_stops.clear();
     out_cmds.reserve(dl.items.size());
 
-    // Precompute accumulated scroll offsets for every scroll slot.
     std::vector<float> scroll_dx(dl.scroll_slots.size(), 0.0f);
     std::vector<float> scroll_dy(dl.scroll_slots.size(), 0.0f);
     for (size_t i = 1u; i < dl.scroll_slots.size(); ++i) {
@@ -1142,7 +951,18 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
         dst_cnt = static_cast<uint32_t>(out_stops.size()) - dst_off;
     };
 
-    for (const DisplayItemV2& item : dl.items) {
+    auto forwardCommonFlags = [](uint8_t item_flags) noexcept -> uint32_t {
+        uint32_t f = DONG_DRAW_V2_FLAG_NONE;
+        if (item_flags & kItemFlagStrokeDashed) f |= DONG_DRAW_V2_FLAG_BORDER_DASHED;
+        if (item_flags & kItemFlagStrokeDotted) f |= DONG_DRAW_V2_FLAG_BORDER_DOTTED;
+        if (item_flags & kItemFlagEllipticalRadii) f |= DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII;
+        if (item_flags & kItemFlagRepeating) f |= DONG_DRAW_V2_FLAG_REPEATING;
+        if (item_flags & kItemFlagTexturePremul) f |= DONG_DRAW_V2_FLAG_TEXTURE_PREMUL;
+        return f;
+    };
+
+    for (size_t item_idx = 0u; item_idx < dl.items.size(); ++item_idx) {
+        const DisplayItemV2& item = dl.items[item_idx];
         const float dx = (item.scroll_slot < scroll_dx.size()) ? scroll_dx[item.scroll_slot] : 0.0f;
         const float dy = (item.scroll_slot < scroll_dy.size()) ? scroll_dy[item.scroll_slot] : 0.0f;
 
@@ -1153,6 +973,13 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
         cmd.opacity = 1.0f;
         cmd.uv[0] = 0.0f; cmd.uv[1] = 0.0f; cmd.uv[2] = 1.0f; cmd.uv[3] = 1.0f;
         cmd.transform[0] = 1.0f; cmd.transform[3] = 1.0f;
+        cmd.filter_opacity = 1.0f;
+        writeIdentityColorMatrix(cmd.filter_color_mtx);
+
+        if (auto mit = vstate.direct_draw_meta.find(item_idx); mit != vstate.direct_draw_meta.end()) {
+            if (mit->second.quad_flags & DONG_QUAD_FLAG_ADDITIVE) cmd.flags |= DONG_DRAW_V2_FLAG_ADDITIVE;
+            if (mit->second.quad_flags & DONG_QUAD_FLAG_PIXELATED) cmd.flags |= DONG_DRAW_V2_FLAG_PIXELATED;
+        }
 
         switch (item.kind) {
             case DisplayItemKindV2::Rect:
@@ -1162,6 +989,7 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
 
             case DisplayItemKindV2::RoundedRect:
                 cmd.type = DONG_DRAW_V2_ROUNDED_RECT;
+                cmd.flags |= forwardCommonFlags(item.flags);
                 resolveRadii(item.data.rounded.radii_index, cmd.radii);
                 cmd.stroke_width = item.data.rounded.stroke_width;
                 out_cmds.push_back(cmd);
@@ -1169,6 +997,7 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
 
             case DisplayItemKindV2::Shadow:
                 cmd.type = DONG_DRAW_V2_SHADOW;
+                cmd.flags |= forwardCommonFlags(item.flags);
                 if (item.flags & kItemFlagShadowInset) {
                     cmd.flags |= DONG_DRAW_V2_FLAG_INSET_SHADOW;
                 }
@@ -1180,9 +1009,9 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                 out_cmds.push_back(cmd);
                 break;
 
-            case DisplayItemKindV2::LinearGradient: {
+            case DisplayItemKindV2::LinearGradient:
                 cmd.type = DONG_DRAW_V2_LINEAR_GRADIENT;
-                if (item.flags & kItemFlagRepeating) cmd.flags |= DONG_DRAW_V2_FLAG_REPEATING;
+                cmd.flags |= forwardCommonFlags(item.flags);
                 resolveRadii(item.data.linear_gradient.radii_index, cmd.radii);
                 cmd.gradient_angle = item.data.linear_gradient.angle_rad * kRadToDeg;
                 pushStops(item.data.linear_gradient.stop_offset,
@@ -1191,11 +1020,10 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                           cmd.stop_offset, cmd.stop_count);
                 out_cmds.push_back(cmd);
                 break;
-            }
 
-            case DisplayItemKindV2::RadialGradient: {
+            case DisplayItemKindV2::RadialGradient:
                 cmd.type = DONG_DRAW_V2_RADIAL_GRADIENT;
-                if (item.flags & kItemFlagRepeating) cmd.flags |= DONG_DRAW_V2_FLAG_REPEATING;
+                cmd.flags |= forwardCommonFlags(item.flags);
                 resolveRadii(item.data.gradient.radii_index, cmd.radii);
                 if (item.data.gradient.params_index < dl.grad_params.size()) {
                     const auto& p = dl.grad_params[item.data.gradient.params_index];
@@ -1213,11 +1041,10 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                           cmd.stop_offset, cmd.stop_count);
                 out_cmds.push_back(cmd);
                 break;
-            }
 
-            case DisplayItemKindV2::ConicGradient: {
+            case DisplayItemKindV2::ConicGradient:
                 cmd.type = DONG_DRAW_V2_CONIC_GRADIENT;
-                if (item.flags & kItemFlagRepeating) cmd.flags |= DONG_DRAW_V2_FLAG_REPEATING;
+                cmd.flags |= forwardCommonFlags(item.flags);
                 resolveRadii(item.data.gradient.radii_index, cmd.radii);
                 if (item.data.gradient.params_index < dl.grad_params.size()) {
                     const auto& p = dl.grad_params[item.data.gradient.params_index];
@@ -1233,49 +1060,74 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                           cmd.stop_offset, cmd.stop_count);
                 out_cmds.push_back(cmd);
                 break;
-            }
 
             case DisplayItemKindV2::Image:
-            case DisplayItemKindV2::NineSlice: {
                 cmd.type = DONG_DRAW_V2_IMAGE;
-                cmd.image_id = (item.kind == DisplayItemKindV2::Image)
-                                   ? item.data.image.image_id
-                                   : item.data.nine_slice.image_id;
-                const uint32_t uv_idx = (item.kind == DisplayItemKindV2::Image)
-                                            ? item.data.image.uv_index
-                                            : item.data.nine_slice.uv_index;
-                const uint32_t rad_idx = (item.kind == DisplayItemKindV2::Image)
-                                             ? item.data.image.radii_index
-                                             : item.data.nine_slice.radii_index;
-                if (uv_idx < dl.uvs.size()) {
-                    const auto& uv = dl.uvs[uv_idx];
+                cmd.flags |= forwardCommonFlags(item.flags);
+                cmd.image_id = item.data.image.image_id;
+                if (item.data.image.uv_index < dl.uvs.size()) {
+                    const auto& uv = dl.uvs[item.data.image.uv_index];
                     cmd.uv[0] = uv.u0; cmd.uv[1] = uv.v0;
                     cmd.uv[2] = uv.u1; cmd.uv[3] = uv.v1;
                 }
-                resolveRadii(rad_idx, cmd.radii);
+                resolveRadii(item.data.image.radii_index, cmd.radii);
                 cmd.opacity = cmd.color.a;
                 out_cmds.push_back(cmd);
                 break;
-            }
+
+            case DisplayItemKindV2::NineSlice:
+                cmd.type = DONG_DRAW_V2_NINE_SLICE;
+                cmd.flags |= forwardCommonFlags(item.flags);
+                cmd.image_id = item.data.nine_slice.image_id;
+                if (item.data.nine_slice.uv_index < dl.uvs.size()) {
+                    const auto& uv = dl.uvs[item.data.nine_slice.uv_index];
+                    cmd.uv[0] = uv.u0; cmd.uv[1] = uv.v0;
+                    cmd.uv[2] = uv.u1; cmd.uv[3] = uv.v1;
+                }
+                resolveRadii(item.data.nine_slice.radii_index, cmd.radii);
+                if (item.data.nine_slice.nine_slice_index < dl.nine_slices.size()) {
+                    const auto& ns = dl.nine_slices[item.data.nine_slice.nine_slice_index];
+                    for (int k = 0; k < 4; ++k) {
+                        cmd.nine_slice_uv[k] = ns.slice_uv[k];
+                        cmd.nine_slice_border[k] = ns.border_px[k];
+                    }
+                }
+                cmd.opacity = cmd.color.a;
+                out_cmds.push_back(cmd);
+                break;
 
             case DisplayItemKindV2::GlyphRun: {
                 const uint32_t run_id = item.data.glyph_run.font_atlas_id;
                 if (run_id == 0u || run_id > vstate.pending_text_runs.size()) break;
                 const PendingTextRun& pr = vstate.pending_text_runs[run_id - 1u];
-                if (pr.glyph_count == 0u) break;
-                cmd.type = DONG_DRAW_V2_TEXT;
-                cmd.color = straightRgba8ToColor(pr.color_rgba8);
-                cmd.text_font_size = pr.font_size;
-                cmd.text_baseline_x = pr.baseline_x + dx;
-                cmd.text_baseline_y = pr.baseline_y + dy;
-                cmd.glyph_offset = static_cast<uint32_t>(out_glyphs.size());
-                const size_t end = std::min<size_t>(vstate.staged_glyphs.size(),
-                                                    static_cast<size_t>(pr.glyph_offset) + pr.glyph_count);
-                for (size_t gi = pr.glyph_offset; gi < end; ++gi) {
-                    out_glyphs.push_back(vstate.staged_glyphs[gi]);
+                auto emitPendingRun = [&](const PendingTextRun& r) {
+                    if (r.glyph_count == 0u) return;
+                    DongDrawCmdV2 tcmd = cmd;
+                    tcmd.type = DONG_DRAW_V2_TEXT;
+                    tcmd.color = straightRgba8ToColor(r.color_rgba8);
+                    tcmd.text_font_size = r.font_size;
+                    tcmd.text_baseline_x = r.baseline_x + dx;
+                    tcmd.text_baseline_y = r.baseline_y + dy;
+                    tcmd.glyph_offset = static_cast<uint32_t>(out_glyphs.size());
+                    const size_t end = std::min<size_t>(vstate.staged_glyphs.size(),
+                                                        static_cast<size_t>(r.glyph_offset) + r.glyph_count);
+                    for (size_t gi = r.glyph_offset; gi < end; ++gi) {
+                        out_glyphs.push_back(vstate.staged_glyphs[gi]);
+                    }
+                    tcmd.glyph_count = static_cast<uint32_t>(out_glyphs.size()) - tcmd.glyph_offset;
+                    if (tcmd.glyph_count > 0u) out_cmds.push_back(tcmd);
+                };
+                if (pr.shadow_count > 0u &&
+                    pr.shadow_offset <= vstate.shadow_run_refs.size() &&
+                    pr.shadow_count <= vstate.shadow_run_refs.size() - pr.shadow_offset) {
+                    for (uint32_t si = 0u; si < pr.shadow_count; ++si) {
+                        const uint32_t s_id = vstate.shadow_run_refs[pr.shadow_offset + si];
+                        if (s_id > 0u && s_id <= vstate.pending_text_runs.size()) {
+                            emitPendingRun(vstate.pending_text_runs[s_id - 1u]);
+                        }
+                    }
                 }
-                cmd.glyph_count = static_cast<uint32_t>(out_glyphs.size()) - cmd.glyph_offset;
-                if (cmd.glyph_count > 0u) out_cmds.push_back(cmd);
+                emitPendingRun(pr);
                 break;
             }
 
@@ -1286,6 +1138,9 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
 
             case DisplayItemKindV2::PushClipRoundedRect:
                 cmd.type = DONG_DRAW_V2_CLIP_PUSH;
+                if (item.flags & kItemFlagEllipticalRadii) {
+                    cmd.flags |= DONG_DRAW_V2_FLAG_ELLIPTICAL_RADII;
+                }
                 resolveRadii(item.data.clip.radii_index, cmd.radii);
                 out_cmds.push_back(cmd);
                 break;
@@ -1309,6 +1164,10 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                     cmd.transform[4] = m.m[12];
                     cmd.transform[5] = m.m[13];
                 }
+                if (item.data.layer.filter_index != kNoFilterIndex &&
+                    item.data.layer.filter_index < dl.filters.size()) {
+                    applyFilterEffectToCmd(dl.filters[item.data.layer.filter_index], cmd);
+                }
                 out_cmds.push_back(cmd);
                 break;
 
@@ -1324,9 +1183,32 @@ void HostDrawListContextV2::lowerDisplayList(const DisplayListV2& dl,
                 break;
 
             case DisplayItemKindV2::VideoFrame:
+                cmd.type = DONG_DRAW_V2_VIDEO_FRAME;
+                cmd.flags |= forwardCommonFlags(item.flags);
+                resolveRadii(item.data.video.radii_index, cmd.radii);
+                cmd.opacity = cmd.color.a;
+                if (item.data.video.video_index < dl.videos.size()) {
+                    const VideoFrameMetaV2& vm = dl.videos[item.data.video.video_index];
+                    cmd.video_id = vm.video_id;
+                    cmd.video_format = vm.format;
+                    cmd.video_color_space = vm.color_space;
+                    cmd.video_color_range = vm.color_range;
+                    cmd.uv[0] = vm.uv.u0;
+                    cmd.uv[1] = vm.uv.v0;
+                    cmd.uv[2] = vm.uv.u1;
+                    cmd.uv[3] = vm.uv.v1;
+                }
+                out_cmds.push_back(cmd);
+                break;
+
             case DisplayItemKindV2::BackdropFilter:
-                // Native GPU YUV video planes and backdrop blur passes are handled by GpuDriverV2;
-                // host DrawList renderers fall back to poster/background surface cleanly.
+                cmd.type = DONG_DRAW_V2_BACKDROP_FILTER;
+                cmd.flags |= forwardCommonFlags(item.flags);
+                resolveRadii(item.data.backdrop_filter.radii_index, cmd.radii);
+                if (item.data.backdrop_filter.filter_index < dl.filters.size()) {
+                    applyFilterEffectToCmd(dl.filters[item.data.backdrop_filter.filter_index], cmd);
+                }
+                out_cmds.push_back(cmd);
                 break;
         }
     }
@@ -1347,7 +1229,7 @@ void HostDrawListContextV2::syncViewFontFaces(DongView* view, ViewDrawState& vst
         if (ff.family.empty() || ff.src_url.empty()) continue;
         std::string full_path = ff.src_url;
         const bool is_abs = (!full_path.empty() && full_path.front() == '/') ||
-                            (full_path.size() >= 2 && full_path[1] == ':');
+                            (full_path.size() >= 2u && full_path[1] == ':');
         if (!is_abs && !res_root.empty()) {
             std::string joined(res_root);
             if (joined.back() != '/' && joined.back() != '\\') joined.push_back('/');
@@ -1368,7 +1250,7 @@ void HostDrawListContextV2::syncViewFontFaces(DongView* view, ViewDrawState& vst
         }
     }
     if (added_any) {
-        vstate.text_cache.clear();
+        vstate.text_state.clearAll();
         view->impl.markLayoutDirty();
     }
 }
@@ -1382,12 +1264,19 @@ DongResult HostDrawListContextV2::buildDrawList(DongView* view, DongDrawListV2* 
         it = view_states_.find(view);
     }
     ViewDrawState& vstate = *it->second;
+    ++current_frame_id_;
 
     syncViewFontFaces(view, vstate);
 
+    HostBackendCtx hctx{this, view, &vstate};
+    SharedPaintBackend backend = makeBackend(view, &vstate);
+    backend.user_data = &hctx;
+
     if (view->impl.isStylesDirty() || view->impl.isLayoutDirty()) {
+        vstate.text_state.clearLayoutKeys();
         const DongResult rc = view->impl.computeLayout();
         if (rc != DONG_RESULT_OK) return rc;
+        SharedPaintFrontendV2::reconcileTextWidths(backend, vstate.text_state, view);
     }
 
     const uint32_t vp_w = view->impl.viewportWidth();
@@ -1397,24 +1286,28 @@ DongResult HostDrawListContextV2::buildDrawList(DongView* view, DongDrawListV2* 
 
     vstate.display_list.reset();
     vstate.pending_text_runs.clear();
+    vstate.shadow_run_refs.clear();
+    vstate.staged_shadow_queue.clear();
     vstate.staged_glyphs.clear();
+    vstate.direct_draw_meta.clear();
 
     DrawListEmitterV2 emitter(vstate.display_list);
-    emitCanvasBackground(view->impl, vp_w, vp_h, emitter);
+    SharedPaintFrontendV2::emitCanvasBackground(view->impl, vp_w, vp_h, emitter, true);
 
     struct PaintCtx {
         HostDrawListContextV2* self = nullptr;
         DongView* view = nullptr;
         ViewDrawState* vstate = nullptr;
+        SharedPaintBackend* backend = nullptr;
     };
-    PaintCtx pctx{this, view, &vstate};
+    PaintCtx pctx{this, view, &vstate, &backend};
 
     PainterV2Input pi{};
     pi.arena = &view->impl.arena();
     pi.styles = view->impl.stylesData();
     pi.style_count = view->impl.stylesCount();
     pi.root = view->impl.rootHandle();
-    pi.text_cache = &vstate.text_cache;
+    pi.text_cache = &vstate.text_state.text_cache;
     pi.viewport = RectF{0.0f, 0.0f, static_cast<float>(vp_w), static_cast<float>(vp_h)};
     pi.draw_overlay_scrollbars = true;
     pi.use_stacking_order = true;
@@ -1497,120 +1390,20 @@ DongResult HostDrawListContextV2::buildDrawList(DongView* view, DongDrawListV2* 
     pi.resolve_image = [](void* ctx, DongNodeHandle node, const dom::ComputedStyleCore& st,
                           ImageMetaV2& out_img) -> bool {
         auto* pc = static_cast<PaintCtx*>(ctx);
-        std::string_view url;
-        bool is_img_elem = false;
-        const auto& arena = pc->view->impl.arena();
-        if (const dom::ElementData* e = arena.getElement(node)) {
-            if (e->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Img)) {
-                if (arena.getAttr(node, static_cast<DongAtomId>(dom::BuiltinAtom::Src), &url) == DONG_RESULT_OK &&
-                    !url.empty()) {
-                    is_img_elem = true;
-                }
-            } else if (e->tag == static_cast<DongAtomId>(dom::BuiltinAtom::Video)) {
-                if (const DongAtomId pa = arena.atoms().find("poster");
-                    pa != DONG_ATOM_INVALID && arena.getAttr(node, pa, &url) == DONG_RESULT_OK && !url.empty()) {
-                    is_img_elem = true;
-                }
-            }
-        }
-        if (url.empty() && !st.hasDefaultRare() && st.rare().background_image != DONG_ATOM_INVALID) {
-            url = arena.atoms().resolve(st.rare().background_image);
-        }
-        if (url.empty()) return false;
-        uint32_t iw = 0u, ih = 0u;
-        const uint32_t img_id = pc->self->loadOrInternImage(pc->view, url, iw, ih);
-        if (img_id == 0u) return false;
-        out_img = {};
-        out_img.image_id = img_id;
-        out_img.uv = UvRectV2{0.0f, 0.0f, 1.0f, 1.0f};
-        out_img.texture_premul = false;
-        out_img.tint_premul_rgba8 = 0xFFFFFFFFu;
-
-        const auto* ab = pc->view->impl.absBoxFor(node);
-        if (ab && ab->w > 0.0f && ab->h > 0.0f && iw > 0u && ih > 0u) {
-            const float nat_w = static_cast<float>(iw);
-            const float nat_h = static_cast<float>(ih);
-            const float box_aspect = ab->w / ab->h;
-            const float img_aspect = nat_w / nat_h;
-            if (is_img_elem && !st.hasDefaultRare()) {
-                const uint8_t fit = st.rare().object_fit;
-                if (fit == DONG_OBJECT_FIT_COVER && std::fabs(box_aspect - img_aspect) > 1e-3f) {
-                    if (img_aspect > box_aspect) {
-                        const float trim = (1.0f - box_aspect / img_aspect) * 0.5f;
-                        out_img.uv.u0 = trim;
-                        out_img.uv.u1 = 1.0f - trim;
-                    } else {
-                        const float trim = (1.0f - img_aspect / box_aspect) * 0.5f;
-                        out_img.uv.v0 = trim;
-                        out_img.uv.v1 = 1.0f - trim;
-                    }
-                } else if ((fit == DONG_OBJECT_FIT_CONTAIN || fit == DONG_OBJECT_FIT_SCALE_DOWN) &&
-                           std::fabs(box_aspect - img_aspect) > 1e-3f) {
-                    const float dw = (img_aspect > box_aspect) ? ab->w : (ab->h * img_aspect);
-                    const float dh = (img_aspect > box_aspect) ? (ab->w / img_aspect) : ab->h;
-                    out_img.has_custom_rect = true;
-                    out_img.custom_rect = {ab->x + (ab->w - dw) * 0.5f, ab->y + (ab->h - dh) * 0.5f, dw, dh};
-                }
-            } else if (!is_img_elem) {
-                const auto& rare = st.rare();
-                const std::string_view sz = (!st.hasDefaultRare() && rare.background_size != DONG_ATOM_INVALID)
-                                                ? arena.atoms().resolve(rare.background_size)
-                                                : std::string_view{};
-                if (eqCI(sz, "cover") && std::fabs(box_aspect - img_aspect) > 1e-3f) {
-                    if (img_aspect > box_aspect) {
-                        const float trim = (1.0f - box_aspect / img_aspect) * 0.5f;
-                        out_img.uv.u0 = trim; out_img.uv.u1 = 1.0f - trim;
-                    } else {
-                        const float trim = (1.0f - img_aspect / box_aspect) * 0.5f;
-                        out_img.uv.v0 = trim; out_img.uv.v1 = 1.0f - trim;
-                    }
-                } else if (eqCI(sz, "contain") && std::fabs(box_aspect - img_aspect) > 1e-3f) {
-                    const float dw = (img_aspect > box_aspect) ? ab->w : (ab->h * img_aspect);
-                    const float dh = (img_aspect > box_aspect) ? (ab->w / img_aspect) : ab->h;
-                    out_img.has_custom_rect = true;
-                    out_img.custom_rect = {ab->x + (ab->w - dw) * 0.5f, ab->y + (ab->h - dh) * 0.5f, dw, dh};
-                } else {
-                    float tw = nat_w, th = nat_h;
-                    if (!sz.empty() && !eqCI(sz, "auto")) {
-                        size_t sp = 0;
-                        while (sp < sz.size() && sz[sp] != ' ' && sz[sp] != '\t') ++sp;
-                        dom::CompactLength c0{}, c1{};
-                        if (dom::parseCompactLength(sz.substr(0, sp), &c0)) {
-                            tw = c0.isPercent() ? (c0.value() * 0.01f * ab->w) : c0.value();
-                            if (sp < sz.size() && dom::parseCompactLength(sz.substr(sp), &c1) && !c1.isAuto()) {
-                                th = c1.isPercent() ? (c1.value() * 0.01f * ab->h) : c1.value();
-                            } else {
-                                th = tw / img_aspect;
-                            }
-                        }
-                    }
-                    const uint8_t rep = st.hasDefaultRare() ? DONG_BG_REPEAT_REPEAT : rare.background_repeat;
-                    const bool rx = (rep == DONG_BG_REPEAT_REPEAT || rep == DONG_BG_REPEAT_REPEAT_X);
-                    const bool ry = (rep == DONG_BG_REPEAT_REPEAT || rep == DONG_BG_REPEAT_REPEAT_Y);
-                    const float ox = ab->x + (ab->w - tw) * ((st.hasDefaultRare() ? 0.0f : rare.background_pos_x) * 0.01f);
-                    const float oy = ab->y + (ab->h - th) * ((st.hasDefaultRare() ? 0.0f : rare.background_pos_y) * 0.01f);
-                    if (rx || ry) {
-                        out_img.repeat_x = rx; out_img.repeat_y = ry;
-                        out_img.tile_w = std::max(1.0f, tw); out_img.tile_h = std::max(1.0f, th);
-                        out_img.tile_origin_x = ox; out_img.tile_origin_y = oy;
-                    } else {
-                        out_img.has_custom_rect = true;
-                        out_img.custom_rect = {ox, oy, std::max(1.0f, tw), std::max(1.0f, th)};
-                    }
-                }
-            }
-        }
-        return true;
+        return SharedPaintFrontendV2::resolveImageMeta(*pc->backend, pc->view->impl, node, st, out_img);
     };
 
-    pi.text_hash_ctx = &vstate;
+    pi.text_hash_ctx = &vstate.text_state;
     pi.text_hash_lookup = [](void* ctx, DongNodeHandle node,
                              uint64_t& out_hash, float& out_avail_w) -> bool {
-        auto* vs = static_cast<ViewDrawState*>(ctx);
-        auto it = vs->text_node_keys.find(node.index);
-        if (it == vs->text_node_keys.end()) return false;
-        out_hash = it->second.first;
-        out_avail_w = it->second.second;
+        auto* ts = static_cast<SharedViewTextState*>(ctx);
+        const auto hit = ts->text_hash_by_slot.find(node.index);
+        const auto ait = ts->text_avail_by_slot.find(node.index);
+        if (hit == ts->text_hash_by_slot.end() || ait == ts->text_avail_by_slot.end()) {
+            return false;
+        }
+        out_hash = hit->second;
+        out_avail_w = ait->second;
         return true;
     };
 
@@ -1623,46 +1416,16 @@ DongResult HostDrawListContextV2::buildDrawList(DongView* view, DongDrawListV2* 
                            uint32_t& out_font_atlas_id,
                            std::vector<DongSlugGlyphInstanceV2>& out_instances) -> bool {
         auto* pc = static_cast<PaintCtx*>(ctx);
-        uint32_t run_id = 0u;
-        RectF bounds{};
-        pc->self->stageParagraphTextRun(*pc->vstate, layout, run, origin_x, origin_y, run_id, bounds);
-        if (run_id == 0u) return false;
-        out_font_atlas_id = run_id;
-        DongSlugGlyphInstanceV2 sentinel{};
-        sentinel.rect[0] = bounds.x;
-        sentinel.rect[1] = bounds.y;
-        sentinel.rect[2] = bounds.w;
-        sentinel.rect[3] = bounds.h;
-        out_instances.push_back(sentinel);
-        return true;
+        return SharedPaintFrontendV2::emitTextRunWithShadows(
+            *pc->backend, pc->view->impl, layout, run, origin_x, origin_y,
+            out_font_atlas_id, out_instances);
     };
 
     pi.text_extras_ctx = &pctx;
     pi.emit_text_extras = [](void* ctx, DongNodeHandle text_node, const ParagraphLayout& layout,
                              float origin_x, float origin_y, DrawListEmitterV2& em) {
         auto* pc = static_cast<PaintCtx*>(ctx);
-        const auto& arena = pc->view->impl.arena();
-        if (!arena.isAlive(text_node)) return;
-        const DongNodeHandle parent_h = arena.parent(text_node);
-        const dom::ComputedStyleCore* pst = arena.isAlive(parent_h) ? pc->view->impl.styleFor(parent_h) : nullptr;
-        if (!pst || pst->text_decoration == DONG_TEXT_DECO_NONE || pst->color.isTransparent()) return;
-        const float fsz = pst->font_size > 0.0f ? pst->font_size : 16.0f;
-        const float thick = std::max(1.0f, std::round(fsz * 0.075f));
-        const uint32_t col = premulColor(pst->color.rgba8);
-        for (const auto& ln : layout.lines) {
-            if (ln.width <= 0.5f) continue;
-            const float lx = origin_x + ln.x;
-            const float base_y = origin_y + ln.baseline_y;
-            if (pst->text_decoration & DONG_TEXT_DECO_UNDERLINE) {
-                em.emitRect({lx, base_y + std::max(1.5f, fsz * 0.12f), ln.width, thick}, col);
-            }
-            if (pst->text_decoration & DONG_TEXT_DECO_LINE_THROUGH) {
-                em.emitRect({lx, base_y - fsz * 0.30f, ln.width, thick}, col);
-            }
-            if (pst->text_decoration & DONG_TEXT_DECO_OVERLINE) {
-                em.emitRect({lx, origin_y + ln.y + 1.0f, ln.width, thick}, col);
-            }
-        }
+        SharedPaintFrontendV2::emitTextDecorations(pc->view->impl, text_node, layout, origin_x, origin_y, em);
     };
 
     pi.element_extras_ctx = &pctx;
@@ -1670,146 +1433,24 @@ DongResult HostDrawListContextV2::buildDrawList(DongView* view, DongDrawListV2* 
                                 const dom::ComputedStyleCore& st, const LayoutBoxV2& box,
                                 RectF shifted_bounds, DrawListEmitterV2& em) {
         auto* pc = static_cast<PaintCtx*>(ctx);
-        using B = dom::BuiltinAtom;
-        const auto& arena = pc->view->impl.arena();
+        SharedPaintFrontendV2::emitElementExtras(
+            *pc->backend, pc->vstate->text_state, pc->view->impl,
+            elem_node, elem, st, box, shifted_bounds, em);
+    };
 
-        if (st.display == DONG_DISPLAY_LIST_ITEM && !st.hasDefaultRare() &&
-            st.rare().list_style_type != DONG_LIST_STYLE_NONE && !st.color.isTransparent()) {
-            const uint8_t lst = st.rare().list_style_type;
-            const bool inside = (st.rare().list_style_position == DONG_LIST_STYLE_INSIDE);
-            const float fsz = st.font_size > 0.0f ? st.font_size : 16.0f;
-            const uint32_t mcol = premulColor(st.color.rgba8);
-            const float cy = shifted_bounds.y + box.border[0] + box.padding[0] + fsz * 0.58f;
-            const float ax = inside ? (shifted_bounds.x + box.border[3] + box.padding[3] + 6.0f)
-                                    : (shifted_bounds.x - std::max(12.0f, fsz * 0.75f));
-            if (lst == DONG_LIST_STYLE_DISC || lst == DONG_LIST_STYLE_CIRCLE) {
-                const float r = std::max(2.2f, fsz * 0.16f);
-                em.emitRoundedRect({ax - r, cy - r, r * 2.0f, r * 2.0f}, mcol, {r, r, r, r},
-                                   lst == DONG_LIST_STYLE_CIRCLE ? 1.2f : 0.0f);
-            } else if (lst == DONG_LIST_STYLE_SQUARE) {
-                const float sz = std::max(4.4f, fsz * 0.30f);
-                em.emitRect({ax - sz * 0.5f, cy - sz * 0.5f, sz, sz}, mcol);
-            }
-        }
-
-        const bool is_input = (elem.tag == static_cast<DongAtomId>(B::Input));
-        const bool is_ta = (elem.tag == static_cast<DongAtomId>(B::Textarea));
-        const bool is_select = (elem.tag == static_cast<DongAtomId>(B::Select));
-        if (!is_input && !is_ta && !is_select) return;
-
-        if (is_input) {
-            std::string_view itype;
-            (void)arena.getAttr(elem_node, static_cast<DongAtomId>(B::Type), &itype);
-            if (itype == "checkbox" || itype == "radio") {
-                if ((elem.state_flags & dom::kElemStateChecked) != 0u) {
-                    const float inset = std::max(3.0f, std::min(shifted_bounds.w, shifted_bounds.h) * 0.22f);
-                    const RectF inner{shifted_bounds.x + inset, shifted_bounds.y + inset,
-                                      std::max(1.0f, shifted_bounds.w - inset * 2.0f),
-                                      std::max(1.0f, shifted_bounds.h - inset * 2.0f)};
-                    const float r = (itype == "radio") ? (inner.w * 0.5f) : 2.0f;
-                    em.emitRoundedRect(inner, packRgba8Premul(st.color.r(), st.color.g(), st.color.b(), st.color.a()),
-                                       {r, r, r, r});
-                }
-                return;
-            }
-            if (itype == "hidden") return;
-        }
-
-        const RectF cr{
-            shifted_bounds.x + box.border[3] + box.padding[3],
-            shifted_bounds.y + box.border[0] + box.padding[0],
-            std::max(1.0f, shifted_bounds.w - box.border[3] - box.border[1] - box.padding[3] - box.padding[1]),
-            std::max(1.0f, shifted_bounds.h - box.border[0] - box.border[2] - box.padding[0] - box.padding[2]),
-        };
-        std::string txt;
-        bool is_ph = false;
-        if (is_select) {
-            const DongAtomId opt_tag = static_cast<DongAtomId>(B::Option);
-            const DongAtomId sel_attr = arena.atoms().find("selected");
-            DongNodeHandle chosen = DONG_NODE_HANDLE_INVALID;
-            for (DongNodeHandle c = arena.firstChild(elem_node); arena.isAlive(c); c = arena.nextSibling(c)) {
-                const dom::ElementData* ce = arena.getElement(c);
-                if (!ce || ce->tag != opt_tag) continue;
-                if (!arena.isAlive(chosen)) chosen = c;
-                std::string_view sv;
-                if (sel_attr != DONG_ATOM_INVALID && arena.getAttr(c, sel_attr, &sv) == DONG_RESULT_OK) {
-                    chosen = c;
-                    break;
-                }
-            }
-            if (arena.isAlive(chosen)) txt = pc->view->impl.collectTextContent(chosen);
-        } else {
-            std::string_view v;
-            if (arena.getAttr(elem_node, static_cast<DongAtomId>(B::Value), &v) == DONG_RESULT_OK && !v.empty()) {
-                txt.assign(v);
-            } else if (is_ta) {
-                txt = pc->view->impl.collectTextContent(elem_node);
-            }
-            if (txt.empty()) {
-                std::string_view ph;
-                if (const DongAtomId pa = arena.atoms().find("placeholder");
-                    pa != DONG_ATOM_INVALID && arena.getAttr(elem_node, pa, &ph) == DONG_RESULT_OK && !ph.empty()) {
-                    txt.assign(ph);
-                    is_ph = true;
-                }
-            }
-        }
-        const bool show_caret =
-            (is_input || is_ta) &&
-            (elem.state_flags & dom::kElemStateFocus) != 0u &&
-            (elem.state_flags & (dom::kElemStateDisabled | dom::kElemStateReadonly)) == 0u;
-        if (txt.empty() && !show_caret && !is_select) return;
-
-        const uint32_t fid = pc->self->resolveFontId(st, arena.atoms());
-        if (fid == 0u) return;
-        const float fsz = st.font_size > 0.0f ? st.font_size : 14.0f;
-        uint32_t col = st.color.rgba8;
-        if (is_ph) col = (col & 0xFFFFFF00u) | static_cast<uint32_t>(std::max<int>(90, static_cast<int>(st.color.a()) / 2));
-
-        em.pushClipRect(cr);
-        float cx = cr.x;
-        if (!txt.empty()) {
-            InlineSpanInput sp{};
-            sp.utf8_text = txt;
-            sp.font_handle = fid;
-            sp.color_rgba8 = col;
-            sp.font_size = fsz;
-            ParagraphStyle ps{};
-            ps.base_font_size_px = fsz;
-            ps.fallback_font_handle = pc->self->ensureDefaultFontId();
-            ps.white_space = is_ta ? WhiteSpaceMode::PreWrap : WhiteSpaceMode::Nowrap;
-            PreparedParagraph prep{};
-            if (prepareParagraph(ps, &sp, 1u, &HostDrawListContextV2::textShaperCallback, pc->self, prep)) {
-                ParagraphLayout lay{};
-                layoutParagraph(prep, is_ta ? cr.w : 100000.0f, lay);
-                const float ty = is_ta ? cr.y : (cr.y + std::max(0.0f, (cr.h - lay.content_height) * 0.5f));
-                for (const auto& run : lay.positioned_runs) {
-                    if (run.glyph_count == 0u) continue;
-                    uint32_t run_id = 0u;
-                    RectF rb{};
-                    pc->self->stageParagraphTextRun(*pc->vstate, lay, run, cr.x, ty, run_id, rb);
-                    DongSlugGlyphInstanceV2 sent{};
-                    sent.rect[0] = rb.x; sent.rect[1] = rb.y; sent.rect[2] = rb.w; sent.rect[3] = rb.h;
-                    em.emitGlyphRun(rb, run_id, &sent, 1u);
-                }
-                if (!is_ph) cx = cr.x + lay.content_width + 1.0f;
-            }
-        }
-        if (show_caret) {
-            em.emitRect({std::min(cx, cr.x + std::max(0.0f, cr.w - 2.0f)), cr.y + 2.0f,
-                         1.5f, std::max(8.0f, std::min(cr.h - 4.0f, fsz * 1.15f))},
-                        packRgba8Premul(st.color.r(), st.color.g(), st.color.b(), st.color.a()));
-        }
-        em.popClip();
+    pi.top_layer_ctx = &pctx;
+    pi.emit_top_layer = [](void* ctx, DrawListEmitterV2& em) {
+        auto* pc = static_cast<PaintCtx*>(ctx);
+        SharedPaintFrontendV2::emitTopLayerSelectPopup(*pc->backend, pc->view->impl, em);
     };
 
     PainterV2Output p_out{};
     painter_.paint(pi, vstate.display_list, &p_out);
 
-    // Emit SceneGraph & 0-GC DirectDraw overlays on top of DOM tree.
-    emitSceneGraph(view->impl, vstate, emitter);
-    emitDirectDrawQuads(view->impl, emitter);
-    emitDirectDrawTexts(view->impl, vstate, emitter);
+    // Emit SceneGraph & layered DirectDraw overlays on top of DOM tree.
+    SharedPaintFrontendV2::emitSceneGraph(backend, view->impl, emitter);
+    SharedPaintFrontendV2::emitDirectDrawQuads(view->impl, emitter, &vstate.direct_draw_meta);
+    SharedPaintFrontendV2::emitDirectDrawTexts(backend, view->impl, emitter);
 
     lowerDisplayList(vstate.display_list, vstate, vstate.commands, vstate.glyphs, vstate.stops);
     view->impl.clearDirty();
@@ -1847,6 +1488,7 @@ DongResult HostDrawListContextV2::getDrawList(const DongView* view, DongDrawList
 bool HostDrawListContextV2::getTextureInfo(uint32_t image_id, DongDrawTextureInfoV2* out_info) const {
     if (!out_info || image_id == 0u || image_id >= texture_slots_.size()) return false;
     const TextureSlot& ts = texture_slots_[image_id];
+    if (!ts.alive) return false;
     out_info->image_id = ts.image_id;
     out_info->width = ts.width;
     out_info->height = ts.height;
@@ -1859,6 +1501,7 @@ bool HostDrawListContextV2::getTextureInfo(uint32_t image_id, DongDrawTextureInf
 void HostDrawListContextV2::setExternalImageDimensions(uint32_t image_id, uint32_t width, uint32_t height) {
     if (image_id == 0u || image_id >= texture_slots_.size()) return;
     TextureSlot& ts = texture_slots_[image_id];
+    if (!ts.alive) return;
     if (ts.width == width && ts.height == height) return;
     ts.width = width;
     ts.height = height;
@@ -1907,7 +1550,7 @@ DongResult HostDrawListContextV2::getStats(DongHostContextStatsV2* out_stats) co
     if (!out_stats) return DONG_RESULT_ERR_INVALID_ARG;
     out_stats->attached_views = static_cast<uint32_t>(view_states_.size());
     out_stats->font_count = font_slots_.size() > 1u ? static_cast<uint32_t>(font_slots_.size() - 1u) : 0u;
-    out_stats->image_count = texture_slots_.size() > 1u ? static_cast<uint32_t>(texture_slots_.size() - 1u) : 0u;
+    out_stats->image_count = static_cast<uint32_t>(live_texture_count_);
     out_stats->last_command_count = last_cmd_count_;
     out_stats->last_glyph_count = last_glyph_count_;
     return DONG_RESULT_OK;
@@ -2040,6 +1683,13 @@ DONG_API uint32_t dong_drawlist_v2_layout_info(uint32_t* out_u32, uint32_t max_c
         static_cast<uint32_t>(offsetof(DongDrawGlyphV2, pen_x)),
         static_cast<uint32_t>(offsetof(DongDrawGlyphV2, font_id)),
         static_cast<uint32_t>(offsetof(DongDrawGlyphV2, flags)),
+        /* ABI v3 extended field offsets */
+        static_cast<uint32_t>(offsetof(DongDrawCmdV2, nine_slice_uv)),
+        static_cast<uint32_t>(offsetof(DongDrawCmdV2, nine_slice_border)),
+        static_cast<uint32_t>(offsetof(DongDrawCmdV2, filter_blur)),
+        static_cast<uint32_t>(offsetof(DongDrawCmdV2, filter_opacity)),
+        static_cast<uint32_t>(offsetof(DongDrawCmdV2, filter_color_mtx)),
+        static_cast<uint32_t>(offsetof(DongDrawCmdV2, video_id)),
     };
     const uint32_t total = static_cast<uint32_t>(sizeof(fields) / sizeof(fields[0]));
     if (out_u32 && max_count > 0u) {

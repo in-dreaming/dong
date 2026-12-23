@@ -513,12 +513,116 @@ void testCachedTextZeroShapingAndOrderedNodes() {
     CHECK(stream.uber_instances.size() == 2);
 }
 
+void testPositionFixedExemptFromScrollAndClip() {
+    DOMArena arena;
+    std::vector<ComputedStyleCore> styles;
+    styles.push_back(makeDefaultStyle());
+    BoxMap boxes;
+
+    DongNodeHandle doc = arena.createDocument();
+    DongNodeHandle scroller = arena.createElement("div");
+    {
+        auto s = makeDefaultStyle();
+        s.overflow_x = DONG_OVERFLOW_AUTO;
+        s.overflow_y = DONG_OVERFLOW_AUTO;
+        s.position = DONG_POSITION_RELATIVE;
+        s.z_index = 1; // Exercise stacking-context path too.
+        arena.setStyleIndex(scroller, pushStyle(styles, s));
+        boxes.set(scroller, LayoutBoxV2{{0, 0, 300, 150}, {}, {}, 0, 80, 300, 500});
+    }
+    arena.appendChild(doc, scroller);
+
+    DongNodeHandle flow_child = arena.createElement("div");
+    {
+        auto s = makeDefaultStyle();
+        s.background_color = StyleColor::fromRgba(0, 255, 0, 255);
+        arena.setStyleIndex(flow_child, pushStyle(styles, s));
+        boxes.set(flow_child, LayoutBoxV2{{10, 20, 80, 30}, {}, {}, 0, 0, 80, 30});
+    }
+    arena.appendChild(scroller, flow_child);
+
+    DongNodeHandle fixed_child = arena.createElement("div");
+    {
+        auto s = makeDefaultStyle();
+        s.position = DONG_POSITION_FIXED;
+        s.background_color = StyleColor::fromRgba(255, 0, 0, 255);
+        arena.setStyleIndex(fixed_child, pushStyle(styles, s));
+        boxes.set(fixed_child, LayoutBoxV2{{220, 10, 60, 24}, {}, {}, 0, 0, 60, 24});
+    }
+    arena.appendChild(scroller, fixed_child);
+
+    PainterV2Input in;
+    in.arena = &arena;
+    in.styles = styles.data();
+    in.style_count = styles.size();
+    in.root = doc;
+    in.layout_lookup = BoxMap::lookup;
+    in.layout_ctx = &boxes;
+    in.root_scroll_y = 60.0f;
+
+    PainterV2 painter;
+    DisplayListV2 list;
+    PainterV2Output info;
+    painter.paint(in, list, &info);
+
+    int clip_depth = 0;
+    int flow_clip_depth = -1;
+    int fixed_clip_depth = -1;
+    uint16_t flow_slot = 0xFFFFu;
+    uint16_t fixed_slot = 0xFFFFu;
+    for (const auto& it : list.items) {
+        if (it.kind == DisplayItemKindV2::PushClipRect ||
+            it.kind == DisplayItemKindV2::PushClipRoundedRect) {
+            ++clip_depth;
+        } else if (it.kind == DisplayItemKindV2::PopClip) {
+            --clip_depth;
+        } else if (it.kind == DisplayItemKindV2::Rect) {
+            if (it.color_rgba8 == packRgba8Premul(0, 255, 0, 255)) {
+                flow_clip_depth = clip_depth;
+                flow_slot = it.scroll_slot;
+            } else if (it.color_rgba8 == packRgba8Premul(255, 0, 0, 255)) {
+                fixed_clip_depth = clip_depth;
+                fixed_slot = it.scroll_slot;
+            }
+        }
+    }
+    CHECK(flow_clip_depth == 1);
+    CHECK(flow_slot != kIdentityScrollSlot);
+    CHECK(fixed_clip_depth == 0);
+    CHECK(fixed_slot == kIdentityScrollSlot);
+
+    // Also verify ordered-node path keeps fixed exempt from ancestor clip/scroll.
+    DongNodeHandle order[3] = {scroller, flow_child, fixed_child};
+    in.ordered_nodes = order;
+    in.ordered_node_count = 3;
+    list.reset();
+    painter.paint(in, list, &info);
+    clip_depth = 0;
+    fixed_clip_depth = -1;
+    fixed_slot = 0xFFFFu;
+    for (const auto& it : list.items) {
+        if (it.kind == DisplayItemKindV2::PushClipRect ||
+            it.kind == DisplayItemKindV2::PushClipRoundedRect) {
+            ++clip_depth;
+        } else if (it.kind == DisplayItemKindV2::PopClip) {
+            --clip_depth;
+        } else if (it.kind == DisplayItemKindV2::Rect &&
+                   it.color_rgba8 == packRgba8Premul(255, 0, 0, 255)) {
+            fixed_clip_depth = clip_depth;
+            fixed_slot = it.scroll_slot;
+        }
+    }
+    CHECK(fixed_clip_depth == 0);
+    CHECK(fixed_slot == kIdentityScrollSlot);
+}
+
 } // namespace
 
 int main() {
     testAllPrimitivesAndOrder();
     testScrollSlotStickyAndRoundedClip();
     testCachedTextZeroShapingAndOrderedNodes();
+    testPositionFixedExemptFromScrollAndClip();
 
     std::printf("painter_v2 tests: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
