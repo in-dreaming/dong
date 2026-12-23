@@ -26,6 +26,10 @@
         dong_script_v2_*;
         dong_tsfg_get_static_modules;
 
+        /* Audio sink v2 & WebGPU adapter C ABIs (dong_audio_sink_v2.h, dong_gpu_wgpu_ops_v2.hpp) */
+        dong_audio_sink_v2_*;
+        dong_wgpu_adapter_v2_*;
+
         /* Platform & profiler C APIs (dong_platform.h, profiler.h) */
         dong_platform_*;
         dong_profiler_*;

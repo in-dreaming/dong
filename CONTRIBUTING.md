@@ -8,9 +8,9 @@
 |------|-------------|
 | [Zig](https://ziglang.org/) | 0.16（唯一构建系统，零 CMake / 零 Visual Studio 依赖） |
 | Vulkan SDK | 提供 Vulkan 头文件与离线 `slangc`（`$VULKAN_SDK`） |
-| Python 3.10+ | `tsfg` SDK 下载、`@dong/ui` 编译、离线 Slang 预编译与工具脚本 |
+| Python 3.10+ | `tsfg` SDK 下载、`@dong/ui` 编译、离线 Slang 预编译、构建矩阵与黄金像素回归脚本 |
 | Rust (`cargo`) | 仅在修改 `dong/deps/taffy_ffi/src/lib.rs` 时必需（目标 `x86_64-pc-windows-gnu` / `wasm32-wasip1`） |
-| Node.js | 22+（`@dong/web`、`@dong/minigame` 本地服务与 smoke 检查） |
+| Node.js | 22+（`@dong/web`、`@dong/minigame` 打包与 Node / Wasm E2E 测试） |
 
 详细构建步骤见 [docs/getting-started/build-from-source.md](./docs/getting-started/build-from-source.md)。
 
@@ -30,7 +30,7 @@ cd dong
 # 拉取 / 校验 tsfg v1.0.0-rc.8 Binary SDK（含 runtime-targets）
 zig build tsfg-sdk
 
-# 构建核心库（libdong、libdong_appcore）与全部示例
+# 构建核心库（libdong / dong_static.lib、libdong_appcore）与全部示例
 zig build -Doptimize=ReleaseFast
 zig build examples -Doptimize=ReleaseFast
 
@@ -38,17 +38,25 @@ zig build examples -Doptimize=ReleaseFast
 zig build tsfg-ui
 zig build tsfg-ui -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable
 
-# Dong v2 全量单元测试（21/21：15 核心 + 5 Vulkan + 1 Taffy C-ABI）
+# Dong v2 全量单元测试（25/25：18 核心 + 5 Vulkan + 1 AppCore + 1 Taffy C-ABI）
 zig build test-v2 -Doptimize=ReleaseFast
 
-# tsfg C++ 单元测试（36/36：VM + AOT 双模）
-zig build run-tsfg-unit-tests -Doptimize=ReleaseFast
+# tsfg C++ 单元测试（48/48：24 VM + 24 AOT_DYNAMIC）
+zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast
 
-# 无 tsfg 纯核心构建验证
+# 无 tsfg 纯核心构建与自动化构建矩阵验证
 zig build -Dtsfg=false -Doptimize=ReleaseFast dong-core
+python scripts/verify_build_matrix.py
 
-# WebAssembly 单 .wasm Reactor（Browser + 微信/抖音小游戏）
+# WebAssembly 单 .wasm Reactor（Browser + 微信/抖音小游戏）与测试
 zig build web
+node packages/dong-web/test/run_tests.mjs
+node packages/dong-minigame/test/run_tests.mjs
+node tests/wasm_e2e_test.mjs
+node --test tests/web/*.test.mjs
+
+# 黄金像素回归（Lavapipe 2D + 3D Scene3D）
+python scripts/run_golden_regression.py
 
 # 单页无头渲染
 ./zig-out/bin/html_render_test examples/data/gamelikeui/game_ui_offline.html out.png 1280 860
@@ -56,6 +64,8 @@ zig build web
 # 批量渲染测试页
 zig build render-all-tests
 ```
+
+Windows 构建产物说明：共享库为 `zig-out/bin/dong.dll` 与导入库 `zig-out/lib/dong.lib`；静态核心库命名为 `zig-out/lib/dong_static.lib` 以避免覆盖 `dong.lib` 导入库（POSIX 平台保持 `libdong.so`/`libdong.dylib` + `libdong.a`）。
 
 Debug 构建：
 
@@ -67,23 +77,23 @@ zig build examples -Doptimize=Debug
 
 ```text
 dong/
-├── include/          # 公开 C ABI（dong_dom_abi.h、dong_tsfg_abi.h、dong_view_v2.h、dong_render_v2.h、dong_drawlist_v2.h、dong_script_v2.h）
+├── include/          # 公开 C ABI（dong_dom_abi.h、dong_tsfg_abi.h、dong_view_v2.h、dong_render_v2.h、dong_gpu_ops_v2.h、dong_gpu_wgpu_ops_v2.h、dong_drawlist_v2.h、dong_script_v2.h、dong_video_provider.h、dong_audio_sink_v2.h）
 ├── src/
 │   ├── core/         # DongViewV2、DongRenderContextV2、tsfg ABI、LiveReloaderV2、Profiler
-│   ├── dom/          # AtomTable、DOMArena、MiniHTML、StyleV2 (144 B CoW)、AnimationV2
-│   ├── media/        # VideoControllerV2、Win32 Media Foundation 解码器
-│   ├── render/       # PainterV2、RenderIRV2、TextLayoutCoreV2、FontResolverV2、Slug、ColorEmojiAtlasV2、ImageAtlasV2、HostDrawListV2、stb_image_impl
+│   ├── dom/          # AtomTable、DOMArena、MiniHTML、StyleV2 (<= 160 B CoW)、AnimationV2
+│   ├── media/        # VideoControllerV2、平台原生解码器（MF / AVAssetReader / AMediaCodec / GStreamer）、AudioSinkV2
+│   ├── render/       # SharedPaintFrontendV2、PainterV2、RenderIRV2、TextLayoutCoreV2、FontResolverV2、Slug、ColorEmojiAtlasV2、ImageAtlasV2、HostDrawListV2、stb_image_impl
 │   ├── script/       # tsfg_script_engine_v2、tsfg_module_slot、tsfg_script_stub_v2（-Dtsfg=false）
 │   └── web/          # 单 .wasm Reactor 导出（dong_web_exports_v2.cpp）
-├── backends/gpu/     # GpuDriverV2、Vulkan Ops、Slang 着色器与预编译嵌入式字节码
+├── backends/gpu/     # GpuDriverV2、Vulkan / Native Metal / WebGPU Ops、Slang 着色器与预编译嵌入式字节码
 ├── deps/taffy_ffi/   # Taffy 0.17 Rust FFI 静态库与 C-ABI 测试
 ├── third_party/      # harfbuzz 子模块（及自动下载忽略的 tsfg_sdk）
 ├── appcore/          # 高层 C API（dong_app、dong_scene3d、dong_overlay）
 ├── packages/         # @dong/ui、@dong/web、@dong/minigame、@dong/devtools
 ├── integrations/     # Godot 4.3+ GDExtension
 ├── examples/         # 示例程序与回归测试页
-├── tests/            # 20 项 v2 C++ 单元测试（另加 deps/taffy_ffi/tests/test_dong_taffy.c）
-└── scripts/          # SDK 下载、离线 Slang 预编译与辅助工具
+├── tests/            # 24 项 v2 C++ 单元测试 + golden/ 黄金基线 + Node/Wasm E2E（另加 deps/taffy_ffi/tests/test_dong_taffy.c）
+└── scripts/          # SDK 下载、离线 Slang 预编译、verify_build_matrix.py 与 run_golden_regression.py
 ```
 
 **核心原则**：
@@ -97,10 +107,11 @@ dong/
 ## 提交 Pull Request
 
 1. Fork 仓库并创建特性分支
-2. 确保 `zig build test-v2`、`zig build run-tsfg-unit-tests`（如涉及脚本）与 `zig build -Dtsfg=false dong-core` 通过
-3. 渲染相关改动建议运行 `html_render_test`、`run_multiframe_regress.py` 或 `run_baseline_compare.py`
-4. PR 描述说明改动原因与验证方式
-5. 大功能请先开 Issue 讨论方向（参考 [定位文档](./docs/overview/positioning.md)）
+2. 确保 `zig build test-v2`、`zig build run-tsfg-unit-tests -Dtsfg-aot=true`（如涉及脚本）、`zig build -Dtsfg=false dong-core` 与 `python scripts/verify_build_matrix.py` 通过
+3. 渲染相关改动请运行 `python scripts/run_golden_regression.py`（Lavapipe 2D + 3D 黄金基线）与 `html_render_test`
+4. 修改 `packages/dong-minigame/src-mod/` 后运行 `node packages/dong-minigame/tools/build.mjs` 重新生成 `src/index.mjs`
+5. PR 描述说明改动原因与验证方式
+6. 大功能请先开 Issue 讨论方向（参考 [定位文档](./docs/overview/positioning.md)）
 
 ## 日志与调试
 

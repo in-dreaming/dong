@@ -20,6 +20,9 @@ import zlib
 
 WIDTH = 640
 HEIGHT = 480
+SCENE3D_WIDTH = 640
+SCENE3D_HEIGHT = 360
+SCENE3D_BASELINE_NAME = "scene3d_gallery.png"
 MAX_RMSE = 2.0
 MIN_STDDEV = 8.0
 
@@ -28,13 +31,29 @@ GOLDEN_DIR = DONG_ROOT / "tests" / "golden"
 BASELINE_DIR = GOLDEN_DIR / "baselines"
 
 
-def resolve_html_render_test() -> Path:
-    names = ["html_render_test.exe", "html_render_test"]
-    for name in names:
+def resolve_bin(base_name: str) -> Path | None:
+    for name in (f"{base_name}.exe", base_name):
         candidate = DONG_ROOT / "zig-out" / "bin" / name
         if candidate.is_file():
             return candidate
+    return None
+
+
+def resolve_html_render_test() -> Path:
+    exe = resolve_bin("html_render_test")
+    if exe is not None:
+        return exe
     raise FileNotFoundError("html_render_test not found under zig-out/bin/. Run `zig build examples -Doptimize=ReleaseFast`.")
+
+
+def probe_default_icd() -> str | None:
+    if sys.platform.startswith("linux"):
+        icd_dir = Path("/usr/share/vulkan/icd.d")
+        if icd_dir.is_dir():
+            matches = sorted(icd_dir.glob("lvp_icd*.json"))
+            if matches:
+                return str(matches[0])
+    return None
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -167,13 +186,40 @@ def render_page(exe: Path, html_path: Path, out_png: Path, env: dict[str, str]) 
         )
 
 
+def render_scene3d(exe: Path, out_png: Path, env: dict[str, str]) -> None:
+    run_env = env.copy()
+    run_env.setdefault("DONG_PREFER_SOFTWARE", "1")
+    # Pin resource root to examples/data so the 3D golden baseline is identical
+    # whether or not `zig build tsfg-ui` populated a partial zig-out/bin/data.
+    run_env.setdefault("DONG_DATA_ROOT", str(DONG_ROOT / "examples" / "data"))
+    cmd = [
+        str(exe),
+        "--width",
+        str(SCENE3D_WIDTH),
+        "--height",
+        str(SCENE3D_HEIGHT),
+        "--headless",
+        "--frames",
+        "2",
+        "--dump",
+        str(out_png),
+    ]
+    proc = subprocess.run(cmd, cwd=str(DONG_ROOT), env=run_env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"3d_screens_simple failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Dong v2 Lavapipe golden visual regression suite.")
     parser.add_argument("--update", action="store_true", help="Regenerate PNG baselines under tests/golden/baselines/.")
     parser.add_argument("--max-rmse", type=float, default=MAX_RMSE, help=f"Maximum allowed RGBA RMSE (default: {MAX_RMSE}).")
+    parser.add_argument("--no-3d", action="store_true", help="Skip the 3D Scene3D golden baseline check.")
     args = parser.parse_args()
 
     exe = resolve_html_render_test()
+    scene3d_exe = None if args.no_3d else resolve_bin("3d_screens_simple")
     pages = sorted(GOLDEN_DIR.glob("*.html"))
     if not pages:
         print(f"ERROR: no golden HTML pages found in {GOLDEN_DIR}", file=sys.stderr)
@@ -181,9 +227,9 @@ def main() -> int:
 
     env = os.environ.copy()
     if "VK_ICD_FILENAMES" not in env:
-        default_icd = Path("E:/env/mesa/x64/lvp_icd.x86_64.json")
-        if default_icd.is_file():
-            env["VK_ICD_FILENAMES"] = str(default_icd)
+        default_icd = probe_default_icd()
+        if default_icd is not None:
+            env["VK_ICD_FILENAMES"] = default_icd
 
     if args.update:
         BASELINE_DIR.mkdir(parents=True, exist_ok=True)
@@ -200,10 +246,28 @@ def main() -> int:
                 return 1
             write_compressed_png_rgba(out_png, w, h, rgba)
             print(f"  UPDATED: {out_png.name} ({w}x{h}, {out_png.stat().st_size} B, stddev={sd:.2f})")
-        print(f"Updated {len(pages)} golden baselines in {BASELINE_DIR}.")
+        updated_3d = 0
+        if scene3d_exe is not None:
+            out_3d = BASELINE_DIR / SCENE3D_BASELINE_NAME
+            render_scene3d(scene3d_exe, out_3d, env)
+            w, h, rgba = decode_png_rgba(out_3d)
+            if w != SCENE3D_WIDTH or h != SCENE3D_HEIGHT:
+                print(f"FAIL: {SCENE3D_BASELINE_NAME} rendered {w}x{h}, expected {SCENE3D_WIDTH}x{SCENE3D_HEIGHT}", file=sys.stderr)
+                return 1
+            sd = compute_stddev_rgb(rgba)
+            if sd < MIN_STDDEV:
+                print(f"FAIL: {SCENE3D_BASELINE_NAME} blank/low-variance baseline (stddev={sd:.2f})", file=sys.stderr)
+                return 1
+            write_compressed_png_rgba(out_3d, w, h, rgba)
+            print(f"  UPDATED: {out_3d.name} ({w}x{h}, {out_3d.stat().st_size} B, stddev={sd:.2f})")
+            updated_3d = 1
+        elif not args.no_3d:
+            print("  SKIP: 3d_screens_simple not found under zig-out/bin/; 3D baseline not updated.")
+        print(f"Updated {len(pages)} 2D + {updated_3d} 3D golden baselines in {BASELINE_DIR}.")
         return 0
 
     failures = 0
+    passed_3d = 0
     with tempfile.TemporaryDirectory(prefix="dong-golden-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         for page in pages:
@@ -232,10 +296,41 @@ def main() -> int:
             else:
                 print(f"  PASS: {page.name} ({aw}x{ah}, stddev={sd:.2f}, RMSE={rmse:.3f})")
 
+        if not args.no_3d:
+            if scene3d_exe is None:
+                print("  SKIP: scene3d_gallery (3d_screens_simple not found under zig-out/bin/)")
+            else:
+                baseline_3d = BASELINE_DIR / SCENE3D_BASELINE_NAME
+                if not baseline_3d.is_file():
+                    print(f"  FAIL: {SCENE3D_BASELINE_NAME} missing baseline {baseline_3d}")
+                    failures += 1
+                else:
+                    actual_3d = tmp_path / SCENE3D_BASELINE_NAME
+                    render_scene3d(scene3d_exe, actual_3d, env)
+                    aw, ah, a_rgba = decode_png_rgba(actual_3d)
+                    bw, bh, b_rgba = decode_png_rgba(baseline_3d)
+                    if (aw, ah) != (SCENE3D_WIDTH, SCENE3D_HEIGHT) or (bw, bh) != (SCENE3D_WIDTH, SCENE3D_HEIGHT):
+                        print(f"  FAIL: {SCENE3D_BASELINE_NAME} dimension mismatch actual={aw}x{ah} baseline={bw}x{bh}")
+                        failures += 1
+                    else:
+                        sd = compute_stddev_rgb(a_rgba)
+                        if sd < MIN_STDDEV:
+                            print(f"  FAIL: {SCENE3D_BASELINE_NAME} blank/low-variance render (stddev={sd:.2f} < {MIN_STDDEV})")
+                            failures += 1
+                        else:
+                            rmse = compute_rmse_rgba(a_rgba, b_rgba)
+                            if rmse > args.max_rmse:
+                                print(f"  FAIL: {SCENE3D_BASELINE_NAME} RMSE={rmse:.3f} > {args.max_rmse:.3f} (stddev={sd:.2f})")
+                                failures += 1
+                            else:
+                                print(f"  PASS: {SCENE3D_BASELINE_NAME} ({aw}x{ah}, stddev={sd:.2f}, RMSE={rmse:.3f})")
+                                passed_3d = 1
+
+    total = len(pages) + (0 if args.no_3d or scene3d_exe is None else 1)
     if failures:
-        print(f"Golden regression FAILED ({failures}/{len(pages)} failed).", file=sys.stderr)
+        print(f"Golden regression FAILED ({failures}/{total} failed).", file=sys.stderr)
         return 1
-    print(f"All {len(pages)} golden regression pages passed.")
+    print(f"All {len(pages)} 2D + {passed_3d} 3D golden regression checks passed.")
     return 0
 
 

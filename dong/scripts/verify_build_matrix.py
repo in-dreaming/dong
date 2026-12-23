@@ -79,11 +79,17 @@ def _linux_taffy_prereq(rust_triple: str) -> Callable[[Path], str | None]:
 
 
 def _wasm_core_prereq(dong_root: Path) -> str | None:
-    _ = dong_root
+    blockers: list[str] = []
+    for rel in ("src/render/image_atlas_v2.hpp", "src/render/slug/slug_cache_v2.hpp"):
+        hdr = dong_root / rel
+        if hdr.is_file() and "std::shared_mutex" in hdr.read_text(encoding="utf-8", errors="replace"):
+            blockers.append(rel)
+    if not blockers:
+        return None
     return (
-        "dong-core compiles core_cpp_sources (image_atlas_v2.hpp, slug_cache_v2.hpp) "
-        "which require std::shared_mutex unavailable on single-threaded wasm32-wasi; "
-        "wasm32-wasi is verified by web-no-tsfg and web-default"
+        f"dong-core compiles {', '.join(blockers)} which still reference std::shared_mutex "
+        "(unavailable on single-threaded wasm32-wasi); wasm32-wasi is verified by web-no-tsfg "
+        "and web-default until SharedMutexCompat lands (override with --include-wasm-core)"
     )
 
 

@@ -7,7 +7,7 @@
 ```bash
 cd dong
 
-# 全量构建（libdong.so/.a + libdong_appcore.a + 旗舰示例 + 公开头文件）
+# 全量构建（libdong.so/.a；Windows 为 dong.dll + dong.lib 导入库 + dong_static.lib；外加 libdong_appcore.a + 旗舰示例 + 公开头文件）
 zig build -Doptimize=ReleaseFast
 
 # 仅构建核心库与头文件（适合引擎嵌入或无头环境）
@@ -39,9 +39,7 @@ python scripts/verify_build_matrix.py
 ```bash
 cd dong
 
-# Dong v2 C++ / C-ABI / Vulkan 单元测试
-# 当前 dong/build.zig 已注册 22 项（1 Taffy + 16 单元测试 + 5 Vulkan 测试）；
-# Wave 4 合入 test_appcore_v2 / test_media_av_v2 / test_fuzz_resilience_v2 后共 25 项
+# Dong v2 C++ / C-ABI / Vulkan 单元测试（25 项：1 Taffy + 18 单元测试 + 5 Vulkan + 1 AppCore）
 zig build test-v2 -Doptimize=ReleaseFast
 
 # tsfg 单元测试（48 项：24 VM + 24 AOT_DYNAMIC）
@@ -51,7 +49,8 @@ zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast
 node packages/dong-web/test/run_tests.mjs        # 10/10
 node packages/dong-minigame/test/run_tests.mjs   # 11/11 (< 18,500 B brotli, < 35,500 B raw)
 node tests/wasm_e2e_test.mjs                     # 7/7
-python scripts/run_golden_regression.py          # 5/5 (Lavapipe RMSE <= 2.0)
+node --test tests/web/*.test.mjs
+python scripts/run_golden_regression.py          # 5 2D + 1 3D (Lavapipe RMSE <= 2.0)
 ```
 
 ### `test-v2` 注册测试清单（25 项）

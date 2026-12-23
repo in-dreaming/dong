@@ -35,11 +35,12 @@ zig build tsfg-ui
 zig build tsfg-ui -Dtsfg-aot=true -Dtsfg-aot-profile=release-patchable
 
 # Test suites
-zig build test-v2 -Doptimize=ReleaseFast                           # 22 registered v2 tests (25 with Wave 4 test_appcore_v2, test_media_av_v2, test_fuzz_resilience_v2)
+zig build test-v2 -Doptimize=ReleaseFast                           # 25 registered v2 tests (1 Taffy + 18 unit + 5 Vulkan + 1 AppCore)
 zig build run-tsfg-unit-tests -Dtsfg-aot=true -Doptimize=ReleaseFast # 48 tsfg tests (24 VM + 24 AOT_DYNAMIC)
 node packages/dong-web/test/run_tests.mjs
 node packages/dong-minigame/test/run_tests.mjs
-node tests/web/dong-wasm-e2e.test.mjs
+node tests/wasm_e2e_test.mjs
+node --test tests/web/*.test.mjs
 
 # Automated build matrix verifier (native ReleaseFast, -Dtsfg=false, web, cross-targets)
 python scripts/verify_build_matrix.py
@@ -102,7 +103,7 @@ python strip_builtins.py -i target/wasm32-wasip1/release/libdong_taffy.a -o targ
 - `deps/taffy_ffi/` — Rust FFI wrapper around Taffy 0.17 (`include/dong_taffy.h`, `src/lib.rs`, `strip_builtins.py`, `tests/test_dong_taffy.c`)
 - `packages/` — `dong-ui/` (`@dong/ui`), `dong-web/` (`@dong/web`), `dong-minigame/` (`@dong/minigame`, modular `src-mod/*` + `tools/build.mjs`, `< 16 KB brotli` / `< 35.5 KB raw`)
 - `integrations/godot/` — Godot 4.3+ GDExtension (`DongContextSingleton`, `DongViewControl`, `DongScreen3D`, `DongDrawListRenderer`, `DongFileSystemBridge`)
-- `tests/` — 22 currently registered v2 tests in `build.zig` (`test_dong_taffy` + 16 unit + 5 Vulkan; 25 after Wave 4 adds `test_appcore_v2`, `test_media_av_v2`, `test_fuzz_resilience_v2`), `examples/tsfg_unit_tests.cpp` (48 tests: 24 VM + 24 `AOT_DYNAMIC`), and `tests/web/*.test.mjs`
+- `tests/` — 25 registered v2 tests in `build.zig` (`test_dong_taffy` + 18 unit + 5 Vulkan + `test_appcore_v2`), `examples/tsfg_unit_tests.cpp` (48 tests: 24 VM + 24 `AOT_DYNAMIC`), `tests/golden/` (2D + 3D Lavapipe baselines), `tests/wasm_e2e_test.mjs`, and `tests/web/*.test.mjs`
 
 ### Rendering Pipeline
 

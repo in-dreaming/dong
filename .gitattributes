@@ -1,0 +1,37 @@
+# Default text handling: store and check out LF across all platforms.
+* text=auto eol=lf
+
+# Binary assets (images, audio/video, archives, fonts, shaders, libraries, tsfg artifacts)
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bmp binary
+*.webp binary
+*.ico binary
+*.mp4 binary
+*.wav binary
+*.mp3 binary
+*.ogg binary
+*.wasm binary
+*.wasm.br binary
+*.br binary
+*.a binary
+*.lib binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.exe binary
+*.o binary
+*.obj binary
+*.spv binary
+*.ttf binary
+*.otf binary
+*.ttc binary
+*.tbc binary
+*.tmeta binary
+*.tpkg binary
+*.tpak binary
+*.zip binary
+*.tar.gz binary
+*.7z binary

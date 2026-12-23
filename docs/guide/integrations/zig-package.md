@@ -30,7 +30,7 @@ zig build dong-core -Dtsfg=false -Dvulkan=false -Doptimize=ReleaseFast
 
 产物位于 `dong/zig-out/`：
 
-- `lib/libdong.a`（以及宿主支持共享库时的 `libdong.so` / `dong.dll`）
+- `lib/libdong.a`（Windows 为 `lib/dong_static.lib`，避免与 `dong.dll` 的导入库 `lib/dong.lib` 冲突；宿主支持共享库时同时生成 `libdong.so` / `dong.dll`）
 - `lib/libharfbuzz_lean.a`
 - `lib/libdong_taffy.a`（Windows MSVC 为 `dong_taffy.lib`）
 - `include/`：全部公开 C11/C++20 头文件（`dong_dom_abi.h`、`dong_tsfg_abi.h`、`dong_script_v2.h`、`dong_view_v2.h`、`dong_render_v2.h`、`dong_gpu_ops_v2.h`、`dong_drawlist_v2.h`、`dong_video_provider.h`、`dong_audio_sink_v2.h`、`dong_platform.h`、`dong_file_system.h`、`dong_logger.h`、`dong_clipboard.h`、`dong_http_client.h`、`dong_taffy.h`、`dong_shader_types_v2.h`、`dong_app.h`、`dong_scene3d.h`、`dong_overlay.h`、`dong_math.h`）
@@ -66,7 +66,7 @@ zig build dong-core -Dtsfg=false -Dvulkan=false -Doptimize=ReleaseFast
 
 ## 传递依赖与链接说明
 
-链接 `libdong.a` 时按平台补链：
+链接 `libdong.a`（Windows 静态链接为 `dong_static.lib`）时按平台补链：
 
 - **始终需要**：`libharfbuzz_lean.a`、`libdong_taffy.a`
 - **启用 `-Dtsfg=true`（默认）时**：`tsfg_runtime` 静态库（来自 `third_party/tsfg_sdk/lib/` 或 `runtime-targets/lib/<slug>/`）
