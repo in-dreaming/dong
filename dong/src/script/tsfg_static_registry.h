@@ -11,10 +11,10 @@ extern "C" {
 
 // Descriptor for a statically linked tsfg AOT module compiled with:
 //   tsfgc aot <entry.ts> --mode static-obj --static-module <slug> ...
-// Generated registrations in `tsfg_static_modules_gen.cpp` override the weak
-// default `dong_tsfg_get_static_modules` symbol with all linked modules.
-// All fields are compile-time constants / function pointers so `kModules[]` stays in pure `.rodata`
-// (zero dynamic local-static initialization / zero `__cxa_guard_acquire`).
+// Generated `tsfg_static_modules_gen.cpp` provides an explicit registration
+// function calling `dong_script_v2_register_static_modules(kModules, count)`
+// (avoiding fragile MinGW PE/COFF `__attribute__((weak))` symbol overrides).
+// All fields are compile-time constants / function pointers so `kModules[]` stays in pure `.rodata`.
 typedef struct DongStaticTsfgModuleEntry {
     const char* slug;
     const char* module_name;
@@ -28,21 +28,11 @@ typedef struct DongStaticTsfgModuleEntry {
     void* (*aot_get_fn)(uint32_t fn_idx);
 } DongStaticTsfgModuleEntry;
 
-// Returns pointer to the static AOT module table and writes entry count to `out_count`.
-// Weak default returns NULL and sets `*out_count = 0`.
-const DongStaticTsfgModuleEntry* dong_tsfg_get_static_modules(size_t* out_count);
+// Explicitly register the static AOT module table (passing NULL/0 clears the registry).
+void dong_tsfg_set_static_modules(const DongStaticTsfgModuleEntry* entries, size_t count);
 
-#if defined(_WIN32) && defined(_MSC_VER)
-// COFF/PE weak-default fallback placed in referencing TUs so linking against static `dong_core.lib`
-// extracts `dong_tsfg_get_static_modules_default` when no strong `dong_tsfg_get_static_modules`
-// override is linked, while strong overrides still win.
-const DongStaticTsfgModuleEntry* dong_tsfg_get_static_modules_default(size_t* out_count);
-#  if defined(_M_IX86)
-#    pragma comment(linker, "/alternatename:_dong_tsfg_get_static_modules=_dong_tsfg_get_static_modules_default")
-#  else
-#    pragma comment(linker, "/alternatename:dong_tsfg_get_static_modules=dong_tsfg_get_static_modules_default")
-#  endif
-#endif
+// Returns pointer to the explicitly registered static AOT module table and writes entry count to `out_count`.
+const DongStaticTsfgModuleEntry* dong_tsfg_get_static_modules(size_t* out_count);
 
 #ifdef __cplusplus
 }

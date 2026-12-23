@@ -10,6 +10,7 @@ import {
   ddWriteClear,
   ddWriteRect,
   ddWriteTextInt,
+  getView,
   hostDefaultViewId,
   hostFlushCmds,
   packRgba,
@@ -68,6 +69,58 @@ let gPendingStyleProp: string = "";
 let gPendingStyleValue: string = "";
 let gPendingStyleNodeId: string = "0";
 let gInspectedNodeId: string = "1";
+let gInspectedElId: string = "";
+let gInspectedNodeHandle: u64 = 0;
+let gTargetViewName: string = "main";
+
+function tryApplyStyleToTargetView(prop: string, val: string): bool {
+  if (prop.length === 0) {
+    return false;
+  }
+  const targetDoc = getView(gTargetViewName);
+  if (targetDoc === null) {
+    return false;
+  }
+  let targetEl: Element | null = null;
+  if (gInspectedNodeHandle !== 0) {
+    targetEl = new Element(targetDoc.viewId, gInspectedNodeHandle);
+  } else if (gInspectedElId.length > 0) {
+    targetEl = targetDoc.getById(gInspectedElId);
+  }
+  if (targetEl === null) {
+    return false;
+  }
+  targetEl.setStyle(prop, val);
+  targetDoc.flush();
+  return true;
+}
+
+function submitStyleOverride(prop: string, val: string): bool {
+  gPendingStyleProp = prop;
+  gPendingStyleValue = val;
+  gPendingStyleNodeId = gInspectedNodeId;
+  const applied: bool = tryApplyStyleToTargetView(prop, val);
+  const doc = gDoc;
+  if (doc !== null) {
+    const statusEl = doc.getById("style-apply-status");
+    if (statusEl !== null) {
+      if (val.length === 0) {
+        statusEl.setText(
+          applied
+            ? `Cleared live #${gInspectedNodeId}: ${prop}`
+            : `Cleared #${gInspectedNodeId}: ${prop}`,
+        );
+      } else {
+        statusEl.setText(
+          applied
+            ? `Applied live #${gInspectedNodeId}: ${prop}: ${val}`
+            : `Queued #${gInspectedNodeId}: ${prop}: ${val}`,
+        );
+      }
+    }
+  }
+  return applied;
+}
 
 function initRingBuffers(): void {
   if (toU32(gHistFrameMs.length) === HISTORY_LEN) {
@@ -499,19 +552,13 @@ export function main(): i32 {
 
     const propInput = doc.getById("style-prop-input");
     const valInput = doc.getById("style-val-input");
-    const statusEl = doc.getById("style-apply-status");
 
     const applyBtn = doc.getById("btn-apply-style");
     if (applyBtn !== null) {
       applyBtn.on("click", (_ev: UiEvent): void => {
         const prop: string = propInput !== null ? propInput.getValue().trim() : "";
         const val: string = valInput !== null ? valInput.getValue().trim() : "";
-        gPendingStyleProp = prop;
-        gPendingStyleValue = val;
-        gPendingStyleNodeId = gInspectedNodeId;
-        if (statusEl !== null) {
-          statusEl.setText(`Queued #${gInspectedNodeId}: ${prop}: ${val}`);
-        }
+        submitStyleOverride(prop, val);
       });
     }
 
@@ -519,12 +566,7 @@ export function main(): i32 {
     if (clearBtn !== null) {
       clearBtn.on("click", (_ev: UiEvent): void => {
         const prop: string = propInput !== null ? propInput.getValue().trim() : "";
-        gPendingStyleProp = prop;
-        gPendingStyleValue = "";
-        gPendingStyleNodeId = gInspectedNodeId;
-        if (statusEl !== null) {
-          statusEl.setText(`Cleared #${gInspectedNodeId}: ${prop}`);
-        }
+        submitStyleOverride(prop, "");
       });
     }
   });
@@ -656,6 +698,7 @@ export function updateInspectedNode(json: string): void {
   const cls: string = extractJsonStringField(json, "className");
   const textPrev: string = extractJsonStringField(json, "textPreview");
   const nodeIdNum: i32 = toI32(extractJsonNumberField(json, "nodeId", 0.0));
+  const nodeGenNum: i32 = toI32(extractJsonNumberField(json, "nodeGen", 0.0));
   const childCount: i32 = toI32(extractJsonNumberField(json, "childCount", 0.0));
 
   const boxJson: string = extractJsonObjectField(json, "box");
@@ -687,6 +730,12 @@ export function updateInspectedNode(json: string): void {
   }
 
   gInspectedNodeId = `${nodeIdNum}`;
+  gInspectedElId = elId;
+  if (nodeIdNum > 0 && nodeGenNum > 0) {
+    gInspectedNodeHandle = (toU64(nodeGenNum) << 32) | toU64(nodeIdNum);
+  } else {
+    gInspectedNodeHandle = 0;
+  }
   gBoxX = toF32(bx);
   gBoxY = toF32(by);
   gBoxW = toF32(bw);
@@ -794,4 +843,26 @@ export function getPendingStyleOverrideProp(): string {
 
 export function getPendingStyleOverrideValue(): string {
   return gPendingStyleValue;
+}
+
+export function getPendingStyleOverrideNodeId(): string {
+  return gPendingStyleNodeId;
+}
+
+export function __devtools_pending_style_node_id(): string {
+  return gPendingStyleNodeId;
+}
+
+export function setTargetViewName(viewName: string): void {
+  gTargetViewName = viewName.length > 0 ? viewName : "main";
+}
+
+export function applyStyleOverrideToTarget(prop: string, value: string): bool {
+  return submitStyleOverride(prop.trim(), value.trim());
+}
+
+export function clearPendingStyleOverride(): void {
+  gPendingStyleProp = "";
+  gPendingStyleValue = "";
+  gPendingStyleNodeId = "0";
 }

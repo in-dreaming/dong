@@ -3,6 +3,7 @@
 
 import {
   Document,
+  getSceneGraph,
   hostFlushCmds,
   registerApp,
 } from "@dong/ui";
@@ -176,4 +177,117 @@ export function verifyMultiArgCall(
   }
   const bonus: i32 = flag ? 100 : 0;
   return a + toI32(b) + toI32(c * 2.0) + bonus + toI32(text.length);
+}
+
+/**
+ * Verifies >65,535-byte text and attribute mutations flow cleanly through
+ * fixed 32-byte DongDomMutation + u32 string arena with zero u16 truncation.
+ */
+export function verifyLargeMutation(targetLen: i32): i32 {
+  const doc = gDoc;
+  if (doc === null || targetLen <= 16) {
+    return -1;
+  }
+  let chunk: string = "0123456789ABCDEF";
+  while (toI32(chunk.length) * 2 <= targetLen - 4) {
+    chunk = chunk + chunk;
+  }
+  let big: string = "";
+  while (toI32(big.length) + toI32(chunk.length) <= targetLen - 4) {
+    big = big + chunk;
+  }
+  while (toI32(big.length) < targetLen - 4) {
+    big = big + "x";
+  }
+  big = big + "END!";
+
+  const box = doc.mustById("target-box");
+  box.setText(big);
+  box.setAttr("data-big", big);
+  hostFlushCmds();
+
+  const txt: string = box.getText();
+  const attr: string = box.getAttr("data-big");
+  if (toI32(txt.length) !== targetLen || toI32(attr.length) !== targetLen) {
+    return -2;
+  }
+  if (!txt.endsWith("END!") || !attr.endsWith("END!")) {
+    return -3;
+  }
+  return toI32(attr.length);
+}
+
+/**
+ * Verifies Element traversal (parent, firstChild, nextSibling, children, clearChildren),
+ * extended getComputedStyle fields, and SceneGraph APIs (addText, addImage, rotation, zOrder, findByName).
+ */
+export function verifyExtendedUiApis(): i32 {
+  const doc = gDoc;
+  if (doc === null) {
+    return -1;
+  }
+  let mask: i32 = 0;
+
+  // 1. Tree traversal + clearChildren
+  const hostEl = doc.createElement("div");
+  const c1 = doc.createElement("span");
+  c1.setText("one");
+  const c2 = doc.createElement("span");
+  c2.setText("two");
+  hostEl.appendChild(c1);
+  hostEl.appendChild(c2);
+  doc.mustById("list-root").appendChild(hostEl);
+  hostFlushCmds();
+
+  const p = c1.parent();
+  const fc = hostEl.firstChild();
+  const ns = fc !== null ? fc.nextSibling() : null;
+  const kids = hostEl.children();
+  if (
+    p !== null && p.nodeId === hostEl.nodeId &&
+    fc !== null && fc.nodeId === c1.nodeId &&
+    ns !== null && ns.nodeId === c2.nodeId &&
+    kids.length === 2
+  ) {
+    hostEl.clearChildren();
+    hostFlushCmds();
+    if (hostEl.children().length === 0) {
+      mask = mask | 1;
+    }
+  }
+  hostEl.remove();
+  hostFlushCmds();
+
+  // 2. Extended getComputedStyle fields
+  const box = doc.mustById("target-box");
+  box.setStyle("flex-direction", "column");
+  box.setStyle("overflow-y", "auto");
+  box.setStyle("font-weight", "700");
+  box.setStyle("z-index", "42");
+  hostFlushCmds();
+  if (
+    box.getComputedStyle("flex-direction") === "column" &&
+    box.getComputedStyle("overflow-y") === "auto" &&
+    box.getComputedStyle("font-weight") === "700" &&
+    box.getComputedStyle("z-index") === "42"
+  ) {
+    mask = mask | 2;
+  }
+
+  // 3. SceneGraph extended APIs
+  const sg = getSceneGraph();
+  sg.clear();
+  const panel = sg.addBox(0, "hud-panel");
+  panel.setPosition(10.0, 20.0).setSize(200.0, 100.0).setZOrder(5.0).setRotation(0.25);
+  panel.setBorderWidth(2.0).setBorderRadius(8.0).setBorderColor(0x38BDF8FF);
+  const label = sg.addText(panel.sceneId, "hud-label", "HP 100");
+  label.setFontSize(18.0).setTextColor(0xFFFFFFFF).setTextAlign("center");
+  const icon = sg.addImage(panel.sceneId, "hud-icon", "icon.png");
+  icon.setSize(32.0, 32.0);
+  const found = sg.findByName("hud-label");
+  if (found !== null && found.sceneId === label.sceneId && icon.sceneId !== 0) {
+    mask = mask | 4;
+  }
+
+  return mask;
 }

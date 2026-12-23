@@ -48,3 +48,37 @@ export function verifyPostTrapRecovery(): i32 {
   }
   return gAliveTicks;
 }
+
+/** Schedules a one-shot timer that triggers TSFG_TRAP_BOUNDS inside __dong_on_timer. */
+export function scheduleBoundsTrapTimer(): i32 {
+  const doc = gDoc;
+  if (doc === null) {
+    return 0;
+  }
+  doc.setTimeout((): void => {
+    const arr: i32[] = [1, 2];
+    const _v: i32 = arr[42];
+    if (_v === 0) {
+      gAliveTicks = gAliveTicks + 1;
+    }
+  }, 5.0);
+  hostFlushCmds();
+  return 1;
+}
+
+/** Registers a click listener on #phase that triggers TSFG_TRAP_BOUNDS inside __dong_on_event. */
+export function bindBoundsTrapClick(): i32 {
+  const doc = gDoc;
+  if (doc === null) {
+    return 0;
+  }
+  doc.mustById("phase").on("click", (_ev): void => {
+    const arr: i32[] = [3, 4];
+    const _v: i32 = arr[77];
+    if (_v === 0) {
+      gAliveTicks = gAliveTicks + 1;
+    }
+  });
+  hostFlushCmds();
+  return 1;
+}

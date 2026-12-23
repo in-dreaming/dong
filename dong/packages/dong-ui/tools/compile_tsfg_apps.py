@@ -534,17 +534,15 @@ def generate_static_modules_cpp(
         "#include <cstddef>",
         "#include <cstdint>",
         "",
+        '#include "dong_script_v2.h"',
         '#include "tsfg_static_registry.h"',
         "",
     ]
 
     if not records:
         out.extend([
-            'extern "C" const DongStaticTsfgModuleEntry* dong_tsfg_get_static_modules(size_t* out_count) {',
-            "    if (out_count) {",
-            "        *out_count = 0u;",
-            "    }",
-            "    return nullptr;",
+            'extern "C" void dong_tsfg_register_generated_static_modules(void) {',
+            "    (void)dong_script_v2_register_static_modules(nullptr, 0u);",
             "}",
             "",
         ])
@@ -591,11 +589,9 @@ def generate_static_modules_cpp(
     out.append("} // namespace")
     out.append("")
 
-    out.append('extern "C" const DongStaticTsfgModuleEntry* dong_tsfg_get_static_modules(size_t* out_count) {')
-    out.append("    if (out_count) {")
-    out.append("        *out_count = sizeof(kModules) / sizeof(kModules[0]);")
-    out.append("    }")
-    out.append("    return kModules;")
+    out.append('extern "C" void dong_tsfg_register_generated_static_modules(void) {')
+    out.append("    (void)dong_script_v2_register_static_modules(")
+    out.append("        kModules, sizeof(kModules) / sizeof(kModules[0]));")
     out.append("}")
     out.append("")
     return "\n".join(out)
@@ -1066,12 +1062,20 @@ def main() -> int:
         "test_multiview",
         "test_reentrant_unicode",
         "test_mixed_tier_tpak",
+        "test_isolation_a",
+        "test_isolation_b",
+        "test_tpak_callbacks",
+        "test_virtlist_keys",
     ]
     for name in tsfg_test_names:
         html_list = [(tsfg_tests_dir / f"{name}.html", bin_data / "tests" / "tsfg" / f"{name}.html")]
         if name == "test_multiview":
             html_list.append(
                 (tsfg_tests_dir / "test_multiview_display.html", bin_data / "tests" / "tsfg" / "test_multiview_display.html")
+            )
+        if name == "test_isolation_a":
+            html_list.append(
+                (tsfg_tests_dir / "test_isolation.html", bin_data / "tests" / "tsfg" / "test_isolation.html")
             )
         targets.append((name, tsfg_tests_dir / name, bin_data / "tests" / "tsfg", html_list))
 
@@ -1139,6 +1143,8 @@ def main() -> int:
                     "target": tsfgc_target,
                     "web_threading": args.web_threading,
                     "aot_profile": args.aot_profile,
+                    "register_fn": "dong_tsfg_register_generated_static_modules",
+                    "gen_cpp": str(gen_cpp_path),
                     "modules": manifest_entries,
                 },
                 indent=2,
